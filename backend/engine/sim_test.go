@@ -12,122 +12,91 @@ func TestAxialOffsetRoundTripAndPath(t *testing.T) {
 			}
 		}
 	}
+	w := NewSalientScenario()
 	a := OffsetToAxial(2, 4)
-	b := OffsetToAxial(6, 4)
-	if d := HexDistance(a, b); d != 4 {
-		t.Fatalf("expected distance 4, got %d", d)
-	}
-
-	w := NewSalientScenario()
-	path := FindPath(a, b, func(p Axial) bool { return w.tileAt(p) != nil }, func(from, to Axial) int {
-		return w.moveCostInto(to)
-	})
-	if len(path) != 4 || path[len(path)-1] != b {
-		t.Fatalf("unexpected path: %+v", path)
+	b := OffsetToAxial(4, 4)
+	// (3,4) 已有两支友军堆叠，无限堆叠规则下不应阻塞寻路！
+	path := w.planPathForUnit(Unit{Faction: FactionBlue, Pos: a}, b)
+	if len(path) != 2 || path[1] != b {
+		t.Fatalf("expected direct path through friendly stacked hex, got %+v", path)
 	}
 }
 
-func TestDivisionTemplateStats(t *testing.T) {
-	motArt := BuildTemplate("mot", "摩步旅", "mot", []BattalionType{BnMotorized, BnMotorized, BnArtillery})
-	if motArt.Speed != 6 {
-		t.Fatalf("support artillery should not slow motorized brigade: got speed %d, want 6", motArt.Speed)
+func TestInfiniteStackingAndDebuff(t *testing.T) {
+	if eff := StackEfficiency(1); eff != 1.0 {
+		t.Fatalf("1 unit should have 1.0 efficiency, got %v", eff)
 	}
-	infArm := BuildTemplate("mixed", "步坦混编", "arm", []BattalionType{BnArmor, BnInfantry})
-	if infArm.Speed != 3 {
-		t.Fatalf("leg infantry should cap mixed division speed at 3, got %d", infArm.Speed)
+	if eff := StackEfficiency(2); eff != 0.82 {
+		t.Fatalf("2 stacked units should have 0.82 efficiency, got %v", eff)
 	}
-	if infArm.ArmorRatio != 0.5 {
-		t.Fatalf("expected armor ratio 0.5, got %v", infArm.ArmorRatio)
+	if eff := StackEfficiency(10); eff != 0.20 {
+		t.Fatalf("heavy stack should clamp at 0.20 floor, got %v", eff)
+	}
+
+	w := NewSalientScenario()
+	st := w.Snapshot()
+	// 剧本初始在 (3,4) 堆叠了 b-mrt-1 和 b-art-1 两支远程部队
+	stackedPos := OffsetToAxial(3, 4)
+	count := 0
+	for _, u := range st.Units {
+		if u.Pos == stackedPos {
+			count++
+			if u.StackPenalty != 0.82 {
+				t.Fatalf("expected stack penalty 0.82 on stacked unit %s, got %v", u.ID, u.StackPenalty)
+			}
+		}
+	}
+	if count != 2 {
+		t.Fatalf("expected 2 units stacked on (3,4), got %d", count)
 	}
 }
 
-func TestSupplyCutoffAndEncirclementShatter(t *testing.T) {
+func TestRangedBombardmentWithoutCounterattackAndMoraleInactive(t *testing.T) {
 	w := NewSalientScenario()
-
-	// 初始时红方前线近卫第 1 突击师 (5,4) 拥有公路补给
-	var front *Unit
+	// 把 (3,4) 上的独立山炮队（射程3）挪到 (2,4) 以消除同格堆叠惩罚，轰击距离 2 格的红方 (5,4) 步兵团
 	for i := range w.Units {
-		if w.Units[i].ID == "r-shk-1" {
-			front = &w.Units[i]
-			break
+		if w.Units[i].ID == "b-art-1" {
+			w.Units[i].Pos = OffsetToAxial(2, 4) // 距离 (5,4) 为 3 格，正好在山炮射程 3 内！
 		}
-	}
-	if front == nil || front.Supply <= 0 {
-		t.Fatalf("expected frontline red unit to start in supply, got %+v", front)
+		// 让前线近战步兵保持原地固守，单独测试跨格远程轰击
 	}
 
-	// 将第 8 列整列涂成蓝方控制，彻底掐断突出部与东线总司令部 (13,4) 的陆路联系
-	for i := range w.Tiles {
-		if w.Tiles[i].Col == 8 {
-			w.Tiles[i].Controller = FactionBlue
-		}
+	redTarget := OffsetToAxial(5, 4)
+	if _, err := w.IssueOrder([]string{"b-art-1"}, redTarget, false); err != nil {
+		t.Fatalf("IssueOrder ranged failed: %v", err)
 	}
-	w.RecomputeSupply()
 
+	var beforeRedStr, beforeArtStr, beforeRedMorale float64
 	for _, u := range w.Units {
-		if u.ID == "r-shk-1" && u.Supply != 0 {
-			t.Fatalf("expected encircled unit r-shk-1 supply to drop to 0, got %d", u.Supply)
+		if u.ID == "r-inf-1" {
+			beforeRedStr = u.Strength
+			beforeRedMorale = u.Morale
+		}
+		if u.ID == "b-art-1" {
+			beforeArtStr = u.Strength
 		}
 	}
 
-	// 将 (5,4) 周围 6 个邻格全部设为蓝方控制，使其彻底失去退路（构成死包围圈），并把守军组织度压低后发起致命一击
-	targetPos := OffsetToAxial(5, 4)
-	for _, nb := range targetPos.Neighbors() {
-		if tile := w.tileAt(nb); tile != nil {
-			tile.Controller = FactionBlue
+	st := w.Step()
+
+	var afterRedStr, afterArtStr, afterRedMorale float64
+	for _, u := range st.Units {
+		if u.ID == "r-inf-1" {
+			afterRedStr = u.Strength
+			afterRedMorale = u.Morale
 		}
-	}
-	for i := range w.Units {
-		if w.Units[i].ID == "r-shk-1" {
-			w.Units[i].Org = 1.0
+		if u.ID == "b-art-1" {
+			afterArtStr = u.Strength
 		}
 	}
 
-	if _, err := w.IssueOrder("b-inf-2", targetPos, false); err != nil {
-		t.Fatalf("IssueOrder failed: %v", err)
+	if afterRedStr >= beforeRedStr {
+		t.Fatalf("expected ranged bombardment to reduce red strength: before=%.1f after=%.1f", beforeRedStr, afterRedStr)
 	}
-	state := w.Step()
-
-	for _, u := range state.Units {
-		if u.ID == "r-shk-1" {
-			t.Fatalf("expected surrounded zero-org unit r-shk-1 to be shattered and removed")
-		}
+	if afterArtStr != beforeArtStr {
+		t.Fatalf("expected 3-hex ranged artillery to take zero melee counterattack: before=%.1f after=%.1f", beforeArtStr, afterArtStr)
 	}
-	foundShatterEvent := false
-	for _, ev := range state.Events {
-		if ev.Shattered && ev.At == targetPos {
-			foundShatterEvent = true
-		}
-	}
-	if !foundShatterEvent {
-		t.Fatalf("expected shattered combat event at %+v, got %+v", targetPos, state.Events)
-	}
-}
-
-func TestMultiDirectionPincerDealsMoreDamage(t *testing.T) {
-	runTrial := func(twoProng bool) float64 {
-		w := NewSalientScenario()
-		target := OffsetToAxial(5, 4)
-		if _, err := w.IssueOrder("b-inf-2", target, false); err != nil {
-			t.Fatal(err)
-		}
-		if twoProng {
-			if _, err := w.IssueOrder("b-inf-1", target, false); err != nil {
-				t.Fatal(err)
-			}
-		}
-		state := w.Step()
-		for _, u := range state.Units {
-			if u.ID == "r-shk-1" {
-				return u.Org
-			}
-		}
-		return 0
-	}
-
-	singleOrg := runTrial(false)
-	pincerOrg := runTrial(true)
-	if pincerOrg >= singleOrg {
-		t.Fatalf("two-direction pincer should reduce defender org further: single=%.2f, pincer=%.2f", singleOrg, pincerOrg)
+	if afterRedMorale != beforeRedMorale {
+		t.Fatalf("morale must remain inactive in this version: before=%.1f after=%.1f", beforeRedMorale, afterRedMorale)
 	}
 }

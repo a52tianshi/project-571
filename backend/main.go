@@ -13,33 +13,138 @@ import (
 	"time"
 
 	"project-571/backend/engine"
+	"project-571/backend/store"
 )
 
+const sessionCookieName = "p571_session"
+
+// Server 管理纯内存活跃对局表（matches）与内存会话缓存（sessions），
+// 确保单局每秒脉冲推演期间对 SQLite 零读写；仅在注册/登录/登出/历史查询与单局分出胜负结算时访问 SQLite。
 type Server struct {
 	mu       sync.Mutex
-	world    *engine.World
+	store    *store.Store
+	sessions map[string]store.User    // token -> 内存缓存用户，避免每 Tick 查库
+	matches  map[string]*engine.World // bucketKey ("user:<id>" 或 "guest") -> 纯内存对局实例
 	distRoot string
 }
 
-func NewServer(distRoot string) *Server {
+func NewServer(st *store.Store, distRoot string) *Server {
 	return &Server{
-		world:    engine.NewSalientScenario(),
+		store:    st,
+		sessions: make(map[string]store.User),
+		matches:  make(map[string]*engine.World),
 		distRoot: distRoot,
 	}
 }
 
-func (s *Server) currentWorld() *engine.World {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.world
+func readSessionToken(r *http.Request) string {
+	if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
+		return c.Value
+	}
+	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+		return strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+	}
+	return ""
 }
 
-func (s *Server) resetWorld() engine.GameState {
+// currentUser 优先命中纯内存会话表；仅在进程重启后首次收到未知 cookie 时回源一次 SQLite。
+func (s *Server) currentUser(r *http.Request) (store.User, bool) {
+	token := readSessionToken(r)
+	if token == "" {
+		return store.User{}, false
+	}
 	s.mu.Lock()
-	s.world = engine.NewSalientScenario()
-	w := s.world
+	if u, ok := s.sessions[token]; ok {
+		s.mu.Unlock()
+		return u, true
+	}
+	s.mu.Unlock()
+
+	if s.store == nil {
+		return store.User{}, false
+	}
+	u, ok := s.store.Authenticate(token)
+	if ok {
+		s.mu.Lock()
+		s.sessions[token] = u
+		s.mu.Unlock()
+	}
+	return u, ok
+}
+
+func matchBucketKey(u store.User, loggedIn bool) string {
+	if loggedIn {
+		return fmt.Sprintf("user:%d", u.ID)
+	}
+	return "guest"
+}
+
+func (s *Server) getOrCreateMatch(r *http.Request) (*engine.World, store.User, bool) {
+	u, loggedIn := s.currentUser(r)
+	key := matchBucketKey(u, loggedIn)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	w, exists := s.matches[key]
+	if !exists {
+		w = engine.NewSalientScenario()
+		s.matches[key] = w
+	}
+	return w, u, loggedIn
+}
+
+func (s *Server) resetMatch(r *http.Request) engine.GameState {
+	u, loggedIn := s.currentUser(r)
+	key := matchBucketKey(u, loggedIn)
+
+	w := engine.NewSalientScenario()
+	s.mu.Lock()
+	s.matches[key] = w
 	s.mu.Unlock()
 	return w.Snapshot()
+}
+
+// maybeSettleMatch 仅在内存对局刚刚结束（Winner != "" 且尚未 Settled）且用户已登录时，写入一次 SQLite 结算表。
+func (s *Server) maybeSettleMatch(w *engine.World, u store.User, loggedIn bool) engine.GameState {
+	if !loggedIn || s.store == nil {
+		return w.Snapshot()
+	}
+	st, shouldPersist := w.MarkSettled()
+	if !shouldPersist {
+		return st
+	}
+	inserted, err := s.store.SettleMatch(store.MatchRecord{
+		ID:               st.MatchID,
+		UserID:           u.ID,
+		ScenarioTitle:    st.ScenarioTitle,
+		Winner:           string(st.Winner),
+		WinReason:        st.WinReason,
+		Ticks:            st.Tick,
+		UnitsLost:        st.BlueLost,
+		EnemiesDestroyed: st.RedDestroyed,
+		StartedAt:        st.StartedAt,
+		SettledAt:        time.Now().UTC(),
+	})
+	if err != nil {
+		log.Printf("settle match %s error: %v", st.MatchID, err)
+		return st
+	}
+	if inserted {
+		// 同步刷新内存会话缓存中的胜负场次
+		s.mu.Lock()
+		for tok, cached := range s.sessions {
+			if cached.ID == u.ID {
+				if st.Winner == engine.FactionBlue {
+					cached.Wins++
+				} else {
+					cached.Losses++
+				}
+				s.sessions[tok] = cached
+			}
+		}
+		s.mu.Unlock()
+	}
+	return st
 }
 
 var contentTypes = map[string]string{
@@ -74,12 +179,119 @@ func decodeBody(r *http.Request, dst any) error {
 	return dec.Decode(dst)
 }
 
+func setSessionCookie(w http.ResponseWriter, token string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    token,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   30 * 24 * 3600,
+	})
+}
+
+func clearSessionCookie(w http.ResponseWriter) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		MaxAge:   -1,
+	})
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 
 	switch {
+	// ---------------- 低频 SQLite 账号与结算档案接口 ----------------
+	case path == "/api/auth/me" && r.Method == http.MethodGet:
+		if u, ok := s.currentUser(r); ok {
+			writeJSON(w, http.StatusOK, map[string]any{"user": u})
+		} else {
+			writeJSON(w, http.StatusOK, map[string]any{"user": nil})
+		}
+		return
+
+	case path == "/api/auth/register" && r.Method == http.MethodPost:
+		var req struct {
+			Username string `json:"username"`
+			Password string `json:"password"`
+		}
+		if err := decodeBody(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, "无效的注册请求")
+			return
+		}
+		u, token, err := s.store.Register(req.Username, req.Password)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		s.attachGuestMatchIfEmpty(u)
+		s.mu.Lock()
+		s.sessions[token] = u
+		s.mu.Unlock()
+		setSessionCookie(w, token)
+		writeJSON(w, http.StatusOK, map[string]any{"user": u})
+		return
+
+	case path == "/api/auth/login" && r.Method == http.MethodPost:
+		var req struct {
+			Username string `json:"username"`
+			Password string `json:"password"`
+		}
+		if err := decodeBody(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, "无效的登录请求")
+			return
+		}
+		u, token, err := s.store.Login(req.Username, req.Password)
+		if err != nil {
+			writeErr(w, http.StatusUnauthorized, err.Error())
+			return
+		}
+		s.attachGuestMatchIfEmpty(u)
+		s.mu.Lock()
+		s.sessions[token] = u
+		s.mu.Unlock()
+		setSessionCookie(w, token)
+		writeJSON(w, http.StatusOK, map[string]any{"user": u})
+		return
+
+	case path == "/api/auth/logout" && r.Method == http.MethodPost:
+		token := readSessionToken(r)
+		if token != "" {
+			s.mu.Lock()
+			delete(s.sessions, token)
+			s.mu.Unlock()
+			if s.store != nil {
+				_ = s.store.Logout(token)
+			}
+		}
+		clearSessionCookie(w, )
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+
+	case path == "/api/matches/history" && r.Method == http.MethodGet:
+		u, ok := s.currentUser(r)
+		if !ok || s.store == nil {
+			writeJSON(w, http.StatusOK, map[string]any{"records": []store.MatchRecord{}})
+			return
+		}
+		recs, err := s.store.ListUserMatches(u.ID, 15)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "读取结算历史失败")
+			return
+		}
+		if recs == nil {
+			recs = []store.MatchRecord{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"records": recs})
+		return
+
+	// ---------------- 纯内存高频对局接口（零 SQLite 读写） ----------------
 	case path == "/api/state" && r.Method == http.MethodGet:
-		writeJSON(w, http.StatusOK, s.currentWorld().Snapshot())
+		world, _, _ := s.getOrCreateMatch(r)
+		writeJSON(w, http.StatusOK, world.Snapshot())
 		return
 
 	case path == "/api/tick" && r.Method == http.MethodPost:
@@ -93,26 +305,42 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if req.Steps > 20 {
 			req.Steps = 20
 		}
-		world := s.currentWorld()
+		world, u, loggedIn := s.getOrCreateMatch(r)
 		var state engine.GameState
 		for i := 0; i < req.Steps; i++ {
 			state = world.Step()
+			if state.Winner != "" {
+				break
+			}
+		}
+		if state.Winner != "" {
+			state = s.maybeSettleMatch(world, u, loggedIn)
 		}
 		writeJSON(w, http.StatusOK, state)
 		return
 
 	case path == "/api/order" && r.Method == http.MethodPost:
 		var req struct {
-			UnitID string `json:"unit_id"`
-			Q      int    `json:"q"`
-			R      int    `json:"r"`
-			Hold   bool   `json:"hold"`
+			UnitID  string   `json:"unit_id"`
+			UnitIDs []string `json:"unit_ids"`
+			Q       int      `json:"q"`
+			R       int      `json:"r"`
+			Hold    bool     `json:"hold"`
 		}
-		if err := decodeBody(r, &req); err != nil || strings.TrimSpace(req.UnitID) == "" {
-			writeErr(w, http.StatusBadRequest, "请求参数无效：需要 unit_id 与目标坐标")
+		if err := decodeBody(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, "请求参数解析失败")
 			return
 		}
-		state, err := s.currentWorld().IssueOrder(req.UnitID, engine.Axial{Q: req.Q, R: req.R}, req.Hold)
+		ids := req.UnitIDs
+		if len(ids) == 0 && strings.TrimSpace(req.UnitID) != "" {
+			ids = []string{strings.TrimSpace(req.UnitID)}
+		}
+		if len(ids) == 0 {
+			writeErr(w, http.StatusBadRequest, "需要指定 unit_id 或 unit_ids")
+			return
+		}
+		world, _, _ := s.getOrCreateMatch(r)
+		state, err := world.IssueOrder(ids, engine.Axial{Q: req.Q, R: req.R}, req.Hold)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
@@ -127,10 +355,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Battalions []engine.BattalionType `json:"battalions"`
 		}
 		if err := decodeBody(r, &req); err != nil || strings.TrimSpace(req.ID) == "" {
-			writeErr(w, http.StatusBadRequest, "请求参数无效：需要模板 id 与 battalions 列表")
+			writeErr(w, http.StatusBadRequest, "需要模板 id 与 battalions 列表")
 			return
 		}
-		state, err := s.currentWorld().UpdateTemplate(req.ID, req.Name, req.Battalions)
+		world, _, _ := s.getOrCreateMatch(r)
+		state, err := world.UpdateTemplate(req.ID, req.Name, req.Battalions)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
@@ -138,8 +367,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, state)
 		return
 
+	case path == "/api/surrender" && r.Method == http.MethodPost:
+		world, u, loggedIn := s.getOrCreateMatch(r)
+		_ = world.Surrender()
+		state := s.maybeSettleMatch(world, u, loggedIn)
+		writeJSON(w, http.StatusOK, state)
+		return
+
 	case path == "/api/reset" && r.Method == http.MethodPost:
-		writeJSON(w, http.StatusOK, s.resetWorld())
+		writeJSON(w, http.StatusOK, s.resetMatch(r))
 		return
 
 	case strings.HasPrefix(path, "/api/"):
@@ -165,7 +401,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	http.Error(w, "前端静态资源尚未构建，请先在 frontend 目录执行 npm run build（或启动 npm run dev）", http.StatusNotFound)
+	http.Error(w, "前端静态资源尚未构建，请先在 frontend 目录执行 npm run build", http.StatusNotFound)
+}
+
+// attachGuestMatchIfEmpty 在游客刚注册/登录时，若名下尚无进行中对局，把刚在玩的内存局无缝挂到账号名下。
+func (s *Server) attachGuestMatchIfEmpty(u store.User) {
+	userKey := fmt.Sprintf("user:%d", u.ID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.matches[userKey]; !exists {
+		if guestWorld, hasGuest := s.matches["guest"]; hasGuest {
+			s.matches[userKey] = guestWorld
+			delete(s.matches, "guest")
+		}
+	}
 }
 
 func (s *Server) resolveStatic(urlPath string) (string, bool) {
@@ -205,8 +454,7 @@ func findDistRoot() string {
 	if custom := os.Getenv("P571_DIST"); custom != "" {
 		return custom
 	}
-	candidates := []string{"frontend/dist", "../frontend/dist"}
-	for _, c := range candidates {
+	for _, c := range []string{"frontend/dist", "../frontend/dist"} {
 		if info, err := os.Stat(c); err == nil && info.IsDir() {
 			return c
 		}
@@ -217,9 +465,16 @@ func findDistRoot() string {
 func main() {
 	host := getenv("P571_HOST", "127.0.0.1")
 	port := getenv("P571_PORT", "5710")
-	srv := NewServer(findDistRoot())
+	dbPath := getenv("P571_DB", "data/project571.db")
 
-	fmt.Printf("Project 571 Tactical Command Server: http://%s:%s\n", host, port)
+	st, err := store.Open(dbPath)
+	if err != nil {
+		log.Fatalf("初始化 SQLite 数据库失败: %v", err)
+	}
+	defer st.Close()
+
+	srv := NewServer(st, findDistRoot())
+	fmt.Printf("Project 571 Tactical Server: http://%s:%s (SQLite: %s)\n", host, port, dbPath)
 	httpServer := &http.Server{
 		Addr:              host + ":" + port,
 		Handler:           srv,

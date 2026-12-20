@@ -3,6 +3,12 @@ backend/project-571
 *.exe
 *.out
 
+# SQLite databases (runtime data)
+*.db
+*.db-wal
+*.db-shm
+backend/data/
+
 # Frontend dependencies
 frontend/node_modules/
 

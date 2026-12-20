@@ -2,7 +2,7 @@ export type Faction = 'blue' | 'red' | 'neutral';
 
 export type Terrain = 'plains' | 'road' | 'forest' | 'hills' | 'marsh' | 'depot';
 
-export type BattalionType = 'infantry' | 'motorized' | 'armor' | 'artillery';
+export type BattalionType = 'rifle' | 'assault' | 'mortar' | 'heavy_art';
 
 export interface Axial {
   q: number;
@@ -16,26 +16,26 @@ export interface Tile {
   terrain: Terrain;
   name?: string;
   controller: Faction;
-  supply_root?: Faction;
+  is_hq?: Faction;
   victory_point: number;
-  supply_blue: number;
-  supply_red: number;
 }
 
 export interface DivisionTemplate {
   id: string;
   name: string;
-  icon: 'inf' | 'mot' | 'arm' | string;
+  icon: 'inf' | 'assault' | 'art' | string;
   battalions: BattalionType[];
   max_strength: number;
-  max_org: number;
+  max_morale: number;
   soft_attack: number;
   hard_attack: number;
   defense: number;
   breakthrough: number;
-  armor_ratio: number;
+  armor: number;
+  piercing: number;
+  hardness: number;
+  range: number;
   speed: number;
-  supply_use: number;
 }
 
 export interface Unit {
@@ -45,47 +45,65 @@ export interface Unit {
   template_id: string;
   pos: Axial;
   strength: number;
-  org: number;
-  supply: number;
+  morale: number;
   entrenchment: number;
   path: Axial[];
+  bombard_target?: Axial;
   move_progress: number;
   move_required: number;
-  engaged_with?: Axial;
+  stack_penalty: number;
 }
 
 export interface CombatEvent {
   tick: number;
+  kind: 'melee' | 'ranged' | string;
   at: Axial;
   from: Axial[];
   summary: string;
-  flanking: number;
-  shattered: boolean;
-  retreated: boolean;
-}
-
-export interface StaffAdvice {
-  level: 'info' | 'warn' | 'opportunity' | string;
-  title: string;
-  detail: string;
-  focus_at?: Axial;
+  destroyed: number;
 }
 
 export interface GameState {
+  match_id: string;
   scenario_title: string;
   scenario_desc: string;
+  morale_active: boolean;
   cols: number;
   rows: number;
   tick: number;
   winner?: Faction;
   win_reason?: string;
+  settled: boolean;
   blue_vp: number;
   red_vp: number;
   target_vp: number;
+  blue_lost: number;
+  red_destroyed: number;
+  started_at: string;
   tiles: Tile[];
   templates: Record<string, DivisionTemplate>;
   units: Unit[];
   events: CombatEvent[];
   logs: string[];
-  advice: StaffAdvice[];
+}
+
+export interface User {
+  id: number;
+  username: string;
+  wins: number;
+  losses: number;
+  created_at: string;
+}
+
+export interface MatchRecord {
+  id: string;
+  user_id: number;
+  scenario_title: string;
+  winner: Faction;
+  win_reason: string;
+  ticks: number;
+  units_lost: number;
+  enemies_destroyed: number;
+  started_at: string;
+  settled_at: string;
 }

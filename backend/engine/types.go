@@ -1,5 +1,10 @@
 package engine
 
+import (
+	"math"
+	"time"
+)
+
 // Faction 阵营标识。
 type Faction string
 
@@ -20,36 +25,34 @@ func (f Faction) Enemy() Faction {
 	}
 }
 
-// Terrain 地形类别。
+// Terrain 地形类别（无 BFS 补给衰减，专注机动阻力与战斗防御修正）。
 type Terrain string
 
 const (
-	TerrainPlains Terrain = "plains" // 开阔平原：适合装甲突击
-	TerrainRoad   Terrain = "road"   // 干线公路：快速机动与远程补给走廊
-	TerrainForest Terrain = "forest" // 密林：迟滞装甲，提供掩蔽
-	TerrainHills  Terrain = "hills"  // 丘陵高地：易守难攻
-	TerrainMarsh  Terrain = "marsh"  // 河网沼泽：严重阻碍机动与装甲冲击
-	TerrainDepot  Terrain = "depot"  // 城镇补给枢纽/胜利点
+	TerrainPlains Terrain = "plains" // 开阔平原
+	TerrainRoad   Terrain = "road"   // 干线道路：快速机动走廊
+	TerrainForest Terrain = "forest" // 森林：掩蔽阵地
+	TerrainHills  Terrain = "hills"  // 丘陵高地：核心制高点
+	TerrainMarsh  Terrain = "marsh"  // 河沼湿地：严重迟滞行军
+	TerrainDepot  Terrain = "depot"  // 据点城镇：战略胜利点
 )
 
 type TerrainSpec struct {
 	Name         string
-	MoveCost     int     // 基础行军阻力（每 Tick 部队按 Speed 积累行军进度）
-	SupplyCost   int     // 补给衰减代价
-	DefenseBonus float64 // 防御乘区加成（如 0.35 表示 +35%）
-	ArmorPenalty float64 // 对装甲部队进攻惩罚
+	MoveCost     int     // 进入该格所需机动进度
+	DefenseBonus float64 // 防御乘区加成（如 0.40 表示 +40%）
 }
 
 var TerrainSpecs = map[Terrain]TerrainSpec{
-	TerrainPlains: {Name: "平原", MoveCost: 6, SupplyCost: 14, DefenseBonus: 0.00, ArmorPenalty: 0.00},
-	TerrainRoad:   {Name: "干线公路", MoveCost: 4, SupplyCost: 7, DefenseBonus: 0.00, ArmorPenalty: 0.00},
-	TerrainForest: {Name: "森林", MoveCost: 9, SupplyCost: 20, DefenseBonus: 0.25, ArmorPenalty: 0.25},
-	TerrainHills:  {Name: "丘陵高地", MoveCost: 11, SupplyCost: 24, DefenseBonus: 0.40, ArmorPenalty: 0.20},
-	TerrainMarsh:  {Name: "河沼湿地", MoveCost: 14, SupplyCost: 30, DefenseBonus: 0.20, ArmorPenalty: 0.40},
-	TerrainDepot:  {Name: "枢纽城镇", MoveCost: 5, SupplyCost: 6, DefenseBonus: 0.35, ArmorPenalty: 0.15},
+	TerrainPlains: {Name: "开阔平原", MoveCost: 5, DefenseBonus: 0.00},
+	TerrainRoad:   {Name: "干线道路", MoveCost: 3, DefenseBonus: 0.00},
+	TerrainForest: {Name: "森林", MoveCost: 8, DefenseBonus: 0.25},
+	TerrainHills:  {Name: "丘陵高地", MoveCost: 10, DefenseBonus: 0.40},
+	TerrainMarsh:  {Name: "河沼湿地", MoveCost: 13, DefenseBonus: 0.15},
+	TerrainDepot:  {Name: "据点城镇", MoveCost: 4, DefenseBonus: 0.35},
 }
 
-// Tile 单个六角格地块状态。
+// Tile 单个六角格地块（纯内存战局状态）。
 type Tile struct {
 	Pos          Axial   `json:"pos"`
 	Col          int     `json:"col"`
@@ -57,77 +60,88 @@ type Tile struct {
 	Terrain      Terrain `json:"terrain"`
 	Name         string  `json:"name,omitempty"`
 	Controller   Faction `json:"controller"`
-	SupplyRoot   Faction `json:"supply_root,omitempty"` // 地图后方主补给源所属阵营
-	VictoryPoint int     `json:"victory_point"`         // 战略胜利点分值
-	SupplyBlue   int     `json:"supply_blue"`           // 蓝方在此格的补给充沛度 0..100
-	SupplyRed    int     `json:"supply_red"`            // 红方在此格的补给充沛度 0..100
+	IsHQ         Faction `json:"is_hq,omitempty"` // 大本营所在格
+	VictoryPoint int     `json:"victory_point"`   // 战略胜利点分值
 }
 
-// BattalionType 营级编制模块（类《钢铁雄心》师设计器基础单元）。
+// StackEfficiency 计算同格堆叠惩罚乘子：
+// 允许无限堆叠，但同格每多 1 支友军部队，该格全部友军的攻防战斗效率扣减 18%（最低保底 20%）。
+func StackEfficiency(friendlyCount int) float64 {
+	if friendlyCount <= 1 {
+		return 1.0
+	}
+	raw := math.Max(0.20, 1.0-0.18*float64(friendlyCount-1))
+	return math.Round(raw*100) / 100
+}
+
+// BattalionType 营级编制模块（当前阶段全为纯步兵，HardAttack=0、Hardness=0，预留装甲/穿深字段）。
 type BattalionType string
 
 const (
-	BnInfantry  BattalionType = "infantry"  // 步兵营：高组织度、稳固防御、低耗给
-	BnMotorized BattalionType = "motorized" // 摩步营：高速伴随装甲、保持组织度
-	BnArmor     BattalionType = "armor"     // 坦克营：高突破、高软硬攻、装甲减伤、高耗油
-	BnArtillery BattalionType = "artillery" // 炮兵营：强力软攻火力支援
+	BnRifle    BattalionType = "rifle"     // 步枪营：射程1，均衡近战与驻防
+	BnAssault  BattalionType = "assault"   // 突击步兵营：射程1，高突破与近战软攻、高速
+	BnMortar   BattalionType = "mortar"    // 重迫击炮步兵营：射程2，跨格曲射支援
+	BnHeavyArt BattalionType = "heavy_art" // 步兵山炮营：射程3，远距跨格轰击
 )
 
 type BattalionSpec struct {
 	Name         string  `json:"name"`
 	Strength     float64 `json:"strength"`
-	Org          float64 `json:"org"`
+	Morale       float64 `json:"morale"`
 	SoftAttack   float64 `json:"soft_attack"`
 	HardAttack   float64 `json:"hard_attack"`
 	Defense      float64 `json:"defense"`
 	Breakthrough float64 `json:"breakthrough"`
+	Armor        float64 `json:"armor"`
+	Piercing     float64 `json:"piercing"`
+	Hardness     float64 `json:"hardness"` // 装甲化率 0..1（当前纯步兵均为 0）
+	Range        int     `json:"range"`    // 射程（1=近战相邻，2..3=远程跨格轰击）
 	Speed        int     `json:"speed"`
-	SupplyUse    float64 `json:"supply_use"`
-	IsArmored    bool    `json:"is_armored"`
-	SupportSpeed bool    `json:"support_speed"` // 支援火炮随主力机动速度挂钩
 }
 
 var BattalionSpecs = map[BattalionType]BattalionSpec{
-	BnInfantry: {
-		Name: "步兵营", Strength: 100, Org: 72,
-		SoftAttack: 7, HardAttack: 2, Defense: 22, Breakthrough: 5,
-		Speed: 3, SupplyUse: 1.0,
+	BnRifle: {
+		Name: "步枪营", Strength: 100, Morale: 100,
+		SoftAttack: 9, HardAttack: 0, Defense: 20, Breakthrough: 8,
+		Armor: 0, Piercing: 1, Hardness: 0, Range: 1, Speed: 4,
 	},
-	BnMotorized: {
-		Name: "摩托化步兵营", Strength: 100, Org: 68,
-		SoftAttack: 8, HardAttack: 3, Defense: 20, Breakthrough: 9,
-		Speed: 6, SupplyUse: 1.8,
+	BnAssault: {
+		Name: "突击步兵营", Strength: 90, Morale: 100,
+		SoftAttack: 13, HardAttack: 0, Defense: 13, Breakthrough: 17,
+		Armor: 0, Piercing: 1, Hardness: 0, Range: 1, Speed: 5,
 	},
-	BnArmor: {
-		Name: "中型坦克营", Strength: 100, Org: 36,
-		SoftAttack: 17, HardAttack: 16, Defense: 10, Breakthrough: 26,
-		Speed: 6, SupplyUse: 3.0, IsArmored: true,
+	BnMortar: {
+		Name: "重迫击炮营", Strength: 70, Morale: 100,
+		SoftAttack: 15, HardAttack: 0, Defense: 7, Breakthrough: 4,
+		Armor: 0, Piercing: 1, Hardness: 0, Range: 2, Speed: 3,
 	},
-	BnArtillery: {
-		Name: "牵引/自行炮兵营", Strength: 80, Org: 15,
-		SoftAttack: 22, HardAttack: 4, Defense: 7, Breakthrough: 4,
-		Speed: 0, SupplyUse: 1.7, SupportSpeed: true,
+	BnHeavyArt: {
+		Name: "步兵山炮营", Strength: 60, Morale: 100,
+		SoftAttack: 19, HardAttack: 0, Defense: 5, Breakthrough: 3,
+		Armor: 0, Piercing: 2, Hardness: 0, Range: 3, Speed: 2,
 	},
 }
 
-// DivisionTemplate 师旅编制模板，所有面板战斗力由下辖营级模块实时合成。
+// DivisionTemplate 部队编制模板：保留钢四完整软硬攻 + 装甲穿深字段。
 type DivisionTemplate struct {
 	ID           string          `json:"id"`
 	Name         string          `json:"name"`
-	Icon         string          `json:"icon"` // "inf" | "mot" | "arm"
+	Icon         string          `json:"icon"` // "inf" | "assault" | "art"
 	Battalions   []BattalionType `json:"battalions"`
 	MaxStrength  float64         `json:"max_strength"`
-	MaxOrg       float64         `json:"max_org"`
+	MaxMorale    float64         `json:"max_morale"`
 	SoftAttack   float64         `json:"soft_attack"`
 	HardAttack   float64         `json:"hard_attack"`
 	Defense      float64         `json:"defense"`
 	Breakthrough float64         `json:"breakthrough"`
-	ArmorRatio   float64         `json:"armor_ratio"` // 装甲化比例 0..1
-	Speed        int             `json:"speed"`       // 每 Tick 行军点数（取决于最慢主力战斗营）
-	SupplyUse    float64         `json:"supply_use"`
+	Armor        float64         `json:"armor"`
+	Piercing     float64         `json:"piercing"`
+	Hardness     float64         `json:"hardness"` // 装甲化率 0..1（当前纯步兵为 0）
+	Range        int             `json:"range"`    // 有效交战射程（全远程营构成时为 2 或 3，混编步枪营时为 1）
+	Speed        int             `json:"speed"`
 }
 
-// BuildTemplate 根据营级列表自动计算师旅面板数值。
+// BuildTemplate 由营级模块合成部队完整战斗属性。
 func BuildTemplate(id, name, icon string, bns []BattalionType) DivisionTemplate {
 	t := DivisionTemplate{
 		ID:         id,
@@ -138,86 +152,89 @@ func BuildTemplate(id, name, icon string, bns []BattalionType) DivisionTemplate 
 	if len(bns) == 0 {
 		return t
 	}
-	var totalOrg float64
-	var armoredCount int
+	var totalMorale, totalHardness, maxArmor, maxPiercing float64
 	minSpeed := 999
+	minRange := 999
 	for _, bn := range bns {
 		spec := BattalionSpecs[bn]
 		t.MaxStrength += spec.Strength
-		totalOrg += spec.Org
+		totalMorale += spec.Morale
 		t.SoftAttack += spec.SoftAttack
 		t.HardAttack += spec.HardAttack
 		t.Defense += spec.Defense
 		t.Breakthrough += spec.Breakthrough
-		t.SupplyUse += spec.SupplyUse
-		if spec.IsArmored {
-			armoredCount++
+		totalHardness += spec.Hardness
+		if spec.Armor > maxArmor {
+			maxArmor = spec.Armor
 		}
-		if !spec.SupportSpeed && spec.Speed < minSpeed {
+		if spec.Piercing > maxPiercing {
+			maxPiercing = spec.Piercing
+		}
+		if spec.Speed < minSpeed {
 			minSpeed = spec.Speed
 		}
+		if spec.Range < minRange {
+			minRange = spec.Range
+		}
 	}
-	if minSpeed == 999 {
-		minSpeed = 3
-	}
-	t.MaxOrg = totalOrg / float64(len(bns))
-	t.ArmorRatio = float64(armoredCount) / float64(len(bns))
+	n := float64(len(bns))
+	t.MaxMorale = totalMorale / n
+	t.Hardness = totalHardness / n
+	t.Armor = 0.4*maxArmor + 0.6*(maxArmor/n)
+	t.Piercing = maxPiercing
 	t.Speed = minSpeed
+	t.Range = minRange
 	return t
 }
 
-// Unit 战场上的作战师/旅实例。
+// Unit 战场上的部队实例（同格允许无限支友军堆叠）。
 type Unit struct {
-	ID           string  `json:"id"`
-	Name         string  `json:"name"`
-	Faction      Faction `json:"faction"`
-	TemplateID   string  `json:"template_id"`
-	Pos          Axial   `json:"pos"`
-	Strength     float64 `json:"strength"`      // 当前兵力/装备值
-	Org          float64 `json:"org"`           // 当前组织度（打空则溃退；若被包围无路可退则全歼）
-	Supply       int     `json:"supply"`        // 当前所在格补给充沛度 0..100
-	Entrenchment int     `json:"entrenchment"`  // 堑壕度 0..5（驻守原地每回合+1，最高+25%防御）
-	Path         []Axial `json:"path"`          // 规划行军/进攻路线（信长之野望式多格箭头）
-	MoveProgress int     `json:"move_progress"` // 向下一格推进的累积进度
-	MoveRequired int     `json:"move_required"` // 进入下一格所需进度
-	EngagedWith  *Axial  `json:"engaged_with,omitempty"`
+	ID            string  `json:"id"`
+	Name          string  `json:"name"`
+	Faction       Faction `json:"faction"`
+	TemplateID    string  `json:"template_id"`
+	Pos           Axial   `json:"pos"`
+	Strength      float64 `json:"strength"`                // 兵力值（归零即歼灭）
+	Morale        float64 `json:"morale"`                  // 士气/组织度（本版本保留展示，暂不扣减与触发溃退）
+	Entrenchment  int     `json:"entrenchment"`            // 堑壕度 0..5（驻守原地每回合+1，最高+25%防御）
+	Path          []Axial `json:"path"`                    // 行军路线
+	BombardTarget *Axial  `json:"bombard_target,omitempty"` // 远程部队锁定的轰击目标格
+	MoveProgress  int     `json:"move_progress"`
+	MoveRequired  int     `json:"move_required"`
+	StackPenalty  float64 `json:"stack_penalty"` // 当前所在格堆叠效率乘子 0.20..1.00（1.00 表示无惩罚）
 }
 
-// CombatEvent 当回合发生的交战、断补或歼灭事件，用于前端态势动画与战报。
+// CombatEvent 单回合发生的近战或远程轰击事件（用于前端动画与战报）。
 type CombatEvent struct {
-	Tick       int     `json:"tick"`
-	At         Axial   `json:"at"`
-	From       []Axial `json:"from"`
-	Summary    string  `json:"summary"`
-	Flanking   int     `json:"flanking"` // 参与夹击的方向数
-	Shattered  bool    `json:"shattered"`
-	Retreated  bool    `json:"retreated"`
+	Tick      int     `json:"tick"`
+	Kind      string  `json:"kind"` // "melee" | "ranged"
+	At        Axial   `json:"at"`
+	From      []Axial `json:"from"`
+	Summary   string  `json:"summary"`
+	Destroyed int     `json:"destroyed"` // 本次交战歼灭敌军部队数
 }
 
-// StaffAdvice 参谋部态势简报条目（为后续直接接入大模型参谋预留统一结构）。
-type StaffAdvice struct {
-	Level   string `json:"level"` // "info" | "warn" | "opportunity"
-	Title   string `json:"title"`
-	Detail  string `json:"detail"`
-	FocusAt *Axial `json:"focus_at,omitempty"`
-}
-
-// GameState 完整战役沙盘快照。
+// GameState 完整单局内存快照。
 type GameState struct {
-	ScenarioTitle string                      `json:"scenario_title"`
-	ScenarioDesc  string                      `json:"scenario_desc"`
-	Cols          int                         `json:"cols"`
-	Rows          int                         `json:"rows"`
-	Tick          int                         `json:"tick"`
-	Winner        Faction                     `json:"winner,omitempty"`
-	WinReason     string                      `json:"win_reason,omitempty"`
-	BlueVP        int                         `json:"blue_vp"`
-	RedVP         int                         `json:"red_vp"`
-	TargetVP      int                         `json:"target_vp"`
-	Tiles         []Tile                      `json:"tiles"`
-	Templates     map[string]DivisionTemplate `json:"templates"`
-	Units         []Unit                      `json:"units"`
-	Events        []CombatEvent               `json:"events"`
-	Logs          []string                    `json:"logs"`
-	Advice        []StaffAdvice               `json:"advice"`
+	MatchID          string                      `json:"match_id"`
+	ScenarioTitle    string                      `json:"scenario_title"`
+	ScenarioDesc     string                      `json:"scenario_desc"`
+	MoraleActive     bool                        `json:"morale_active"` // 本版本为 false（明确告知前端士气暂不生效）
+	Cols             int                         `json:"cols"`
+	Rows             int                         `json:"rows"`
+	Tick             int                         `json:"tick"`
+	Winner           Faction                     `json:"winner,omitempty"`
+	WinReason        string                      `json:"win_reason,omitempty"`
+	Settled          bool                        `json:"settled"`
+	BlueVP           int                         `json:"blue_vp"`
+	RedVP            int                         `json:"red_vp"`
+	TargetVP         int                         `json:"target_vp"`
+	BlueLost         int                         `json:"blue_lost"`
+	RedDestroyed     int                         `json:"red_destroyed"`
+	StartedAt        time.Time                   `json:"started_at"`
+	Tiles            []Tile                      `json:"tiles"`
+	Templates        map[string]DivisionTemplate `json:"templates"`
+	Units            []Unit                      `json:"units"`
+	Events           []CombatEvent               `json:"events"`
+	Logs             []string                    `json:"logs"`
 }
