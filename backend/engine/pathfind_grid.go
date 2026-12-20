@@ -8,24 +8,29 @@ type PathScratch struct {
 	bestG []int32
 	gen   uint32
 	nodes []gridNode
-	open  []int32 // 小根堆，元素为 nodes 下标；排序与堆算法与 container/heap 完全一致
+	// FindPathCells 用的静态网格表（按 cols×rows 懒建）
+	gridCols, gridRows int
+	cq, cr, cs         []int32
+	nbr                []int32
+	open               []heapItem // 小根堆；排序与堆算法与 container/heap 完全一致（f 缓存在堆项里，免去间接访问）
 }
+
+type heapItem struct{ f, n int32 }
 
 type gridNode struct {
 	pos      Axial
+	cell     int32 // FindPathCells 使用
 	g        int32
 	f        int32
 	cameFrom int32 // -1 表示起点
 }
 
-func (s *PathScratch) less(a, b int32) bool { return s.nodes[a].f < s.nodes[b].f }
-
 func (s *PathScratch) push(n int32) {
-	s.open = append(s.open, n)
+	s.open = append(s.open, heapItem{f: s.nodes[n].f, n: n})
 	j := len(s.open) - 1
 	for {
 		i := (j - 1) / 2
-		if i == j || !s.less(s.open[j], s.open[i]) {
+		if i == j || !(s.open[j].f < s.open[i].f) {
 			break
 		}
 		s.open[i], s.open[j] = s.open[j], s.open[i]
@@ -43,10 +48,10 @@ func (s *PathScratch) pop() int32 {
 			break
 		}
 		j := j1
-		if j2 := j1 + 1; j2 < n && s.less(s.open[j2], s.open[j1]) {
+		if j2 := j1 + 1; j2 < n && s.open[j2].f < s.open[j1].f {
 			j = j2
 		}
-		if !s.less(s.open[j], s.open[i]) {
+		if !(s.open[j].f < s.open[i].f) {
 			break
 		}
 		s.open[i], s.open[j] = s.open[j], s.open[i]
@@ -54,7 +59,7 @@ func (s *PathScratch) pop() int32 {
 	}
 	item := s.open[n]
 	s.open = s.open[:n]
-	return item
+	return item.n
 }
 
 func (s *PathScratch) reset(cells int) {
@@ -136,6 +141,106 @@ func (s *PathScratch) FindPathGrid(cols, rows int, start, goal Axial, stepCost f
 					f:        ng + int32(HexDistance(next, goal)*2),
 					cameFrom: ci,
 				})
+				s.push(int32(len(s.nodes) - 1))
+			}
+		}
+	}
+	return nil
+}
+
+// ensureGrid 预计算 cols×rows 战场每格的轴向坐标与 6 个邻格（顺序同 Axial.Neighbors，越界为 -1），
+// 使 A* 全程在格下标上运算，不再做坐标换算与边界判断。
+func (s *PathScratch) ensureGrid(cols, rows int) {
+	if s.gridCols == cols && s.gridRows == rows && len(s.cq) == cols*rows {
+		return
+	}
+	n := cols * rows
+	s.cq = make([]int32, n)
+	s.cr = make([]int32, n)
+	s.cs = make([]int32, n)
+	s.nbr = make([]int32, n*6)
+	for row := 0; row < rows; row++ {
+		for col := 0; col < cols; col++ {
+			idx := row*cols + col
+			a := OffsetToAxial(col, row)
+			s.cq[idx], s.cr[idx], s.cs[idx] = int32(a.Q), int32(a.R), int32(-a.Q-a.R)
+			for k, nb := range a.Neighbors() {
+				s.nbr[idx*6+k] = int32(gridCell(nb, cols, rows))
+			}
+		}
+	}
+	s.gridCols, s.gridRows = cols, rows
+}
+
+func abs32(x int32) int32 {
+	if x < 0 {
+		return -x
+	}
+	return x
+}
+
+// FindPathCells 与 FindPathGrid 给出完全相同的路径，但步进代价直接由两张占位计数表算出：
+// 进入非终点格时，敌方占用 +24，己方占用 +crowd×己方数；基础代价 HexMoveCost。
+func (s *PathScratch) FindPathCells(cols, rows int, start, goal Axial, enemyCnt, ownCnt []int, crowd int) []Axial {
+	startCell := gridCell(start, cols, rows)
+	goalCell := gridCell(goal, cols, rows)
+	if start == goal || startCell < 0 || goalCell < 0 {
+		return nil
+	}
+	s.ensureGrid(cols, rows)
+	s.reset(cols * rows)
+
+	gq, gr, gs := s.cq[goalCell], s.cr[goalCell], s.cs[goalCell]
+	h := func(cell int32) int32 {
+		return (abs32(s.cq[cell]-gq) + abs32(s.cr[cell]-gr) + abs32(s.cs[cell]-gs)) / 2
+	}
+
+	s.nodes = append(s.nodes, gridNode{cell: int32(startCell), g: 0, f: h(int32(startCell)), cameFrom: -1})
+	s.push(0)
+	s.stamp[startCell] = s.gen
+	s.bestG[startCell] = 0
+	goalC := int32(goalCell)
+
+	for len(s.open) > 0 {
+		ci := s.pop()
+		curr := s.nodes[ci]
+		if curr.cell == goalC {
+			length := 0
+			for p := ci; p >= 0 && s.nodes[p].cameFrom >= 0; p = s.nodes[p].cameFrom {
+				length++
+			}
+			path := make([]Axial, length)
+			p := ci
+			for k := length - 1; k >= 0; k-- {
+				c := s.nodes[p].cell
+				path[k] = Axial{Q: int(s.cq[c]), R: int(s.cr[c])}
+				p = s.nodes[p].cameFrom
+			}
+			return path
+		}
+		if s.stamp[curr.cell] == s.gen && curr.g > s.bestG[curr.cell] {
+			continue
+		}
+		base := int(curr.cell) * 6
+		for k := 0; k < 6; k++ {
+			nc := s.nbr[base+k]
+			if nc < 0 {
+				continue
+			}
+			cost := int32(HexMoveCost)
+			if nc != goalC {
+				if enemyCnt[nc] > 0 {
+					cost += 24
+				}
+				if crowd > 0 {
+					cost += int32(ownCnt[nc] * crowd)
+				}
+			}
+			ng := curr.g + cost
+			if s.stamp[nc] != s.gen || ng < s.bestG[nc] {
+				s.stamp[nc] = s.gen
+				s.bestG[nc] = ng
+				s.nodes = append(s.nodes, gridNode{cell: nc, g: ng, f: ng + h(nc)*2, cameFrom: ci})
 				s.push(int32(len(s.nodes) - 1))
 			}
 		}

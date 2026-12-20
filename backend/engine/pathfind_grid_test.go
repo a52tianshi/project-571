@@ -43,3 +43,47 @@ func TestFindPathGridMatchesFindPath(t *testing.T) {
 		}
 	}
 }
+
+// 基于占位计数表的快速 A* 必须与原 FindPath 逐点给出相同路径。
+func TestFindPathCellsMatchesFindPath(t *testing.T) {
+	const cols, rows = 32, 24
+	rng := mrand.New(mrand.NewPCG(571, 101))
+	enemy := make([]int, cols*rows)
+	own := make([]int, cols*rows)
+	for i := range enemy {
+		if rng.IntN(6) == 0 {
+			enemy[i] = 1 + rng.IntN(3)
+		}
+		if rng.IntN(4) == 0 {
+			own[i] = rng.IntN(5)
+		}
+	}
+	exists := func(a Axial) bool { return gridCell(a, cols, rows) >= 0 }
+	var scratch PathScratch
+	for _, crowd := range []int{0, 4, 14} {
+		for i := 0; i < 300; i++ {
+			a := OffsetToAxial(rng.IntN(cols), rng.IntN(rows))
+			b := OffsetToAxial(rng.IntN(cols), rng.IntN(rows))
+			want := FindPath(a, b, exists, func(from, to Axial) int {
+				c := HexMoveCost
+				idx := gridCell(to, cols, rows)
+				if to != b && enemy[idx] > 0 {
+					c += 24
+				}
+				if crowd > 0 && to != b {
+					c += own[idx] * crowd
+				}
+				return c
+			})
+			got := scratch.FindPathCells(cols, rows, a, b, enemy, own, crowd)
+			if len(want) != len(got) {
+				t.Fatalf("crowd=%d %v->%v: len want=%d got=%d", crowd, a, b, len(want), len(got))
+			}
+			for k := range want {
+				if want[k] != got[k] {
+					t.Fatalf("crowd=%d %v->%v step %d: want=%v got=%v", crowd, a, b, k, want[k], got[k])
+				}
+			}
+		}
+	}
+}

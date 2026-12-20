@@ -321,13 +321,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			req.Steps = 20
 		}
 		world, u, loggedIn := s.getOrCreateMatch(r)
-		var state engine.GameState
-		for i := 0; i < req.Steps; i++ {
-			state = world.Step()
-			if state.Winner != "" {
-				break
-			}
-		}
+		state := world.Advance(req.Steps)
 		if state.Winner != "" {
 			state = s.maybeSettleMatch(world, u, loggedIn)
 		}

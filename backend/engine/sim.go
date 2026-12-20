@@ -35,7 +35,8 @@ type World struct {
 	Units           []Unit
 	Events          []CombatEvent
 	Logs            []string
-	rng             *mrand.Rand
+	rng             *mrand.PCG // 直接持有 PCG，避免 rand.Rand 的接口调用；Float64 构造与标准库一致
+	tplInf, tplArt  UnitTemplate
 	DisableVariance bool
 
 	// O(1) 扁平网格索引（下标 = row*Cols + col），彻底消除高频 map 哈希与全量扫描
@@ -53,18 +54,31 @@ func newMatchID() string {
 	return "m-" + hex.EncodeToString(b[:])
 }
 
+// float64 等价于 rand.Rand.Float64：取 Uint64 的低 53 位除以 2^53。
+func (w *World) float64() float64 {
+	return float64(w.rng.Uint64()<<11>>11) / (1 << 53)
+}
+
+// tplOf 按兵种取模板（数组式查表，替代热路径上以字符串为键的 map 查找）。
+func (w *World) tplOf(k UnitKind) *UnitTemplate {
+	if k == UnitInfantry {
+		return &w.tplInf
+	}
+	return &w.tplArt
+}
+
 func (w *World) rollDamageFactor() float64 {
 	if w.DisableVariance || w.rng == nil {
 		return 1.0
 	}
-	return 0.90 + w.rng.Float64()*0.20
+	return 0.90 + w.float64()*0.20
 }
 
 func (w *World) rollJitter(scale float64) float64 {
 	if w.DisableVariance || w.rng == nil {
 		return 0
 	}
-	return (w.rng.Float64()*2.0 - 1.0) * scale
+	return (w.float64()*2.0 - 1.0) * scale
 }
 
 func (w *World) gridIndex(pos Axial) int {
@@ -338,7 +352,7 @@ func (w *World) IssueOrder(unitIDs []string, target Axial, hold bool) (GameState
 }
 
 func (w *World) assignTargetLocked(u *Unit, target Axial) {
-	tpl := w.Templates[u.Kind]
+	tpl := w.tplOf(u.Kind)
 	hasEnemyAtTarget := w.factionCountAt(target, u.Faction.Enemy()) > 0
 	dist := HexDistance(u.Pos, target)
 
@@ -365,31 +379,38 @@ func (w *World) assignTargetLocked(u *Unit, target Axial) {
 
 // planPathWithCrowdWeight 使用 O(1) 网格计数数组完成高速 A* 寻路。
 func (w *World) planPathWithCrowdWeight(u Unit, goal Axial, crowdWeight int) []Axial {
-	enemy := u.Faction.Enemy()
-	return w.pathScratch.FindPathGrid(
-		w.Cols, w.Rows,
-		u.Pos,
-		goal,
-		func(from, to Axial) int {
-			cost := HexMoveCost
-			if to != goal && w.factionCountAt(to, enemy) > 0 {
-				cost += 24
-			}
-			if crowdWeight > 0 && to != goal {
-				cost += w.factionCountAt(to, u.Faction) * crowdWeight
-			}
-			return cost
-		},
-	)
+	enemyCnt, ownCnt := w.redCount, w.blueCount
+	if u.Faction == FactionRed {
+		enemyCnt, ownCnt = w.blueCount, w.redCount
+	}
+	return w.pathScratch.FindPathCells(w.Cols, w.Rows, u.Pos, goal, enemyCnt, ownCnt, crowdWeight)
 }
 
 // Step 推进 1 个脉冲回合（1 秒 = 1 Tick）。
 func (w *World) Step() GameState {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.advanceLocked()
+	return w.snapshotLocked()
+}
 
+// Advance 连续推进至多 steps 个回合（一方全灭则提前停止），只在最后生成一次快照。
+// 结果与逐回合调用 Step 并取最后一份快照完全一致，但省去中间快照的拷贝。
+func (w *World) Advance(steps int) GameState {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for i := 0; i < steps; i++ {
+		w.advanceLocked()
+		if w.Winner != "" {
+			break
+		}
+	}
+	return w.snapshotLocked()
+}
+
+func (w *World) advanceLocked() {
 	if w.Winner != "" {
-		return w.snapshotLocked()
+		return
 	}
 
 	w.Tick++
@@ -412,8 +433,6 @@ func (w *World) Step() GameState {
 	w.resolveMovement(engaged)
 	w.rebuildOccupancy()
 	w.checkVictory()
-
-	return w.snapshotLocked()
 }
 
 func (w *World) checkRangedStandoff() {
@@ -422,7 +441,7 @@ func (w *World) checkRangedStandoff() {
 		if u.Strength <= 0 || len(u.Path) == 0 {
 			continue
 		}
-		tpl := w.Templates[u.Kind]
+		tpl := w.tplOf(u.Kind)
 		if tpl.Range < 2 {
 			continue
 		}
@@ -462,7 +481,7 @@ func (w *World) resolveRangedBombardments(engaged map[string]bool) {
 		if u.Strength <= 0 {
 			continue
 		}
-		tpl := w.Templates[u.Kind]
+		tpl := w.tplOf(u.Kind)
 		if tpl.Range < 2 {
 			continue
 		}
@@ -527,14 +546,14 @@ func (w *World) resolveRangedBombardments(engaged map[string]bool) {
 			}
 		}
 		leadDef := &w.Units[leadDefIdx]
-		leadDefTpl := w.Templates[leadDef.Kind]
+		leadDefTpl := w.tplOf(leadDef.Kind)
 
 		var totalRangedAtk float64
 		fromSet := make(map[Axial]bool)
 		var fromList []Axial
 		for _, sIdx := range g.shooters {
 			sh := &w.Units[sIdx]
-			shTpl := w.Templates[sh.Kind]
+			shTpl := w.tplOf(sh.Kind)
 			strRatio := math.Max(0.30, sh.Strength/math.Max(1, shTpl.MaxStrength))
 			totalRangedAtk += shTpl.Attack * strRatio * sh.AttackPenalty
 			if !fromSet[sh.Pos] {
@@ -648,12 +667,12 @@ func (w *World) resolveMeleeCombats(engaged map[string]bool) {
 			}
 		}
 		leadDef := &w.Units[leadDefIdx]
-		leadDefTpl := w.Templates[leadDef.Kind]
+		leadDefTpl := w.tplOf(leadDef.Kind)
 
 		var totalAtkPower, totalAttDef float64
 		for _, idx := range validAtt {
 			att := &w.Units[idx]
-			attTpl := w.Templates[att.Kind]
+			attTpl := w.tplOf(att.Kind)
 			strRatio := math.Max(0.25, att.Strength/math.Max(1, attTpl.MaxStrength))
 			totalAtkPower += attTpl.Attack * strRatio * att.AttackPenalty * flankBonus
 			totalAttDef += attTpl.Defense * strRatio
@@ -663,7 +682,7 @@ func (w *World) resolveMeleeCombats(engaged map[string]bool) {
 		for _, dIdx := range defIndices {
 			dUnit := &w.Units[dIdx]
 			engaged[dUnit.ID] = true
-			dTpl := w.Templates[dUnit.Kind]
+			dTpl := w.tplOf(dUnit.Kind)
 			dRatio := math.Max(0.25, dUnit.Strength/math.Max(1, dTpl.MaxStrength))
 			totalDefFire += dTpl.Attack * dRatio * dUnit.AttackPenalty
 		}
@@ -786,7 +805,7 @@ func (w *World) resolveMovement(engaged map[string]bool) {
 			continue
 		}
 
-		tpl := w.Templates[u.Kind]
+		tpl := w.tplOf(u.Kind)
 		u.MoveRequired = HexMoveCost
 		u.MoveProgress += tpl.Speed
 
@@ -950,7 +969,7 @@ func (w *World) runFactionAI(faction Faction, doctrine AIDoctrine) {
 		center := Axial{Q: sumQ / max(1, cnt), R: sumR / max(1, cnt)}
 		for _, eIdx := range enemyIndices {
 			e := w.Units[eIdx]
-			eTpl := w.Templates[e.Kind]
+			eTpl := w.tplOf(e.Kind)
 			hpRatio := e.Strength / math.Max(1, eTpl.MaxStrength)
 			sc := 150.0 - float64(HexDistance(center, e.Pos))*8.0 + (1.0-hpRatio)*35.0
 			if e.Kind == UnitArtillery {
@@ -976,25 +995,57 @@ func (w *World) runFactionAI(faction Faction, doctrine AIDoctrine) {
 		artCenter = Axial{Q: sq / len(ownArtPositions), R: sr / len(ownArtPositions)}
 	}
 
-	scoreEnemy := func(from Axial, enemy Unit) float64 {
-		eTpl := w.Templates[enemy.Kind]
-		dist := HexDistance(from, enemy.Pos)
-		hpRatio := enemy.Strength / math.Max(1, eTpl.MaxStrength)
-		score := 160.0 - float64(dist)*cfg.distPenalty + (1.0-hpRatio)*cfg.woundedBonus + w.rollJitter(2.5)
-		if enemy.Kind == UnitArtillery {
-			score += cfg.artilleryBonus
+	// 敌军紧凑视图：把与"打分点"无关的各项预先算好（浮点运算顺序与原 scoreEnemy 完全一致，
+	// 未命中的加项为 0，x+0.0 恒等于 x），热循环只剩距离、一次随机抖动和三次加法。
+	type enemyView struct {
+		pos           Axial
+		q, r, s       int
+		wound         float64
+		art, anc, prt float64
+	}
+	enemies := make([]enemyView, len(enemyIndices))
+	for k, eIdx := range enemyIndices {
+		e := &w.Units[eIdx]
+		eTpl := w.tplOf(e.Kind)
+		hpRatio := e.Strength / math.Max(1, eTpl.MaxStrength)
+		ev := enemyView{pos: e.Pos, q: e.Pos.Q, r: e.Pos.R, s: -e.Pos.Q - e.Pos.R}
+		ev.wound = (1.0 - hpRatio) * cfg.woundedBonus
+		if e.Kind == UnitArtillery {
+			ev.art = cfg.artilleryBonus
 		}
-		if spearheadAnchor != nil && enemy.Pos == *spearheadAnchor {
-			score += 65.0
+		if spearheadAnchor != nil && e.Pos == *spearheadAnchor {
+			ev.anc = 65.0
 		}
 		if cfg.protectOwnArt && hasOwnArt {
-			artDist := HexDistance(artCenter, enemy.Pos)
+			artDist := HexDistance(artCenter, e.Pos)
 			if artDist <= 5 {
-				score += float64(6-artDist) * 18.0
+				ev.prt = float64(6-artDist) * 18.0
 			} else if artDist > 9 {
-				score -= float64(artDist-9) * 9.0
+				ev.prt = -(float64(artDist-9) * 9.0)
 			}
 		}
+		enemies[k] = ev
+	}
+	variance := !w.DisableVariance && w.rng != nil
+	scoreEnemy := func(uq, ur, us int, ev *enemyView) float64 {
+		dq, dr, ds := uq-ev.q, ur-ev.r, us-ev.s
+		if dq < 0 {
+			dq = -dq
+		}
+		if dr < 0 {
+			dr = -dr
+		}
+		if ds < 0 {
+			ds = -ds
+		}
+		jit := 0.0
+		if variance {
+			jit = (w.float64()*2.0 - 1.0) * 2.5
+		}
+		score := 160.0 - float64((dq+dr+ds)/2)*cfg.distPenalty + ev.wound + jit
+		score += ev.art
+		score += ev.anc
+		score += ev.prt
 		return score
 	}
 
@@ -1003,7 +1054,7 @@ func (w *World) runFactionAI(faction Faction, doctrine AIDoctrine) {
 		if u.Faction != faction || u.Strength <= 0 {
 			continue
 		}
-		tpl := w.Templates[u.Kind]
+		tpl := w.tplOf(u.Kind)
 		uIdx := w.gridIndex(u.Pos)
 
 		// ---------------- 普通炮兵（射程 3） ----------------
@@ -1057,13 +1108,14 @@ func (w *World) runFactionAI(faction Faction, doctrine AIDoctrine) {
 
 			var bestInRange *Axial
 			bestInRangeScore := -999999.0
-			for _, eIdx := range enemyIndices {
-				e := w.Units[eIdx]
-				d := HexDistance(u.Pos, e.Pos)
+			uq, ur, us := u.Pos.Q, u.Pos.R, -u.Pos.Q-u.Pos.R
+			for k := range enemies {
+				e := &enemies[k]
+				d := HexDistance(u.Pos, e.pos)
 				if d >= 2 && d <= tpl.Range {
-					if sc := scoreEnemy(u.Pos, e); sc > bestInRangeScore {
+					if sc := scoreEnemy(uq, ur, us, e); sc > bestInRangeScore {
 						bestInRangeScore = sc
-						p := e.Pos
+						p := e.pos
 						bestInRange = &p
 					}
 				}
@@ -1078,11 +1130,11 @@ func (w *World) runFactionAI(faction Faction, doctrine AIDoctrine) {
 
 			var bestFar *Axial
 			bestFarScore := -999999.0
-			for _, eIdx := range enemyIndices {
-				e := w.Units[eIdx]
-				if sc := scoreEnemy(u.Pos, e); sc > bestFarScore {
+			for k := range enemies {
+				e := &enemies[k]
+				if sc := scoreEnemy(uq, ur, us, e); sc > bestFarScore {
 					bestFarScore = sc
-					p := e.Pos
+					p := e.pos
 					bestFar = &p
 				}
 			}
@@ -1100,11 +1152,12 @@ func (w *World) runFactionAI(faction Faction, doctrine AIDoctrine) {
 		// ---------------- 普通步兵（射程 1） ----------------
 		var targetPos *Axial
 		bestScore := -999999.0
-		for _, eIdx := range enemyIndices {
-			e := w.Units[eIdx]
-			if sc := scoreEnemy(u.Pos, e); sc > bestScore {
+		uq, ur, us := u.Pos.Q, u.Pos.R, -u.Pos.Q-u.Pos.R
+		for k := range enemies {
+			e := &enemies[k]
+			if sc := scoreEnemy(uq, ur, us, e); sc > bestScore {
 				bestScore = sc
-				p := e.Pos
+				p := e.pos
 				targetPos = &p
 			}
 		}

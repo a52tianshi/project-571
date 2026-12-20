@@ -267,8 +267,10 @@ pub struct CombatEvent {
     pub destroyed: i32,
 }
 
+/// 对局快照：大块数据（格子、部队、事件、日志）直接借用世界内部存储，序列化时才逐项写出，
+/// 省去每回合克隆全部部队（含两个 String）的开销。借用期间世界不可变更。
 #[derive(Serialize)]
-pub struct GameState {
+pub struct GameState<'a> {
     pub match_id: String,
     pub mode: GameMode,
     pub blue_ai: Doctrine,
@@ -293,11 +295,11 @@ pub struct GameState {
     pub blue_lost: i32,
     pub red_destroyed: i32,
     pub started_at: String,
-    pub tiles: Vec<Tile>,
+    pub tiles: &'a [Tile],
     pub templates: BTreeMap<&'static str, UnitTemplate>,
-    pub units: Vec<Unit>,
-    pub events: Vec<CombatEvent>,
-    pub logs: Vec<String>,
+    pub units: &'a [Unit],
+    pub events: &'a [CombatEvent],
+    pub logs: &'a [String],
 }
 
 // ---------------------------------------------------------------- A*（零分配网格版）
@@ -308,12 +310,20 @@ pub struct PathScratch {
     best_g: Vec<i32>,
     epoch: u32,
     nodes: Vec<GridNode>,
-    open: Vec<i32>,
+    // find_path_cells 用的静态网格表（按 cols×rows 懒建）
+    grid_cols: i32,
+    grid_rows: i32,
+    cq: Vec<i32>,
+    cr: Vec<i32>,
+    cs: Vec<i32>,
+    nbr: Vec<i32>,
+    open: Vec<(i32, i32)>, // (f, 节点下标)：f 缓存在堆项里，免去间接访问
 }
 
 #[derive(Clone, Copy)]
 struct GridNode {
     pos: Axial,
+    cell: i32,
     g: i32,
     f: i32,
     came_from: i32,
@@ -329,20 +339,17 @@ fn grid_cell(pos: Axial, cols: i32, rows: i32) -> i32 {
 }
 
 impl PathScratch {
-    fn less(&self, a: i32, b: i32) -> bool {
-        self.nodes[a as usize].f < self.nodes[b as usize].f
-    }
-
     // 堆算法与 Go container/heap 完全一致（同分时的出堆次序也一致）。
     fn push(&mut self, n: i32) {
-        self.open.push(n);
+        let f = self.nodes[n as usize].f;
+        self.open.push((f, n));
         let mut j = self.open.len() - 1;
         loop {
             if j == 0 {
                 break;
             }
             let i = (j - 1) / 2;
-            if !self.less(self.open[j], self.open[i]) {
+            if !(self.open[j].0 < self.open[i].0) {
                 break;
             }
             self.open.swap(i, j);
@@ -361,16 +368,16 @@ impl PathScratch {
             }
             let mut j = j1;
             let j2 = j1 + 1;
-            if j2 < n && self.less(self.open[j2], self.open[j1]) {
+            if j2 < n && self.open[j2].0 < self.open[j1].0 {
                 j = j2;
             }
-            if !self.less(self.open[j], self.open[i]) {
+            if !(self.open[j].0 < self.open[i].0) {
                 break;
             }
             self.open.swap(i, j);
             i = j;
         }
-        self.open.pop().unwrap()
+        self.open.pop().unwrap().1
     }
 
     fn reset(&mut self, cells: usize) {
@@ -388,6 +395,117 @@ impl PathScratch {
         self.open.clear();
     }
 
+    /// 预计算每格轴向坐标与 6 个邻格（顺序同 `Axial::neighbors`，越界为 -1），A* 全程在格下标上运算。
+    fn ensure_grid(&mut self, cols: i32, rows: i32) {
+        if self.grid_cols == cols && self.grid_rows == rows && self.cq.len() == (cols * rows) as usize {
+            return;
+        }
+        let n = (cols * rows) as usize;
+        self.cq = vec![0; n];
+        self.cr = vec![0; n];
+        self.cs = vec![0; n];
+        self.nbr = vec![-1; n * 6];
+        for row in 0..rows {
+            for col in 0..cols {
+                let idx = (row * cols + col) as usize;
+                let a = offset_to_axial(col, row);
+                self.cq[idx] = a.q;
+                self.cr[idx] = a.r;
+                self.cs[idx] = -a.q - a.r;
+                for (k, nb) in a.neighbors().iter().enumerate() {
+                    self.nbr[idx * 6 + k] = grid_cell(*nb, cols, rows);
+                }
+            }
+        }
+        self.grid_cols = cols;
+        self.grid_rows = rows;
+    }
+
+    /// 与 `find_path` 给出完全相同的路径，但步进代价直接由两张占位计数表算出：
+    /// 进入非终点格时，敌方占用 +24，己方占用 +crowd×己方数；基础代价 `HEX_MOVE_COST`。
+    pub fn find_path_cells(
+        &mut self,
+        cols: i32,
+        rows: i32,
+        start: Axial,
+        goal: Axial,
+        enemy_cnt: &[i32],
+        own_cnt: &[i32],
+        crowd: i32,
+    ) -> Vec<Axial> {
+        let start_cell = grid_cell(start, cols, rows);
+        let goal_cell = grid_cell(goal, cols, rows);
+        if start == goal || start_cell < 0 || goal_cell < 0 {
+            return Vec::new();
+        }
+        self.ensure_grid(cols, rows);
+        self.reset((cols * rows) as usize);
+
+        let (gq, gr, gs) = (self.cq[goal_cell as usize], self.cr[goal_cell as usize], self.cs[goal_cell as usize]);
+        let h = |cq: &[i32], cr: &[i32], cs: &[i32], cell: i32| -> i32 {
+            let c = cell as usize;
+            ((cq[c] - gq).abs() + (cr[c] - gr).abs() + (cs[c] - gs).abs()) / 2
+        };
+
+        let f0 = h(&self.cq, &self.cr, &self.cs, start_cell);
+        self.nodes.push(GridNode { pos: start, cell: start_cell, g: 0, f: f0, came_from: -1 });
+        self.push(0);
+        self.stamp[start_cell as usize] = self.epoch;
+        self.best_g[start_cell as usize] = 0;
+
+        while !self.open.is_empty() {
+            let ci = self.pop();
+            let curr = self.nodes[ci as usize];
+            if curr.cell == goal_cell {
+                let mut length = 0usize;
+                let mut p = ci;
+                while p >= 0 && self.nodes[p as usize].came_from >= 0 {
+                    length += 1;
+                    p = self.nodes[p as usize].came_from;
+                }
+                let mut path = vec![Axial::default(); length];
+                let mut p = ci;
+                for k in (0..length).rev() {
+                    let c = self.nodes[p as usize].cell as usize;
+                    path[k] = Axial { q: self.cq[c], r: self.cr[c] };
+                    p = self.nodes[p as usize].came_from;
+                }
+                return path;
+            }
+            let cc = curr.cell as usize;
+            if self.stamp[cc] == self.epoch && curr.g > self.best_g[cc] {
+                continue;
+            }
+            let base = cc * 6;
+            for k in 0..6 {
+                let nc = self.nbr[base + k];
+                if nc < 0 {
+                    continue;
+                }
+                let ncu = nc as usize;
+                let mut cost = HEX_MOVE_COST;
+                if nc != goal_cell {
+                    if enemy_cnt[ncu] > 0 {
+                        cost += 24;
+                    }
+                    if crowd > 0 {
+                        cost += own_cnt[ncu] * crowd;
+                    }
+                }
+                let ng = curr.g + cost;
+                if self.stamp[ncu] != self.epoch || ng < self.best_g[ncu] {
+                    self.stamp[ncu] = self.epoch;
+                    self.best_g[ncu] = ng;
+                    let f = ng + h(&self.cq, &self.cr, &self.cs, nc) * 2;
+                    self.nodes.push(GridNode { pos: Axial::default(), cell: nc, g: ng, f, came_from: ci });
+                    let idx = (self.nodes.len() - 1) as i32;
+                    self.push(idx);
+                }
+            }
+        }
+        Vec::new()
+    }
+
     pub fn find_path(
         &mut self,
         cols: i32,
@@ -402,7 +520,7 @@ impl PathScratch {
             return Vec::new();
         }
         self.reset((cols * rows) as usize);
-        self.nodes.push(GridNode { pos: start, g: 0, f: hex_distance(start, goal), came_from: -1 });
+        self.nodes.push(GridNode { pos: start, cell: 0, g: 0, f: hex_distance(start, goal), came_from: -1 });
         self.push(0);
         self.stamp[start_cell as usize] = self.epoch;
         self.best_g[start_cell as usize] = 0;
@@ -445,6 +563,7 @@ impl PathScratch {
                     self.best_g[ncu] = ng;
                     self.nodes.push(GridNode {
                         pos: next,
+                        cell: 0,
                         g: ng,
                         f: ng + hex_distance(next, goal) * 2,
                         came_from: ci,
@@ -909,7 +1028,7 @@ impl World {
         }
     }
 
-    pub fn snapshot(&mut self) -> GameState {
+    pub fn snapshot(&mut self) -> GameState<'_> {
         self.rebuild_occupancy();
         let mut blue_units = 0;
         let mut red_units = 0;
@@ -953,15 +1072,15 @@ impl World {
             blue_lost: self.blue_lost,
             red_destroyed: self.red_destroyed,
             started_at: self.started_at.clone(),
-            tiles: self.tiles.clone(),
+            tiles: &self.tiles,
             templates,
-            units: self.units.clone(),
-            events: self.events.clone(),
-            logs: self.logs.clone(),
+            units: &self.units,
+            events: &self.events,
+            logs: &self.logs,
         }
     }
 
-    pub fn set_doctrines(&mut self, blue: &str, red: &str) -> GameState {
+    pub fn set_doctrines(&mut self, blue: &str, red: &str) -> GameState<'_> {
         if !blue.is_empty() {
             self.blue_ai = Doctrine::normalize(blue, self.blue_ai);
         }
@@ -976,7 +1095,7 @@ impl World {
         self.snapshot()
     }
 
-    pub fn surrender(&mut self) -> GameState {
+    pub fn surrender(&mut self) -> GameState<'_> {
         if self.winner.is_none() {
             self.winner = Some(Faction::Red);
             self.win_reason = "蓝方主动收兵停战，本局结束。".to_string();
@@ -988,34 +1107,16 @@ impl World {
     // ------------------------------------------------------------ 寻路与命令
 
     fn plan_path(&mut self, pos: Axial, faction: Faction, goal: Axial, crowd_weight: i32) -> Vec<Axial> {
-        let enemy = faction.enemy();
-        let (cols, rows) = (self.cols, self.rows);
-        let blue_count = &self.blue_count;
-        let red_count = &self.red_count;
-        let count_at = |p: Axial, f: Faction| -> i32 {
-            let idx = grid_cell(p, cols, rows);
-            if idx < 0 {
-                return 0;
-            }
-            if f == Faction::Blue {
-                blue_count[idx as usize]
-            } else {
-                red_count[idx as usize]
-            }
+        let (enemy_cnt, own_cnt) = if faction == Faction::Blue {
+            (&self.red_count, &self.blue_count)
+        } else {
+            (&self.blue_count, &self.red_count)
         };
-        self.scratch.find_path(cols, rows, pos, goal, |_from, to| {
-            let mut cost = HEX_MOVE_COST;
-            if to != goal && count_at(to, enemy) > 0 {
-                cost += 24;
-            }
-            if crowd_weight > 0 && to != goal {
-                cost += count_at(to, faction) * crowd_weight;
-            }
-            cost
-        })
+        self.scratch
+            .find_path_cells(self.cols, self.rows, pos, goal, enemy_cnt, own_cnt, crowd_weight)
     }
 
-    pub fn issue_order(&mut self, unit_ids: &[String], target: Axial, hold: bool) -> Result<GameState, String> {
+    pub fn issue_order(&mut self, unit_ids: &[String], target: Axial, hold: bool) -> Result<GameState<'_>, String> {
         if self.mode == GameMode::Eve {
             return Err("当前为 AI vs AI 观战模式，部队由双方 AI 自动指挥".into());
         }
@@ -1081,7 +1182,7 @@ impl World {
     // ------------------------------------------------------------ 推进一回合
 
     /// 推进 1 回合并返回完整快照（等价于 Go 的 `World.Step`）。
-    pub fn step(&mut self) -> GameState {
+    pub fn step(&mut self) -> GameState<'_> {
         self.advance();
         self.snapshot()
     }
@@ -1580,38 +1681,52 @@ impl World {
             art_center = Axial { q: sq / n, r: sr / n };
         }
 
-        // 敌军快照：评分只读取位置/兵力/兵种，且 AI 循环里敌方单位不会被修改。
+        // 敌军紧凑视图：与"打分点"无关的各项预先算好（浮点运算顺序与 Go 版 scoreEnemy 完全一致，
+        // 未命中的加项为 0，x+0.0 恒等于 x），热循环只剩距离、一次随机抖动和三次加法。
         struct EnemyView {
             pos: Axial,
-            strength: f64,
-            kind: UnitKind,
+            q: i32,
+            r: i32,
+            s: i32,
+            wound: f64,
+            art: f64,
+            anc: f64,
+            prt: f64,
         }
         let enemies: Vec<EnemyView> = enemy_indices
             .iter()
-            .map(|&i| EnemyView { pos: self.units[i].pos, strength: self.units[i].strength, kind: self.units[i].kind })
+            .map(|&i| {
+                let e = &self.units[i];
+                let e_tpl = tpl(e.kind);
+                let hp_ratio = e.strength / f64::max(1.0, e_tpl.max_strength);
+                let mut prt = 0.0;
+                if cfg.protect_own_art && has_own_art {
+                    let art_dist = hex_distance(art_center, e.pos);
+                    if art_dist <= 5 {
+                        prt = (6 - art_dist) as f64 * 18.0;
+                    } else if art_dist > 9 {
+                        prt = -((art_dist - 9) as f64 * 9.0);
+                    }
+                }
+                EnemyView {
+                    pos: e.pos,
+                    q: e.pos.q,
+                    r: e.pos.r,
+                    s: -e.pos.q - e.pos.r,
+                    wound: (1.0 - hp_ratio) * cfg.wounded_bonus,
+                    art: if e.kind == UnitKind::Artillery { cfg.artillery_bonus } else { 0.0 },
+                    anc: if spearhead_anchor == Some(e.pos) { 65.0 } else { 0.0 },
+                    prt,
+                }
+            })
             .collect();
 
-        let score_enemy = |rng_jitter: f64, from: Axial, e: &EnemyView| -> f64 {
-            let e_tpl = tpl(e.kind);
-            let dist = hex_distance(from, e.pos);
-            let hp_ratio = e.strength / f64::max(1.0, e_tpl.max_strength);
-            let mut score = 160.0 - dist as f64 * cfg.dist_penalty + (1.0 - hp_ratio) * cfg.wounded_bonus + rng_jitter;
-            if e.kind == UnitKind::Artillery {
-                score += cfg.artillery_bonus;
-            }
-            if let Some(a) = spearhead_anchor {
-                if e.pos == a {
-                    score += 65.0;
-                }
-            }
-            if cfg.protect_own_art && has_own_art {
-                let art_dist = hex_distance(art_center, e.pos);
-                if art_dist <= 5 {
-                    score += (6 - art_dist) as f64 * 18.0;
-                } else if art_dist > 9 {
-                    score -= (art_dist - 9) as f64 * 9.0;
-                }
-            }
+        let score_enemy = |jitter: f64, uq: i32, ur: i32, us: i32, e: &EnemyView| -> f64 {
+            let dist = ((uq - e.q).abs() + (ur - e.r).abs() + (us - e.s).abs()) / 2;
+            let mut score = 160.0 - dist as f64 * cfg.dist_penalty + e.wound + jitter;
+            score += e.art;
+            score += e.anc;
+            score += e.prt;
             score
         };
 
@@ -1677,11 +1792,12 @@ impl World {
 
                 let mut best_in_range: Option<Axial> = None;
                 let mut best_in_range_score = -999999.0f64;
+                let (uq, ur, us) = (upos.q, upos.r, -upos.q - upos.r);
                 for e in &enemies {
                     let d = hex_distance(upos, e.pos);
                     if d >= 2 && d <= t.range {
                         let jitter = self.roll_jitter(2.5);
-                        let sc = score_enemy(jitter, upos, e);
+                        let sc = score_enemy(jitter, uq, ur, us, e);
                         if sc > best_in_range_score {
                             best_in_range_score = sc;
                             best_in_range = Some(e.pos);
@@ -1701,7 +1817,7 @@ impl World {
                 let mut best_far_score = -999999.0f64;
                 for e in &enemies {
                     let jitter = self.roll_jitter(2.5);
-                    let sc = score_enemy(jitter, upos, e);
+                    let sc = score_enemy(jitter, uq, ur, us, e);
                     if sc > best_far_score {
                         best_far_score = sc;
                         best_far = Some(e.pos);
@@ -1722,11 +1838,12 @@ impl World {
             }
 
             // ---------------- 普通步兵（射程 1） ----------------
+            let (uq, ur, us) = (upos.q, upos.r, -upos.q - upos.r);
             let mut target_pos: Option<Axial> = None;
             let mut best_score = -999999.0f64;
             for e in &enemies {
                 let jitter = self.roll_jitter(2.5);
-                let sc = score_enemy(jitter, upos, e);
+                let sc = score_enemy(jitter, uq, ur, us, e);
                 if sc > best_score {
                     best_score = sc;
                     target_pos = Some(e.pos);

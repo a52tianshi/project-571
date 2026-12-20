@@ -115,7 +115,9 @@ func NewScaledScenarioSeeded(mode GameMode, blueAI, redAI AIDoctrine, perSide in
 		Tiles:     tiles,
 		Templates: templates,
 		Units:     make([]Unit, 0, lay.perSide*2),
-		rng:       mrand.New(mrand.NewPCG(s1, s2)),
+		rng:       mrand.NewPCG(s1, s2),
+		tplInf:    templates[UnitInfantry],
+		tplArt:    templates[UnitArtillery],
 	}
 	w.rebuildIndex()
 

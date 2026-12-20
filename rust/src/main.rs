@@ -49,7 +49,8 @@ fn decode<T: for<'de> Deserialize<'de>>(body: &Bytes) -> Result<T, ()> {
 }
 
 async fn get_state(State(s): State<Shared>) -> Response {
-    let st = s.lock().unwrap().snapshot();
+    let mut w = s.lock().unwrap();
+    let st = w.snapshot();
     ok(&st)
 }
 
@@ -117,12 +118,14 @@ async fn post_ai(State(s): State<Shared>, body: Bytes) -> Response {
     let Ok(req) = decode::<AiReq>(&body) else {
         return err(StatusCode::BAD_REQUEST, "请求参数解析失败");
     };
-    let st = s.lock().unwrap().set_doctrines(&req.blue_ai, &req.red_ai);
+    let mut w = s.lock().unwrap();
+    let st = w.set_doctrines(&req.blue_ai, &req.red_ai);
     ok(&st)
 }
 
 async fn post_surrender(State(s): State<Shared>) -> Response {
-    let st = s.lock().unwrap().surrender();
+    let mut w = s.lock().unwrap();
+    let st = w.surrender();
     ok(&st)
 }
 
