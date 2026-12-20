@@ -430,11 +430,12 @@ func (w *World) advanceLocked() {
 	w.rebuildOccupancy()
 
 	engaged := make(map[string]bool, len(w.Units))
-	w.resolveRangedBombardments(engaged)
+	suppressed := make(map[string]bool)
+	w.resolveRangedBombardments(engaged, suppressed)
 	w.resolveMeleeCombats(engaged)
 	w.pruneDestroyedUnits()
 	w.rebuildOccupancy()
-	w.resolveMovement(engaged)
+	w.resolveMovement(engaged, suppressed)
 	w.rebuildOccupancy()
 	w.checkVictory()
 }
@@ -509,7 +510,8 @@ func (w *World) infantryFireTarget(u *Unit, rng int) *Axial {
 	return &best
 }
 
-func (w *World) resolveRangedBombardments(engaged map[string]bool) {
+// 被炮击命中的部队记入 suppressed（压制：本回合行军速度 -1），而不是 engaged（原地不动）。
+func (w *World) resolveRangedBombardments(engaged, suppressed map[string]bool) {
 	type bombardGroup struct {
 		target         Axial
 		shooters       []int
@@ -661,7 +663,7 @@ func (w *World) resolveRangedBombardments(engaged map[string]bool) {
 		for _, h := range v.hits {
 			d := &w.Units[h.idx]
 			if !g.fire {
-				engaged[d.ID] = true
+				suppressed[d.ID] = true
 			}
 			prev := d.Strength
 			d.Strength = math.Max(0, d.Strength-h.dmg)
@@ -907,7 +909,7 @@ func (w *World) pruneDestroyedUnits() {
 
 // resolveMovement 同时移动：敌方占用判断与重新寻路都基于本阶段开始时的占位，与单位处理先后无关；
 // 同一回合敌我双方都要进入的同一空格，双方都不进（行军进度停在下回合刚好够的位置）。
-func (w *World) resolveMovement(engaged map[string]bool) {
+func (w *World) resolveMovement(engaged, suppressed map[string]bool) {
 	type move struct {
 		i    int
 		next Axial
@@ -938,7 +940,11 @@ func (w *World) resolveMovement(engaged map[string]bool) {
 
 		tpl := w.tplOf(u.Kind)
 		u.MoveRequired = HexMoveCost
-		u.MoveProgress += tpl.Speed
+		speed := tpl.Speed
+		if suppressed[u.ID] {
+			speed-- // 炮火压制：减速而不钉死（步兵 3→2，炮兵 2→1）
+		}
+		u.MoveProgress += speed
 		if u.MoveProgress >= HexMoveCost {
 			moves = append(moves, move{i: i, next: next, cell: w.gridIndex(next)})
 		}

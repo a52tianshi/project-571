@@ -224,3 +224,30 @@ func TestInfantryFiresAtTwoHexesWhileAdvancing(t *testing.T) {
 		t.Fatalf("firing infantry must keep advancing (move progress > 0), got %+v", blue)
 	}
 }
+
+// 炮火压制只减速不钉死：被炮击的步兵本回合行军进度仍增加（速度 3→2）。
+func TestArtilleryFireSuppressesButDoesNotPin(t *testing.T) {
+	w := NewBattleScenario(ModePvE, AIBalanced, AIBalanced)
+	w.DisableVariance = true
+	artPos := OffsetToAxial(30, 16)
+	infPos := OffsetToAxial(22, 16) // 距离 8：在炮兵射程内、步兵火力射程外
+	w.Units = []Unit{
+		{ID: "r-art", Name: "红炮", Faction: FactionRed, Kind: UnitArtillery, Pos: artPos, Strength: 60, Morale: 100},
+		{ID: "b-inf", Name: "蓝步", Faction: FactionBlue, Kind: UnitInfantry, Pos: infPos, Strength: 100, Morale: 100},
+	}
+	if _, err := w.IssueOrder([]string{"b-inf"}, artPos, false); err != nil {
+		t.Fatal(err)
+	}
+	st := w.Step()
+	for _, u := range st.Units {
+		if u.ID != "b-inf" {
+			continue
+		}
+		if u.Strength >= 100 {
+			t.Fatalf("infantry should be shelled, strength=%v", u.Strength)
+		}
+		if u.MoveProgress != 2 {
+			t.Fatalf("suppressed infantry should gain 2 move progress (speed 3-1), got %d", u.MoveProgress)
+		}
+	}
+}

@@ -1239,11 +1239,12 @@ impl World {
         self.rebuild_occupancy();
 
         let mut engaged = vec![false; self.units.len()];
-        self.resolve_ranged_bombardments(&mut engaged);
+        let mut suppressed = vec![false; self.units.len()];
+        self.resolve_ranged_bombardments(&mut engaged, &mut suppressed);
         self.resolve_melee_combats(&mut engaged);
-        self.prune_destroyed_units(&mut engaged);
+        self.prune_destroyed_units(&mut engaged, &mut suppressed);
         self.rebuild_occupancy();
-        self.resolve_movement(&engaged);
+        self.resolve_movement(&engaged, &suppressed);
         self.rebuild_occupancy();
         self.check_victory();
     }
@@ -1302,7 +1303,8 @@ impl World {
         best
     }
 
-    fn resolve_ranged_bombardments(&mut self, engaged: &mut [bool]) {
+    /// 被炮击命中的部队记入 suppressed（压制：本回合行军速度 -1），而不是 engaged（原地不动），与 Go 版一致。
+    fn resolve_ranged_bombardments(&mut self, engaged: &mut [bool], suppressed: &mut [bool]) {
         struct Group {
             target: Axial,
             shooters: Vec<usize>,
@@ -1445,7 +1447,7 @@ impl World {
             let mut destroyed_now = 0;
             for &(idx, d) in &v.hits {
                 if !v.fire {
-                    engaged[idx] = true;
+                    suppressed[idx] = true;
                 }
                 let prev = self.units[idx].strength;
                 self.units[idx].strength = f64::max(0.0, self.units[idx].strength - d);
@@ -1654,14 +1656,16 @@ impl World {
         }
     }
 
-    fn prune_destroyed_units(&mut self, engaged: &mut Vec<bool>) {
+    fn prune_destroyed_units(&mut self, engaged: &mut Vec<bool>, suppressed: &mut Vec<bool>) {
         let old_units = std::mem::take(&mut self.units);
         let old_engaged = std::mem::take(engaged);
+        let old_suppressed = std::mem::take(suppressed);
         let mut alive: Vec<Unit> = Vec::with_capacity(old_units.len());
         for (i, u) in old_units.into_iter().enumerate() {
             if u.strength > 0.0 {
                 alive.push(u);
                 engaged.push(old_engaged[i]);
+                suppressed.push(old_suppressed[i]);
                 continue;
             }
             let (col, row) = match self.tile_idx(u.pos) {
@@ -1681,7 +1685,7 @@ impl World {
 
     /// 同时移动（与 Go 版一致）：敌方占用判断与重新寻路都基于本阶段开始时的占位；
     /// 同一回合敌我双方都要进入的同一空格，双方都不进。
-    fn resolve_movement(&mut self, engaged: &[bool]) {
+    fn resolve_movement(&mut self, engaged: &[bool], suppressed: &[bool]) {
         let mut moves: Vec<(usize, Axial, i32)> = Vec::new();
         for i in 0..self.units.len() {
             if self.units[i].strength <= 0.0 || engaged[i] || self.units[i].path.is_empty() {
@@ -1707,7 +1711,8 @@ impl World {
             let t = tpl(kind);
             let u = &mut self.units[i];
             u.move_required = HEX_MOVE_COST;
-            u.move_progress += t.speed;
+            // 炮火压制：减速而不钉死（步兵 3→2，炮兵 2→1）
+            u.move_progress += if suppressed[i] { t.speed - 1 } else { t.speed };
             if u.move_progress >= HEX_MOVE_COST {
                 moves.push((i, next, grid_cell(next, self.cols, self.rows)));
             }
