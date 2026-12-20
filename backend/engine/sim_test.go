@@ -251,3 +251,80 @@ func TestArtilleryFireSuppressesButDoesNotPin(t *testing.T) {
 		}
 	}
 }
+
+// 一组步兵下同一命令会自动分散站位：每个目的格最多 GroupSlotCap 个连；打有敌军的格子时紧挨目标的一圈会多方向进攻。
+func TestGroupOrderSpreadsInfantry(t *testing.T) {
+	w := NewBattleScenario(ModePvE, AIBalanced, AIBalanced)
+	var ids []string
+	for _, u := range w.Units {
+		if u.Faction == FactionBlue && u.Kind == UnitInfantry && len(ids) < 20 {
+			ids = append(ids, u.ID)
+		}
+	}
+	// 打红方前沿某个有敌军的格子
+	var target Axial
+	for _, u := range w.Units {
+		if u.Faction == FactionRed && u.Kind == UnitInfantry {
+			target = u.Pos
+			break
+		}
+	}
+	st, err := w.IssueOrder(ids, target, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest := map[Axial]int{}
+	dirs := map[Axial]bool{}
+	for _, u := range st.Units {
+		if u.Faction != FactionBlue || u.Kind != UnitInfantry || len(u.Path) == 0 {
+			continue
+		}
+		last := u.Path[len(u.Path)-1]
+		if HexDistance(last, target) <= GroupAssaultRadius && len(u.Path) >= 1 {
+			stand := u.Pos
+			if len(u.Path) >= 2 {
+				stand = u.Path[len(u.Path)-2]
+			}
+			dest[stand]++
+			dirs[stand] = true
+		} else {
+			dest[last]++
+		}
+	}
+	for p, n := range dest {
+		if n > GroupSlotCap {
+			t.Fatalf("slot %v got %d companies, cap %d", p, n, GroupSlotCap)
+		}
+	}
+	if len(dirs) < 3 {
+		t.Fatalf("expected the assault to come from several adjacent hexes, got %d", len(dirs))
+	}
+}
+
+// 冲垮炮兵：满编步兵连贴脸近战一个落单的满编炮兵连，2 回合内应将其消灭。
+func TestInfantryOverrunsArtilleryInTwoTicks(t *testing.T) {
+	w := NewBattleScenario(ModePvE, AIBalanced, AIBalanced)
+	w.DisableVariance = true
+	artPos := OffsetToAxial(30, 16)
+	infPos := OffsetToAxial(29, 16)
+	w.Units = []Unit{
+		{ID: "r-art", Name: "红炮", Faction: FactionRed, Kind: UnitArtillery, Pos: artPos, Strength: 60, Morale: 100},
+		{ID: "b-inf", Name: "蓝步", Faction: FactionBlue, Kind: UnitInfantry, Pos: infPos, Strength: 100, Morale: 100},
+	}
+	alive := true
+	for tick := 0; tick < 2 && alive; tick++ {
+		if _, err := w.IssueOrder([]string{"b-inf"}, w.Units[0].Pos, false); err != nil {
+			break
+		}
+		st := w.Step()
+		alive = false
+		for _, u := range st.Units {
+			if u.ID == "r-art" {
+				alive = true
+			}
+		}
+	}
+	if alive {
+		t.Fatalf("artillery in melee contact should be overrun within 2 ticks")
+	}
+}

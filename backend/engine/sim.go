@@ -325,6 +325,7 @@ func (w *World) IssueOrder(unitIDs []string, target Axial, hold bool) (GameState
 	}
 
 	ordered := 0
+	var infIdx []int
 	for i := range w.Units {
 		u := &w.Units[i]
 		if !idSet[u.ID] || u.Strength <= 0 {
@@ -342,13 +343,132 @@ func (w *World) IssueOrder(unitIDs []string, target Axial, hold bool) (GameState
 			u.MoveRequired = 0
 			continue
 		}
-
+		if u.Kind == UnitInfantry {
+			infIdx = append(infIdx, i)
+			continue
+		}
 		w.assignTargetLocked(u, target)
+	}
+	if len(infIdx) == 1 {
+		w.assignTargetLocked(&w.Units[infIdx[0]], target)
+	} else if len(infIdx) > 1 {
+		w.assignGroupSlots(infIdx, target)
 	}
 	if ordered == 0 {
 		return GameState{}, fmt.Errorf("未找到指定的存活部队")
 	}
 	return w.snapshotLocked(), nil
+}
+
+// GroupSlotCap 是一组步兵下同一命令时，每个目标格最多分配的连数；
+// GroupAssaultRadius 是右键敌占格时，整组进攻的敌军范围（目标周围几格内的敌占格都算）。
+const (
+	GroupSlotCap       = 2
+	GroupAssaultRadius = 3
+)
+
+// assignGroupSlots 一组步兵下同一命令时自动分散站位：按离目标由近到远，把各连分配到目标周围的不同格子
+// （每格最多 GroupSlotCap 个连）。目标格有敌军时，紧挨目标的一圈会从多个方向同时进攻（吃夹击加成），
+// 外圈的连在 2 格处用火力支援；目标格无敌军时，从目标格本身开始向外铺开。
+func (w *World) assignGroupSlots(idxs []int, target Axial) {
+	enemy := FactionRed
+	enemyAt := w.factionCountAt(target, enemy) > 0
+	type slot struct {
+		pos    Axial
+		load   int
+		adj    bool
+		attack Axial // adj 为真时：从这个格子进攻的敌占格
+		pref   int   // 进攻格离玩家所点目标的距离（越近越优先）
+	}
+	need := (len(idxs) + GroupSlotCap - 1) / GroupSlotCap
+	var slots []slot
+	if enemyAt {
+		// 进攻“那一片”：目标周围 GroupAssaultRadius 格内所有敌占格都是进攻对象，
+		// 每个敌占格旁的空格都是一个进攻位置（同一个进攻位置只记第一次遇到的敌格）。
+		seen := make(map[Axial]bool)
+		for ring := 0; ring <= GroupAssaultRadius; ring++ {
+			for dq := -ring; dq <= ring; dq++ {
+				lo, hi := max(-ring, -dq-ring), min(ring, -dq+ring)
+				for dr := lo; dr <= hi; dr++ {
+					e := Axial{Q: target.Q + dq, R: target.R + dr}
+					if HexDistance(target, e) != ring || w.factionCountAt(e, enemy) == 0 {
+						continue
+					}
+					for _, nb := range e.Neighbors() {
+						if seen[nb] || w.gridIndex(nb) < 0 || w.factionCountAt(nb, enemy) > 0 {
+							continue
+						}
+						seen[nb] = true
+						slots = append(slots, slot{pos: nb, adj: true, attack: e, pref: ring})
+					}
+				}
+			}
+		}
+	}
+	startRing := 0
+	if enemyAt {
+		startRing = GroupAssaultRadius + 1
+	}
+	for ring := startRing; len(slots) < need && ring <= 12; ring++ {
+		for dq := -ring; dq <= ring; dq++ {
+			lo, hi := max(-ring, -dq-ring), min(ring, -dq+ring)
+			for dr := lo; dr <= hi; dr++ {
+				p := Axial{Q: target.Q + dq, R: target.R + dr}
+				if HexDistance(target, p) != ring || w.gridIndex(p) < 0 || w.factionCountAt(p, enemy) > 0 {
+					continue
+				}
+				slots = append(slots, slot{pos: p, pref: ring})
+			}
+		}
+	}
+	if len(slots) == 0 {
+		for _, i := range idxs {
+			w.assignTargetLocked(&w.Units[i], target)
+		}
+		return
+	}
+	// 离目标近的连先挑格子
+	order := append([]int(nil), idxs...)
+	sort.SliceStable(order, func(a, b int) bool {
+		return HexDistance(w.Units[order[a]].Pos, target) < HexDistance(w.Units[order[b]].Pos, target)
+	})
+	for _, i := range order {
+		u := &w.Units[i]
+		best, bestCost := -1, 1<<30
+		for k := range slots {
+			if slots[k].load >= GroupSlotCap {
+				continue
+			}
+			if c := HexDistance(u.Pos, slots[k].pos)*10 + slots[k].load*15 + slots[k].pref*8; c < bestCost {
+				best, bestCost = k, c
+			}
+		}
+		if best < 0 { // 格子都满了：放进最空的那格
+			for k := range slots {
+				if best < 0 || slots[k].load < slots[best].load {
+					best = k
+				}
+			}
+		}
+		slots[best].load++
+		sl := slots[best]
+		path := w.planPathWithCrowdWeight(*u, sl.pos, 0)
+		if sl.adj {
+			path = append(path, sl.attack)
+		}
+		u.BombardTarget = nil
+		if len(path) == 0 {
+			u.Path = nil
+			u.MoveProgress = 0
+			u.MoveRequired = 0
+			continue
+		}
+		if len(u.Path) == 0 || u.Path[0] != path[0] {
+			u.MoveProgress = 0
+		}
+		u.Path = path
+		u.MoveRequired = HexMoveCost
+	}
 }
 
 func (w *World) assignTargetLocked(u *Unit, target Axial) {
@@ -465,6 +585,10 @@ func (w *World) checkRangedStandoff() {
 // LethalityFactor 是全局杀伤系数：所有伤害（炮击、步兵火力、近战）统一乘以它。
 // 按 1 回合≈5 分钟，原数值下一个连从受伤到覆没中位数只要约 50 分钟，下调到 40%。
 const LethalityFactor = 0.4
+
+// ArtilleryOverrunDamage：炮兵被步兵贴脸近战时，每个满编进攻连每回合至少造成的伤害。
+// 炮兵满编 60：取 35 保证接近满编的步兵连在随机浮动最低（×0.9）时也能 2 回合冲垮。
+const ArtilleryOverrunDamage = 35.0
 
 func computeCasualties(attackPower, defensePower float64) float64 {
 	if attackPower <= 0 {
@@ -621,7 +745,9 @@ func (w *World) resolveRangedBombardments(engaged, suppressed map[string]bool) {
 		leadDef := &w.Units[leadDefIdx]
 		leadDefTpl := w.tplOf(leadDef.Kind)
 
-		var totalRangedAtk float64
+		// 远程火力逐门结算：每门炮（每个开火的连）单独与目标防御比、各算一份伤害再相加，
+		// 而不是先把攻击力加总再比——否则集中的炮越多每门炮越“打得穿”，伤害随炮数超线性放大。
+		var shotAtk []float64
 		fromSet := make(map[Axial]bool)
 		var fromList []Axial
 		for _, sIdx := range g.shooters {
@@ -629,9 +755,9 @@ func (w *World) resolveRangedBombardments(engaged, suppressed map[string]bool) {
 			shTpl := w.tplOf(sh.Kind)
 			strRatio := math.Max(0.30, sh.Strength/math.Max(1, shTpl.MaxStrength))
 			if g.fire {
-				totalRangedAtk += shTpl.Attack * strRatio * sh.AttackPenalty * InfantryFireFactor
+				shotAtk = append(shotAtk, shTpl.Attack*strRatio*sh.AttackPenalty*InfantryFireFactor)
 			} else {
-				totalRangedAtk += shTpl.Attack * strRatio * sh.AttackPenalty
+				shotAtk = append(shotAtk, shTpl.Attack*strRatio*sh.AttackPenalty)
 			}
 			if !fromSet[sh.Pos] {
 				fromSet[sh.Pos] = true
@@ -644,7 +770,11 @@ func (w *World) resolveRangedBombardments(engaged, suppressed map[string]bool) {
 		if g.fire {
 			defStrRatio := math.Max(0.25, leadDef.Strength/math.Max(1, leadDefTpl.MaxStrength))
 			effDef := leadDefTpl.Defense * defStrRatio
-			dmg := computeCasualties(totalRangedAtk, effDef) * w.rollDamageFactor()
+			sum := 0.0
+			for _, a := range shotAtk {
+				sum += computeCasualties(a, effDef)
+			}
+			dmg := sum * w.rollDamageFactor()
 			hits = []hit{{idx: leadDefIdx, dmg: dmg}}
 			total = dmg
 		} else {
@@ -653,7 +783,12 @@ func (w *World) resolveRangedBombardments(engaged, suppressed map[string]bool) {
 				d := &w.Units[dIdx]
 				dTpl := w.tplOf(d.Kind)
 				dStrRatio := math.Max(0.25, d.Strength/math.Max(1, dTpl.MaxStrength))
-				dmg := computeCasualties(totalRangedAtk, dTpl.Defense*dStrRatio) * factor
+				effDef := dTpl.Defense * dStrRatio
+				sum := 0.0
+				for _, a := range shotAtk {
+					sum += computeCasualties(a, effDef)
+				}
+				dmg := sum * factor
 				hits = append(hits, hit{idx: dIdx, dmg: dmg})
 				total += dmg
 			}
@@ -808,7 +943,17 @@ func (w *World) resolveMeleeCombats(engaged map[string]bool) {
 		leadDefRatio := math.Max(0.25, leadDef.Strength/math.Max(1, leadDefTpl.MaxStrength))
 		effDef := leadDefTpl.Defense * leadDefRatio
 
-		dmgToDef := computeCasualties(totalAtkPower, effDef) * w.rollDamageFactor()
+		defFactor := w.rollDamageFactor()
+		dmgToDef := computeCasualties(totalAtkPower, effDef) * defFactor
+		// 冲垮炮兵：被近战的主守军是炮兵时，每个进攻连每回合至少造成 ArtilleryOverrunDamage × 自身兵力比例 的伤害
+		if leadDef.Kind == UnitArtillery {
+			overrun := 0.0
+			for _, idx := range validAtt {
+				att := &w.Units[idx]
+				overrun += ArtilleryOverrunDamage * math.Max(0.25, att.Strength/math.Max(1, w.tplOf(att.Kind).MaxStrength))
+			}
+			dmgToDef = math.Max(dmgToDef, overrun*defFactor)
+		}
 		dmgToAtt := computeCasualties(totalDefFire, totalAttDef) * w.rollDamageFactor()
 		results = append(results, clashResult{
 			c: c, defIndices: defIndices, validAtt: validAtt, fromPositions: fromPositions,

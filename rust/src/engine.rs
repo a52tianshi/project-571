@@ -678,6 +678,9 @@ fn doctrine_weights(d: Doctrine) -> DoctrineWeights {
 /// 全局杀伤系数（与 Go `LethalityFactor` 一致）：所有伤害统一乘以它。
 pub const LETHALITY_FACTOR: f64 = 0.4;
 
+/// 炮兵被步兵贴脸近战时，每个满编进攻连每回合至少造成的伤害（与 Go `ArtilleryOverrunDamage` 一致）。
+pub const ARTILLERY_OVERRUN_DAMAGE: f64 = 35.0;
+
 fn compute_casualties(attack_power: f64, defense_power: f64) -> f64 {
     if attack_power <= 0.0 {
         return 0.0;
@@ -689,6 +692,11 @@ fn compute_casualties(attack_power: f64, defense_power: f64) -> f64 {
 }
 
 pub const DEFAULT_UNITS_PER_SIDE: i32 = 100;
+
+/// 一组步兵下同一命令时，每个目标格最多分配的连数（与 Go `GroupSlotCap` 一致）。
+pub const GROUP_SLOT_CAP: i32 = 2;
+/// 右键敌占格时整组进攻的敌军范围（与 Go `GroupAssaultRadius` 一致）。
+pub const GROUP_ASSAULT_RADIUS: i32 = 3;
 
 /// 弱点突破参数（与 Go 版一致）：局部兵力统计半径、离己方中心距离的权重、突破口加分扇区半径。
 pub const BREACH_RADIUS: i32 = 3;
@@ -1171,6 +1179,7 @@ impl World {
         self.rebuild_occupancy();
         let id_set: HashSet<&str> = unit_ids.iter().map(|s| s.as_str()).collect();
         let mut ordered = 0;
+        let mut inf_idx: Vec<usize> = Vec::new();
         for i in 0..self.units.len() {
             if !id_set.contains(self.units[i].id.as_str()) || self.units[i].strength <= 0.0 {
                 continue;
@@ -1187,12 +1196,126 @@ impl World {
                 u.move_required = 0;
                 continue;
             }
+            if self.units[i].kind == UnitKind::Infantry {
+                inf_idx.push(i);
+                continue;
+            }
             self.assign_target(i, target);
+        }
+        if inf_idx.len() == 1 {
+            self.assign_target(inf_idx[0], target);
+        } else if inf_idx.len() > 1 {
+            self.assign_group_slots(&inf_idx, target);
         }
         if ordered == 0 {
             return Err("未找到指定的存活部队".into());
         }
         Ok(self.snapshot())
+    }
+
+    /// 一组步兵下同一命令时自动分散站位（与 Go `assignGroupSlots` 一致）。
+    fn assign_group_slots(&mut self, idxs: &[usize], target: Axial) {
+        let enemy = Faction::Red;
+        let enemy_at = self.faction_count_at(target, enemy) > 0;
+        struct Slot {
+            pos: Axial,
+            load: i32,
+            adj: bool,
+            attack: Axial,
+            pref: i32,
+        }
+        let need = (idxs.len() as i32 + GROUP_SLOT_CAP - 1) / GROUP_SLOT_CAP;
+        let mut slots: Vec<Slot> = Vec::new();
+        if enemy_at {
+            // 进攻“那一片”（与 Go 版一致）
+            let mut seen: HashSet<Axial> = HashSet::new();
+            for ring in 0..=GROUP_ASSAULT_RADIUS {
+                for dq in -ring..=ring {
+                    let lo = i32::max(-ring, -dq - ring);
+                    let hi = i32::min(ring, -dq + ring);
+                    for dr in lo..=hi {
+                        let e = Axial { q: target.q + dq, r: target.r + dr };
+                        if hex_distance(target, e) != ring || self.faction_count_at(e, enemy) == 0 {
+                            continue;
+                        }
+                        for nb in e.neighbors() {
+                            if seen.contains(&nb) || self.grid_index(nb) < 0 || self.faction_count_at(nb, enemy) > 0 {
+                                continue;
+                            }
+                            seen.insert(nb);
+                            slots.push(Slot { pos: nb, load: 0, adj: true, attack: e, pref: ring });
+                        }
+                    }
+                }
+            }
+        }
+        let start_ring = if enemy_at { GROUP_ASSAULT_RADIUS + 1 } else { 0 };
+        let mut ring = start_ring;
+        while (slots.len() as i32) < need && ring <= 12 {
+            for dq in -ring..=ring {
+                let lo = i32::max(-ring, -dq - ring);
+                let hi = i32::min(ring, -dq + ring);
+                for dr in lo..=hi {
+                    let p = Axial { q: target.q + dq, r: target.r + dr };
+                    if hex_distance(target, p) != ring || self.grid_index(p) < 0 || self.faction_count_at(p, enemy) > 0 {
+                        continue;
+                    }
+                    slots.push(Slot { pos: p, load: 0, adj: false, attack: p, pref: ring });
+                }
+            }
+            ring += 1;
+        }
+        if slots.is_empty() {
+            for &i in idxs {
+                self.assign_target(i, target);
+            }
+            return;
+        }
+        let mut order: Vec<usize> = idxs.to_vec();
+        order.sort_by_key(|&i| hex_distance(self.units[i].pos, target)); // 稳定排序，与 Go SliceStable 一致
+        for i in order {
+            let upos = self.units[i].pos;
+            let mut best: i32 = -1;
+            let mut best_cost = i32::MAX;
+            for (k, sl) in slots.iter().enumerate() {
+                if sl.load >= GROUP_SLOT_CAP {
+                    continue;
+                }
+                let c = hex_distance(upos, sl.pos) * 10 + sl.load * 15 + sl.pref * 8;
+                if c < best_cost {
+                    best = k as i32;
+                    best_cost = c;
+                }
+            }
+            if best < 0 {
+                for (k, sl) in slots.iter().enumerate() {
+                    if best < 0 || sl.load < slots[best as usize].load {
+                        best = k as i32;
+                    }
+                }
+            }
+            let b = best as usize;
+            slots[b].load += 1;
+            let (spos, adj, attack) = (slots[b].pos, slots[b].adj, slots[b].attack);
+            let faction = self.units[i].faction;
+            let mut path = self.plan_path(upos, faction, spos, 0);
+            if adj {
+                path.push(attack);
+            }
+            let u = &mut self.units[i];
+            u.bombard_target = None;
+            if path.is_empty() {
+                u.path.clear();
+                u.move_progress = 0;
+                u.move_required = 0;
+                continue;
+            }
+            if u.path.is_empty() || u.path[0] != path[0] {
+                u.move_progress = 0;
+            }
+            u.path = path;
+            u.move_required = HEX_MOVE_COST;
+        }
     }
 
     fn assign_target(&mut self, i: usize, target: Axial) {
@@ -1401,7 +1524,8 @@ impl World {
             }
             let lead_tpl = tpl(self.units[lead].kind);
 
-            let mut total_ranged_atk = 0.0;
+            // 远程火力逐门结算（与 Go 版一致）：每门炮单独与目标防御比、各算一份伤害再相加。
+            let mut shot_atk: Vec<f64> = Vec::with_capacity(g.shooters.len());
             let mut from_list: Vec<Axial> = Vec::new();
             let mut from_set: HashSet<Axial> = HashSet::new();
             for &s_idx in &g.shooters {
@@ -1409,9 +1533,9 @@ impl World {
                 let sh_tpl = tpl(sh.kind);
                 let str_ratio = f64::max(0.30, sh.strength / f64::max(1.0, sh_tpl.max_strength));
                 if g.fire {
-                    total_ranged_atk += sh_tpl.attack * str_ratio * sh.attack_penalty * INFANTRY_FIRE_FACTOR;
+                    shot_atk.push(sh_tpl.attack * str_ratio * sh.attack_penalty * INFANTRY_FIRE_FACTOR);
                 } else {
-                    total_ranged_atk += sh_tpl.attack * str_ratio * sh.attack_penalty;
+                    shot_atk.push(sh_tpl.attack * str_ratio * sh.attack_penalty);
                 }
                 if from_set.insert(sh.pos) {
                     from_list.push(sh.pos);
@@ -1423,7 +1547,11 @@ impl World {
             let mut hits: Vec<(usize, f64)> = Vec::new();
             let mut dmg = 0.0;
             if g.fire {
-                let d = compute_casualties(total_ranged_atk, eff_def) * self.roll_damage_factor();
+                let mut sum = 0.0;
+                for &a in &shot_atk {
+                    sum += compute_casualties(a, eff_def);
+                }
+                let d = sum * self.roll_damage_factor();
                 hits.push((lead, d));
                 dmg = d;
             } else {
@@ -1432,7 +1560,12 @@ impl World {
                     let du = &self.units[d_idx];
                     let dt = tpl(du.kind);
                     let ratio = f64::max(0.25, du.strength / f64::max(1.0, dt.max_strength));
-                    let d = compute_casualties(total_ranged_atk, dt.defense * ratio) * factor;
+                    let eff = dt.defense * ratio;
+                    let mut sum = 0.0;
+                    for &a in &shot_atk {
+                        sum += compute_casualties(a, eff);
+                    }
+                    let d = sum * factor;
                     hits.push((d_idx, d));
                     dmg += d;
                 }
@@ -1587,7 +1720,17 @@ impl World {
             let lead_def_ratio = f64::max(0.25, self.units[lead].strength / f64::max(1.0, lead_tpl.max_strength));
             let eff_def = lead_tpl.defense * lead_def_ratio;
 
-            let dmg_to_def = compute_casualties(total_atk_power, eff_def) * self.roll_damage_factor();
+            let def_factor = self.roll_damage_factor();
+            let mut dmg_to_def = compute_casualties(total_atk_power, eff_def) * def_factor;
+            // 冲垮炮兵（与 Go 版一致）
+            if self.units[lead].kind == UnitKind::Artillery {
+                let mut overrun = 0.0;
+                for &idx in &valid_att {
+                    let att = &self.units[idx];
+                    overrun += ARTILLERY_OVERRUN_DAMAGE * f64::max(0.25, att.strength / f64::max(1.0, tpl(att.kind).max_strength));
+                }
+                dmg_to_def = f64::max(dmg_to_def, overrun * def_factor);
+            }
             let dmg_to_att = compute_casualties(total_def_fire, total_att_def) * self.roll_damage_factor();
             results.push(ClashResult {
                 target_pos: c.target_pos,
