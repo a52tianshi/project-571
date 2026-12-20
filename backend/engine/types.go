@@ -136,7 +136,7 @@ func DefaultTemplates() map[UnitKind]UnitTemplate {
 			Icon:        "art",
 			MaxStrength: 60,
 			MaxMorale:   100,
-			Attack:      26,
+			Attack:      16, // 由 26 下调：炮击改为覆盖整格后单发威力降低
 			Defense:     10,
 			Range:       10, // 约 5 km（1 格约 0.5 km）
 			Speed:       2,

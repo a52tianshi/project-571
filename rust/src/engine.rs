@@ -224,7 +224,7 @@ pub const ARTILLERY: UnitTemplate = UnitTemplate {
     icon: "art",
     max_strength: 60.0,
     max_morale: 100.0,
-    attack: 26.0,
+    attack: 16.0, // 由 26 下调：炮击改为覆盖整格后单发威力降低（与 Go 版一致）
     defense: 10.0,
     range: 10, // 约 5 km（1 格约 0.5 km）
     speed: 2,
@@ -1366,7 +1366,7 @@ impl World {
             shooters: usize,
             faction: Faction,
             fire: bool,
-            lead: usize,
+            hits: Vec<(usize, f64)>, // 炮击：格内每个存活的连各吃一份；步兵火力：只打兵力最高的连
             dmg: f64,
             from_list: Vec<Axial>,
             col: i32,
@@ -1410,14 +1410,30 @@ impl World {
 
             let def_str_ratio = f64::max(0.25, self.units[lead].strength / f64::max(1.0, lead_tpl.max_strength));
             let eff_def = lead_tpl.defense * def_str_ratio;
-            let dmg = compute_casualties(total_ranged_atk, eff_def) * self.roll_damage_factor();
+            let mut hits: Vec<(usize, f64)> = Vec::new();
+            let mut dmg = 0.0;
+            if g.fire {
+                let d = compute_casualties(total_ranged_atk, eff_def) * self.roll_damage_factor();
+                hits.push((lead, d));
+                dmg = d;
+            } else {
+                let factor = self.roll_damage_factor(); // 一次齐射只抽一次随机浮动，整格共用
+                for &d_idx in &alive_defs {
+                    let du = &self.units[d_idx];
+                    let dt = tpl(du.kind);
+                    let ratio = f64::max(0.25, du.strength / f64::max(1.0, dt.max_strength));
+                    let d = compute_casualties(total_ranged_atk, dt.defense * ratio) * factor;
+                    hits.push((d_idx, d));
+                    dmg += d;
+                }
+            }
             let (col, row) = def_tile.unwrap_or((0, 0));
             volleys.push(Volley {
                 target: g.target,
                 shooters: g.shooters.len(),
                 faction: g.shooter_faction,
                 fire: g.fire,
-                lead,
+                hits,
                 dmg,
                 from_list,
                 col,
@@ -1426,13 +1442,17 @@ impl World {
         }
 
         for v in volleys {
-            let lead = v.lead;
-            if !v.fire {
-                engaged[lead] = true;
+            let mut destroyed_now = 0;
+            for &(idx, d) in &v.hits {
+                if !v.fire {
+                    engaged[idx] = true;
+                }
+                let prev = self.units[idx].strength;
+                self.units[idx].strength = f64::max(0.0, self.units[idx].strength - d);
+                if prev > 0.0 && self.units[idx].strength <= 0.0 {
+                    destroyed_now += 1;
+                }
             }
-            let prev = self.units[lead].strength;
-            self.units[lead].strength = f64::max(0.0, self.units[lead].strength - v.dmg);
-            let destroyed_now = if prev > 0.0 && self.units[lead].strength <= 0.0 { 1 } else { 0 };
 
             let side = if v.faction == Faction::Red { "红方" } else { "蓝方" };
             let (dc, dr, dmg) = (v.col, v.row, v.dmg);
@@ -1442,7 +1462,7 @@ impl World {
                 format!("【{}炮击】{} 门炮轰击 ({},{})，杀伤 {:.0}", side, v.shooters, dc, dr, dmg)
             };
             if destroyed_now > 0 {
-                msg.push_str("（歼灭 1 队！）");
+                msg.push_str(&format!("（歼灭 {} 队！）", destroyed_now));
             }
             self.events.push(CombatEvent {
                 tick: self.tick,

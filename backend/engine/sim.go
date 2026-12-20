@@ -578,9 +578,15 @@ func (w *World) resolveRangedBombardments(engaged map[string]bool) {
 
 	// 同时开火：先按本阶段开始时的兵力算出每一轮齐射的伤害（随机数按键序抽取），再统一扣血。
 	// 这样先结算的一方不会在同一回合里先打掉对方、让对方还不了手（否则蓝方因键序在前而占优）。
+	// 炮击覆盖整格：格内每个存活的连都按自己的防御各吃一份伤害（惩罚堆叠）；
+	// 步兵火力只打格内兵力最高的那个连。
+	type hit struct {
+		idx int
+		dmg float64
+	}
 	type volley struct {
 		g        *bombardGroup
-		lead     int
+		hits     []hit
 		dmg      float64
 		fromList []Axial
 		col, row int
@@ -627,23 +633,41 @@ func (w *World) resolveRangedBombardments(engaged map[string]bool) {
 			}
 		}
 
-		defStrRatio := math.Max(0.25, leadDef.Strength/math.Max(1, leadDefTpl.MaxStrength))
-		effDef := leadDefTpl.Defense * defStrRatio
-		dmg := computeCasualties(totalRangedAtk, effDef) * w.rollDamageFactor()
-		volleys = append(volleys, volley{g: g, lead: leadDefIdx, dmg: dmg, fromList: fromList, col: defTile.Col, row: defTile.Row})
+		var hits []hit
+		var total float64
+		if g.fire {
+			defStrRatio := math.Max(0.25, leadDef.Strength/math.Max(1, leadDefTpl.MaxStrength))
+			effDef := leadDefTpl.Defense * defStrRatio
+			dmg := computeCasualties(totalRangedAtk, effDef) * w.rollDamageFactor()
+			hits = []hit{{idx: leadDefIdx, dmg: dmg}}
+			total = dmg
+		} else {
+			factor := w.rollDamageFactor() // 一次齐射只抽一次随机浮动，整格共用
+			for _, dIdx := range aliveDefs {
+				d := &w.Units[dIdx]
+				dTpl := w.tplOf(d.Kind)
+				dStrRatio := math.Max(0.25, d.Strength/math.Max(1, dTpl.MaxStrength))
+				dmg := computeCasualties(totalRangedAtk, dTpl.Defense*dStrRatio) * factor
+				hits = append(hits, hit{idx: dIdx, dmg: dmg})
+				total += dmg
+			}
+		}
+		volleys = append(volleys, volley{g: g, hits: hits, dmg: total, fromList: fromList, col: defTile.Col, row: defTile.Row})
 	}
 
 	for _, v := range volleys {
 		g := v.g
-		leadDef := &w.Units[v.lead]
-		if !g.fire {
-			engaged[leadDef.ID] = true
-		}
-		prev := leadDef.Strength
-		leadDef.Strength = math.Max(0, leadDef.Strength-v.dmg)
 		destroyedNow := 0
-		if prev > 0 && leadDef.Strength <= 0 {
-			destroyedNow = 1
+		for _, h := range v.hits {
+			d := &w.Units[h.idx]
+			if !g.fire {
+				engaged[d.ID] = true
+			}
+			prev := d.Strength
+			d.Strength = math.Max(0, d.Strength-h.dmg)
+			if prev > 0 && d.Strength <= 0 {
+				destroyedNow++
+			}
 		}
 
 		sideName := "蓝方"
@@ -657,7 +681,7 @@ func (w *World) resolveRangedBombardments(engaged map[string]bool) {
 				sideName, len(g.shooters), v.col, v.row, v.dmg)
 		}
 		if destroyedNow > 0 {
-			msg += "（歼灭 1 队！）"
+			msg += fmt.Sprintf("（歼灭 %d 队！）", destroyedNow)
 		}
 		w.Events = append(w.Events, CombatEvent{
 			Tick:      w.Tick,
