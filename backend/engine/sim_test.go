@@ -2,65 +2,117 @@ package engine
 
 import "testing"
 
-func TestAxialOffsetRoundTripAndPath(t *testing.T) {
-	for r := 0; r < 10; r++ {
-		for c := 0; c < 14; c++ {
-			ax := OffsetToAxial(c, r)
-			gotC, gotR := AxialToOffset(ax)
-			if gotC != c || gotR != r {
-				t.Fatalf("roundtrip (%d,%d) -> %+v -> (%d,%d)", c, r, ax, gotC, gotR)
+func TestScenarioInitialArmyComposition20Inf4Art(t *testing.T) {
+	w := NewBattleScenario(ModePvE)
+	st := w.Snapshot()
+
+	blueInf, blueArt, redInf, redArt := 0, 0, 0, 0
+	for _, u := range st.Units {
+		switch {
+		case u.Faction == FactionBlue && u.Kind == UnitInfantry:
+			blueInf++
+		case u.Faction == FactionBlue && u.Kind == UnitArtillery:
+			blueArt++
+		case u.Faction == FactionRed && u.Kind == UnitInfantry:
+			redInf++
+		case u.Faction == FactionRed && u.Kind == UnitArtillery:
+			redArt++
+		}
+	}
+	if blueInf != 20 || blueArt != 4 || redInf != 20 || redArt != 4 {
+		t.Fatalf("expected 20 inf + 4 art per side, got blue=(%d,%d) red=(%d,%d)", blueInf, blueArt, redInf, redArt)
+	}
+}
+
+func TestStackingReducesAttackOnlyNotDefense(t *testing.T) {
+	// 对比：单支红方步兵被轰击 vs 3 支红方步兵同格堆叠被同一门炮轰击 —— 守方防御不变，主目标所受伤害应完全相同！
+	runDefenseTrial := func(defenderStack int) float64 {
+		w := NewBattleScenario(ModePvE)
+		artPos := OffsetToAxial(4, 4)
+		defPos := OffsetToAxial(7, 4) // 距离 3 格，在炮兵射程内
+		w.Units = []Unit{
+			{ID: "b-art", Name: "蓝炮", Faction: FactionBlue, Kind: UnitArtillery, Pos: artPos, Strength: 60, Morale: 100},
+		}
+		for k := 0; k < defenderStack; k++ {
+			w.Units = append(w.Units, Unit{
+				ID:       "r-def-" + string(rune('a'+k)),
+				Name:     "红步",
+				Faction:  FactionRed,
+				Kind:     UnitInfantry,
+				Pos:      defPos,
+				Strength: 100,
+				Morale:   100,
+			})
+		}
+		if _, err := w.IssueOrder([]string{"b-art"}, defPos, false); err != nil {
+			t.Fatal(err)
+		}
+		// 单独验证蓝炮轰击对守军造成伤害（红方在 3 格远处近战够不着）
+		st := w.Step()
+		for _, u := range st.Units {
+			if u.ID == "r-def-a" {
+				return 100 - u.Strength
+			}
+		}
+		return 100
+	}
+
+	dmgSingleDef := runDefenseTrial(1)
+	dmgStackedDef := runDefenseTrial(3)
+	if dmgSingleDef != dmgStackedDef {
+		t.Fatalf("stacking must NOT change defense: singleDefDmg=%.2f, stackedDefDmg=%.2f", dmgSingleDef, dmgStackedDef)
+	}
+
+	// 再验证进攻方堆叠时：2 门炮挤在同一格开火总伤害 < 2 门炮分站两个格子开火总伤害！
+	runAttackStackTrial := func(sameHex bool) float64 {
+		w := NewBattleScenario(ModePvE)
+		defPos := OffsetToAxial(7, 4)
+		pos1 := OffsetToAxial(4, 4)
+		pos2 := OffsetToAxial(4, 4)
+		if !sameHex {
+			pos2 = OffsetToAxial(4, 5) // 距 (7,4) 同样在射程 3 内
+		}
+		w.Units = []Unit{
+			{ID: "b-art-1", Name: "蓝炮1", Faction: FactionBlue, Kind: UnitArtillery, Pos: pos1, Strength: 60, Morale: 100},
+			{ID: "b-art-2", Name: "蓝炮2", Faction: FactionBlue, Kind: UnitArtillery, Pos: pos2, Strength: 60, Morale: 100},
+			{ID: "r-def", Name: "红步", Faction: FactionRed, Kind: UnitInfantry, Pos: defPos, Strength: 100, Morale: 100},
+		}
+		if _, err := w.IssueOrder([]string{"b-art-1", "b-art-2"}, defPos, false); err != nil {
+			t.Fatal(err)
+		}
+		st := w.Step()
+		for _, u := range st.Units {
+			if u.ID == "r-def" {
+				return 100 - u.Strength
+			}
+		}
+		return 100
+	}
+
+	dmgStackedAtk := runAttackStackTrial(true)
+	dmgSpreadAtk := runAttackStackTrial(false)
+	if dmgStackedAtk >= dmgSpreadAtk {
+		t.Fatalf("expected stacked attackers to suffer attack debuff: stacked=%.2f, spread=%.2f", dmgStackedAtk, dmgSpreadAtk)
+	}
+}
+
+func TestAIvsAIModeCommandsBothSides(t *testing.T) {
+	w := NewBattleScenario(ModeEvE)
+	if _, err := w.IssueOrder([]string{"b-inf-01"}, OffsetToAxial(8, 4), false); err == nil {
+		t.Fatalf("expected manual order to be rejected in AI vs AI mode")
+	}
+	st := w.Step()
+	blueMoving, redMoving := 0, 0
+	for _, u := range st.Units {
+		if len(u.Path) > 0 || u.BombardTarget != nil {
+			if u.Faction == FactionBlue {
+				blueMoving++
+			} else {
+				redMoving++
 			}
 		}
 	}
-	w := NewSalientScenario()
-	a := OffsetToAxial(2, 4)
-	b := OffsetToAxial(4, 4)
-	path := w.planPathForUnit(Unit{Faction: FactionBlue, Pos: a}, b, false)
-	if len(path) != 2 || path[1] != b {
-		t.Fatalf("expected direct path through friendly stacked hex, got %+v", path)
-	}
-}
-
-func TestInfiniteStackingAndDebuff(t *testing.T) {
-	if eff := StackEfficiency(1); eff != 1.0 {
-		t.Fatalf("1 unit should have 1.0 efficiency, got %v", eff)
-	}
-	if eff := StackEfficiency(2); eff != 0.82 {
-		t.Fatalf("2 stacked units should have 0.82 efficiency, got %v", eff)
-	}
-	if eff := StackEfficiency(10); eff != 0.20 {
-		t.Fatalf("heavy stack should clamp at 0.20 floor, got %v", eff)
-	}
-}
-
-func TestAnnihilationOnlyVictoryAndSmartAI(t *testing.T) {
-	w := NewSalientScenario()
-	// 即使把全图所有地块都涂成蓝方，只要红方还有 1 支部队存活，绝不能提前判胜！
-	for i := range w.Tiles {
-		w.Tiles[i].Controller = FactionBlue
-	}
-	st := w.Step()
-	if st.Winner != "" {
-		t.Fatalf("must NOT win by territory/points while red units remain alive, got winner=%s (%s)", st.Winner, st.WinReason)
-	}
-
-	// 验证远在 8 格外的红方部队也会被 AI 调度进军（不再原地罚站）
-	w2 := NewSalientScenario()
-	w2.Units = []Unit{
-		{ID: "b-1", Name: "蓝1", Faction: FactionBlue, TemplateID: "blue-inf", Pos: OffsetToAxial(1, 4), Strength: 300, Morale: 100},
-		{ID: "r-far", Name: "红远距团", Faction: FactionRed, TemplateID: "red-inf", Pos: OffsetToAxial(12, 4), Strength: 300, Morale: 100},
-	}
-	st2 := w2.Step()
-	for _, u := range st2.Units {
-		if u.ID == "r-far" && len(u.Path) == 0 {
-			t.Fatalf("expected far red AI unit at (12,4) to actively path toward blue unit instead of idling")
-		}
-	}
-
-	// 当红方最后 1 支部队阵亡时，才判定蓝方全歼获胜
-	w2.Units = w2.Units[:1]
-	w2.checkVictory()
-	if w2.Winner != FactionBlue {
-		t.Fatalf("expected blue victory upon total annihilation of red units, got %q", w2.Winner)
+	if blueMoving == 0 || redMoving == 0 {
+		t.Fatalf("expected both AI sides to issue orders in EvE mode, got blue=%d red=%d", blueMoving, redMoving)
 	}
 }

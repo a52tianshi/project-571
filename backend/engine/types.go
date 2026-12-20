@@ -25,10 +25,18 @@ func (f Faction) Enemy() Faction {
 	}
 }
 
-// HexMoveCost 全图每格统一机动距离（例如速度 3 需 2 回合/格，速度 6 需 1 回合/格）。
+// GameMode 对局模式：人打 AI (pve) 或 AI 打 AI 观战推演 (eve)。
+type GameMode string
+
+const (
+	ModePvE GameMode = "pve" // 玩家控制蓝方 vs AI 控制红方
+	ModeEvE GameMode = "eve" // AI 控制蓝方 vs AI 控制红方
+)
+
+// HexMoveCost 全图每格统一机动距离（步兵速度 3 需 2 回合/格，炮兵速度 2 需 3 回合/格）。
 const HexMoveCost = 6
 
-// Tile 纯净六角格（无地形、无据点、无大本营偷家，仅记录坐标与战线控制染色）。
+// Tile 纯净六角格（无地形、无据点）。
 type Tile struct {
 	Pos        Axial   `json:"pos"`
 	Col        int     `json:"col"`
@@ -36,9 +44,9 @@ type Tile struct {
 	Controller Faction `json:"controller"`
 }
 
-// StackEfficiency 计算同格堆叠效率乘子：
-// 允许无限堆叠，但同格每多 1 支友军部队，该格全部友军的攻防效率扣减 18%（最低保底 20%）。
-func StackEfficiency(friendlyCount int) float64 {
+// StackAttackEfficiency 计算同格堆叠对【攻击力】的衰减乘子（蓝红双方一致）：
+// 允许无限堆叠；同格每多 1 支己方部队，该格己方部队的攻击力扣减 18%（最低保底 20%），防御力完全不受影响（保持 100%）。
+func StackAttackEfficiency(friendlyCount int) float64 {
 	if friendlyCount <= 1 {
 		return 1.0
 	}
@@ -46,94 +54,68 @@ func StackEfficiency(friendlyCount int) float64 {
 	return math.Round(raw*100) / 100
 }
 
-// BattalionType 基础营级模块（极简属性：兵力、攻击、防御、射程、速度）。
-type BattalionType string
+// UnitKind 仅保留两种纯粹兵种：普通步兵与普通炮兵。
+type UnitKind string
 
 const (
-	BnRifle    BattalionType = "rifle"     // 步枪营：射程1，均衡近战与抗线
-	BnAssault  BattalionType = "assault"   // 突击营：射程1，高攻高速包抄
-	BnMortar   BattalionType = "mortar"    // 迫击炮营：射程2，跨格支援
-	BnHeavyArt BattalionType = "heavy_art" // 山炮营：射程3，远距轰击
+	UnitInfantry  UnitKind = "infantry"  // 普通步兵（近战 1 格）
+	UnitArtillery UnitKind = "artillery" // 普通炮兵（远程 3 格）
 )
 
-type BattalionSpec struct {
-	Name     string  `json:"name"`
-	Strength float64 `json:"strength"`
-	Morale   float64 `json:"morale"`
-	Attack   float64 `json:"attack"`
-	Defense  float64 `json:"defense"`
-	Range    int     `json:"range"` // 1=近战相邻，2..3=远程跨格轰击
-	Speed    int     `json:"speed"`
+// UnitTemplate 兵种固定模板属性。
+type UnitTemplate struct {
+	ID          UnitKind `json:"id"`
+	Name        string   `json:"name"`
+	Icon        string   `json:"icon"` // "inf" | "art"
+	MaxStrength float64  `json:"max_strength"`
+	MaxMorale   float64  `json:"max_morale"`
+	Attack      float64  `json:"attack"`
+	Defense     float64  `json:"defense"`
+	Range       int      `json:"range"` // 1=相邻近战，3=跨格远程轰击
+	Speed       int      `json:"speed"`
 }
 
-var BattalionSpecs = map[BattalionType]BattalionSpec{
-	BnRifle:    {Name: "步枪营", Strength: 100, Morale: 100, Attack: 10, Defense: 18, Range: 1, Speed: 3},
-	BnAssault:  {Name: "突击营", Strength: 90, Morale: 100, Attack: 14, Defense: 12, Range: 1, Speed: 6},
-	BnMortar:   {Name: "迫击炮营", Strength: 70, Morale: 100, Attack: 15, Defense: 7, Range: 2, Speed: 3},
-	BnHeavyArt: {Name: "山炮营", Strength: 60, Morale: 100, Attack: 19, Defense: 5, Range: 3, Speed: 2},
-}
-
-// DivisionTemplate 部队编制模板。
-type DivisionTemplate struct {
-	ID          string          `json:"id"`
-	Name        string          `json:"name"`
-	Icon        string          `json:"icon"` // "inf" | "assault" | "art"
-	Battalions  []BattalionType `json:"battalions"`
-	MaxStrength float64         `json:"max_strength"`
-	MaxMorale   float64         `json:"max_morale"`
-	Attack      float64         `json:"attack"`
-	Defense     float64         `json:"defense"`
-	Range       int             `json:"range"`
-	Speed       int             `json:"speed"`
-}
-
-// BuildTemplate 由营级列表合成部队属性。
-func BuildTemplate(id, name, icon string, bns []BattalionType) DivisionTemplate {
-	t := DivisionTemplate{
-		ID:         id,
-		Name:       name,
-		Icon:       icon,
-		Battalions: append([]BattalionType(nil), bns...),
+func DefaultTemplates() map[UnitKind]UnitTemplate {
+	return map[UnitKind]UnitTemplate{
+		UnitInfantry: {
+			ID:          UnitInfantry,
+			Name:        "普通步兵",
+			Icon:        "inf",
+			MaxStrength: 100,
+			MaxMorale:   100,
+			Attack:      18,
+			Defense:     24,
+			Range:       1,
+			Speed:       3,
+		},
+		UnitArtillery: {
+			ID:          UnitArtillery,
+			Name:        "普通炮兵",
+			Icon:        "art",
+			MaxStrength: 60,
+			MaxMorale:   100,
+			Attack:      26,
+			Defense:     10,
+			Range:       3,
+			Speed:       2,
+		},
 	}
-	if len(bns) == 0 {
-		return t
-	}
-	var totalMorale float64
-	minSpeed := 999
-	minRange := 999
-	for _, bn := range bns {
-		spec := BattalionSpecs[bn]
-		t.MaxStrength += spec.Strength
-		totalMorale += spec.Morale
-		t.Attack += spec.Attack
-		t.Defense += spec.Defense
-		if spec.Speed < minSpeed {
-			minSpeed = spec.Speed
-		}
-		if spec.Range < minRange {
-			minRange = spec.Range
-		}
-	}
-	t.MaxMorale = totalMorale / float64(len(bns))
-	t.Speed = minSpeed
-	t.Range = minRange
-	return t
 }
 
-// Unit 战场上的部队实例（同格允许无限堆叠）。
+// Unit 战场上的单支部队实例（同格允许无限堆叠）。
 type Unit struct {
-	ID            string  `json:"id"`
-	Name          string  `json:"name"`
-	Faction       Faction `json:"faction"`
-	TemplateID    string  `json:"template_id"`
-	Pos           Axial   `json:"pos"`
-	Strength      float64 `json:"strength"`                // 兵力值（归零即歼灭）
-	Morale        float64 `json:"morale"`                  // 士气值（本版本保留展示，暂不生效）
-	Path          []Axial `json:"path"`                    // 行军路线
-	BombardTarget *Axial  `json:"bombard_target,omitempty"` // 远程部队锁定的轰击目标格
-	MoveProgress  int     `json:"move_progress"`
-	MoveRequired  int     `json:"move_required"`
-	StackPenalty  float64 `json:"stack_penalty"` // 当前所在格堆叠效率乘子 0.20..1.00
+	ID            string   `json:"id"`
+	Name          string   `json:"name"`
+	Faction       Faction  `json:"faction"`
+	Kind          UnitKind `json:"kind"`
+	Pos           Axial    `json:"pos"`
+	Strength      float64  `json:"strength"`                // 兵力值（归零即歼灭）
+	Morale        float64  `json:"morale"`                  // 士气值（本版本保留展示，暂不生效）
+	Path          []Axial  `json:"path"`                    // 行军路线
+	BombardTarget *Axial   `json:"bombard_target,omitempty"` // 炮兵锁定的轰击目标格
+	MoveProgress  int      `json:"move_progress"`
+	MoveRequired  int      `json:"move_required"`
+	AttackPenalty float64  `json:"attack_penalty"` // 当前所在格堆叠攻击效率乘子 0.20..1.00（防御不变！）
 }
 
 // CombatEvent 单回合发生的近战或远程轰击事件。
@@ -146,28 +128,29 @@ type CombatEvent struct {
 	Destroyed int     `json:"destroyed"`
 }
 
-// GameState 完整单局内存快照（唯一胜负目标：全歼敌军）。
+// GameState 完整单局内存快照。
 type GameState struct {
-	MatchID       string                      `json:"match_id"`
-	ScenarioTitle string                      `json:"scenario_title"`
-	ScenarioDesc  string                      `json:"scenario_desc"`
-	MoraleActive  bool                        `json:"morale_active"`
-	Cols          int                         `json:"cols"`
-	Rows          int                         `json:"rows"`
-	Tick          int                         `json:"tick"`
-	Winner        Faction                     `json:"winner,omitempty"`
-	WinReason     string                      `json:"win_reason,omitempty"`
-	Settled       bool                        `json:"settled"`
-	BlueUnits     int                         `json:"blue_units"`
-	RedUnits      int                         `json:"red_units"`
-	BlueStrength  int                         `json:"blue_strength"`
-	RedStrength   int                         `json:"red_strength"`
-	BlueLost      int                         `json:"blue_lost"`
-	RedDestroyed  int                         `json:"red_destroyed"`
-	StartedAt     time.Time                   `json:"started_at"`
-	Tiles         []Tile                      `json:"tiles"`
-	Templates     map[string]DivisionTemplate `json:"templates"`
-	Units         []Unit                      `json:"units"`
-	Events        []CombatEvent               `json:"events"`
-	Logs          []string                    `json:"logs"`
+	MatchID       string                    `json:"match_id"`
+	Mode          GameMode                  `json:"mode"` // "pve" | "eve"
+	ScenarioTitle string                    `json:"scenario_title"`
+	ScenarioDesc  string                    `json:"scenario_desc"`
+	MoraleActive  bool                      `json:"morale_active"`
+	Cols          int                       `json:"cols"`
+	Rows          int                       `json:"rows"`
+	Tick          int                       `json:"tick"`
+	Winner        Faction                   `json:"winner,omitempty"`
+	WinReason     string                    `json:"win_reason,omitempty"`
+	Settled       bool                      `json:"settled"`
+	BlueUnits     int                       `json:"blue_units"`
+	RedUnits      int                       `json:"red_units"`
+	BlueStrength  int                       `json:"blue_strength"`
+	RedStrength   int                       `json:"red_strength"`
+	BlueLost      int                       `json:"blue_lost"`
+	RedDestroyed  int                       `json:"red_destroyed"`
+	StartedAt     time.Time                 `json:"started_at"`
+	Tiles         []Tile                    `json:"tiles"`
+	Templates     map[UnitKind]UnitTemplate `json:"templates"`
+	Units         []Unit                    `json:"units"`
+	Events        []CombatEvent             `json:"events"`
+	Logs          []string                  `json:"logs"`
 }

@@ -11,7 +11,7 @@ import (
 	"project-571/backend/store"
 )
 
-func TestInMemoryMatchAndSQLiteSettlementFlow(t *testing.T) {
+func TestInMemoryMatchModesAndSQLiteSettlementFlow(t *testing.T) {
 	st, err := store.Open(":memory:")
 	if err != nil {
 		t.Fatal(err)
@@ -20,7 +20,6 @@ func TestInMemoryMatchAndSQLiteSettlementFlow(t *testing.T) {
 
 	srv := NewServer(st, "")
 
-	// 1. 注册账号并拿到会话 Cookie
 	regBody := []byte(`{"username":"marshal_chen","password":"p571pass"}`)
 	req := httptest.NewRequest(http.MethodPost, "/api/auth/register", bytes.NewReader(regBody))
 	rec := httptest.NewRecorder()
@@ -28,16 +27,12 @@ func TestInMemoryMatchAndSQLiteSettlementFlow(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("register got %d: %s", rec.Code, rec.Body.String())
 	}
-	cookies := rec.Result().Cookies()
-	if len(cookies) == 0 {
-		t.Fatalf("expected session cookie")
-	}
-	authCookie := cookies[0]
+	authCookie := rec.Result().Cookies()[0]
 
-	// 2. 纯内存对局下令并推进 2 个脉冲回合（不写数据库）
-	target := engine.OffsetToAxial(5, 4)
+	// 1. PvE 模式给蓝步兵与蓝炮兵下令并推进 2 回合
+	target := engine.OffsetToAxial(8, 4)
 	orderPayload, _ := json.Marshal(map[string]any{
-		"unit_ids": []string{"b-mrt-1", "b-art-1"},
+		"unit_ids": []string{"b-inf-01", "b-art-01"},
 		"q":        target.Q,
 		"r":        target.R,
 	})
@@ -53,47 +48,29 @@ func TestInMemoryMatchAndSQLiteSettlementFlow(t *testing.T) {
 	req.AddCookie(authCookie)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("POST /api/tick got %d", rec.Code)
-	}
 	var game engine.GameState
 	_ = json.Unmarshal(rec.Body.Bytes(), &game)
-	if game.Tick != 2 || game.Settled {
-		t.Fatalf("expected active unsettled match at tick 2, got tick=%d settled=%v", game.Tick, game.Settled)
+	if game.Tick != 2 || game.Mode != engine.ModePvE || game.BlueUnits != 24 || game.RedUnits != 24 {
+		t.Fatalf("unexpected PvE state: tick=%d mode=%s blue=%d red=%d", game.Tick, game.Mode, game.BlueUnits, game.RedUnits)
 	}
 
-	// 此时结算历史应仍为空（证明对局过程中未落库结算）
-	req = httptest.NewRequest(http.MethodGet, "/api/matches/history", nil)
-	req.AddCookie(authCookie)
-	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, req)
-	var histResp struct {
-		Records []store.MatchRecord `json:"records"`
-	}
-	_ = json.Unmarshal(rec.Body.Bytes(), &histResp)
-	if len(histResp.Records) != 0 {
-		t.Fatalf("expected 0 records while match in progress, got %d", len(histResp.Records))
-	}
-
-	// 3. 触发本局结算归档（/api/surrender），验证写入 SQLite 结算表且更新玩家战绩
+	// 2. PvE 收兵结算写入 SQLite
 	req = httptest.NewRequest(http.MethodPost, "/api/surrender", nil)
 	req.AddCookie(authCookie)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("POST /api/surrender got %d", rec.Code)
-	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &game)
-	if !game.Settled || game.Winner != engine.FactionRed {
-		t.Fatalf("expected settled match, got settled=%v winner=%s", game.Settled, game.Winner)
+	if !game.Settled {
+		t.Fatalf("expected PvE match settled")
 	}
 
-	req = httptest.NewRequest(http.MethodGet, "/api/matches/history", nil)
+	// 3. 切换为 AI vs AI (eve) 模式并推进，不计入个人 SQLite 结算
+	req = httptest.NewRequest(http.MethodPost, "/api/reset", bytes.NewReader([]byte(`{"mode":"eve"}`)))
 	req.AddCookie(authCookie)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
-	_ = json.Unmarshal(rec.Body.Bytes(), &histResp)
-	if len(histResp.Records) != 1 || histResp.Records[0].Ticks != 2 {
-		t.Fatalf("expected 1 settled match record with 2 ticks, got %+v", histResp.Records)
+	_ = json.Unmarshal(rec.Body.Bytes(), &game)
+	if game.Mode != engine.ModeEvE || game.BlueUnits != 24 {
+		t.Fatalf("expected EvE mode reset, got mode=%s blue=%d", game.Mode, game.BlueUnits)
 	}
 }

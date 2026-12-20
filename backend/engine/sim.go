@@ -14,6 +14,7 @@ import (
 type World struct {
 	mu            sync.Mutex
 	MatchID       string
+	Mode          GameMode
 	ScenarioTitle string
 	ScenarioDesc  string
 	Cols          int
@@ -27,7 +28,7 @@ type World struct {
 	StartedAt     time.Time
 	Tiles         []Tile
 	tileIndex     map[Axial]int
-	Templates     map[string]DivisionTemplate
+	Templates     map[UnitKind]UnitTemplate
 	Units         []Unit
 	Events        []CombatEvent
 	Logs          []string
@@ -75,15 +76,15 @@ func (w *World) refreshStackPenalties() {
 		}
 	}
 	for i := range w.Units {
-		w.Units[i].StackPenalty = StackEfficiency(counts[w.Units[i].Pos])
+		w.Units[i].AttackPenalty = StackAttackEfficiency(counts[w.Units[i].Pos])
 	}
 }
 
 func (w *World) addLog(msg string) {
 	entry := fmt.Sprintf("[T+%02d] %s", w.Tick, msg)
 	w.Logs = append([]string{entry}, w.Logs...)
-	if len(w.Logs) > 45 {
-		w.Logs = w.Logs[:45]
+	if len(w.Logs) > 50 {
+		w.Logs = w.Logs[:50]
 	}
 }
 
@@ -108,7 +109,7 @@ func (w *World) Surrender() GameState {
 	defer w.mu.Unlock()
 	if w.Winner == "" {
 		w.Winner = FactionRed
-		w.WinReason = "蓝方主动收兵停战，本局按失利归档结算。"
+		w.WinReason = "蓝方主动收兵停战，本局结束。"
 		w.addLog(w.WinReason)
 	}
 	return w.snapshotLocked()
@@ -120,11 +121,9 @@ func (w *World) snapshotLocked() GameState {
 	tiles := make([]Tile, len(w.Tiles))
 	copy(tiles, w.Tiles)
 
-	templates := make(map[string]DivisionTemplate, len(w.Templates))
+	templates := make(map[UnitKind]UnitTemplate, len(w.Templates))
 	for k, v := range w.Templates {
-		cp := v
-		cp.Battalions = append([]BattalionType(nil), v.Battalions...)
-		templates[k] = cp
+		templates[k] = v
 	}
 
 	var blueUnits, redUnits int
@@ -159,6 +158,7 @@ func (w *World) snapshotLocked() GameState {
 
 	return GameState{
 		MatchID:       w.MatchID,
+		Mode:          w.Mode,
 		ScenarioTitle: w.ScenarioTitle,
 		ScenarioDesc:  w.ScenarioDesc,
 		MoraleActive:  false,
@@ -187,6 +187,9 @@ func (w *World) IssueOrder(unitIDs []string, target Axial, hold bool) (GameState
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
+	if w.Mode == ModeEvE {
+		return GameState{}, fmt.Errorf("当前为 AI vs AI 观战模式，部队由双方 AI 自动指挥")
+	}
 	if len(unitIDs) == 0 {
 		return GameState{}, fmt.Errorf("未指定任何部队")
 	}
@@ -228,7 +231,7 @@ func (w *World) IssueOrder(unitIDs []string, target Axial, hold bool) (GameState
 }
 
 func (w *World) assignTargetLocked(u *Unit, target Axial) {
-	tpl := w.Templates[u.TemplateID]
+	tpl := w.Templates[u.Kind]
 	hasEnemyAtTarget := len(w.unitsAt(target, u.Faction.Enemy())) > 0
 	dist := HexDistance(u.Pos, target)
 
@@ -253,43 +256,6 @@ func (w *World) assignTargetLocked(u *Unit, target Axial) {
 	u.MoveRequired = HexMoveCost
 }
 
-func (w *World) UpdateTemplate(id, name string, battalions []BattalionType) (GameState, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	old, ok := w.Templates[id]
-	if !ok {
-		return GameState{}, fmt.Errorf("未知编制模板 %s", id)
-	}
-	if len(battalions) < 1 || len(battalions) > 8 {
-		return GameState{}, fmt.Errorf("每个编制需包含 1 至 8 个营")
-	}
-	for _, b := range battalions {
-		if _, valid := BattalionSpecs[b]; !valid {
-			return GameState{}, fmt.Errorf("未知营种 %s", b)
-		}
-	}
-	if name == "" {
-		name = old.Name
-	}
-	updated := BuildTemplate(id, name, old.Icon, battalions)
-	w.Templates[id] = updated
-
-	for i := range w.Units {
-		if w.Units[i].TemplateID != id {
-			continue
-		}
-		if w.Units[i].Strength > updated.MaxStrength {
-			w.Units[i].Strength = updated.MaxStrength
-		}
-		w.Units[i].Morale = updated.MaxMorale
-	}
-	w.addLog(fmt.Sprintf("调整编制【%s】（%d 营，射程 %d，速度 %d，攻击 %.0f，防御 %.0f）",
-		updated.Name, len(updated.Battalions), updated.Range, updated.Speed, updated.Attack, updated.Defense))
-	return w.snapshotLocked(), nil
-}
-
-// planPathForUnit：友军可无限堆叠通行；当 avoidFriendlyCrowding=true（AI 战术寻路）时偏好绕开友军密集格以自动展开阵形。
 func (w *World) planPathForUnit(u Unit, goal Axial, avoidFriendlyCrowding bool) []Axial {
 	enemy := u.Faction.Enemy()
 	return FindPath(
@@ -322,7 +288,12 @@ func (w *World) Step() GameState {
 	w.Tick++
 	w.Events = nil
 
-	w.runRedAI()
+	// AI 决策：人机模式仅运行红方 AI；AI 对决模式（EvE）蓝红双方同步运行战术 AI！
+	if w.Mode == ModeEvE {
+		w.runFactionAI(FactionBlue)
+	}
+	w.runFactionAI(FactionRed)
+
 	w.checkRangedStandoff()
 	w.refreshStackPenalties()
 
@@ -343,7 +314,7 @@ func (w *World) checkRangedStandoff() {
 		if u.Strength <= 0 || len(u.Path) == 0 {
 			continue
 		}
-		tpl := w.Templates[u.TemplateID]
+		tpl := w.Templates[u.Kind]
 		if tpl.Range < 2 {
 			continue
 		}
@@ -359,14 +330,16 @@ func (w *World) checkRangedStandoff() {
 	}
 }
 
+// computeCasualties 攻防伤害分段公式：
+// 防御以内的攻击造成 0.14 常规消耗，超出防御的溢出火力造成 0.38 突破杀伤。
 func computeCasualties(attackPower, defensePower float64) float64 {
 	if attackPower <= 0 {
 		return 0
 	}
 	if attackPower <= defensePower {
-		return math.Max(1.5, attackPower*0.12)
+		return math.Max(1.5, attackPower*0.14)
 	}
-	return math.Max(1.5, defensePower*0.12+(attackPower-defensePower)*0.36)
+	return math.Max(1.5, defensePower*0.14+(attackPower-defensePower)*0.38)
 }
 
 func (w *World) resolveRangedBombardments(engaged map[string]bool) {
@@ -383,7 +356,7 @@ func (w *World) resolveRangedBombardments(engaged map[string]bool) {
 		if u.Strength <= 0 {
 			continue
 		}
-		tpl := w.Templates[u.TemplateID]
+		tpl := w.Templates[u.Kind]
 		if tpl.Range < 2 {
 			continue
 		}
@@ -435,7 +408,6 @@ func (w *World) resolveRangedBombardments(engaged map[string]bool) {
 			continue
 		}
 		defTile := w.tileAt(g.target)
-		defStackEff := StackEfficiency(len(defIndices))
 
 		leadDefIdx := defIndices[0]
 		for _, idx := range defIndices[1:] {
@@ -444,45 +416,44 @@ func (w *World) resolveRangedBombardments(engaged map[string]bool) {
 			}
 		}
 		leadDef := &w.Units[leadDefIdx]
-		leadDefTpl := w.Templates[leadDef.TemplateID]
+		leadDefTpl := w.Templates[leadDef.Kind]
 
 		var totalRangedAtk float64
 		fromSet := make(map[Axial]bool)
 		var fromList []Axial
 		for _, sIdx := range g.shooters {
 			sh := &w.Units[sIdx]
-			shTpl := w.Templates[sh.TemplateID]
+			shTpl := w.Templates[sh.Kind]
 			strRatio := math.Max(0.30, sh.Strength/math.Max(1, shTpl.MaxStrength))
-			totalRangedAtk += shTpl.Attack * strRatio * sh.StackPenalty
+			// 堆叠仅衰减发射方的攻击力！
+			totalRangedAtk += shTpl.Attack * strRatio * sh.AttackPenalty
 			if !fromSet[sh.Pos] {
 				fromSet[sh.Pos] = true
 				fromList = append(fromList, sh.Pos)
 			}
 		}
 
+		// 防御力完全不受同格堆叠惩罚影响！且无额外溅射扣血。
 		defStrRatio := math.Max(0.25, leadDef.Strength/math.Max(1, leadDefTpl.MaxStrength))
-		effDef := leadDefTpl.Defense * defStrRatio * defStackEff
+		effDef := leadDefTpl.Defense * defStrRatio
 		dmg := computeCasualties(totalRangedAtk, effDef)
 
+		engaged[leadDef.ID] = true
+		prev := leadDef.Strength
+		leadDef.Strength = math.Max(0, leadDef.Strength-dmg)
 		destroyedNow := 0
-		for _, dIdx := range defIndices {
-			dUnit := &w.Units[dIdx]
-			engaged[dUnit.ID] = true
-			hit := dmg * 0.35
-			if dIdx == leadDefIdx {
-				hit = dmg
-			}
-			prev := dUnit.Strength
-			dUnit.Strength = math.Max(0, dUnit.Strength-hit)
-			if prev > 0 && dUnit.Strength <= 0 {
-				destroyedNow++
-			}
+		if prev > 0 && leadDef.Strength <= 0 {
+			destroyedNow = 1
 		}
 
-		msg := fmt.Sprintf("【远程轰击】%d 支火炮队跨格轰击 (%d,%d)，杀伤 %.0f 兵力",
-			len(g.shooters), defTile.Col, defTile.Row, dmg)
+		sideName := "蓝方"
+		if g.shooterFaction == FactionRed {
+			sideName = "红方"
+		}
+		msg := fmt.Sprintf("【%s炮击】%d 支炮兵轰击 (%d,%d)，杀伤 %.0f 兵力",
+			sideName, len(g.shooters), defTile.Col, defTile.Row, dmg)
 		if destroyedNow > 0 {
-			msg += fmt.Sprintf("（歼灭 %d 队！）", destroyedNow)
+			msg += "（歼灭 1 队！）"
 		}
 		w.Events = append(w.Events, CombatEvent{
 			Tick:      w.Tick,
@@ -555,7 +526,6 @@ func (w *World) resolveMeleeCombats(engaged map[string]bool) {
 
 		flankBonus := 1.0 + 0.20*float64(len(fromPositions)-1)
 		defTile := w.tileAt(c.targetPos)
-		defStackEff := StackEfficiency(len(defIndices))
 
 		leadDefIdx := defIndices[0]
 		for _, idx := range defIndices[1:] {
@@ -564,44 +534,40 @@ func (w *World) resolveMeleeCombats(engaged map[string]bool) {
 			}
 		}
 		leadDef := &w.Units[leadDefIdx]
-		leadDefTpl := w.Templates[leadDef.TemplateID]
+		leadDefTpl := w.Templates[leadDef.Kind]
 
 		var totalAtkPower, totalAttDef float64
 		for _, idx := range validAtt {
 			att := &w.Units[idx]
-			attTpl := w.Templates[att.TemplateID]
+			attTpl := w.Templates[att.Kind]
 			strRatio := math.Max(0.25, att.Strength/math.Max(1, attTpl.MaxStrength))
-			totalAtkPower += attTpl.Attack * strRatio * att.StackPenalty * flankBonus
-			totalAttDef += attTpl.Defense * strRatio * att.StackPenalty
+			// 堆叠仅降低攻击力，攻方自身防御力不变！
+			totalAtkPower += attTpl.Attack * strRatio * att.AttackPenalty * flankBonus
+			totalAttDef += attTpl.Defense * strRatio
 		}
 
 		var totalDefFire float64
 		for _, dIdx := range defIndices {
 			dUnit := &w.Units[dIdx]
 			engaged[dUnit.ID] = true
-			dTpl := w.Templates[dUnit.TemplateID]
+			dTpl := w.Templates[dUnit.Kind]
 			dRatio := math.Max(0.25, dUnit.Strength/math.Max(1, dTpl.MaxStrength))
-			totalDefFire += dTpl.Attack * dRatio * defStackEff
+			// 守方若同格堆叠，其反击攻击力同样受 AttackPenalty 衰减！
+			totalDefFire += dTpl.Attack * dRatio * dUnit.AttackPenalty
 		}
 
+		// 守方防御力不受同格堆叠惩罚影响！
 		leadDefRatio := math.Max(0.25, leadDef.Strength/math.Max(1, leadDefTpl.MaxStrength))
-		effDef := leadDefTpl.Defense * leadDefRatio * defStackEff
+		effDef := leadDefTpl.Defense * leadDefRatio
 
 		dmgToDef := computeCasualties(totalAtkPower, effDef)
 		dmgToAtt := computeCasualties(totalDefFire, totalAttDef)
 
+		prev := leadDef.Strength
+		leadDef.Strength = math.Max(0, leadDef.Strength-dmgToDef)
 		destroyedDef := 0
-		for _, dIdx := range defIndices {
-			dUnit := &w.Units[dIdx]
-			hit := dmgToDef * 0.25
-			if dIdx == leadDefIdx {
-				hit = dmgToDef
-			}
-			prev := dUnit.Strength
-			dUnit.Strength = math.Max(0, dUnit.Strength-hit)
-			if prev > 0 && dUnit.Strength <= 0 {
-				destroyedDef++
-			}
+		if prev > 0 && leadDef.Strength <= 0 {
+			destroyedDef = 1
 		}
 
 		perAttHit := dmgToAtt / float64(len(validAtt))
@@ -632,7 +598,7 @@ func (w *World) resolveMeleeCombats(engaged map[string]bool) {
 			if advancedCount > 0 && defTile != nil {
 				defTile.Controller = c.attackerFaction
 			}
-			msg := fmt.Sprintf("【突破全歼】%d 路部队全歼 (%d,%d) 守军并推进占格！",
+			msg := fmt.Sprintf("【突破夺格】%d 路步兵清空 (%d,%d) 守军并推进！",
 				len(fromPositions), defTile.Col, defTile.Row)
 			w.addLog(msg)
 			w.Events = append(w.Events, CombatEvent{
@@ -649,7 +615,7 @@ func (w *World) resolveMeleeCombats(engaged map[string]bool) {
 				Kind:      "melee",
 				At:        c.targetPos,
 				From:      fromPositions,
-				Summary:   fmt.Sprintf("近战 (%d,%d)：杀伤 %.0f / 反击战损 %.0f", defTile.Col, defTile.Row, dmgToDef, dmgToAtt),
+				Summary:   fmt.Sprintf("近战 (%d,%d)：杀伤 %.0f / 反击 %.0f", defTile.Col, defTile.Row, dmgToDef, dmgToAtt),
 				Destroyed: destroyedDef,
 			})
 		}
@@ -670,10 +636,10 @@ func (w *World) pruneDestroyedUnits() {
 		}
 		if u.Faction == FactionBlue {
 			w.BlueLost++
-			w.addLog(fmt.Sprintf("【战损通报】我方 %s 在 (%d,%d) 兵力耗尽覆没！", u.Name, col, row))
+			w.addLog(fmt.Sprintf("【蓝方战损】%s 在 (%d,%d) 覆没！", u.Name, col, row))
 		} else {
 			w.RedDestroyed++
-			w.addLog(fmt.Sprintf("【歼敌战报】敌方 %s 在 (%d,%d) 被全歼！", u.Name, col, row))
+			w.addLog(fmt.Sprintf("【红方战损】%s 在 (%d,%d) 被全歼！", u.Name, col, row))
 		}
 	}
 	w.Units = alive
@@ -702,7 +668,7 @@ func (w *World) resolveMovement(engaged map[string]bool) {
 			continue
 		}
 
-		tpl := w.Templates[u.TemplateID]
+		tpl := w.Templates[u.Kind]
 		u.MoveRequired = HexMoveCost
 		u.MoveProgress += tpl.Speed
 
@@ -723,7 +689,6 @@ func (w *World) resolveMovement(engaged map[string]bool) {
 	}
 }
 
-// checkVictory 唯一胜负条件：全歼敌方全部部队！
 func (w *World) checkVictory() {
 	blueAlive, redAlive := 0, 0
 	for _, u := range w.Units {
@@ -736,83 +701,77 @@ func (w *World) checkVictory() {
 
 	if redAlive == 0 && blueAlive == 0 {
 		w.Winner = FactionRed
-		w.WinReason = "双方同归于尽，无存活部队。"
+		w.WinReason = "双方同归于尽，场上无存活部队。"
 		w.addLog(w.WinReason)
 		return
 	}
 	if redAlive == 0 {
 		w.Winner = FactionBlue
-		w.WinReason = "敌军全部有生力量已被全歼，战役大捷！"
+		w.WinReason = "蓝方全歼红方全部 24 支部队，赢得会战胜利！"
 		w.addLog(w.WinReason)
 		return
 	}
 	if blueAlive == 0 {
 		w.Winner = FactionRed
-		w.WinReason = "蓝方部队全部阵亡，战役失利。"
+		w.WinReason = "红方全歼蓝方全部 24 支部队，赢得会战胜利！"
 		w.addLog(w.WinReason)
 	}
 }
 
-// runRedAI 全歼战术 AI：
-// 1. 全图协同推进（无 5 格发呆限制）；
-// 2. 集火评分：综合距离、残血收割优先级、以及敌方脆皮火炮高威胁度挑选目标；
-// 3. 反堆叠分格包抄：近战部队自动预订目标周围不同的相邻进攻格，最大化 +20%/路 夹击加成并避免同格 -18% 堆叠惩罚；
-// 4. 远程火炮拉扯（Kiting）：迫击炮若被蓝方贴脸到 1 格，优先后撤一步拉开 2 格安全射程再开火。
-func (w *World) runRedAI() {
-	var blueIndices []int
+// runFactionAI 通用阵营战术 AI（供 PvE 红方，以及 AI vs AI 模式下蓝红双边共同使用）：
+// - 全图索敌，按距离 + 残血优先收割 + 优先打击脆皮炮兵评分；
+// - 步兵自动预订目标周围不同的相邻进攻格，避免同格堆叠掉攻击力，并形成多向夹击；
+// - 炮兵若被近战贴脸到 1 格则优先后撤拉扯，射程内集火轰击，射程外保持队形跟进。
+func (w *World) runFactionAI(faction Faction) {
+	enemyFaction := faction.Enemy()
+	var enemyIndices []int
 	for i := range w.Units {
-		if w.Units[i].Faction == FactionBlue && w.Units[i].Strength > 0 {
-			blueIndices = append(blueIndices, i)
+		if w.Units[i].Faction == enemyFaction && w.Units[i].Strength > 0 {
+			enemyIndices = append(enemyIndices, i)
 		}
 	}
-	if len(blueIndices) == 0 {
+	if len(enemyIndices) == 0 {
 		return
 	}
 
-	// 记录红方各格预计落位占用数，用于近战分格包抄与反堆叠
 	slotLoad := make(map[Axial]int)
 	for i := range w.Units {
-		if w.Units[i].Faction == FactionRed && w.Units[i].Strength > 0 {
+		if w.Units[i].Faction == faction && w.Units[i].Strength > 0 {
 			slotLoad[w.Units[i].Pos]++
 		}
 	}
 
 	scoreEnemy := func(from Axial, enemy Unit) float64 {
-		eTpl := w.Templates[enemy.TemplateID]
+		eTpl := w.Templates[enemy.Kind]
 		dist := HexDistance(from, enemy.Pos)
 		hpRatio := enemy.Strength / math.Max(1, eTpl.MaxStrength)
-		score := 120.0 - float64(dist*14) + (1.0-hpRatio)*45.0
+		score := 130.0 - float64(dist*13) + (1.0-hpRatio)*48.0
 		if eTpl.Range >= 2 {
-			score += 22.0 // 优先切脆皮远程炮兵
-		}
-		if enemy.StackPenalty < 1.0 {
-			score += 15.0 // 趁敌军堆叠受罚时重拳集火
+			score += 24.0 // 优先切敌方普通炮兵
 		}
 		return score
 	}
 
 	for i := range w.Units {
 		u := &w.Units[i]
-		if u.Faction != FactionRed || u.Strength <= 0 {
+		if u.Faction != faction || u.Strength <= 0 {
 			continue
 		}
-		tpl := w.Templates[u.TemplateID]
+		tpl := w.Templates[u.Kind]
 
-		// ---------------- 远程部队逻辑（拉扯风筝 + 集火轰击） ----------------
+		// ---------------- 普通炮兵（射程 3）：拉扯风筝 + 集火轰击 ----------------
 		if tpl.Range >= 2 {
-			// 检查是否被蓝方近战贴脸（dist == 1）
 			var adjacentThreats []Axial
-			for _, bIdx := range blueIndices {
-				if HexDistance(u.Pos, w.Units[bIdx].Pos) == 1 {
-					adjacentThreats = append(adjacentThreats, w.Units[bIdx].Pos)
+			for _, eIdx := range enemyIndices {
+				if HexDistance(u.Pos, w.Units[eIdx].Pos) == 1 {
+					adjacentThreats = append(adjacentThreats, w.Units[eIdx].Pos)
 				}
 			}
 			if len(adjacentThreats) > 0 {
-				// 寻找远离所有贴脸敌军（距离 >= 2）且友军最少的后撤格拉扯一步
 				var bestRetreat *Axial
 				bestRetreatScore := -9999
 				for _, nb := range u.Pos.Neighbors() {
-					if w.tileAt(nb) == nil || len(w.unitsAt(nb, FactionBlue)) > 0 {
+					if w.tileAt(nb) == nil || len(w.unitsAt(nb, enemyFaction)) > 0 {
 						continue
 					}
 					minDist := 999
@@ -824,7 +783,7 @@ func (w *World) runRedAI() {
 					if minDist < 2 {
 						continue
 					}
-					sc := minDist*20 - slotLoad[nb]*15
+					sc := minDist*20 - slotLoad[nb]*18
 					if sc > bestRetreatScore {
 						bestRetreatScore = sc
 						nbCopy := nb
@@ -844,11 +803,10 @@ func (w *World) runRedAI() {
 				}
 			}
 
-			// 射程内挑选集火分最高的蓝方目标直接轰击
 			var bestInRange *Axial
 			bestInRangeScore := -999999.0
-			for _, bIdx := range blueIndices {
-				e := w.Units[bIdx]
+			for _, eIdx := range enemyIndices {
+				e := w.Units[eIdx]
 				d := HexDistance(u.Pos, e.Pos)
 				if d >= 2 && d <= tpl.Range {
 					if sc := scoreEnemy(u.Pos, e); sc > bestInRangeScore {
@@ -866,11 +824,10 @@ func (w *World) runRedAI() {
 				continue
 			}
 
-			// 射程外：向最高价值目标推进（带防拥挤寻路，进射程后 checkRangedStandoff 自动停步）
 			var bestFar *Axial
 			bestFarScore := -999999.0
-			for _, bIdx := range blueIndices {
-				e := w.Units[bIdx]
+			for _, eIdx := range enemyIndices {
+				e := w.Units[eIdx]
 				if sc := scoreEnemy(u.Pos, e); sc > bestFarScore {
 					bestFarScore = sc
 					p := e.Pos
@@ -887,17 +844,12 @@ func (w *World) runRedAI() {
 			continue
 		}
 
-		// ---------------- 近战部队逻辑（全图索敌 + 反堆叠分格包抄夹击） ----------------
+		// ---------------- 普通步兵（射程 1）：分格展开战线 + 多路包抄 ----------------
 		var targetPos *Axial
 		bestScore := -999999.0
-		for _, bIdx := range blueIndices {
-			e := w.Units[bIdx]
-			sc := scoreEnemy(u.Pos, e)
-			// 高速突击营额外偏好切敌方远程火炮后排
-			if tpl.Speed >= 5 && w.Templates[e.TemplateID].Range >= 2 {
-				sc += 18.0
-			}
-			if sc > bestScore {
+		for _, eIdx := range enemyIndices {
+			e := w.Units[eIdx]
+			if sc := scoreEnemy(u.Pos, e); sc > bestScore {
 				bestScore = sc
 				p := e.Pos
 				targetPos = &p
@@ -909,14 +861,13 @@ func (w *World) runRedAI() {
 
 		dist := HexDistance(u.Pos, *targetPos)
 		if dist == 1 {
-			// 已贴脸：若当前格堆叠了多支红军，且目标旁边有空的侧翼邻格（同时与自己相邻），横移一步散开打夹击！
 			if slotLoad[u.Pos] > 1 {
 				var flankStep *Axial
 				for _, nb := range targetPos.Neighbors() {
 					if w.tileAt(nb) == nil || HexDistance(u.Pos, nb) != 1 {
 						continue
 					}
-					if len(w.unitsAt(nb, FactionBlue)) == 0 && slotLoad[nb] == 0 {
+					if len(w.unitsAt(nb, enemyFaction)) == 0 && slotLoad[nb] == 0 {
 						nbCopy := nb
 						flankStep = &nbCopy
 						break
@@ -936,14 +887,13 @@ func (w *World) runRedAI() {
 			continue
 		}
 
-		// 距离 > 1：为该近战单位在目标周围 6 个相邻格中挑选“最不拥挤 + 离自己最近”的包抄阵位
 		if len(u.Path) > 0 && w.Tick%2 != 0 {
 			continue
 		}
 		var bestSlot *Axial
 		bestSlotCost := 999999
 		for _, nb := range targetPos.Neighbors() {
-			if w.tileAt(nb) == nil || len(w.unitsAt(nb, FactionBlue)) > 0 {
+			if w.tileAt(nb) == nil || len(w.unitsAt(nb, enemyFaction)) > 0 {
 				continue
 			}
 			c := HexDistance(u.Pos, nb)*10 + slotLoad[nb]*35

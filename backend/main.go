@@ -18,13 +18,11 @@ import (
 
 const sessionCookieName = "p571_session"
 
-// Server 管理纯内存活跃对局表（matches）与内存会话缓存（sessions），
-// 确保单局每秒脉冲推演期间对 SQLite 零读写；仅在注册/登录/登出/历史查询与单局分出胜负结算时访问 SQLite。
 type Server struct {
 	mu       sync.Mutex
 	store    *store.Store
-	sessions map[string]store.User    // token -> 内存缓存用户，避免每 Tick 查库
-	matches  map[string]*engine.World // bucketKey ("user:<id>" 或 "guest") -> 纯内存对局实例
+	sessions map[string]store.User
+	matches  map[string]*engine.World
 	distRoot string
 }
 
@@ -47,7 +45,6 @@ func readSessionToken(r *http.Request) string {
 	return ""
 }
 
-// currentUser 优先命中纯内存会话表；仅在进程重启后首次收到未知 cookie 时回源一次 SQLite。
 func (s *Server) currentUser(r *http.Request) (store.User, bool) {
 	token := readSessionToken(r)
 	if token == "" {
@@ -87,27 +84,36 @@ func (s *Server) getOrCreateMatch(r *http.Request) (*engine.World, store.User, b
 	defer s.mu.Unlock()
 	w, exists := s.matches[key]
 	if !exists {
-		w = engine.NewSalientScenario()
+		w = engine.NewBattleScenario(engine.ModePvE)
 		s.matches[key] = w
 	}
 	return w, u, loggedIn
 }
 
-func (s *Server) resetMatch(r *http.Request) engine.GameState {
+func (s *Server) resetMatch(r *http.Request, requestedMode engine.GameMode) engine.GameState {
 	u, loggedIn := s.currentUser(r)
 	key := matchBucketKey(u, loggedIn)
 
-	w := engine.NewSalientScenario()
 	s.mu.Lock()
+	mode := requestedMode
+	if mode != engine.ModePvE && mode != engine.ModeEvE {
+		if prev, ok := s.matches[key]; ok {
+			mode = prev.Snapshot().Mode
+		} else {
+			mode = engine.ModePvE
+		}
+	}
+	w := engine.NewBattleScenario(mode)
 	s.matches[key] = w
 	s.mu.Unlock()
 	return w.Snapshot()
 }
 
-// maybeSettleMatch 仅在内存对局刚刚结束（Winner != "" 且尚未 Settled）且用户已登录时，写入一次 SQLite 结算表。
+// maybeSettleMatch 仅在人打 AI (ModePvE) 内存局结束且玩家已登录时写入一次 SQLite 结算表；AI vs AI 观战局不计入个人胜负。
 func (s *Server) maybeSettleMatch(w *engine.World, u store.User, loggedIn bool) engine.GameState {
-	if !loggedIn || s.store == nil {
-		return w.Snapshot()
+	snap := w.Snapshot()
+	if snap.Mode != engine.ModePvE || !loggedIn || s.store == nil {
+		return snap
 	}
 	st, shouldPersist := w.MarkSettled()
 	if !shouldPersist {
@@ -130,7 +136,6 @@ func (s *Server) maybeSettleMatch(w *engine.World, u store.User, loggedIn bool) 
 		return st
 	}
 	if inserted {
-		// 同步刷新内存会话缓存中的胜负场次
 		s.mu.Lock()
 		for tok, cached := range s.sessions {
 			if cached.ID == u.ID {
@@ -204,7 +209,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 
 	switch {
-	// ---------------- 低频 SQLite 账号与结算档案接口 ----------------
 	case path == "/api/auth/me" && r.Method == http.MethodGet:
 		if u, ok := s.currentUser(r); ok {
 			writeJSON(w, http.StatusOK, map[string]any{"user": u})
@@ -267,7 +271,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				_ = s.store.Logout(token)
 			}
 		}
-		clearSessionCookie(w, )
+		clearSessionCookie(w)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 		return
 
@@ -288,7 +292,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"records": recs})
 		return
 
-	// ---------------- 纯内存高频对局接口（零 SQLite 读写） ----------------
 	case path == "/api/state" && r.Method == http.MethodGet:
 		world, _, _ := s.getOrCreateMatch(r)
 		writeJSON(w, http.StatusOK, world.Snapshot())
@@ -348,25 +351,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, state)
 		return
 
-	case path == "/api/template" && r.Method == http.MethodPost:
-		var req struct {
-			ID         string                 `json:"id"`
-			Name       string                 `json:"name"`
-			Battalions []engine.BattalionType `json:"battalions"`
-		}
-		if err := decodeBody(r, &req); err != nil || strings.TrimSpace(req.ID) == "" {
-			writeErr(w, http.StatusBadRequest, "需要模板 id 与 battalions 列表")
-			return
-		}
-		world, _, _ := s.getOrCreateMatch(r)
-		state, err := world.UpdateTemplate(req.ID, req.Name, req.Battalions)
-		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		writeJSON(w, http.StatusOK, state)
-		return
-
 	case path == "/api/surrender" && r.Method == http.MethodPost:
 		world, u, loggedIn := s.getOrCreateMatch(r)
 		_ = world.Surrender()
@@ -375,7 +359,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 
 	case path == "/api/reset" && r.Method == http.MethodPost:
-		writeJSON(w, http.StatusOK, s.resetMatch(r))
+		var req struct {
+			Mode engine.GameMode `json:"mode"`
+		}
+		_ = decodeBody(r, &req)
+		writeJSON(w, http.StatusOK, s.resetMatch(r, req.Mode))
 		return
 
 	case strings.HasPrefix(path, "/api/"):
@@ -404,7 +392,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	http.Error(w, "前端静态资源尚未构建，请先在 frontend 目录执行 npm run build", http.StatusNotFound)
 }
 
-// attachGuestMatchIfEmpty 在游客刚注册/登录时，若名下尚无进行中对局，把刚在玩的内存局无缝挂到账号名下。
 func (s *Server) attachGuestMatchIfEmpty(u store.User) {
 	userKey := fmt.Sprintf("user:%d", u.ID)
 	s.mu.Lock()

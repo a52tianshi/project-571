@@ -1,47 +1,26 @@
 package engine
 
-import "time"
+import (
+	"fmt"
+	"time"
+)
 
-// NewSalientScenario 创建纯净歼灭战沙盘：《571号演习：全歼会战》（14×10 无地形、无据点）。
-func NewSalientScenario() *World {
-	const cols, rows = 14, 10
-
-	templates := map[string]DivisionTemplate{
-		"blue-inf": BuildTemplate("blue-inf", "主力步兵团", "inf", []BattalionType{
-			BnRifle, BnRifle, BnRifle,
-		}),
-		"blue-assault": BuildTemplate("blue-assault", "突击步兵营", "assault", []BattalionType{
-			BnAssault, BnAssault, BnRifle,
-		}),
-		"blue-mortar": BuildTemplate("blue-mortar", "迫击炮支队", "art", []BattalionType{
-			BnMortar, BnMortar,
-		}),
-		"blue-mtn-art": BuildTemplate("blue-mtn-art", "远程山炮队", "art", []BattalionType{
-			BnHeavyArt, BnHeavyArt,
-		}),
-		"red-inf": BuildTemplate("red-inf", "红方步兵团", "inf", []BattalionType{
-			BnRifle, BnRifle, BnRifle,
-		}),
-		"red-assault": BuildTemplate("red-assault", "红方突击营", "assault", []BattalionType{
-			BnAssault, BnAssault, BnRifle,
-		}),
-		"red-mortar": BuildTemplate("red-mortar", "红方迫击炮队", "art", []BattalionType{
-			BnMortar, BnMortar,
-		}),
+// NewBattleScenario 创建 24 vs 24 规模会战沙盘（18×12 六角格）：
+// 蓝红双方各配置【20 支普通步兵 + 4 支普通炮兵】：
+// - 20 支普通步兵排成前后两列规整战线（各 10 排，上下留出第 0 行与第 11 行侧翼包抄通道）；
+// - 4 支普通炮兵部署在战线后方（射程 3，可直接越过己方双排步兵轰击接敌阵线）。
+func NewBattleScenario(mode GameMode) *World {
+	if mode != ModeEvE {
+		mode = ModePvE
 	}
-
-	isBlueInitial := func(col, row int) bool {
-		if row >= 3 && row <= 6 {
-			return col <= 4
-		}
-		return col <= 5
-	}
+	const cols, rows = 18, 12
+	templates := DefaultTemplates()
 
 	var tiles []Tile
 	for r := 0; r < rows; r++ {
 		for c := 0; c < cols; c++ {
 			ctrl := FactionRed
-			if isBlueInitial(c, r) {
+			if c < cols/2 {
 				ctrl = FactionBlue
 			}
 			tiles = append(tiles, Tile{
@@ -53,10 +32,16 @@ func NewSalientScenario() *World {
 		}
 	}
 
+	modeTitle := "人机对战 (PvE)"
+	if mode == ModeEvE {
+		modeTitle = "AI 自动推演 (AI vs AI)"
+	}
+
 	w := &World{
 		MatchID:       newMatchID(),
-		ScenarioTitle: "571号演习：步炮全歼会战",
-		ScenarioDesc:  "唯一目标：全歼敌方全部有生力量（无据点抢分）。展开阵线避免堆叠惩罚，利用多路夹击与后排火炮歼敌。",
+		Mode:          mode,
+		ScenarioTitle: fmt.Sprintf("571号会战 · 24v24 步炮全歼 (%s)", modeTitle),
+		ScenarioDesc:  "双方各 20 支普通步兵 + 4 支普通炮兵。同格堆叠仅降低攻击力、防御力不变；全歼对手全部部队即获胜。",
 		Cols:          cols,
 		Rows:          rows,
 		StartedAt:     time.Now().UTC(),
@@ -65,41 +50,71 @@ func NewSalientScenario() *World {
 	}
 	w.rebuildIndex()
 
-	spawn := func(id, name string, faction Faction, tplID string, col, row int) {
-		tpl := templates[tplID]
+	spawn := func(id, name string, faction Faction, kind UnitKind, col, row int) {
+		tpl := templates[kind]
 		w.Units = append(w.Units, Unit{
-			ID:           id,
-			Name:         name,
-			Faction:      faction,
-			TemplateID:   tplID,
-			Pos:          OffsetToAxial(col, row),
-			Strength:     tpl.MaxStrength,
-			Morale:       tpl.MaxMorale,
-			StackPenalty: 1.0,
+			ID:            id,
+			Name:          name,
+			Faction:       faction,
+			Kind:          kind,
+			Pos:           OffsetToAxial(col, row),
+			Strength:      tpl.MaxStrength,
+			Morale:        tpl.MaxMorale,
+			AttackPenalty: 1.0,
 		})
 	}
 
-	// 蓝方 7 支部队
-	spawn("b-inf-1", "第 1 步兵团", FactionBlue, "blue-inf", 4, 3)
-	spawn("b-inf-2", "第 2 步兵团", FactionBlue, "blue-inf", 4, 4)
-	spawn("b-inf-3", "第 3 步兵团", FactionBlue, "blue-inf", 4, 5)
-	spawn("b-asl-1", "北翼突击营", FactionBlue, "blue-assault", 4, 1)
-	spawn("b-asl-2", "南翼突击营", FactionBlue, "blue-assault", 4, 8)
-	spawn("b-mrt-1", "第 1 迫击炮队", FactionBlue, "blue-mortar", 3, 4)
-	spawn("b-art-1", "远程山炮队", FactionBlue, "blue-mtn-art", 3, 4)
+	// 蓝方：20 支普通步兵（第 5 列前排 10 支，第 4 列二线 10 支） + 4 支普通炮兵（第 3 列后排）
+	blueInfNo := 1
+	for _, col := range []int{5, 4} {
+		for row := 1; row <= 10; row++ {
+			spawn(
+				fmt.Sprintf("b-inf-%02d", blueInfNo),
+				fmt.Sprintf("蓝步兵 #%02d", blueInfNo),
+				FactionBlue, UnitInfantry, col, row,
+			)
+			blueInfNo++
+		}
+	}
+	for idx, row := range []int{2, 4, 7, 9} {
+		no := idx + 1
+		spawn(
+			fmt.Sprintf("b-art-%02d", no),
+			fmt.Sprintf("蓝炮兵 #%02d", no),
+			FactionBlue, UnitArtillery, 3, row,
+		)
+	}
 
-	// 红方 7 支部队
-	spawn("r-inf-1", "红方第 11 步兵团", FactionRed, "red-inf", 6, 3)
-	spawn("r-inf-2", "红方第 12 步兵团", FactionRed, "red-inf", 6, 4)
-	spawn("r-asl-1", "红方中央突击营", FactionRed, "red-assault", 6, 5)
-	spawn("r-mrt-1", "红方第 1 迫击炮队", FactionRed, "red-mortar", 7, 4)
-	spawn("r-mrt-2", "红方第 2 迫击炮队", FactionRed, "red-mortar", 8, 5)
-	spawn("r-asl-2", "红方北翼突击营", FactionRed, "red-assault", 7, 1)
-	spawn("r-inf-3", "红方南翼步兵团", FactionRed, "red-inf", 7, 8)
+	// 红方：对称部署 20 支普通步兵（第 12 列前排 10 支，第 13 列二线 10 支） + 4 支普通炮兵（第 14 列后排）
+	redInfNo := 1
+	for _, col := range []int{12, 13} {
+		for row := 1; row <= 10; row++ {
+			spawn(
+				fmt.Sprintf("r-inf-%02d", redInfNo),
+				fmt.Sprintf("红步兵 #%02d", redInfNo),
+				FactionRed, UnitInfantry, col, row,
+			)
+			redInfNo++
+		}
+	}
+	for idx, row := range []int{2, 4, 7, 9} {
+		no := idx + 1
+		spawn(
+			fmt.Sprintf("r-art-%02d", no),
+			fmt.Sprintf("红炮兵 #%02d", no),
+			FactionRed, UnitArtillery, 14, row,
+		)
+	}
 
 	w.refreshStackPenalties()
-	w.Logs = []string{
-		"[T+00] 歼灭战就绪：已移除所有据点，全歼敌军全部部队即获胜！红方战术 AI 已启用集火、反堆叠散开包抄与火炮拉扯。",
+	if mode == ModeEvE {
+		w.Logs = []string{
+			"[T+00] AI vs AI 观战沙盘就绪（双方各 20 步兵 + 4 炮兵）：按空格键或点顶栏倍率即可观看双边战术 AI 全歼会战。",
+		}
+	} else {
+		w.Logs = []string{
+			"[T+00] 人机对战就绪（双方各 20 步兵 + 4 炮兵）：支持 Shift 多选或一键全选步兵/炮兵下令，按空格键开始 1秒/回合 推进。",
+		}
 	}
 	return w
 }

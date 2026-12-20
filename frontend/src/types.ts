@@ -1,6 +1,8 @@
 export type Faction = 'blue' | 'red' | 'neutral';
 
-export type BattalionType = 'rifle' | 'assault' | 'mortar' | 'heavy_art';
+export type GameMode = 'pve' | 'eve';
+
+export type UnitKind = 'infantry' | 'artillery';
 
 export interface Axial {
   q: number;
@@ -14,11 +16,10 @@ export interface Tile {
   controller: Faction;
 }
 
-export interface DivisionTemplate {
-  id: string;
+export interface UnitTemplate {
+  id: UnitKind;
   name: string;
-  icon: 'inf' | 'assault' | 'art' | string;
-  battalions: BattalionType[];
+  icon: 'inf' | 'art' | string;
   max_strength: number;
   max_morale: number;
   attack: number;
@@ -31,7 +32,7 @@ export interface Unit {
   id: string;
   name: string;
   faction: Faction;
-  template_id: string;
+  kind: UnitKind;
   pos: Axial;
   strength: number;
   morale: number;
@@ -39,7 +40,7 @@ export interface Unit {
   bombard_target?: Axial;
   move_progress: number;
   move_required: number;
-  stack_penalty: number;
+  attack_penalty: number;
 }
 
 export interface CombatEvent {
@@ -53,6 +54,7 @@ export interface CombatEvent {
 
 export interface GameState {
   match_id: string;
+  mode: GameMode;
   scenario_title: string;
   scenario_desc: string;
   morale_active: boolean;
@@ -70,7 +72,7 @@ export interface GameState {
   red_destroyed: number;
   started_at: string;
   tiles: Tile[];
-  templates: Record<string, DivisionTemplate>;
+  templates: Record<UnitKind, UnitTemplate>;
   units: Unit[];
   events: CombatEvent[];
   logs: string[];

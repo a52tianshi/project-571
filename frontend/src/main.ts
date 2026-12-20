@@ -8,17 +8,10 @@ import {
   hexVertices,
   sameAxial,
 } from './hex.ts';
-import type { Axial, BattalionType, GameState, MatchRecord, Tile, Unit, User } from './types.ts';
+import type { Axial, GameMode, GameState, MatchRecord, Tile, Unit, User } from './types.ts';
 
-const HEX_SIZE = 37;
+const HEX_SIZE = 31;
 const HEX_BASE_FILL = '#1d2734';
-
-const BN_LABEL: Record<BattalionType, string> = {
-  rifle: '步枪营(近1)',
-  assault: '突击营(近1)',
-  mortar: '迫击炮营(远2)',
-  heavy_art: '山炮营(远3)',
-};
 
 let state: GameState | null = null;
 let currentUser: User | null = null;
@@ -43,12 +36,15 @@ app.innerHTML = `
   <header class="topbar">
     <div class="brand-group">
       <span class="code-badge">PROJECT 571</span>
-      <h1 class="scenario-title" id="scenario-title">战役沙盘加载中…</h1>
+      <div class="speed-group" id="mode-group" title="切换对战模式并重开 24v24 沙盘">
+        <button type="button" data-mode="pve" class="active">人打 AI</button>
+        <button type="button" data-mode="eve">AI 打 AI</button>
+      </div>
       <div class="vp-bar">
-        <span>存活兵力</span>
-        <span class="vp-blue" id="force-blue">蓝 0队 (0)</span>
+        <span>兵力</span>
+        <span class="vp-blue" id="force-blue">蓝 24队 (2240)</span>
         <span>vs</span>
-        <span class="vp-red" id="force-red">红 0队 (0)</span>
+        <span class="vp-red" id="force-red">红 24队 (2240)</span>
         <span style="color:var(--border)">|</span>
         <span id="casualty-stat" style="color:var(--muted)">歼敌 0 · 战损 0</span>
       </div>
@@ -60,14 +56,14 @@ app.innerHTML = `
       </div>
       <div class="speed-group" id="speed-group">
         <button type="button" data-action="pause" class="active" title="空格键 暂停/继续">⏸ 暂停</button>
-        <button type="button" data-speed="2000">0.5× (2s)</button>
+        <button type="button" data-speed="2000">0.5×</button>
         <button type="button" data-speed="1000">1× (1s)</button>
-        <button type="button" data-speed="500">2× (0.5s)</button>
-        <button type="button" data-speed="250">4× (0.25s)</button>
+        <button type="button" data-speed="500">2×</button>
+        <button type="button" data-speed="250">4×</button>
       </div>
-      <button type="button" id="btn-step" title="单步推进 1 回合 (快捷键 N)">⏭ +1回合</button>
-      <button type="button" id="btn-surrender" title="主动结束本局并写入 SQLite 结算战绩">收兵结算</button>
-      <button type="button" id="btn-reset">新开一局</button>
+      <button type="button" id="btn-step" title="单步推进 1 回合 (快捷键 N)">⏭ +1</button>
+      <button type="button" id="btn-surrender" title="主动结束当前人机局并写入 SQLite 结算战绩">收兵结算</button>
+      <button type="button" id="btn-reset">重开本模式</button>
       <div class="auth-bar" id="auth-bar"></div>
     </div>
   </header>
@@ -75,19 +71,17 @@ app.innerHTML = `
     <div class="board-stage">
       <div id="victory-banner" class="victory-banner" hidden></div>
       <svg id="hex-svg" xmlns="http://www.w3.org/2000/svg"></svg>
-      <div class="board-hint">
-        目标：<strong>全歼红方全部部队</strong> · 点<strong>蓝方兵牌</strong>选中 → 点目标格下达<strong>行军 / 近战 / 跨格炮击</strong> · <code>Space</code> 1秒脉冲 · <code>N</code> 单步 · <code>H</code> 固守
-      </div>
+      <div class="board-hint" id="board-hint"></div>
     </div>
     <aside class="inspector">
+      <section class="card" id="batch-card"></section>
       <section class="card" id="selection-card"></section>
       <section class="card">
-        <h3><span>核心规则</span><span>ANNIHILATION</span></h3>
+        <h3><span>核心规则 (24 vs 24)</span><span>ANNIHILATION</span></h3>
         <div style="font-size:12px;color:var(--muted);line-height:1.55;">
-          • <strong>胜负条件</strong>：无据点抢分，<strong>全歼对方全部部队</strong>即获胜。<br/>
-          • <strong>近战 + 远程</strong>：步兵相邻 1 格近战互射；迫击炮(2格)、山炮(3格)橙圈内跨格轰击不吃反击。<br/>
-          • <strong>堆叠与夹击</strong>：同格无限堆叠，但每多 1 队攻防 <code>-18%</code>；分格多路围攻享 <code>+20%/路</code> 夹击加成。<br/>
-          • <strong>战术 AI</strong>：红方会自动集火残血/脆皮火炮、分格扇形包抄，且迫击炮被贴脸会后撤拉扯。
+          • <strong>双兵种大会战</strong>：双方各 <strong>20 支普通步兵</strong>（近战1格）+ <strong>4 支普通炮兵</strong>（跨格3格轰击，无反击伤亡），全歼对方即获胜。<br/>
+          • <strong>堆叠仅降攻击、防御不变</strong>：蓝红双方同格每多 1 队，攻击力 <code>-18%</code>（保底 20%），<strong>防御力保持 100% 不变</strong>；分格多路围攻享 <code>+20%/路</code> 夹击加成。<br/>
+          • <strong>双模式</strong>：顶栏可随时切换 <strong>人打 AI</strong> 或 <strong>AI 打 AI</strong> 观战推演。
         </div>
       </section>
       <section class="card">
@@ -97,11 +91,11 @@ app.innerHTML = `
     </aside>
   </div>
 
-  <!-- 登录/注册弹窗（SQLite 低频持久化） -->
+  <!-- 登录/注册弹窗 -->
   <div class="modal-backdrop" id="auth-modal" hidden>
     <div class="modal">
-      <h2 id="auth-modal-title">指挥官登录 / 注册</h2>
-      <p style="margin:0 0 12px;font-size:12px;color:var(--muted);">登录后，单局结束时会自动将胜负与歼敌战绩结算归档至 SQLite。</p>
+      <h2>指挥官登录 / 注册</h2>
+      <p style="margin:0 0 12px;font-size:12px;color:var(--muted);">登录后，【人打 AI】单局结束时会自动将胜负与战绩结算归档至 SQLite。</p>
       <div class="form-field">
         <label for="auth-username">指挥官代号（2–24 字符）</label>
         <input id="auth-username" type="text" autocomplete="username" placeholder="例如：marshal_571" />
@@ -122,7 +116,7 @@ app.innerHTML = `
   <!-- SQLite 历史对局结算档案弹窗 -->
   <div class="modal-backdrop" id="history-modal" hidden>
     <div class="modal" style="width:560px;">
-      <h2>战役结算档案（SQLite）</h2>
+      <h2>人机战役结算档案（SQLite）</h2>
       <div id="history-content"></div>
       <div class="modal-actions" style="margin-top:12px;">
         <button type="button" id="history-close">关闭</button>
@@ -204,7 +198,7 @@ function renderAuthBar() {
     bar.append(badge, histBtn, outBtn);
   } else {
     const btn = document.createElement('button');
-    btn.textContent = '指挥官登录 / 注册';
+    btn.textContent = '登录 / 注册';
     btn.onclick = () => {
       document.getElementById('auth-error')!.textContent = '';
       document.getElementById('auth-modal')!.hidden = false;
@@ -221,7 +215,7 @@ async function openHistoryModal() {
   try {
     const res = await api<{ records: MatchRecord[] }>('/api/matches/history');
     if (res.records.length === 0) {
-      box.innerHTML = '<p style="font-size:13px;color:var(--muted);">暂无已结算战役。完成全歼或收兵结算后将自动记录在此。</p>';
+      box.innerHTML = '<p style="font-size:13px;color:var(--muted);">暂无已结算的人机战役。</p>';
       return;
     }
     const table = document.createElement('table');
@@ -255,7 +249,7 @@ async function advanceTick() {
     selectedUnitIds = selectedUnitIds.filter((id) => state!.units.some((u) => u.id === id));
     if (state.winner) {
       setPaused(true);
-      if (!wasFinished && currentUser) {
+      if (!wasFinished && currentUser && state.mode === 'pve') {
         await refreshUser();
       }
     }
@@ -266,7 +260,7 @@ async function advanceTick() {
 }
 
 async function issueOrder(unitIds: string[], target: Axial, hold = false) {
-  if (unitIds.length === 0) return;
+  if (!state || state.mode === 'eve' || unitIds.length === 0) return;
   state = await api<GameState>('/api/order', {
     unit_ids: unitIds,
     q: target.q,
@@ -276,8 +270,11 @@ async function issueOrder(unitIds: string[], target: Axial, hold = false) {
   render();
 }
 
-async function updateTemplate(id: string, name: string, battalions: BattalionType[]) {
-  state = await api<GameState>('/api/template', { id, name, battalions });
+async function startMode(mode?: GameMode) {
+  setPaused(true);
+  state = await api<GameState>('/api/reset', mode ? { mode } : {});
+  selectedUnitIds = state.mode === 'pve' ? ['b-art-01'] : [];
+  selectedHex = null;
   render();
 }
 
@@ -295,7 +292,7 @@ function svgNode<K extends keyof SVGElementTagNameMap>(
 }
 
 function renderBoard(st: GameState) {
-  const { width, height } = boardDimensions(st.cols, st.rows, HEX_SIZE);
+  const { width, height } = boardDimensions(st.cols, st.rows, HEX_SIZE, 44, 42);
   svgEl.setAttribute('viewBox', `0 0 ${width} ${height}`);
   svgEl.replaceChildren();
 
@@ -306,8 +303,8 @@ function renderBoard(st: GameState) {
       viewBox: '0 0 10 10',
       refX: 8,
       refY: 5,
-      markerWidth: 5.5,
-      markerHeight: 5.5,
+      markerWidth: 5,
+      markerHeight: 5,
       orient: 'auto-start-reverse',
     });
     m.append(svgNode('path', { d: 'M 0 1 L 10 5 L 0 9 z', fill: color }));
@@ -319,6 +316,8 @@ function renderBoard(st: GameState) {
     makeMarker('arrow-art', '#fb923c'),
   );
   svgEl.append(defs);
+
+  const px = (pos: Axial) => axialToPixel(pos, HEX_SIZE, 44, 42);
 
   const tileMap = new Map<string, Tile>();
   for (const t of st.tiles) tileMap.set(axialKey(t.pos), t);
@@ -332,7 +331,7 @@ function renderBoard(st: GameState) {
   }
 
   const primarySelected = st.units.find((u) => u.id === selectedUnitIds[0]) ?? null;
-  const primaryTpl = primarySelected ? st.templates[primarySelected.template_id] : null;
+  const primaryTpl = primarySelected ? st.templates[primarySelected.kind] : null;
 
   const tileLayer = svgNode('g');
   const frontLayer = svgNode('g');
@@ -342,16 +341,16 @@ function renderBoard(st: GameState) {
   const unitLayer = svgNode('g');
 
   for (const tile of st.tiles) {
-    const center = axialToPixel(tile.pos, HEX_SIZE);
+    const center = px(tile.pos);
     const g = svgNode('g', { class: 'hex-cell' });
 
     g.append(
       svgNode('polygon', {
         class: 'hex-poly',
-        points: hexPolygonPoints(center, HEX_SIZE - 0.6),
+        points: hexPolygonPoints(center, HEX_SIZE - 0.5),
         fill: HEX_BASE_FILL,
         stroke: '#2a384a',
-        'stroke-width': 1.1,
+        'stroke-width': 1,
       }),
     );
 
@@ -366,15 +365,15 @@ function renderBoard(st: GameState) {
       );
     }
 
-    if (primarySelected && primaryTpl && primaryTpl.range >= 2) {
+    if (selectedUnitIds.length === 1 && primarySelected && primaryTpl && primaryTpl.range >= 2) {
       const d = hexDistance(primarySelected.pos, tile.pos);
       if (d >= 2 && d <= primaryTpl.range) {
         rangeLayer.append(
           svgNode('polygon', {
-            points: hexPolygonPoints(center, HEX_SIZE - 3),
+            points: hexPolygonPoints(center, HEX_SIZE - 2.6),
             fill: 'rgba(251, 146, 60, 0.09)',
             stroke: 'rgba(251, 146, 60, 0.58)',
-            'stroke-width': 1.3,
+            'stroke-width': 1.2,
             'stroke-dasharray': '4 3',
             'pointer-events': 'none',
           }),
@@ -383,14 +382,14 @@ function renderBoard(st: GameState) {
     }
 
     const isSelectedHex =
-      sameAxial(selectedHex, tile.pos) || (primarySelected && sameAxial(primarySelected.pos, tile.pos));
+      sameAxial(selectedHex, tile.pos) || st.units.some((u) => selectedUnitIds.includes(u.id) && sameAxial(u.pos, tile.pos));
     if (isSelectedHex) {
       g.append(
         svgNode('polygon', {
-          points: hexPolygonPoints(center, HEX_SIZE - 2.2),
+          points: hexPolygonPoints(center, HEX_SIZE - 2),
           fill: 'none',
           stroke: '#fde047',
-          'stroke-width': 2.4,
+          'stroke-width': 2.2,
           'pointer-events': 'none',
         }),
       );
@@ -402,7 +401,7 @@ function renderBoard(st: GameState) {
     });
     g.addEventListener('contextmenu', (ev) => {
       ev.preventDefault();
-      if (selectedUnitIds.length > 0) {
+      if (st.mode === 'pve' && selectedUnitIds.length > 0) {
         void issueOrder(selectedUnitIds, tile.pos);
       }
     });
@@ -410,7 +409,7 @@ function renderBoard(st: GameState) {
     tileLayer.append(g);
 
     if (tile.controller === 'blue') {
-      const verts = hexVertices(center, HEX_SIZE - 0.5);
+      const verts = hexVertices(center, HEX_SIZE - 0.4);
       EDGE_NEIGHBORS.forEach((delta, edgeIdx) => {
         const nb = tileMap.get(axialKey({ q: tile.pos.q + delta.q, r: tile.pos.r + delta.r }));
         if (nb && nb.controller === 'red') {
@@ -423,7 +422,7 @@ function renderBoard(st: GameState) {
               x2: v2.x,
               y2: v2.y,
               stroke: '#f8fafc',
-              'stroke-width': 2.5,
+              'stroke-width': 2.3,
               'stroke-opacity': 0.85,
               'pointer-events': 'none',
             }),
@@ -433,18 +432,20 @@ function renderBoard(st: GameState) {
     }
   }
 
+  // 行军与炮击瞄准线（AI vs AI 模式下完整显示双方 AI 的全路径与炮击弧线）
   for (const u of st.units) {
-    if (u.bombard_target && u.faction === 'blue') {
-      const p1 = axialToPixel(u.pos, HEX_SIZE);
-      const p2 = axialToPixel(u.bombard_target, HEX_SIZE);
+    const showFullIntel = u.faction === 'blue' || st.mode === 'eve';
+    if (u.bombard_target && showFullIntel) {
+      const p1 = px(u.pos);
+      const p2 = px(u.bombard_target);
       const midX = (p1.x + p2.x) / 2;
-      const midY = (p1.y + p2.y) / 2 - 26;
+      const midY = (p1.y + p2.y) / 2 - 22;
       routeLayer.append(
         svgNode('path', {
           d: `M ${p1.x.toFixed(1)} ${p1.y.toFixed(1)} Q ${midX.toFixed(1)} ${midY.toFixed(1)} ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`,
           fill: 'none',
           stroke: '#fb923c',
-          'stroke-width': 2.3,
+          'stroke-width': 2,
           'stroke-dasharray': '5 4',
           'marker-end': 'url(#arrow-art)',
           'pointer-events': 'none',
@@ -452,16 +453,17 @@ function renderBoard(st: GameState) {
       );
     }
     if (!u.path || u.path.length === 0) continue;
-    const steps = u.faction === 'blue' ? u.path : u.path.slice(0, 1);
-    const pts = [axialToPixel(u.pos, HEX_SIZE), ...steps.map((p) => axialToPixel(p, HEX_SIZE))];
+    const steps = showFullIntel ? u.path : u.path.slice(0, 1);
+    const pts = [px(u.pos), ...steps.map((p) => px(p))];
     const isSel = selectedUnitIds.includes(u.id);
     routeLayer.append(
       svgNode('polyline', {
         points: pts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' '),
         fill: 'none',
         stroke: u.faction === 'blue' ? (isSel ? '#93c5fd' : '#4a90e2') : '#ff7b7b',
-        'stroke-width': isSel ? 3.1 : 2.1,
-        'stroke-dasharray': '6 4',
+        'stroke-width': isSel ? 2.8 : 1.7,
+        'stroke-opacity': isSel ? 1 : 0.72,
+        'stroke-dasharray': '5 3',
         'marker-end': u.faction === 'blue' ? 'url(#arrow-blue)' : 'url(#arrow-red)',
         'pointer-events': 'none',
       }),
@@ -469,18 +471,18 @@ function renderBoard(st: GameState) {
   }
 
   for (const ev of st.events) {
-    const cTarget = axialToPixel(ev.at, HEX_SIZE);
+    const cTarget = px(ev.at);
     if (ev.kind === 'ranged') {
       for (const src of ev.from) {
-        const cSrc = axialToPixel(src, HEX_SIZE);
+        const cSrc = px(src);
         const mx = (cSrc.x + cTarget.x) / 2;
-        const my = (cSrc.y + cTarget.y) / 2 - 30;
+        const my = (cSrc.y + cTarget.y) / 2 - 26;
         combatLayer.append(
           svgNode('path', {
             d: `M ${cSrc.x.toFixed(1)} ${cSrc.y.toFixed(1)} Q ${mx.toFixed(1)} ${my.toFixed(1)} ${cTarget.x.toFixed(1)} ${cTarget.y.toFixed(1)}`,
             fill: 'none',
             stroke: '#f97316',
-            'stroke-width': 2.6,
+            'stroke-width': 2.3,
             'pointer-events': 'none',
           }),
         );
@@ -490,10 +492,10 @@ function renderBoard(st: GameState) {
       svgNode('circle', {
         cx: cTarget.x,
         cy: cTarget.y,
-        r: ev.kind === 'ranged' ? 24 : 20,
+        r: ev.kind === 'ranged' ? 20 : 17,
         fill: 'none',
         stroke: ev.kind === 'ranged' ? '#fb923c' : '#facc15',
-        'stroke-width': 2.4,
+        'stroke-width': 2.2,
         'stroke-dasharray': '4 3',
         'pointer-events': 'none',
       }),
@@ -502,8 +504,8 @@ function renderBoard(st: GameState) {
 
   for (const [, stack] of stacksByHex.entries()) {
     const topUnit = stack.find((u) => selectedUnitIds.includes(u.id)) ?? stack[0];
-    const c = axialToPixel(topUnit.pos, HEX_SIZE);
-    const tpl = st.templates[topUnit.template_id];
+    const c = px(topUnit.pos);
+    const tpl = st.templates[topUnit.kind];
     const isBlue = topUnit.faction === 'blue';
     const hasSelectedInStack = stack.some((u) => selectedUnitIds.includes(u.id));
 
@@ -512,16 +514,16 @@ function renderBoard(st: GameState) {
       transform: `translate(${c.x.toFixed(1)}, ${c.y.toFixed(1)})`,
     });
 
-    const w = 42;
-    const h = 30;
+    const w = 36;
+    const h = 26;
     if (stack.length > 1) {
       g.append(
         svgNode('rect', {
-          x: -w / 2 + 3.5,
-          y: -h / 2 - 5.5,
+          x: -w / 2 + 3,
+          y: -h / 2 - 4.5,
           width: w,
           height: h,
-          rx: 4,
+          rx: 3.5,
           fill: isBlue ? '#13315c' : '#5c1515',
           stroke: isBlue ? '#60a5fa' : '#f87171',
           'stroke-width': 1,
@@ -533,17 +535,18 @@ function renderBoard(st: GameState) {
       svgNode('rect', {
         class: 'counter-body',
         x: -w / 2,
-        y: -h / 2 - 2,
+        y: -h / 2 - 1.5,
         width: w,
         height: h,
-        rx: 4,
+        rx: 3.5,
         fill: isBlue ? '#1d4d8c' : '#8c2323',
         stroke: hasSelectedInStack ? '#fde047' : isBlue ? '#7cb8ff' : '#ff9494',
-        'stroke-width': hasSelectedInStack ? 2.4 : 1.3,
+        'stroke-width': hasSelectedInStack ? 2.3 : 1.2,
       }),
     );
 
-    const sym = { x: -13, y: -13, w: 26, h: 13 };
+    // 简洁 NATO 兵种符号：普通步兵(X) vs 普通炮兵(实心圆点)
+    const sym = { x: -11, y: -11, w: 22, h: 11 };
     g.append(
       svgNode('rect', {
         x: sym.x,
@@ -552,56 +555,68 @@ function renderBoard(st: GameState) {
         height: sym.h,
         fill: 'rgba(10, 15, 22, 0.34)',
         stroke: '#e2e8f0',
-        'stroke-width': 1,
+        'stroke-width': 0.9,
       }),
     );
-    const icon = tpl?.icon ?? 'inf';
-    if (icon === 'art') {
-      g.append(svgNode('circle', { cx: 0, cy: -6.5, r: 3.4, fill: '#fdba74' }));
+    if (topUnit.kind === 'artillery') {
+      g.append(svgNode('circle', { cx: 0, cy: -5.5, r: 3.1, fill: '#fdba74' }));
     } else {
       g.append(
-        svgNode('line', { x1: sym.x, y1: sym.y, x2: sym.x + sym.w, y2: sym.y + sym.h, stroke: '#e2e8f0', 'stroke-width': 1 }),
-        svgNode('line', { x1: sym.x + sym.w, y1: sym.y, x2: sym.x, y2: sym.y + sym.h, stroke: '#e2e8f0', 'stroke-width': 1 }),
+        svgNode('line', { x1: sym.x, y1: sym.y, x2: sym.x + sym.w, y2: sym.y + sym.h, stroke: '#e2e8f0', 'stroke-width': 0.95 }),
+        svgNode('line', { x1: sym.x + sym.w, y1: sym.y, x2: sym.x, y2: sym.y + sym.h, stroke: '#e2e8f0', 'stroke-width': 0.95 }),
       );
-      if (icon === 'assault') {
-        g.append(svgNode('circle', { cx: 0, cy: -6.5, r: 2.1, fill: '#fde047' }));
-      }
     }
 
-    const maxStr = Math.max(1, tpl?.max_strength ?? 300);
+    const maxStr = Math.max(1, tpl?.max_strength ?? 100);
     const maxMor = Math.max(1, tpl?.max_morale ?? 100);
     const strRatio = Math.max(0, Math.min(1, topUnit.strength / maxStr));
     const morRatio = Math.max(0, Math.min(1, topUnit.morale / maxMor));
-    const barW = 34;
+    const barW = 28;
 
     g.append(
-      svgNode('rect', { x: -barW / 2, y: 4.2, width: barW, height: 3.2, fill: '#0f172a' }),
-      svgNode('rect', { x: -barW / 2, y: 4.2, width: barW * strRatio, height: 3.2, fill: '#f59e0b' }),
-      svgNode('rect', { x: -barW / 2, y: 8.5, width: barW, height: 2.4, fill: '#0f172a' }),
-      svgNode('rect', { x: -barW / 2, y: 8.5, width: barW * morRatio, height: 2.4, fill: '#5eead4', opacity: 0.55 }),
+      svgNode('rect', { x: -barW / 2, y: 3.4, width: barW, height: 2.8, fill: '#0f172a' }),
+      svgNode('rect', { x: -barW / 2, y: 3.4, width: barW * strRatio, height: 2.8, fill: '#f59e0b' }),
+      svgNode('rect', { x: -barW / 2, y: 7.2, width: barW, height: 2, fill: '#0f172a' }),
+      svgNode('rect', { x: -barW / 2, y: 7.2, width: barW * morRatio, height: 2, fill: '#5eead4', opacity: 0.55 }),
     );
 
     if (topUnit.move_required > 0 && topUnit.move_progress > 0) {
       const mvRatio = Math.min(1, topUnit.move_progress / topUnit.move_required);
-      g.append(svgNode('rect', { x: -barW / 2, y: 11.8, width: barW * mvRatio, height: 2, fill: '#38bdf8' }));
+      g.append(svgNode('rect', { x: -barW / 2, y: 10, width: barW * mvRatio, height: 1.8, fill: '#38bdf8' }));
     }
 
     if (stack.length > 1) {
-      const debuffPct = Math.round((1 - topUnit.stack_penalty) * 100);
+      const debuffPct = Math.round((1 - topUnit.attack_penalty) * 100);
       g.append(
-        svgNode('rect', { x: 8, y: -26, width: 18, height: 11, rx: 3, fill: '#eab308' }),
-        svgNode('text', { x: 17, y: -17.8, 'text-anchor': 'middle', fill: '#111', 'font-size': 8.5, 'font-weight': '800' }, `×${stack.length}`),
-        svgNode('rect', { x: -24, y: -26, width: 30, height: 11, rx: 3, fill: '#dc2626' }),
-        svgNode('text', { x: -9, y: -17.8, 'text-anchor': 'middle', fill: '#fff', 'font-size': 8, 'font-weight': '700' }, `-${debuffPct}%`),
+        svgNode('rect', { x: 6, y: -22, width: 16, height: 10, rx: 2.5, fill: '#eab308' }),
+        svgNode('text', { x: 14, y: -14.5, 'text-anchor': 'middle', fill: '#111', 'font-size': 7.8, 'font-weight': '800' }, `×${stack.length}`),
+        svgNode('rect', { x: -25, y: -22, width: 30, height: 10, rx: 2.5, fill: '#dc2626' }),
+        svgNode('text', { x: -10, y: -14.5, 'text-anchor': 'middle', fill: '#fff', 'font-size': 7.4, 'font-weight': '700' }, `攻-${debuffPct}%`),
       );
     }
 
     g.addEventListener('click', (ev) => {
       ev.stopPropagation();
+      if (st.mode === 'eve') {
+        selectedUnitIds = [];
+        selectedHex = topUnit.pos;
+        render();
+        return;
+      }
       if (isBlue) {
-        const idxInStack = stack.findIndex((u) => selectedUnitIds.length === 1 && u.id === selectedUnitIds[0]);
-        const nextUnit = idxInStack >= 0 ? stack[(idxInStack + 1) % stack.length] : stack[0];
-        selectedUnitIds = [nextUnit.id];
+        if (ev.shiftKey) {
+          // Shift+点击支持多选任意多支蓝方部队编队协同进军！
+          const id = stack[0].id;
+          if (selectedUnitIds.includes(id)) {
+            selectedUnitIds = selectedUnitIds.filter((x) => x !== id);
+          } else {
+            selectedUnitIds = [...selectedUnitIds, id];
+          }
+        } else {
+          const idxInStack = stack.findIndex((u) => selectedUnitIds.length === 1 && u.id === selectedUnitIds[0]);
+          const nextUnit = idxInStack >= 0 ? stack[(idxInStack + 1) % stack.length] : stack[0];
+          selectedUnitIds = [nextUnit.id];
+        }
         selectedHex = topUnit.pos;
         render();
       } else if (selectedUnitIds.length > 0) {
@@ -616,7 +631,7 @@ function renderBoard(st: GameState) {
     g.addEventListener('contextmenu', (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
-      if (selectedUnitIds.length > 0) {
+      if (st.mode === 'pve' && selectedUnitIds.length > 0) {
         void issueOrder(selectedUnitIds, topUnit.pos);
       }
     });
@@ -629,11 +644,20 @@ function renderBoard(st: GameState) {
 
 function handleHexClick(tile: Tile) {
   if (!state) return;
-  const friendlyAtTile = state.units.filter((u) => u.faction === 'blue' && sameAxial(u.pos, tile.pos));
+  if (state.mode === 'eve') {
+    selectedUnitIds = [];
+    selectedHex = tile.pos;
+    render();
+    return;
+  }
 
+  const friendlyAtTile = state.units.filter((u) => u.faction === 'blue' && sameAxial(u.pos, tile.pos));
   if (selectedUnitIds.length > 0) {
-    const first = state.units.find((u) => u.id === selectedUnitIds[0]);
-    if (first && !sameAxial(first.pos, tile.pos)) {
+    const allAtSameTile = selectedUnitIds.every((id) => {
+      const u = state!.units.find((x) => x.id === id);
+      return u && sameAxial(u.pos, tile.pos);
+    });
+    if (!allAtSameTile) {
       void issueOrder(selectedUnitIds, tile.pos);
       return;
     }
@@ -651,6 +675,45 @@ function handleHexClick(tile: Tile) {
   render();
 }
 
+function renderBatchCard(st: GameState) {
+  const card = document.getElementById('batch-card')!;
+  card.replaceChildren();
+  const h3 = document.createElement('h3');
+  h3.innerHTML = `<span>模式与快捷编队</span><span>${st.mode === 'eve' ? 'AI VS AI' : 'PVE COMMAND'}</span>`;
+  card.append(h3);
+
+  if (st.mode === 'eve') {
+    const p = document.createElement('div');
+    p.style.cssText = 'font-size:12px;color:var(--muted);line-height:1.5;';
+    p.innerHTML = '当前为 <strong>AI 打 AI 自动推演模式</strong>：蓝红双方各 20 步兵 + 4 炮兵均由战术 AI 实时操控。按 <code>Space</code> 或顶栏 <code>1× / 2× / 4×</code> 即可观战。';
+    card.append(p);
+    return;
+  }
+
+  const row = document.createElement('div');
+  row.className = 'bn-add-row';
+  const blueInf = st.units.filter((u) => u.faction === 'blue' && u.kind === 'infantry').map((u) => u.id);
+  const blueArt = st.units.filter((u) => u.faction === 'blue' && u.kind === 'artillery').map((u) => u.id);
+  const blueAll = st.units.filter((u) => u.faction === 'blue').map((u) => u.id);
+
+  const mkBtn = (label: string, ids: string[]) => {
+    const b = document.createElement('button');
+    b.textContent = label;
+    b.disabled = ids.length === 0;
+    b.onclick = () => {
+      selectedUnitIds = ids;
+      render();
+    };
+    return b;
+  };
+  row.append(
+    mkBtn(`全选步兵 (${blueInf.length})`, blueInf),
+    mkBtn(`全选炮兵 (${blueArt.length})`, blueArt),
+    mkBtn(`全选全军 (${blueAll.length})`, blueAll),
+  );
+  card.append(row);
+}
+
 function renderInspector(st: GameState) {
   const box = document.getElementById('selection-card')!;
   const primary =
@@ -658,19 +721,23 @@ function renderInspector(st: GameState) {
     (selectedHex ? st.units.find((u) => sameAxial(u.pos, selectedHex)) : null) ??
     null;
   const hexPos = primary ? primary.pos : selectedHex ?? st.units[0]?.pos;
+  if (!hexPos) {
+    box.textContent = '场上已无部队。';
+    return;
+  }
   const tile = st.tiles.find((t) => sameAxial(t.pos, hexPos)) ?? st.tiles[0];
   const stack = st.units.filter((u) => sameAxial(u.pos, tile.pos));
 
   box.replaceChildren();
   const h3 = document.createElement('h3');
-  h3.innerHTML = `<span>${stack.length > 0 ? `同格驻军 (${stack.length} 队)` : '坐标格信息'}</span><span>(${tile.col}, ${tile.row})</span>`;
+  h3.innerHTML = `<span>${selectedUnitIds.length > 1 ? `已多选编队 (${selectedUnitIds.length} 队)` : stack.length > 0 ? `同格驻军 (${stack.length} 队)` : '网格信息'}</span><span>(${tile.col}, ${tile.row})</span>`;
   box.append(h3);
 
   if (stack.length > 1) {
-    const debuffPct = Math.round((1 - stack[0].stack_penalty) * 100);
+    const debuffPct = Math.round((1 - stack[0].attack_penalty) * 100);
     const warn = document.createElement('div');
     warn.className = 'stack-warn';
-    warn.textContent = `拥挤堆叠：当前格有 ${stack.length} 支部队，攻防效率 -${debuffPct}%（剩余 ${Math.round(stack[0].stack_penalty * 100)}%）。`;
+    warn.textContent = `同格堆叠 ${stack.length} 队：攻击力 -${debuffPct}%（剩余 ${Math.round(stack[0].attack_penalty * 100)}%），防御力 100% 不变。`;
     box.append(warn);
 
     const tabs = document.createElement('div');
@@ -680,16 +747,18 @@ function renderInspector(st: GameState) {
       btn.className = `stack-tab ${selectedUnitIds.length === 1 && selectedUnitIds[0] === u.id ? 'active' : ''}`;
       btn.textContent = u.name;
       btn.onclick = () => {
-        selectedUnitIds = u.faction === 'blue' ? [u.id] : [];
+        if (st.mode === 'pve' && u.faction === 'blue') {
+          selectedUnitIds = [u.id];
+        }
         selectedHex = u.pos;
         render();
       };
       tabs.append(btn);
     }
-    if (stack[0].faction === 'blue') {
+    if (st.mode === 'pve' && stack[0].faction === 'blue') {
       const allBtn = document.createElement('button');
       allBtn.className = `stack-tab ${selectedUnitIds.length === stack.length ? 'active' : ''}`;
-      allBtn.textContent = `全栈合编 (${stack.length}队)`;
+      allBtn.textContent = `全选本栈 (${stack.length}队)`;
       allBtn.onclick = () => {
         selectedUnitIds = stack.map((u) => u.id);
         render();
@@ -701,24 +770,24 @@ function renderInspector(st: GameState) {
 
   const unit = primary ?? stack[0] ?? null;
   if (unit) {
-    const tpl = st.templates[unit.template_id];
+    const tpl = st.templates[unit.kind];
     const header = document.createElement('div');
     header.className = 'unit-header';
-    header.innerHTML = `<strong>${selectedUnitIds.length > 1 ? `已选全栈 (${selectedUnitIds.length} 支部队)` : unit.name}</strong><span class="faction-pill ${unit.faction}">${unit.faction === 'blue' ? '蓝方' : '红方'}</span>`;
+    header.innerHTML = `<strong>${selectedUnitIds.length > 1 ? `协同编队 (${selectedUnitIds.length} 支部队)` : unit.name}</strong><span class="faction-pill ${unit.faction}">${unit.faction === 'blue' ? '蓝方' : '红方'}</span>`;
     box.append(header);
 
-    const rangeDesc = tpl.range >= 2 ? `${tpl.range} 格（跨格轰击）` : '1 格（近战）';
-    const stackEffDesc = `${Math.round(unit.stack_penalty * 100)}%${stack.length > 1 ? ` (${stack.length}队)` : ''}`;
+    const rangeDesc = tpl.range >= 2 ? `${tpl.range} 格（跨格炮击）` : '1 格（相邻近战）';
+    const atkEffDesc = `${Math.round(unit.attack_penalty * 100)}%（防御 100%）`;
 
     const stats = document.createElement('div');
     stats.className = 'stat-grid';
     for (const [k, v] of [
-      ['编制', tpl.name],
+      ['兵种', tpl.name],
       ['射程', rangeDesc],
       ['兵力', `${unit.strength.toFixed(0)} / ${tpl.max_strength.toFixed(0)}`],
       ['士气 (暂冻结)', `${unit.morale.toFixed(0)} / ${tpl.max_morale.toFixed(0)}`],
       ['攻击 / 防御', `${tpl.attack.toFixed(0)} / ${tpl.defense.toFixed(0)}`],
-      ['速度 / 堆叠', `${tpl.speed} / ${stackEffDesc}`],
+      ['速度 / 堆叠攻效', `${tpl.speed} / ${atkEffDesc}`],
     ]) {
       const row = document.createElement('div');
       row.className = 'stat-row';
@@ -727,7 +796,7 @@ function renderInspector(st: GameState) {
     }
     box.append(stats);
 
-    if (unit.faction === 'blue') {
+    if (st.mode === 'pve' && unit.faction === 'blue') {
       const actions = document.createElement('div');
       actions.className = 'unit-actions';
       const holdBtn = document.createElement('button');
@@ -735,51 +804,15 @@ function renderInspector(st: GameState) {
       holdBtn.onclick = () => void issueOrder(selectedUnitIds.length ? selectedUnitIds : [unit.id], unit.pos, true);
       actions.append(holdBtn);
       box.append(actions);
-
-      const designerTitle = document.createElement('div');
-      designerTitle.style.cssText = 'margin-top:11px;font-size:11px;color:var(--muted);';
-      designerTitle.textContent = `营级编制（${tpl.battalions.length}/8 营）：`;
-      box.append(designerTitle);
-
-      const chips = document.createElement('div');
-      chips.className = 'battalion-chips';
-      tpl.battalions.forEach((bn, idx) => {
-        const chip = document.createElement('span');
-        chip.className = 'bn-chip';
-        chip.append(BN_LABEL[bn]);
-        if (tpl.battalions.length > 1) {
-          const rm = document.createElement('button');
-          rm.textContent = '×';
-          rm.onclick = () => {
-            const next = tpl.battalions.filter((_, i) => i !== idx);
-            void updateTemplate(tpl.id, tpl.name, next);
-          };
-          chip.append(rm);
-        }
-        chips.append(chip);
-      });
-      box.append(chips);
-
-      if (tpl.battalions.length < 8) {
-        const addRow = document.createElement('div');
-        addRow.className = 'bn-add-row';
-        (['rifle', 'assault', 'mortar', 'heavy_art'] as BattalionType[]).forEach((bn) => {
-          const btn = document.createElement('button');
-          btn.textContent = `+ ${BN_LABEL[bn]}`;
-          btn.onclick = () => void updateTemplate(tpl.id, tpl.name, [...tpl.battalions, bn]);
-          addRow.append(btn);
-        });
-        box.append(addRow);
-      }
     }
   } else {
     const info = document.createElement('div');
     info.className = 'stat-grid';
     for (const [k, v] of [
       ['坐标', `(${tile.col}, ${tile.row})`],
-      ['当前控制', tile.controller === 'blue' ? '蓝方控制' : '红方控制'],
+      ['控制方', tile.controller === 'blue' ? '蓝方' : '红方'],
       ['驻军', '空地'],
-      ['移动成本', '6 点距离'],
+      ['移动距离', '6 点/格'],
     ]) {
       const row = document.createElement('div');
       row.className = 'stat-row';
@@ -792,37 +825,60 @@ function renderInspector(st: GameState) {
 
 function render() {
   if (!state) return;
-  document.getElementById('scenario-title')!.textContent = state.scenario_title;
   document.getElementById('force-blue')!.textContent = `蓝 ${state.blue_units}队 (${state.blue_strength})`;
   document.getElementById('force-red')!.textContent = `红 ${state.red_units}队 (${state.red_strength})`;
-  document.getElementById('casualty-stat')!.textContent = `歼敌 ${state.red_destroyed} · 战损 ${state.blue_lost}`;
+  document.getElementById('casualty-stat')!.textContent = `蓝歼 ${state.red_destroyed} · 红歼 ${state.blue_lost}`;
   document.getElementById('tick-num')!.textContent = `T+${String(state.tick).padStart(2, '0')}`;
-  (document.getElementById('btn-surrender') as HTMLButtonElement).disabled = !!state.winner;
+
+  document.querySelectorAll<HTMLButtonElement>('#mode-group button').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.mode === state!.mode);
+  });
+
+  const surrenderBtn = document.getElementById('btn-surrender') as HTMLButtonElement;
+  surrenderBtn.hidden = state.mode === 'eve';
+  surrenderBtn.disabled = !!state.winner;
+
+  const hintEl = document.getElementById('board-hint')!;
+  if (state.mode === 'eve') {
+    hintEl.innerHTML = '观战模式（AI 打 AI）：双方各 20 步兵 + 4 炮兵自动博弈 · 按 <code>Space</code> 开始/暂停 · <code>N</code> 单步推演';
+  } else {
+    hintEl.innerHTML = '人打 AI：点蓝方兵牌选中（<code>Shift+点击</code>多选，或右侧一键全选） → 点目标格行军/近战/炮击 · <code>Space</code> 1秒脉冲 · <code>N</code> 单步';
+  }
 
   const banner = document.getElementById('victory-banner')!;
   if (state.winner) {
-    const settleTip = currentUser
-      ? state.settled
-        ? '（已写入 SQLite 结算档案）'
-        : ''
-      : '（未登录游客局，不写入 SQLite 战绩）';
+    const settleTip =
+      state.mode === 'eve'
+        ? '（AI 自动推演局，不计入个人战绩）'
+        : currentUser
+          ? state.settled
+            ? '（已写入 SQLite 结算档案）'
+            : ''
+          : '（未登录游客局，不写入 SQLite）';
     banner.hidden = false;
-    banner.textContent = `${state.win_reason || '战役结束'} ${settleTip}`;
+    banner.textContent = `${state.win_reason || '会战结束'} ${settleTip}`;
   } else {
     banner.hidden = true;
   }
 
   renderBoard(state);
+  renderBatchCard(state);
   renderInspector(state);
 
   const logList = document.getElementById('log-list')!;
   logList.replaceChildren();
-  for (const line of state.logs.slice(0, 20)) {
+  for (const line of state.logs.slice(0, 22)) {
     const li = document.createElement('li');
     li.textContent = line;
     logList.append(li);
   }
 }
+
+document.getElementById('mode-group')!.addEventListener('click', (ev) => {
+  const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>('button');
+  if (!btn || !btn.dataset.mode) return;
+  void startMode(btn.dataset.mode as GameMode);
+});
 
 document.getElementById('speed-group')!.addEventListener('click', (ev) => {
   const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>('button');
@@ -840,20 +896,14 @@ document.getElementById('btn-step')!.addEventListener('click', () => {
 });
 
 document.getElementById('btn-surrender')!.addEventListener('click', async () => {
-  if (!state || state.winner) return;
+  if (!state || state.winner || state.mode === 'eve') return;
   setPaused(true);
   state = await api<GameState>('/api/surrender', {});
   if (currentUser) await refreshUser();
   render();
 });
 
-document.getElementById('btn-reset')!.addEventListener('click', async () => {
-  setPaused(true);
-  state = await api<GameState>('/api/reset', {});
-  selectedUnitIds = ['b-art-1'];
-  selectedHex = null;
-  render();
-});
+document.getElementById('btn-reset')!.addEventListener('click', () => void startMode());
 
 async function submitAuth(mode: 'login' | 'register') {
   const username = (document.getElementById('auth-username') as HTMLInputElement).value.trim();
@@ -889,7 +939,7 @@ window.addEventListener('keydown', (ev) => {
   } else if (ev.key === 'n' || ev.key === 'N') {
     setPaused(true);
     void advanceTick();
-  } else if ((ev.key === 'h' || ev.key === 'H') && selectedUnitIds.length > 0 && state) {
+  } else if ((ev.key === 'h' || ev.key === 'H') && selectedUnitIds.length > 0 && state && state.mode === 'pve') {
     const u = state.units.find((x) => x.id === selectedUnitIds[0]);
     if (u) void issueOrder(selectedUnitIds, u.pos, true);
   } else if (ev.key === 'Escape') {
@@ -920,7 +970,7 @@ function loop(now: number) {
 (async () => {
   await refreshUser();
   state = await api<GameState>('/api/state');
-  selectedUnitIds = ['b-art-1'];
+  selectedUnitIds = state.mode === 'pve' ? ['b-art-01'] : [];
   updateClockUI();
   render();
   lastFrameTs = performance.now();
