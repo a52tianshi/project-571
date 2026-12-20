@@ -42,6 +42,8 @@ type World struct {
 	redCount  []int
 	blueUnits [][]int
 	redUnits  [][]int
+
+	pathScratch PathScratch // A* 复用内存，由 w.mu 保护
 }
 
 func newMatchID() string {
@@ -362,10 +364,10 @@ func (w *World) assignTargetLocked(u *Unit, target Axial) {
 // planPathWithCrowdWeight 使用 O(1) 网格计数数组完成高速 A* 寻路。
 func (w *World) planPathWithCrowdWeight(u Unit, goal Axial, crowdWeight int) []Axial {
 	enemy := u.Faction.Enemy()
-	return FindPath(
+	return w.pathScratch.FindPathGrid(
+		w.Cols, w.Rows,
 		u.Pos,
 		goal,
-		func(a Axial) bool { return w.gridIndex(a) >= 0 },
 		func(from, to Axial) int {
 			cost := HexMoveCost
 			if to != goal && w.factionCountAt(to, enemy) > 0 {
