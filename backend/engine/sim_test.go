@@ -155,3 +155,24 @@ func TestScaledScenarioDeploysSymmetricallyAtEverySize(t *testing.T) {
 		}
 	}
 }
+
+func TestScenarioIsCompanyLevelDivisionTitle(t *testing.T) {
+	w := NewBattleScenario(ModeEvE, AIBalanced, AIBalanced)
+	st := w.Snapshot()
+	if st.ScenarioTitle != "571号师级会战 · 100 vs 100 步炮全歼" {
+		t.Fatalf("unexpected title: %q", st.ScenarioTitle)
+	}
+	for _, u := range st.Units {
+		if u.ID == "b-inf-001" && u.Name != "蓝步兵连 #001" {
+			t.Fatalf("unexpected unit name %q", u.Name)
+		}
+		if u.ID == "r-art-20" && u.Name != "红炮兵连 #20" {
+			t.Fatalf("unexpected unit name %q", u.Name)
+		}
+	}
+	for n, want := range map[int]string{10: "团级", 40: "团级", 41: "师级", 100: "师级", 150: "师级", 151: "军级", 500: "军级", 501: "集团军级", 2500: "集团军级"} {
+		if got := EchelonName(n); got != want {
+			t.Fatalf("EchelonName(%d)=%q want %q", n, got, want)
+		}
+	}
+}

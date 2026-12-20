@@ -722,6 +722,16 @@ fn now_rfc3339() -> String {
     )
 }
 
+/// 按每方连数给出相当的建制层级（与 Go 版 `EchelonName` 一致）。
+pub fn echelon_name(per_side: i32) -> &'static str {
+    match per_side {
+        n if n <= 40 => "团级",
+        n if n <= 150 => "师级",
+        n if n <= 500 => "军级",
+        _ => "集团军级",
+    }
+}
+
 struct ScenarioLayout {
     per_side: i32,
     inf: i32,
@@ -791,9 +801,9 @@ impl World {
             blue_ai,
             red_ai,
             per_side: lay.per_side,
-            scenario_title: format!("571号大会战 · {} vs {} 步炮全歼", lay.per_side, lay.per_side),
+            scenario_title: format!("571号{}会战 · {} vs {} 步炮全歼", echelon_name(lay.per_side), lay.per_side, lay.per_side),
             scenario_desc: format!(
-                "{}×{} 战场，双方各 {} 支普通步兵 + {} 支普通炮兵（共 {} 支部队）。堆叠仅降攻击、防御不变；全歼对手获胜。",
+                "{}×{} 战场，每个牌子为 1 个连（格宽约 500 m，一回合约 5 分钟）。双方各 {} 个步兵连 + {} 个炮兵连（共 {} 个连）。堆叠仅降攻击、防御不变；全歼对手获胜。",
                 cols, rows, lay.inf, lay.art, lay.per_side * 2
             ),
             cols,
@@ -834,7 +844,7 @@ impl World {
                     }
                     w.spawn(
                         format!("{}-inf-{:0width$}", id_prefix, inf_no, width = id_width),
-                        format!("{}步兵 #{:0width$}", tag, inf_no, width = id_width),
+                        format!("{}步兵连 #{:0width$}", tag, inf_no, width = id_width),
                         faction,
                         UnitKind::Infantry,
                         col_of(c),
@@ -851,7 +861,7 @@ impl World {
                     }
                     w.spawn(
                         format!("{}-art-{:0width$}", id_prefix, art_no, width = art_width),
-                        format!("{}炮兵 #{:0width$}", tag, art_no, width = art_width),
+                        format!("{}炮兵连 #{:0width$}", tag, art_no, width = art_width),
                         faction,
                         UnitKind::Artillery,
                         col_of(c),
@@ -866,13 +876,13 @@ impl World {
         let total = lay.per_side * 2;
         if mode == GameMode::Eve {
             w.logs = vec![format!(
-                "[T+00] {} vs {} 军团级推演就绪（共 {} 支部队）：蓝方【{}】 vs 红方【{}】。可开启 4× 或 10× 超频观战！",
-                lay.per_side, lay.per_side, total, blue_ai.name(), red_ai.name()
+                "[T+00] {} vs {} {}推演就绪（共 {} 个连）：蓝方【{}】 vs 红方【{}】。可开启 4× 或 10× 超频观战！",
+                lay.per_side, lay.per_side, echelon_name(lay.per_side), total, blue_ai.name(), red_ai.name()
             )];
         } else {
             w.logs = vec![format!(
-                "[T+00] {} vs {} 大会战就绪：支持在空白处【按住鼠标左键拖拽框选】成片部队下令！对手红方为【{}】。",
-                lay.per_side, lay.per_side, red_ai.name()
+                "[T+00] {} vs {} {}会战就绪：支持在空白处【按住鼠标左键拖拽框选】成片部队下令！对手红方为【{}】。",
+                lay.per_side, lay.per_side, echelon_name(lay.per_side), red_ai.name()
             )];
         }
         w
@@ -1594,16 +1604,16 @@ impl World {
         }
         if red_alive == 0 {
             self.winner = Some(Faction::Blue);
-            self.win_reason = format!("蓝方【{}】全歼红方全部 {} 支部队，赢得大会战！", self.blue_ai.name(), n);
+            self.win_reason = format!("蓝方【{}】全歼红方全部 {} 个连，赢得会战！", self.blue_ai.name(), n);
             if self.mode == GameMode::Pve {
-                self.win_reason = format!("蓝方全歼红方全部 {} 支部队，赢得大会战胜利！", n);
+                self.win_reason = format!("蓝方全歼红方全部 {} 个连，赢得会战胜利！", n);
             }
             self.add_log(self.win_reason.clone());
             return;
         }
         if blue_alive == 0 {
             self.winner = Some(Faction::Red);
-            self.win_reason = format!("红方【{}】全歼蓝方全部 {} 支部队，赢得大会战！", self.red_ai.name(), n);
+            self.win_reason = format!("红方【{}】全歼蓝方全部 {} 个连，赢得会战！", self.red_ai.name(), n);
             self.add_log(self.win_reason.clone());
         }
     }

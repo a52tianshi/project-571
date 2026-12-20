@@ -21,15 +21,31 @@ func randomSeedPair() (uint64, uint64) {
 	return s1, s2
 }
 
-// DefaultUnitsPerSide 是标准会战的每方兵力（80 步兵 + 20 炮兵）。
+// DefaultUnitsPerSide 是标准会战的每方兵力（80 步兵连 + 20 炮兵连）。
 const DefaultUnitsPerSide = 100
 
 // MaxUnitsPerSide 限制可配置规模的上限，防止一次请求拖垮服务端内存与单步耗时。
 const MaxUnitsPerSide = 2500
 
-// NewBattleScenario 创建标准 100 vs 100 集团军级会战沙盘（32×24 六角格，全场 200 支部队）。
+// NewBattleScenario 创建标准 100 vs 100 师级会战沙盘（32×24 六角格，全场 200 个连）。
+// 每个牌子 = 1 个连（步兵连 / 炮兵连）；格宽约 500 m，一回合约 5 分钟。
 func NewBattleScenario(mode GameMode, blueAI, redAI AIDoctrine) *World {
 	return NewScaledScenario(mode, blueAI, redAI, DefaultUnitsPerSide)
+}
+
+// EchelonName 按每方连数给出相当的建制层级（1 个连约 100~150 人；粗略经验值）：
+// ≤40 连约一个团，≤150 连约一个师，≤500 连约一个军，更多则为集团军级。
+func EchelonName(perSide int) string {
+	switch {
+	case perSide <= 40:
+		return "团级"
+	case perSide <= 150:
+		return "师级"
+	case perSide <= 500:
+		return "军级"
+	default:
+		return "集团军级"
+	}
 }
 
 // scenarioLayout 依据每方兵力推导棋盘与阵型：
@@ -64,7 +80,7 @@ func newScenarioLayout(perSide int) scenarioLayout {
 	}
 }
 
-// NewScaledScenario 创建每方 perSide 支部队（80% 步兵 + 20% 炮兵）的对称会战沙盘。
+// NewScaledScenario 创建每方 perSide 个连（80% 步兵连 + 20% 炮兵连）的对称会战沙盘。
 // perSide = 100 时与标准 NewBattleScenario 的部署逐格一致。
 func NewScaledScenario(mode GameMode, blueAI, redAI AIDoctrine, perSide int) *World {
 	s1, s2 := randomSeedPair()
@@ -106,8 +122,8 @@ func NewScaledScenarioSeeded(mode GameMode, blueAI, redAI AIDoctrine, perSide in
 		BlueAI:        blueAI,
 		RedAI:         redAI,
 		PerSide:       lay.perSide,
-		ScenarioTitle: fmt.Sprintf("571号大会战 · %d vs %d 步炮全歼", lay.perSide, lay.perSide),
-		ScenarioDesc: fmt.Sprintf("%d×%d 战场，双方各 %d 支普通步兵 + %d 支普通炮兵（共 %d 支部队）。堆叠仅降攻击、防御不变；全歼对手获胜。",
+		ScenarioTitle: fmt.Sprintf("571号%s会战 · %d vs %d 步炮全歼", EchelonName(lay.perSide), lay.perSide, lay.perSide),
+		ScenarioDesc: fmt.Sprintf("%d×%d 战场，每个牌子为 1 个连（格宽约 500 m，一回合约 5 分钟）。双方各 %d 个步兵连 + %d 个炮兵连（共 %d 个连）。堆叠仅降攻击、防御不变；全歼对手获胜。",
 			cols, rows, lay.inf, lay.art, lay.perSide*2),
 		Cols:      cols,
 		Rows:      rows,
@@ -170,7 +186,7 @@ func NewScaledScenarioSeeded(mode GameMode, blueAI, redAI AIDoctrine, perSide in
 				}
 				spawn(
 					fmt.Sprintf("%s-inf-%0*d", idPrefix, idWidth, infNo),
-					fmt.Sprintf("%s步兵 #%0*d", sd.tag, idWidth, infNo),
+					fmt.Sprintf("%s步兵连 #%0*d", sd.tag, idWidth, infNo),
 					sd.faction, UnitInfantry, colOf(c), row,
 				)
 				infNo++
@@ -185,7 +201,7 @@ func NewScaledScenarioSeeded(mode GameMode, blueAI, redAI AIDoctrine, perSide in
 				}
 				spawn(
 					fmt.Sprintf("%s-art-%0*d", idPrefix, artWidth, artNo),
-					fmt.Sprintf("%s炮兵 #%0*d", sd.tag, artWidth, artNo),
+					fmt.Sprintf("%s炮兵连 #%0*d", sd.tag, artWidth, artNo),
 					sd.faction, UnitArtillery, colOf(c), row,
 				)
 				artNo++
@@ -196,13 +212,13 @@ func NewScaledScenarioSeeded(mode GameMode, blueAI, redAI AIDoctrine, perSide in
 	w.rebuildOccupancy()
 	if mode == ModeEvE {
 		w.Logs = []string{
-			fmt.Sprintf("[T+00] %d vs %d 军团级推演就绪（共 %d 支部队）：蓝方【%s】 vs 红方【%s】。可开启 4× 或 10× 超频观战！",
-				lay.perSide, lay.perSide, lay.perSide*2, DoctrineName(blueAI), DoctrineName(redAI)),
+			fmt.Sprintf("[T+00] %d vs %d %s推演就绪（共 %d 个连）：蓝方【%s】 vs 红方【%s】。可开启 4× 或 10× 超频观战！",
+				lay.perSide, lay.perSide, EchelonName(lay.perSide), lay.perSide*2, DoctrineName(blueAI), DoctrineName(redAI)),
 		}
 	} else {
 		w.Logs = []string{
-			fmt.Sprintf("[T+00] %d vs %d 大会战就绪：支持在空白处【按住鼠标左键拖拽框选】成片部队下令！对手红方为【%s】。",
-				lay.perSide, lay.perSide, DoctrineName(redAI)),
+			fmt.Sprintf("[T+00] %d vs %d %s会战就绪：支持在空白处【按住鼠标左键拖拽框选】成片部队下令！对手红方为【%s】。",
+				lay.perSide, lay.perSide, EchelonName(lay.perSide), DoctrineName(redAI)),
 		}
 	}
 	return w

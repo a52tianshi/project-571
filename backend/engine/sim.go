@@ -862,16 +862,16 @@ func (w *World) checkVictory() {
 	}
 	if redAlive == 0 {
 		w.Winner = FactionBlue
-		w.WinReason = fmt.Sprintf("蓝方【%s】全歼红方全部 %d 支部队，赢得大会战！", DoctrineName(w.BlueAI), w.perSideCount())
+		w.WinReason = fmt.Sprintf("蓝方【%s】全歼红方全部 %d 个连，赢得会战！", DoctrineName(w.BlueAI), w.perSideCount())
 		if w.Mode == ModePvE {
-			w.WinReason = fmt.Sprintf("蓝方全歼红方全部 %d 支部队，赢得大会战胜利！", w.perSideCount())
+			w.WinReason = fmt.Sprintf("蓝方全歼红方全部 %d 个连，赢得会战胜利！", w.perSideCount())
 		}
 		w.addLog(w.WinReason)
 		return
 	}
 	if blueAlive == 0 {
 		w.Winner = FactionRed
-		w.WinReason = fmt.Sprintf("红方【%s】全歼蓝方全部 %d 支部队，赢得大会战！", DoctrineName(w.RedAI), w.perSideCount())
+		w.WinReason = fmt.Sprintf("红方【%s】全歼蓝方全部 %d 个连，赢得会战！", DoctrineName(w.RedAI), w.perSideCount())
 		w.addLog(w.WinReason)
 	}
 }

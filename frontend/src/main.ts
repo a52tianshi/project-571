@@ -30,7 +30,7 @@ let pulseElapsedMs = 0;
 let lastFrameTs = performance.now();
 let tickInFlight = false;
 
-// 拖拽框选状态（支持鼠标拉框一次圈选几十支部队）
+// 拖拽框选状态（支持鼠标拉框一次圈选几十个连）
 let dragStart: Point | null = null;
 let dragCurrent: Point | null = null;
 let suppressClickOnce = false;
@@ -861,7 +861,7 @@ function renderBatchCard(st: GameState) {
 
     const p = document.createElement('div');
     p.style.cssText = 'font-size:11.5px;color:var(--muted);line-height:1.45;';
-    p.innerHTML = '100 vs 100 推演：按 <code>Space</code> 或开启顶栏 <code>4× / 10×</code> 超频，观察 200 支部队阵线对撞！';
+    p.innerHTML = `${st.units_per_side} vs ${st.units_per_side} 推演（每牌 1 个连）：按 <code>Space</code> 或开启顶栏 <code>4× / 10×</code> 超频，观察 ${st.units_per_side * 2} 个连阵线对撞！`;
     card.append(p);
     return;
   }
@@ -925,7 +925,7 @@ function renderInspector(st: GameState) {
     const tpl = st.templates[unit.kind];
     const header = document.createElement('div');
     header.className = 'unit-header';
-    header.innerHTML = `<strong>${selectedUnitIds.length > 1 ? `框选编队 (${selectedUnitIds.length} 支部队)` : unit.name}</strong><span class="faction-pill ${unit.faction}">${unit.faction === 'blue' ? '蓝方' : '红方'}</span>`;
+    header.innerHTML = `<strong>${selectedUnitIds.length > 1 ? `框选编队 (${selectedUnitIds.length} 个连)` : unit.name}</strong><span class="faction-pill ${unit.faction}">${unit.faction === 'blue' ? '蓝方' : '红方'}</span>`;
     box.append(header);
 
     const rangeDesc = tpl.range >= 2 ? `${tpl.range} 格（跨格炮击）` : '1 格（相邻近战）';
