@@ -462,14 +462,18 @@ func (w *World) checkRangedStandoff() {
 	}
 }
 
+// LethalityFactor 是全局杀伤系数：所有伤害（炮击、步兵火力、近战）统一乘以它。
+// 按 1 回合≈5 分钟，原数值下一个连从受伤到覆没中位数只要约 50 分钟，下调到 40%。
+const LethalityFactor = 0.4
+
 func computeCasualties(attackPower, defensePower float64) float64 {
 	if attackPower <= 0 {
 		return 0
 	}
 	if attackPower <= defensePower {
-		return math.Max(1.5, attackPower*0.14)
+		return math.Max(1.5, attackPower*0.14) * LethalityFactor
 	}
-	return math.Max(1.5, defensePower*0.14+(attackPower-defensePower)*0.38)
+	return math.Max(1.5, defensePower*0.14+(attackPower-defensePower)*0.38) * LethalityFactor
 }
 
 // InfantryFireFactor 是步兵远程火力相对其近战攻击力的折扣。

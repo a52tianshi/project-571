@@ -675,14 +675,17 @@ fn doctrine_weights(d: Doctrine) -> DoctrineWeights {
     }
 }
 
+/// 全局杀伤系数（与 Go `LethalityFactor` 一致）：所有伤害统一乘以它。
+pub const LETHALITY_FACTOR: f64 = 0.4;
+
 fn compute_casualties(attack_power: f64, defense_power: f64) -> f64 {
     if attack_power <= 0.0 {
         return 0.0;
     }
     if attack_power <= defense_power {
-        return f64::max(1.5, attack_power * 0.14);
+        return f64::max(1.5, attack_power * 0.14) * LETHALITY_FACTOR;
     }
-    f64::max(1.5, defense_power * 0.14 + (attack_power - defense_power) * 0.38)
+    f64::max(1.5, defense_power * 0.14 + (attack_power - defense_power) * 0.38) * LETHALITY_FACTOR
 }
 
 pub const DEFAULT_UNITS_PER_SIDE: i32 = 100;
