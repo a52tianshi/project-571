@@ -24,9 +24,12 @@ func randomSeedPair() (uint64, uint64) {
 // 地图留白（单位：格，1 格约 0.5 km）。炮兵射程 10 格，所以开局两军之间要远大于 10 格，
 // 让双方有一段机动、接敌、炮兵抢射程的过程；南北走廊留给迂回包抄。
 const (
-	FrontGapCols   = 24 // 两军前沿之间的接敌带（约 12 km）
-	FlankRows      = 6  // 南北各留的包抄走廊行数（约 2.6 km）
-	RearMarginCols = 6  // 东西两端炮线后方的空地（约 3 km）
+	FrontGapCols   = 24 // 基础地图：两军前沿之间的接敌带
+	FlankRows      = 6  // 基础地图：南北各留的包抄走廊行数
+	RearMarginCols = 6  // 基础地图：东西两端炮线后方的空地
+	// MapScale：在基础地图上把长、宽各放大的倍数。阵型大小不变，多出的行平分给南北走廊，
+	// 后方空地同样放大，其余列全部加到两军之间的接敌带。
+	MapScale = 2
 )
 
 // DefaultUnitsPerSide 是标准会战的每方兵力（80 步兵连 + 20 炮兵连）。
@@ -63,6 +66,7 @@ type scenarioLayout struct {
 	perSide, inf, art         int
 	depRows, infCols, artCols int
 	cols, rows                int
+	rearCols, flankRows       int // 放大后实际的后方空地列数、南北走廊行数
 }
 
 func newScenarioLayout(perSide int) scenarioLayout {
@@ -84,11 +88,16 @@ func newScenarioLayout(perSide int) scenarioLayout {
 	}
 	infCols := (inf + depRows - 1) / depRows
 	artCols := (art + depRows - 1) / depRows
+	baseCols := 2*(RearMarginCols+artCols+infCols) + FrontGapCols
+	baseRows := depRows + 2*FlankRows
+	rows := baseRows * MapScale
 	return scenarioLayout{
 		perSide: perSide, inf: inf, art: art,
 		depRows: depRows, infCols: infCols, artCols: artCols,
-		cols: 2*(RearMarginCols+artCols+infCols) + FrontGapCols,
-		rows: depRows + 2*FlankRows,
+		cols:      baseCols * MapScale,
+		rows:      rows,
+		rearCols:  RearMarginCols * MapScale,
+		flankRows: (rows - depRows) / 2,
 	}
 }
 
@@ -164,7 +173,7 @@ func NewScaledScenarioSeeded(mode GameMode, blueAI, redAI AIDoctrine, perSide in
 	}
 
 	// 蓝方：步兵由最前列（最靠近中线）向后逐列填充，炮兵占据最靠后的若干列；红方按棋盘中心镜像。
-	frontCol := RearMarginCols + lay.artCols + lay.infCols - 1
+	frontCol := lay.rearCols + lay.artCols + lay.infCols - 1
 	idWidth := len(fmt.Sprint(lay.inf))
 	if idWidth < 3 {
 		idWidth = 3
@@ -200,7 +209,7 @@ func NewScaledScenarioSeeded(mode GameMode, blueAI, redAI AIDoctrine, perSide in
 		infNo := 1
 	infLoop:
 		for c := frontCol; c > frontCol-lay.infCols; c-- {
-			for row := FlankRows; row < FlankRows+lay.depRows; row++ {
+			for row := lay.flankRows; row < lay.flankRows+lay.depRows; row++ {
 				if infNo > lay.inf {
 					break infLoop
 				}
@@ -214,8 +223,8 @@ func NewScaledScenarioSeeded(mode GameMode, blueAI, redAI AIDoctrine, perSide in
 		}
 		artNo := 1
 	artLoop:
-		for c := RearMarginCols + lay.artCols - 1; c >= RearMarginCols; c-- {
-			for row := FlankRows; row < FlankRows+lay.depRows; row++ {
+		for c := lay.rearCols + lay.artCols - 1; c >= lay.rearCols; c-- {
+			for row := lay.flankRows; row < lay.flankRows+lay.depRows; row++ {
 				if artNo > lay.art {
 					break artLoop
 				}

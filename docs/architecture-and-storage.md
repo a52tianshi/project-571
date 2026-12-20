@@ -8,7 +8,7 @@
 
 | 数据类别 | 存储介质 | 触发时机 | 数据库读写频率 |
 |---|---|---|---|
-| **单局活跃沙盘**（默认 1472 格地图、200 个连的坐标/兵力/命令、交战事件、日志） | Go 内存 `Server.matches` | `/api/state`、`/api/order`、`/api/tick` | **0 次 SQLite 读写** |
+| **单局活跃沙盘**（默认 5888 格地图、200 个连的坐标/兵力/命令、交战事件、日志） | Go 内存 `Server.matches` | `/api/state`、`/api/order`、`/api/tick` | **0 次 SQLite 读写** |
 | **会话鉴权缓存** | Go 内存 `Server.sessions` | 每次请求读 Cookie 命中内存 Map | **对局期间 0 次 SQLite 读取** |
 | **账号注册 / 登录 / 登出** | SQLite（`users`、`sessions`） | 用户主动操作 | 低频单次写入 |
 | **人打 AI (`pve`) 胜负结算归档** | SQLite（`match_records` + `users` 胜负场次） | `pve` 对局一方全灭或点击「收兵结算」时 | **每局仅 1 次 SQLite 事务写入**（`AI 打 AI` 观战局不写库） |

@@ -72,7 +72,7 @@ func Test100vs100PerformanceAndVariance(t *testing.T) {
 	w2 := NewBattleScenario(ModeEvE, AISpearhead, AIDispersed)
 
 	start := time.Now()
-	const steps = 25
+	const steps = 80 // 地图放大后两军约在第 40~60 回合才接触
 	for step := 0; step < steps; step++ {
 		w1.Step()
 		w2.Step()
@@ -99,8 +99,8 @@ func TestScaledScenarioDeploysSymmetricallyAtEverySize(t *testing.T) {
 	if std.Cols != sc.Cols || std.Rows != sc.Rows || len(std.Units) != len(sc.Units) {
 		t.Fatalf("size mismatch: %dx%d/%d vs %dx%d/%d", std.Cols, std.Rows, len(std.Units), sc.Cols, sc.Rows, len(sc.Units))
 	}
-	if std.Cols != 46 || std.Rows != 32 {
-		t.Fatalf("standard board must be 46x32, got %dx%d", std.Cols, std.Rows)
+	if std.Cols != 92 || std.Rows != 64 {
+		t.Fatalf("standard board must be 92x64, got %dx%d", std.Cols, std.Rows)
 	}
 
 	for _, n := range []int{10, 50, 100, 250, 400, 1000, 2500} {
@@ -124,7 +124,8 @@ func TestScaledScenarioDeploysSymmetricallyAtEverySize(t *testing.T) {
 			}
 			seen[u.Pos] = u.ID
 			col, row := AxialToOffset(u.Pos)
-			if col < 0 || col >= w.Cols || row < FlankRows || row >= w.Rows-FlankRows {
+			fr := newScenarioLayout(n).flankRows
+			if col < 0 || col >= w.Cols || row < fr || row >= w.Rows-fr {
 				t.Fatalf("n=%d: %s out of deployment zone (%d,%d) on %dx%d", n, u.ID, col, row, w.Cols, w.Rows)
 			}
 			if u.Faction == FactionBlue {

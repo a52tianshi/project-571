@@ -734,6 +734,8 @@ pub const COUNTER_HOLD_TICKS: i32 = 90;
 pub const FRONT_GAP_COLS: i32 = 24;
 pub const FLANK_ROWS: i32 = 6;
 pub const REAR_MARGIN_COLS: i32 = 6;
+/// 基础地图长宽各放大的倍数（与 Go `MapScale` 一致）。
+pub const MAP_SCALE: i32 = 2;
 pub const MAX_UNITS_PER_SIDE: i32 = 2500;
 
 fn go_round_div(a: i32, b: i32) -> i32 {
@@ -803,6 +805,8 @@ struct ScenarioLayout {
     art_cols: i32,
     cols: i32,
     rows: i32,
+    rear_cols: i32,
+    flank_rows: i32,
 }
 
 fn scenario_layout(per_side: i32) -> ScenarioLayout {
@@ -826,8 +830,10 @@ fn scenario_layout(per_side: i32) -> ScenarioLayout {
         dep_rows,
         inf_cols,
         art_cols,
-        cols: 2 * (REAR_MARGIN_COLS + art_cols + inf_cols) + FRONT_GAP_COLS,
-        rows: dep_rows + 2 * FLANK_ROWS,
+        cols: (2 * (REAR_MARGIN_COLS + art_cols + inf_cols) + FRONT_GAP_COLS) * MAP_SCALE,
+        rows: (dep_rows + 2 * FLANK_ROWS) * MAP_SCALE,
+        rear_cols: REAR_MARGIN_COLS * MAP_SCALE,
+        flank_rows: ((dep_rows + 2 * FLANK_ROWS) * MAP_SCALE - dep_rows) / 2,
     }
 }
 
@@ -895,7 +901,7 @@ impl World {
         };
         w.rebuild_index();
 
-        let front_col = REAR_MARGIN_COLS + lay.art_cols + lay.inf_cols - 1;
+        let front_col = lay.rear_cols + lay.art_cols + lay.inf_cols - 1;
         let id_width = (lay.inf.to_string().len()).max(3);
         let art_width = (lay.art.to_string().len()).max(2);
         for (faction, tag, id_prefix, mirror) in
@@ -905,7 +911,7 @@ impl World {
             let row_of = |r: i32| if mirror { rows - 1 - r } else { r };
             let mut inf_no = 1;
             'inf: for c in ((front_col - lay.inf_cols + 1)..=front_col).rev() {
-                for row in FLANK_ROWS..(FLANK_ROWS + lay.dep_rows) {
+                for row in lay.flank_rows..(lay.flank_rows + lay.dep_rows) {
                     if inf_no > lay.inf {
                         break 'inf;
                     }
@@ -921,8 +927,8 @@ impl World {
                 }
             }
             let mut art_no = 1;
-            'art: for c in (REAR_MARGIN_COLS..(REAR_MARGIN_COLS + lay.art_cols)).rev() {
-                for row in FLANK_ROWS..(FLANK_ROWS + lay.dep_rows) {
+            'art: for c in (lay.rear_cols..(lay.rear_cols + lay.art_cols)).rev() {
+                for row in lay.flank_rows..(lay.flank_rows + lay.dep_rows) {
                     if art_no > lay.art {
                         break 'art;
                     }
