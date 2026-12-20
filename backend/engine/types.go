@@ -25,18 +25,15 @@ func (f Faction) Enemy() Faction {
 	}
 }
 
-// HexMoveCost 无地形差异，每进入相邻一格统一需要的机动点数（例如速度 3 需 2 回合/格，速度 6 需 1 回合/格）。
+// HexMoveCost 全图每格统一机动距离（例如速度 3 需 2 回合/格，速度 6 需 1 回合/格）。
 const HexMoveCost = 6
 
-// Tile 单个六角格（无地形修正，仅记录控制权与战略据点）。
+// Tile 纯净六角格（无地形、无据点、无大本营偷家，仅记录坐标与战线控制染色）。
 type Tile struct {
-	Pos          Axial   `json:"pos"`
-	Col          int     `json:"col"`
-	Row          int     `json:"row"`
-	Name         string  `json:"name,omitempty"`
-	Controller   Faction `json:"controller"`
-	IsHQ         Faction `json:"is_hq,omitempty"` // 大本营所在格
-	VictoryPoint int     `json:"victory_point"`   // 战略据点分值
+	Pos        Axial   `json:"pos"`
+	Col        int     `json:"col"`
+	Row        int     `json:"row"`
+	Controller Faction `json:"controller"`
 }
 
 // StackEfficiency 计算同格堆叠效率乘子：
@@ -49,12 +46,12 @@ func StackEfficiency(friendlyCount int) float64 {
 	return math.Round(raw*100) / 100
 }
 
-// BattalionType 基础步兵营模块（极简属性：兵力、攻击、防御、射程、速度）。
+// BattalionType 基础营级模块（极简属性：兵力、攻击、防御、射程、速度）。
 type BattalionType string
 
 const (
-	BnRifle    BattalionType = "rifle"     // 步枪营：射程1，均衡近战与驻防
-	BnAssault  BattalionType = "assault"   // 突击步兵营：射程1，高攻高速
+	BnRifle    BattalionType = "rifle"     // 步枪营：射程1，均衡近战与抗线
+	BnAssault  BattalionType = "assault"   // 突击营：射程1，高攻高速包抄
 	BnMortar   BattalionType = "mortar"    // 迫击炮营：射程2，跨格支援
 	BnHeavyArt BattalionType = "heavy_art" // 山炮营：射程3，远距轰击
 )
@@ -76,7 +73,7 @@ var BattalionSpecs = map[BattalionType]BattalionSpec{
 	BnHeavyArt: {Name: "山炮营", Strength: 60, Morale: 100, Attack: 19, Defense: 5, Range: 3, Speed: 2},
 }
 
-// DivisionTemplate 部队编制模板（单一攻击、防御、射程、速度）。
+// DivisionTemplate 部队编制模板。
 type DivisionTemplate struct {
 	ID          string          `json:"id"`
 	Name        string          `json:"name"`
@@ -149,7 +146,7 @@ type CombatEvent struct {
 	Destroyed int     `json:"destroyed"`
 }
 
-// GameState 完整单局内存快照。
+// GameState 完整单局内存快照（唯一胜负目标：全歼敌军）。
 type GameState struct {
 	MatchID       string                      `json:"match_id"`
 	ScenarioTitle string                      `json:"scenario_title"`
@@ -161,9 +158,10 @@ type GameState struct {
 	Winner        Faction                     `json:"winner,omitempty"`
 	WinReason     string                      `json:"win_reason,omitempty"`
 	Settled       bool                        `json:"settled"`
-	BlueVP        int                         `json:"blue_vp"`
-	RedVP         int                         `json:"red_vp"`
-	TargetVP      int                         `json:"target_vp"`
+	BlueUnits     int                         `json:"blue_units"`
+	RedUnits      int                         `json:"red_units"`
+	BlueStrength  int                         `json:"blue_strength"`
+	RedStrength   int                         `json:"red_strength"`
 	BlueLost      int                         `json:"blue_lost"`
 	RedDestroyed  int                         `json:"red_destroyed"`
 	StartedAt     time.Time                   `json:"started_at"`

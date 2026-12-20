@@ -45,11 +45,10 @@ app.innerHTML = `
       <span class="code-badge">PROJECT 571</span>
       <h1 class="scenario-title" id="scenario-title">战役沙盘加载中…</h1>
       <div class="vp-bar">
-        <span>据点分</span>
-        <span class="vp-blue" id="vp-blue">蓝 0</span>
-        <span>:</span>
-        <span class="vp-red" id="vp-red">红 0</span>
-        <span id="vp-target" style="color:var(--muted)">/ 10</span>
+        <span>存活兵力</span>
+        <span class="vp-blue" id="force-blue">蓝 0队 (0)</span>
+        <span>vs</span>
+        <span class="vp-red" id="force-red">红 0队 (0)</span>
         <span style="color:var(--border)">|</span>
         <span id="casualty-stat" style="color:var(--muted)">歼敌 0 · 战损 0</span>
       </div>
@@ -77,18 +76,18 @@ app.innerHTML = `
       <div id="victory-banner" class="victory-banner" hidden></div>
       <svg id="hex-svg" xmlns="http://www.w3.org/2000/svg"></svg>
       <div class="board-hint">
-        操作：点<strong>蓝方兵牌</strong>选中 → 点目标格下达<strong>行军 / 近战 / 跨格炮击</strong> · <code>Space</code> 1秒脉冲 · <code>N</code> 单步 · <code>H</code> 固守
+        目标：<strong>全歼红方全部部队</strong> · 点<strong>蓝方兵牌</strong>选中 → 点目标格下达<strong>行军 / 近战 / 跨格炮击</strong> · <code>Space</code> 1秒脉冲 · <code>N</code> 单步 · <code>H</code> 固守
       </div>
     </div>
     <aside class="inspector">
       <section class="card" id="selection-card"></section>
       <section class="card">
-        <h3><span>核心规则</span><span>CORE</span></h3>
+        <h3><span>核心规则</span><span>ANNIHILATION</span></h3>
         <div style="font-size:12px;color:var(--muted);line-height:1.55;">
-          • <strong>极简攻防</strong>：仅保留<strong>攻击、防御、射程、速度、兵力</strong>（无地形、无复杂穿深）。<br/>
+          • <strong>胜负条件</strong>：无据点抢分，<strong>全歼对方全部部队</strong>即获胜。<br/>
           • <strong>近战 + 远程</strong>：步兵相邻 1 格近战互射；迫击炮(2格)、山炮(3格)橙圈内跨格轰击不吃反击。<br/>
           • <strong>堆叠与夹击</strong>：同格无限堆叠，但每多 1 队攻防 <code>-18%</code>；分格多路围攻享 <code>+20%/路</code> 夹击加成。<br/>
-          • <strong>士气条</strong>：本版保留展示但暂不生效，兵力归零即全歼。
+          • <strong>战术 AI</strong>：红方会自动集火残血/脆皮火炮、分格扇形包抄，且迫击炮被贴脸会后撤拉扯。
         </div>
       </section>
       <section class="card">
@@ -222,7 +221,7 @@ async function openHistoryModal() {
   try {
     const res = await api<{ records: MatchRecord[] }>('/api/matches/history');
     if (res.records.length === 0) {
-      box.innerHTML = '<p style="font-size:13px;color:var(--muted);">暂无已结算战役。完成或收兵结算一局后将自动记录在此。</p>';
+      box.innerHTML = '<p style="font-size:13px;color:var(--muted);">暂无已结算战役。完成全歼或收兵结算后将自动记录在此。</p>';
       return;
     }
     const table = document.createElement('table');
@@ -357,7 +356,7 @@ function renderBoard(st: GameState) {
     );
 
     if (tile.controller === 'blue' || tile.controller === 'red') {
-      const tint = tile.controller === 'blue' ? 'rgba(74, 144, 226, 0.20)' : 'rgba(224, 86, 86, 0.20)';
+      const tint = tile.controller === 'blue' ? 'rgba(74, 144, 226, 0.19)' : 'rgba(224, 86, 86, 0.19)';
       g.append(
         svgNode('polygon', {
           points: hexPolygonPoints(center, HEX_SIZE - 1),
@@ -379,30 +378,6 @@ function renderBoard(st: GameState) {
             'stroke-dasharray': '4 3',
             'pointer-events': 'none',
           }),
-        );
-      }
-    }
-
-    // 战略据点 / 大本营简洁标识（无地形符号）
-    if (tile.victory_point > 0 || tile.name) {
-      g.append(
-        svgNode('circle', {
-          cx: center.x,
-          cy: center.y - 21,
-          r: tile.is_hq ? 5 : 3.6,
-          fill: tile.is_hq ? '#facc15' : '#e2e8f0',
-          stroke: '#0f172a',
-          'stroke-width': 1,
-          'pointer-events': 'none',
-        }),
-      );
-      if (tile.name) {
-        g.append(
-          svgNode(
-            'text',
-            { x: center.x, y: center.y + 26, 'text-anchor': 'middle', fill: '#fef08a', 'font-size': 9.5, 'font-weight': '700', 'pointer-events': 'none' },
-            `${tile.name}${tile.victory_point ? ` ★${tile.victory_point}` : ''}`,
-          ),
         );
       }
     }
@@ -801,10 +776,10 @@ function renderInspector(st: GameState) {
     const info = document.createElement('div');
     info.className = 'stat-grid';
     for (const [k, v] of [
-      ['位置', tile.name || `网格 (${tile.col}, ${tile.row})`],
+      ['坐标', `(${tile.col}, ${tile.row})`],
       ['当前控制', tile.controller === 'blue' ? '蓝方控制' : '红方控制'],
-      ['战略据点分', tile.victory_point ? `★ ${tile.victory_point}` : '—'],
-      ['行军耗时', '统一 6 点距离'],
+      ['驻军', '空地'],
+      ['移动成本', '6 点距离'],
     ]) {
       const row = document.createElement('div');
       row.className = 'stat-row';
@@ -818,9 +793,8 @@ function renderInspector(st: GameState) {
 function render() {
   if (!state) return;
   document.getElementById('scenario-title')!.textContent = state.scenario_title;
-  document.getElementById('vp-blue')!.textContent = `蓝 ${state.blue_vp}`;
-  document.getElementById('vp-red')!.textContent = `红 ${state.red_vp}`;
-  document.getElementById('vp-target')!.textContent = `/ ${state.target_vp}`;
+  document.getElementById('force-blue')!.textContent = `蓝 ${state.blue_units}队 (${state.blue_strength})`;
+  document.getElementById('force-red')!.textContent = `红 ${state.red_units}队 (${state.red_strength})`;
   document.getElementById('casualty-stat')!.textContent = `歼敌 ${state.red_destroyed} · 战损 ${state.blue_lost}`;
   document.getElementById('tick-num')!.textContent = `T+${String(state.tick).padStart(2, '0')}`;
   (document.getElementById('btn-surrender') as HTMLButtonElement).disabled = !!state.winner;

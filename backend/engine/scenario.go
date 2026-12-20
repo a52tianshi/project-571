@@ -2,7 +2,7 @@ package engine
 
 import "time"
 
-// NewSalientScenario 创建纯净六角格沙盘：《571号演习：步炮协同对决》（14×10 无地形网格）。
+// NewSalientScenario 创建纯净歼灭战沙盘：《571号演习：全歼会战》（14×10 无地形、无据点）。
 func NewSalientScenario() *World {
 	const cols, rows = 14, 10
 
@@ -55,34 +55,15 @@ func NewSalientScenario() *World {
 
 	w := &World{
 		MatchID:       newMatchID(),
-		ScenarioTitle: "571号演习：步炮协同对决",
-		ScenarioDesc:  "纯净网格沙盘（无地形干扰）：前排步兵近战卡位、两翼突击营包抄夹击，后排迫击炮/山炮跨格轰击；注意同格多队会触发拥挤惩罚。",
+		ScenarioTitle: "571号演习：步炮全歼会战",
+		ScenarioDesc:  "唯一目标：全歼敌方全部有生力量（无据点抢分）。展开阵线避免堆叠惩罚，利用多路夹击与后排火炮歼敌。",
 		Cols:          cols,
 		Rows:          rows,
-		TargetVP:      10,
 		StartedAt:     time.Now().UTC(),
 		Tiles:         tiles,
 		Templates:     templates,
 	}
 	w.rebuildIndex()
-
-	setHub := func(col, row int, name string, vp int, hq Faction) {
-		t := w.tileAt(OffsetToAxial(col, row))
-		if t == nil {
-			return
-		}
-		t.Name = name
-		t.VictoryPoint = vp
-		t.IsHQ = hq
-	}
-	setHub(0, 4, "蓝方大本营", 3, FactionBlue)
-	setHub(3, 4, "西侧据点", 2, "")
-	setHub(4, 1, "北翼据点", 1, "")
-	setHub(4, 8, "南翼据点", 1, "")
-	setHub(6, 4, "中央据点", 2, "")
-	setHub(8, 4, "东侧据点", 2, "")
-	setHub(11, 4, "红方前哨", 2, "")
-	setHub(13, 4, "红方大本营", 3, FactionRed)
 
 	spawn := func(id, name string, faction Faction, tplID string, col, row int) {
 		tpl := templates[tplID]
@@ -98,6 +79,7 @@ func NewSalientScenario() *World {
 		})
 	}
 
+	// 蓝方 7 支部队
 	spawn("b-inf-1", "第 1 步兵团", FactionBlue, "blue-inf", 4, 3)
 	spawn("b-inf-2", "第 2 步兵团", FactionBlue, "blue-inf", 4, 4)
 	spawn("b-inf-3", "第 3 步兵团", FactionBlue, "blue-inf", 4, 5)
@@ -106,17 +88,18 @@ func NewSalientScenario() *World {
 	spawn("b-mrt-1", "第 1 迫击炮队", FactionBlue, "blue-mortar", 3, 4)
 	spawn("b-art-1", "远程山炮队", FactionBlue, "blue-mtn-art", 3, 4)
 
-	spawn("r-inf-1", "红方第 11 步兵团", FactionRed, "red-inf", 5, 4)
-	spawn("r-asl-1", "红方突击营", FactionRed, "red-assault", 5, 5)
-	spawn("r-mrt-1", "红方迫击炮队", FactionRed, "red-mortar", 6, 4)
-	spawn("r-inf-2", "红方北翼团", FactionRed, "red-inf", 6, 2)
-	spawn("r-inf-3", "红方南翼团", FactionRed, "red-inf", 6, 7)
-	spawn("r-asl-2", "红方机动营", FactionRed, "red-assault", 8, 4)
-	spawn("r-inf-4", "红方警卫团", FactionRed, "red-inf", 12, 4)
+	// 红方 7 支部队
+	spawn("r-inf-1", "红方第 11 步兵团", FactionRed, "red-inf", 6, 3)
+	spawn("r-inf-2", "红方第 12 步兵团", FactionRed, "red-inf", 6, 4)
+	spawn("r-asl-1", "红方中央突击营", FactionRed, "red-assault", 6, 5)
+	spawn("r-mrt-1", "红方第 1 迫击炮队", FactionRed, "red-mortar", 7, 4)
+	spawn("r-mrt-2", "红方第 2 迫击炮队", FactionRed, "red-mortar", 8, 5)
+	spawn("r-asl-2", "红方北翼突击营", FactionRed, "red-assault", 7, 1)
+	spawn("r-inf-3", "红方南翼步兵团", FactionRed, "red-inf", 7, 8)
 
 	w.refreshStackPenalties()
 	w.Logs = []string{
-		"[T+00] 沙盘就绪：仅保留核心【攻击 / 防御 / 射程 / 速度 / 兵力】与同格堆叠惩罚，无地形干扰。按空格键开始 1秒/回合 推进。",
+		"[T+00] 歼灭战就绪：已移除所有据点，全歼敌军全部部队即获胜！红方战术 AI 已启用集火、反堆叠散开包抄与火炮拉扯。",
 	}
 	return w
 }

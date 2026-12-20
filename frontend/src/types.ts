@@ -11,10 +11,7 @@ export interface Tile {
   pos: Axial;
   col: number;
   row: number;
-  name?: string;
   controller: Faction;
-  is_hq?: Faction;
-  victory_point: number;
 }
 
 export interface DivisionTemplate {
@@ -65,9 +62,10 @@ export interface GameState {
   winner?: Faction;
   win_reason?: string;
   settled: boolean;
-  blue_vp: number;
-  red_vp: number;
-  target_vp: number;
+  blue_units: number;
+  red_units: number;
+  blue_strength: number;
+  red_strength: number;
   blue_lost: number;
   red_destroyed: number;
   started_at: string;
