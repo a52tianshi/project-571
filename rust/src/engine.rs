@@ -86,6 +86,16 @@ impl Axial {
     }
 }
 
+/// 按阵营定序的 6 个邻格：红方用蓝方顺序旋转 180°，与 Go `neighborsFor` 一致。
+pub fn neighbors_for(a: Axial, f: Faction) -> [Axial; 6] {
+    let nb = a.neighbors();
+    if f == Faction::Red {
+        [nb[3], nb[4], nb[5], nb[0], nb[1], nb[2]]
+    } else {
+        nb
+    }
+}
+
 pub fn hex_distance(a: Axial, b: Axial) -> i32 {
     let dq = (a.q - b.q).abs();
     let dr = (a.r - b.r).abs();
@@ -174,6 +184,9 @@ pub fn all_doctrines() -> Vec<DoctrineSpec> {
 
 pub const HEX_MOVE_COST: i32 = 6;
 
+/// 步兵远程火力相对其近战攻击力的折扣（与 Go `InfantryFireFactor` 一致）。
+pub const INFANTRY_FIRE_FACTOR: f64 = 0.5;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UnitKind {
@@ -202,7 +215,7 @@ pub const INFANTRY: UnitTemplate = UnitTemplate {
     max_morale: 100.0,
     attack: 18.0,
     defense: 24.0,
-    range: 1,
+    range: 2, // 约 1 km：2 格距离可火力压制，相邻格仍为近战
     speed: 3,
 };
 pub const ARTILLERY: UnitTemplate = UnitTemplate {
@@ -432,6 +445,7 @@ impl PathScratch {
         enemy_cnt: &[i32],
         own_cnt: &[i32],
         crowd: i32,
+        rot: usize, // 邻格遍历起始偏移：红方用 3（方向顺序旋转 180°），与 Go 版一致
     ) -> Vec<Axial> {
         let start_cell = grid_cell(start, cols, rows);
         let goal_cell = grid_cell(goal, cols, rows);
@@ -477,8 +491,8 @@ impl PathScratch {
                 continue;
             }
             let base = cc * 6;
-            for k in 0..6 {
-                let nc = self.nbr[base + k];
+            for kk in 0..6 {
+                let nc = self.nbr[base + (kk + rot) % 6];
                 if nc < 0 {
                     continue;
                 }
@@ -672,6 +686,11 @@ fn compute_casualties(attack_power: f64, defense_power: f64) -> f64 {
 }
 
 pub const DEFAULT_UNITS_PER_SIDE: i32 = 100;
+
+/// 地图留白（单位：格），与 Go 版 `FrontGapCols` / `FlankRows` / `RearMarginCols` 一致。
+pub const FRONT_GAP_COLS: i32 = 24;
+pub const FLANK_ROWS: i32 = 6;
+pub const REAR_MARGIN_COLS: i32 = 6;
 pub const MAX_UNITS_PER_SIDE: i32 = 2500;
 
 fn go_round_div(a: i32, b: i32) -> i32 {
@@ -751,6 +770,10 @@ fn scenario_layout(per_side: i32) -> ScenarioLayout {
     if dep_rows < 4 {
         dep_rows = 4;
     }
+    // 行数必须为偶数，才能做精确的 180° 中心对称部署（与 Go 版一致）。
+    if dep_rows % 2 == 1 {
+        dep_rows += 1;
+    }
     let inf_cols = go_round_div(inf, dep_rows);
     let art_cols = go_round_div(art, dep_rows);
     ScenarioLayout {
@@ -760,8 +783,8 @@ fn scenario_layout(per_side: i32) -> ScenarioLayout {
         dep_rows,
         inf_cols,
         art_cols,
-        cols: 2 * (5 + art_cols + inf_cols) + 12,
-        rows: dep_rows + 4,
+        cols: 2 * (REAR_MARGIN_COLS + art_cols + inf_cols) + FRONT_GAP_COLS,
+        rows: dep_rows + 2 * FLANK_ROWS,
     }
 }
 
@@ -829,16 +852,17 @@ impl World {
         };
         w.rebuild_index();
 
-        let front_col = 5 + lay.art_cols + lay.inf_cols - 1;
+        let front_col = REAR_MARGIN_COLS + lay.art_cols + lay.inf_cols - 1;
         let id_width = (lay.inf.to_string().len()).max(3);
         let art_width = (lay.art.to_string().len()).max(2);
         for (faction, tag, id_prefix, mirror) in
             [(Faction::Blue, "蓝", "b", false), (Faction::Red, "红", "r", true)]
         {
             let col_of = |c: i32| if mirror { cols - 1 - c } else { c };
+            let row_of = |r: i32| if mirror { rows - 1 - r } else { r };
             let mut inf_no = 1;
             'inf: for c in ((front_col - lay.inf_cols + 1)..=front_col).rev() {
-                for row in 2..(2 + lay.dep_rows) {
+                for row in FLANK_ROWS..(FLANK_ROWS + lay.dep_rows) {
                     if inf_no > lay.inf {
                         break 'inf;
                     }
@@ -848,14 +872,14 @@ impl World {
                         faction,
                         UnitKind::Infantry,
                         col_of(c),
-                        row,
+                        row_of(row),
                     );
                     inf_no += 1;
                 }
             }
             let mut art_no = 1;
-            'art: for c in (5..(5 + lay.art_cols)).rev() {
-                for row in 2..(2 + lay.dep_rows) {
+            'art: for c in (REAR_MARGIN_COLS..(REAR_MARGIN_COLS + lay.art_cols)).rev() {
+                for row in FLANK_ROWS..(FLANK_ROWS + lay.dep_rows) {
                     if art_no > lay.art {
                         break 'art;
                     }
@@ -865,7 +889,7 @@ impl World {
                         faction,
                         UnitKind::Artillery,
                         col_of(c),
-                        row,
+                        row_of(row),
                     );
                     art_no += 1;
                 }
@@ -1123,7 +1147,7 @@ impl World {
             (&self.blue_count, &self.red_count)
         };
         self.scratch
-            .find_path_cells(self.cols, self.rows, pos, goal, enemy_cnt, own_cnt, crowd_weight)
+            .find_path_cells(self.cols, self.rows, pos, goal, enemy_cnt, own_cnt, crowd_weight, if faction == Faction::Red { 3 } else { 0 })
     }
 
     pub fn issue_order(&mut self, unit_ids: &[String], target: Axial, hold: bool) -> Result<GameState<'_>, String> {
@@ -1168,7 +1192,7 @@ impl World {
         let t = tpl(kind);
         let has_enemy = self.faction_count_at(target, faction.enemy()) > 0;
         let dist = hex_distance(pos, target);
-        if t.range >= 2 && has_enemy && dist >= 2 && dist <= t.range {
+        if kind == UnitKind::Artillery && has_enemy && dist >= 2 && dist <= t.range {
             let u = &mut self.units[i];
             u.bombard_target = Some(target);
             u.path.clear();
@@ -1232,7 +1256,7 @@ impl World {
                 continue;
             }
             let t = tpl(kind);
-            if t.range < 2 {
+            if kind != UnitKind::Artillery {
                 continue;
             }
             let goal = *self.units[i].path.last().unwrap();
@@ -1247,11 +1271,43 @@ impl World {
         }
     }
 
+    /// 步兵在 [2, rng] 格内最近的敌占格（同距取遍历序靠前者，与 Go 版一致）；
+    /// 若本回合即将在相邻格发起近战（下一步就是敌占相邻格），则不开火。
+    fn infantry_fire_target(&self, i: usize, rng: i32) -> Option<Axial> {
+        let u = &self.units[i];
+        let enemy = u.faction.enemy();
+        if !u.path.is_empty() && hex_distance(u.pos, u.path[0]) == 1 && self.faction_count_at(u.path[0], enemy) > 0 {
+            return None;
+        }
+        let mut best_dist = 999;
+        let mut best = None;
+        // 红方逆序扫描（相对偏移取反），与中心对称部署配合使双方取舍对称（与 Go 版一致）
+        let sgn = if u.faction == Faction::Red { -1 } else { 1 };
+        for dq0 in -rng..=rng {
+            let lo = i32::max(-rng, -dq0 - rng);
+            let hi = i32::min(rng, -dq0 + rng);
+            for dr0 in lo..=hi {
+                let (dq, dr) = (sgn * dq0, sgn * dr0);
+                let p = Axial { q: u.pos.q + dq, r: u.pos.r + dr };
+                let d = hex_distance(u.pos, p);
+                if d < 2 || d > rng || d >= best_dist {
+                    continue;
+                }
+                if self.faction_count_at(p, enemy) > 0 {
+                    best_dist = d;
+                    best = Some(p);
+                }
+            }
+        }
+        best
+    }
+
     fn resolve_ranged_bombardments(&mut self, engaged: &mut [bool]) {
         struct Group {
             target: Axial,
             shooters: Vec<usize>,
             shooter_faction: Faction,
+            fire: bool, // 步兵火力（2 格压制射击，不使射手停步、威力打折）
         }
         let mut groups: BTreeMap<String, Group> = BTreeMap::new();
 
@@ -1264,8 +1320,11 @@ impl World {
                 continue;
             }
             let (upos, ufaction) = (self.units[i].pos, self.units[i].faction);
+            let is_inf = self.units[i].kind != UnitKind::Artillery;
             let mut target_pos: Option<Axial> = None;
-            if let Some(bt) = self.units[i].bombard_target {
+            if is_inf {
+                target_pos = self.infantry_fire_target(i, t.range);
+            } else if let Some(bt) = self.units[i].bombard_target {
                 let d = hex_distance(upos, bt);
                 if d >= 2 && d <= t.range && self.faction_count_at(bt, ufaction.enemy()) > 0 {
                     target_pos = Some(bt);
@@ -1273,7 +1332,7 @@ impl World {
                     self.units[i].bombard_target = None;
                 }
             }
-            if target_pos.is_none() && self.units[i].path.is_empty() {
+            if !is_inf && target_pos.is_none() && self.units[i].path.is_empty() {
                 let mut best_dist = 999;
                 for e in &self.units {
                     if e.strength <= 0.0 || e.faction == ufaction {
@@ -1287,15 +1346,33 @@ impl World {
                 }
             }
             let Some(tp) = target_pos else { continue };
-            engaged[i] = true;
-            let key = format!("{}:{},{}", ufaction.key(), tp.q, tp.r);
+            if !is_inf {
+                engaged[i] = true;
+            }
+            let mut key = format!("{}:{},{}", ufaction.key(), tp.q, tp.r);
+            if is_inf {
+                key.push_str(":i");
+            }
             groups
                 .entry(key)
-                .or_insert(Group { target: tp, shooters: Vec::new(), shooter_faction: ufaction })
+                .or_insert(Group { target: tp, shooters: Vec::new(), shooter_faction: ufaction, fire: is_inf })
                 .shooters
                 .push(i);
         }
 
+        // 同时开火：先按本阶段开始时的兵力算出每一轮齐射的伤害（随机数按键序抽取），再统一扣血（与 Go 版一致）。
+        struct Volley {
+            target: Axial,
+            shooters: usize,
+            faction: Faction,
+            fire: bool,
+            lead: usize,
+            dmg: f64,
+            from_list: Vec<Axial>,
+            col: i32,
+            row: i32,
+        }
+        let mut volleys: Vec<Volley> = Vec::with_capacity(groups.len());
         for (_key, g) in groups {
             let alive_defs: Vec<usize> = self
                 .units_at(g.target, g.shooter_faction.enemy())
@@ -1321,7 +1398,11 @@ impl World {
                 let sh = &self.units[s_idx];
                 let sh_tpl = tpl(sh.kind);
                 let str_ratio = f64::max(0.30, sh.strength / f64::max(1.0, sh_tpl.max_strength));
-                total_ranged_atk += sh_tpl.attack * str_ratio * sh.attack_penalty;
+                if g.fire {
+                    total_ranged_atk += sh_tpl.attack * str_ratio * sh.attack_penalty * INFANTRY_FIRE_FACTOR;
+                } else {
+                    total_ranged_atk += sh_tpl.attack * str_ratio * sh.attack_penalty;
+                }
                 if from_set.insert(sh.pos) {
                     from_list.push(sh.pos);
                 }
@@ -1330,23 +1411,44 @@ impl World {
             let def_str_ratio = f64::max(0.25, self.units[lead].strength / f64::max(1.0, lead_tpl.max_strength));
             let eff_def = lead_tpl.defense * def_str_ratio;
             let dmg = compute_casualties(total_ranged_atk, eff_def) * self.roll_damage_factor();
+            let (col, row) = def_tile.unwrap_or((0, 0));
+            volleys.push(Volley {
+                target: g.target,
+                shooters: g.shooters.len(),
+                faction: g.shooter_faction,
+                fire: g.fire,
+                lead,
+                dmg,
+                from_list,
+                col,
+                row,
+            });
+        }
 
-            engaged[lead] = true;
+        for v in volleys {
+            let lead = v.lead;
+            if !v.fire {
+                engaged[lead] = true;
+            }
             let prev = self.units[lead].strength;
-            self.units[lead].strength = f64::max(0.0, self.units[lead].strength - dmg);
+            self.units[lead].strength = f64::max(0.0, self.units[lead].strength - v.dmg);
             let destroyed_now = if prev > 0.0 && self.units[lead].strength <= 0.0 { 1 } else { 0 };
 
-            let side = if g.shooter_faction == Faction::Red { "红方" } else { "蓝方" };
-            let (dc, dr) = def_tile.unwrap_or((0, 0));
-            let mut msg = format!("【{}炮击】{} 门炮轰击 ({},{})，杀伤 {:.0}", side, g.shooters.len(), dc, dr, dmg);
+            let side = if v.faction == Faction::Red { "红方" } else { "蓝方" };
+            let (dc, dr, dmg) = (v.col, v.row, v.dmg);
+            let mut msg = if v.fire {
+                format!("【{}火力】{} 个连齐射 ({},{})，杀伤 {:.0}", side, v.shooters, dc, dr, dmg)
+            } else {
+                format!("【{}炮击】{} 门炮轰击 ({},{})，杀伤 {:.0}", side, v.shooters, dc, dr, dmg)
+            };
             if destroyed_now > 0 {
                 msg.push_str("（歼灭 1 队！）");
             }
             self.events.push(CombatEvent {
                 tick: self.tick,
                 kind: "ranged",
-                at: g.target,
-                from: from_list,
+                at: v.target,
+                from: v.from_list,
                 summary: msg.clone(),
                 destroyed: destroyed_now,
             });
@@ -1385,6 +1487,20 @@ impl World {
             }
         }
 
+        // 同时结算（与 Go 版一致）：① 按本阶段开始时的兵力算出每处交战的双向伤害（随机数按键序抽取）；
+        // ② 统一扣血；③ 再判断各处守军是否被清空并推进。
+        struct ClashResult {
+            target_pos: Axial,
+            attacker_faction: Faction,
+            def_indices: Vec<usize>,
+            valid_att: Vec<usize>,
+            from_positions: Vec<Axial>,
+            lead: usize,
+            dmg_to_def: f64,
+            dmg_to_att: f64,
+            destroyed_def: i32,
+        }
+        let mut results: Vec<ClashResult> = Vec::with_capacity(clashes.len());
         for (_key, c) in clashes {
             let def_indices: Vec<usize> = self
                 .units_at(c.target_pos, c.attacker_faction.enemy())
@@ -1410,9 +1526,6 @@ impl World {
             }
 
             let flank_bonus = 1.0 + 0.20 * (from_positions.len() as f64 - 1.0);
-            let def_tile = self
-                .tile_idx(c.target_pos)
-                .map(|ti| (ti, self.tiles[ti].col, self.tiles[ti].row));
 
             let mut lead = def_indices[0];
             for &idx in &def_indices[1..] {
@@ -1446,29 +1559,48 @@ impl World {
 
             let dmg_to_def = compute_casualties(total_atk_power, eff_def) * self.roll_damage_factor();
             let dmg_to_att = compute_casualties(total_def_fire, total_att_def) * self.roll_damage_factor();
+            results.push(ClashResult {
+                target_pos: c.target_pos,
+                attacker_faction: c.attacker_faction,
+                def_indices,
+                valid_att,
+                from_positions,
+                lead,
+                dmg_to_def,
+                dmg_to_att,
+                destroyed_def: 0,
+            });
+        }
 
-            let prev = self.units[lead].strength;
-            self.units[lead].strength = f64::max(0.0, self.units[lead].strength - dmg_to_def);
-            let destroyed_def = if prev > 0.0 && self.units[lead].strength <= 0.0 { 1 } else { 0 };
-
-            let per_att_hit = dmg_to_att / valid_att.len() as f64;
-            for &a_idx in &valid_att {
+        for r in results.iter_mut() {
+            let prev = self.units[r.lead].strength;
+            self.units[r.lead].strength = f64::max(0.0, self.units[r.lead].strength - r.dmg_to_def);
+            if prev > 0.0 && self.units[r.lead].strength <= 0.0 {
+                r.destroyed_def = 1;
+            }
+            let per_att_hit = r.dmg_to_att / r.valid_att.len() as f64;
+            for &a_idx in &r.valid_att {
                 let att = &mut self.units[a_idx];
                 att.strength = f64::max(0.0, att.strength - per_att_hit);
             }
+        }
 
-            let any_def_left = def_indices.iter().any(|&d| self.units[d].strength > 0.0);
+        for r in results {
+            let def_tile = self
+                .tile_idx(r.target_pos)
+                .map(|ti| (ti, self.tiles[ti].col, self.tiles[ti].row));
+            let any_def_left = r.def_indices.iter().any(|&d| self.units[d].strength > 0.0);
             let (dcol, drow) = def_tile.map(|(_, c, r)| (c, r)).unwrap_or((0, 0));
             if !any_def_left {
                 let mut advanced = 0;
-                for &a_idx in &valid_att {
+                for &a_idx in &r.valid_att {
                     let att = &mut self.units[a_idx];
                     if att.strength <= 0.0 {
                         continue;
                     }
-                    att.pos = c.target_pos;
+                    att.pos = r.target_pos;
                     att.move_progress = 0;
-                    if !att.path.is_empty() && att.path[0] == c.target_pos {
+                    if !att.path.is_empty() && att.path[0] == r.target_pos {
                         att.path.remove(0);
                     }
                     att.move_required = if !att.path.is_empty() { HEX_MOVE_COST } else { 0 };
@@ -1476,27 +1608,27 @@ impl World {
                 }
                 if advanced > 0 {
                     if let Some((ti, _, _)) = def_tile {
-                        self.tiles[ti].controller = c.attacker_faction;
+                        self.tiles[ti].controller = r.attacker_faction;
                     }
                 }
-                let msg = format!("【突破夺格】{} 路步兵清空 ({},{}) 守军并推进！", from_positions.len(), dcol, drow);
+                let msg = format!("【突破夺格】{} 路步兵清空 ({},{}) 守军并推进！", r.from_positions.len(), dcol, drow);
                 self.add_log(msg.clone());
                 self.events.push(CombatEvent {
                     tick: self.tick,
                     kind: "melee",
-                    at: c.target_pos,
-                    from: from_positions,
+                    at: r.target_pos,
+                    from: r.from_positions,
                     summary: msg,
-                    destroyed: destroyed_def,
+                    destroyed: r.destroyed_def,
                 });
             } else {
                 self.events.push(CombatEvent {
                     tick: self.tick,
                     kind: "melee",
-                    at: c.target_pos,
-                    from: from_positions,
-                    summary: format!("近战 ({},{})：杀伤 {:.0} / 反击 {:.0}", dcol, drow, dmg_to_def, dmg_to_att),
-                    destroyed: destroyed_def,
+                    at: r.target_pos,
+                    from: r.from_positions,
+                    summary: format!("近战 ({},{})：杀伤 {:.0} / 反击 {:.0}", dcol, drow, r.dmg_to_def, r.dmg_to_att),
+                    destroyed: r.destroyed_def,
                 });
             }
         }
@@ -1527,7 +1659,10 @@ impl World {
         self.units = alive;
     }
 
+    /// 同时移动（与 Go 版一致）：敌方占用判断与重新寻路都基于本阶段开始时的占位；
+    /// 同一回合敌我双方都要进入的同一空格，双方都不进。
     fn resolve_movement(&mut self, engaged: &[bool]) {
+        let mut moves: Vec<(usize, Axial, i32)> = Vec::new();
         for i in 0..self.units.len() {
             if self.units[i].strength <= 0.0 || engaged[i] || self.units[i].path.is_empty() {
                 continue;
@@ -1550,37 +1685,41 @@ impl World {
                 continue;
             }
             let t = tpl(kind);
-            self.units[i].move_required = HEX_MOVE_COST;
-            self.units[i].move_progress += t.speed;
-            if self.units[i].move_progress >= HEX_MOVE_COST {
-                let old_idx = self.grid_index(pos);
-                let new_idx = self.grid_index(next);
-                {
-                    let u = &mut self.units[i];
-                    u.pos = next;
-                    u.move_progress -= HEX_MOVE_COST;
-                    u.path.remove(0);
-                    if !u.path.is_empty() {
-                        u.move_required = HEX_MOVE_COST;
-                    } else {
-                        u.move_progress = 0;
-                        u.move_required = 0;
-                    }
+            let u = &mut self.units[i];
+            u.move_required = HEX_MOVE_COST;
+            u.move_progress += t.speed;
+            if u.move_progress >= HEX_MOVE_COST {
+                moves.push((i, next, grid_cell(next, self.cols, self.rows)));
+            }
+        }
+
+        let mut claim: std::collections::HashMap<i32, u8> = std::collections::HashMap::with_capacity(moves.len());
+        for &(i, _, cell) in &moves {
+            let bit = if self.units[i].faction == Faction::Blue { 1 } else { 2 };
+            *claim.entry(cell).or_insert(0) |= bit;
+        }
+        for (i, next, cell) in moves {
+            let faction = self.units[i].faction;
+            if claim.get(&cell).copied() == Some(3) {
+                let speed = tpl(self.units[i].kind).speed;
+                self.units[i].move_progress = HEX_MOVE_COST - speed;
+                continue;
+            }
+            {
+                let u = &mut self.units[i];
+                u.pos = next;
+                u.move_progress -= HEX_MOVE_COST;
+                u.path.remove(0);
+                if !u.path.is_empty() {
+                    u.move_required = HEX_MOVE_COST;
+                } else {
+                    u.move_progress = 0;
+                    u.move_required = 0;
                 }
-                if old_idx >= 0 && new_idx >= 0 {
-                    let (o, n) = (old_idx as usize, new_idx as usize);
-                    if faction == Faction::Blue {
-                        self.blue_count[o] -= 1;
-                        self.blue_count[n] += 1;
-                    } else {
-                        self.red_count[o] -= 1;
-                        self.red_count[n] += 1;
-                    }
-                }
-                if let Some(ti) = self.tile_idx(next) {
-                    if self.tiles[ti].controller != faction {
-                        self.tiles[ti].controller = faction;
-                    }
+            }
+            if let Some(ti) = self.tile_idx(next) {
+                if self.tiles[ti].controller != faction {
+                    self.tiles[ti].controller = faction;
                 }
             }
         }
@@ -1663,7 +1802,8 @@ impl World {
                 }
             }
             let c = cnt.max(1);
-            let center = Axial { q: sum_q / c, r: sum_r / c };
+            // 四舍五入（与 Go 版一致），使中心在 180° 中心对称下也对称
+            let center = Axial { q: (sum_q as f64 / c as f64).round() as i32, r: (sum_r as f64 / c as f64).round() as i32 };
             for &e_idx in &enemy_indices {
                 let e = &self.units[e_idx];
                 let e_tpl = tpl(e.kind);
@@ -1688,7 +1828,7 @@ impl World {
                 sr += ap.r;
             }
             let n = own_art_positions.len() as i32;
-            art_center = Axial { q: sq / n, r: sr / n };
+            art_center = Axial { q: (sq as f64 / n as f64).round() as i32, r: (sr as f64 / n as f64).round() as i32 };
         }
 
         // 敌军紧凑视图：与"打分点"无关的各项预先算好（浮点运算顺序与 Go 版 scoreEnemy 完全一致，
@@ -1740,17 +1880,20 @@ impl World {
             score
         };
 
+        let mut ord: i32 = -1;
         for i in 0..self.units.len() {
             if self.units[i].faction != faction || self.units[i].strength <= 0.0 {
                 continue;
             }
+            // 己方内部序号，用于错峰重寻路（与 Go 版一致）
+            ord += 1;
             let kind = self.units[i].kind;
             let t = tpl(kind);
             let upos = self.units[i].pos;
             let u_idx = self.grid_index(upos);
 
             // ---------------- 普通炮兵（射程 10 格 ≈ 5 km） ----------------
-            if t.range >= 2 {
+            if kind == UnitKind::Artillery {
                 let mut adjacent_threats: Vec<Axial> = Vec::new();
                 for nb in upos.neighbors() {
                     if self.faction_count_at(nb, enemy_faction) > 0 {
@@ -1760,7 +1903,7 @@ impl World {
                 if !adjacent_threats.is_empty() {
                     let mut best_retreat: Option<Axial> = None;
                     let mut best_retreat_score = -9999;
-                    for nb in upos.neighbors() {
+                    for nb in neighbors_for(upos, faction) {
                         let nb_idx = self.grid_index(nb);
                         if nb_idx < 0 || self.faction_count_at(nb, enemy_faction) > 0 {
                             continue;
@@ -1834,7 +1977,7 @@ impl World {
                     }
                 }
                 if let Some(bf) = best_far {
-                    if self.units[i].path.is_empty() || (self.tick + i as i32) % 3 == 0 {
+                    if self.units[i].path.is_empty() || (self.tick + ord) % 3 == 0 {
                         self.units[i].bombard_target = None;
                         let path = self.plan_path(upos, faction, bf, i32::max(4, cfg.path_crowd_weight));
                         let u = &mut self.units[i];
@@ -1865,7 +2008,7 @@ impl World {
             if dist == 1 {
                 if !cfg.focus_single_point && u_idx >= 0 && slot_load[u_idx as usize] > 1 {
                     let mut flank_step: Option<Axial> = None;
-                    for nb in tp.neighbors() {
+                    for nb in neighbors_for(tp, faction) {
                         let nb_idx = self.grid_index(nb);
                         if nb_idx < 0 || hex_distance(upos, nb) != 1 {
                             continue;
@@ -1892,12 +2035,12 @@ impl World {
                 continue;
             }
 
-            if !self.units[i].path.is_empty() && (self.tick + i as i32) % 3 != 0 {
+            if !self.units[i].path.is_empty() && (self.tick + ord) % 3 != 0 {
                 continue;
             }
             let mut best_slot: Option<Axial> = None;
             let mut best_slot_cost = 999999.0f64;
-            for nb in tp.neighbors() {
+            for nb in neighbors_for(tp, faction) {
                 let nb_idx = self.grid_index(nb);
                 if nb_idx < 0 || self.faction_count_at(nb, enemy_faction) > 0 {
                     continue;

@@ -75,7 +75,7 @@ func TestFindPathCellsMatchesFindPath(t *testing.T) {
 				}
 				return c
 			})
-			got := scratch.FindPathCells(cols, rows, a, b, enemy, own, crowd)
+			got := scratch.FindPathCells(cols, rows, a, b, enemy, own, crowd, 0)
 			if len(want) != len(got) {
 				t.Fatalf("crowd=%d %v->%v: len want=%d got=%d", crowd, a, b, len(want), len(got))
 			}

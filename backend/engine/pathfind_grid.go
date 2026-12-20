@@ -181,7 +181,8 @@ func abs32(x int32) int32 {
 
 // FindPathCells 与 FindPathGrid 给出完全相同的路径，但步进代价直接由两张占位计数表算出：
 // 进入非终点格时，敌方占用 +24，己方占用 +crowd×己方数；基础代价 HexMoveCost。
-func (s *PathScratch) FindPathCells(cols, rows int, start, goal Axial, enemyCnt, ownCnt []int, crowd int) []Axial {
+// rot 为邻格遍历的起始偏移（0 或 3）：红方用 3，相当于把方向顺序旋转 180°。
+func (s *PathScratch) FindPathCells(cols, rows int, start, goal Axial, enemyCnt, ownCnt []int, crowd int, rot int) []Axial {
 	startCell := gridCell(start, cols, rows)
 	goalCell := gridCell(goal, cols, rows)
 	if start == goal || startCell < 0 || goalCell < 0 {
@@ -222,8 +223,8 @@ func (s *PathScratch) FindPathCells(cols, rows int, start, goal Axial, enemyCnt,
 			continue
 		}
 		base := int(curr.cell) * 6
-		for k := 0; k < 6; k++ {
-			nc := s.nbr[base+k]
+		for kk := 0; kk < 6; kk++ {
+			nc := s.nbr[base+(kk+rot)%6]
 			if nc < 0 {
 				continue
 			}

@@ -127,7 +127,7 @@ func DefaultTemplates() map[UnitKind]UnitTemplate {
 			MaxMorale:   100,
 			Attack:      18,
 			Defense:     24,
-			Range:       1,
+			Range:       2, // 约 1 km：2 格距离可火力压制，相邻格仍为近战
 			Speed:       3,
 		},
 		UnitArtillery: {

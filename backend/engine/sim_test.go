@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -78,7 +79,7 @@ func Test100vs100PerformanceAndVariance(t *testing.T) {
 	}
 	elapsed := time.Since(start)
 	avgPerTick := elapsed / (steps * 2)
-	t.Logf("100v100 (200 units on 32x24 grid) average Step() latency: %v", avgPerTick)
+	t.Logf("100v100 (200 units, %dx%d grid) average Step() latency: %v", w1.Cols, w1.Rows, avgPerTick)
 
 	if avgPerTick > 25*time.Millisecond {
 		t.Fatalf("100v100 Step() too slow: %v per tick", avgPerTick)
@@ -98,12 +99,15 @@ func TestScaledScenarioDeploysSymmetricallyAtEverySize(t *testing.T) {
 	if std.Cols != sc.Cols || std.Rows != sc.Rows || len(std.Units) != len(sc.Units) {
 		t.Fatalf("size mismatch: %dx%d/%d vs %dx%d/%d", std.Cols, std.Rows, len(std.Units), sc.Cols, sc.Rows, len(sc.Units))
 	}
-	if std.Cols != 32 || std.Rows != 24 {
-		t.Fatalf("standard board must stay 32x24, got %dx%d", std.Cols, std.Rows)
+	if std.Cols != 46 || std.Rows != 32 {
+		t.Fatalf("standard board must be 46x32, got %dx%d", std.Cols, std.Rows)
 	}
 
 	for _, n := range []int{10, 50, 100, 250, 400, 1000, 2500} {
 		w := NewScaledScenario(ModeEvE, AIBalanced, AIBalanced, n)
+		if w.Rows%2 != 0 {
+			t.Fatalf("n=%d: rows must be even for exact point symmetry, got %d", n, w.Rows)
+		}
 		if len(w.Units) != 2*n {
 			t.Fatalf("n=%d: want %d units, got %d", n, 2*n, len(w.Units))
 		}
@@ -120,7 +124,7 @@ func TestScaledScenarioDeploysSymmetricallyAtEverySize(t *testing.T) {
 			}
 			seen[u.Pos] = u.ID
 			col, row := AxialToOffset(u.Pos)
-			if col < 0 || col >= w.Cols || row < 2 || row >= w.Rows-2 {
+			if col < 0 || col >= w.Cols || row < FlankRows || row >= w.Rows-FlankRows {
 				t.Fatalf("n=%d: %s out of deployment zone (%d,%d) on %dx%d", n, u.ID, col, row, w.Cols, w.Rows)
 			}
 			if u.Faction == FactionBlue {
@@ -141,7 +145,7 @@ func TestScaledScenarioDeploysSymmetricallyAtEverySize(t *testing.T) {
 		if blue != n || red != n || art != 2*(n/5) {
 			t.Fatalf("n=%d: blue=%d red=%d art=%d", n, blue, red, art)
 		}
-		// 镜像对称：红方每个单位在蓝方有关于棋盘中心的镜像格。
+		// 中心对称：每个单位绕棋盘中心旋转 180° 的格子上必有一个敌方单位。
 		mirror := make(map[[2]int]Faction)
 		for _, u := range w.Units {
 			c, r := AxialToOffset(u.Pos)
@@ -149,8 +153,8 @@ func TestScaledScenarioDeploysSymmetricallyAtEverySize(t *testing.T) {
 		}
 		for _, u := range w.Units {
 			c, r := AxialToOffset(u.Pos)
-			if mirror[[2]int{w.Cols - 1 - c, r}] != u.Faction.Enemy() {
-				t.Fatalf("n=%d: unit %s has no mirrored enemy at (%d,%d)", n, u.ID, w.Cols-1-c, r)
+			if mirror[[2]int{w.Cols - 1 - c, w.Rows - 1 - r}] != u.Faction.Enemy() {
+				t.Fatalf("n=%d: unit %s has no point-symmetric enemy at (%d,%d)", n, u.ID, w.Cols-1-c, w.Rows-1-r)
 			}
 		}
 	}
@@ -174,5 +178,49 @@ func TestScenarioIsCompanyLevelDivisionTitle(t *testing.T) {
 		if got := EchelonName(n); got != want {
 			t.Fatalf("EchelonName(%d)=%q want %q", n, got, want)
 		}
+	}
+}
+
+// 步兵 2 格火力：隔一格的敌军会挨打，且开火的步兵不因此停步（行军进度照常累加）。
+func TestInfantryFiresAtTwoHexesWhileAdvancing(t *testing.T) {
+	w := NewBattleScenario(ModePvE, AIBalanced, AIBalanced)
+	w.DisableVariance = true
+	bluePos := OffsetToAxial(14, 12)
+	redPos := OffsetToAxial(16, 12)
+	if HexDistance(bluePos, redPos) != 2 {
+		t.Fatalf("setup: distance must be 2")
+	}
+	w.Units = []Unit{
+		{ID: "b-inf", Name: "蓝步", Faction: FactionBlue, Kind: UnitInfantry, Pos: bluePos, Strength: 100, Morale: 100},
+		{ID: "r-inf", Name: "红步", Faction: FactionRed, Kind: UnitInfantry, Pos: redPos, Strength: 100, Morale: 100},
+	}
+	// 蓝步兵朝红步兵相邻格前进（远离南北边界，避免触发其他分支）
+	if _, err := w.IssueOrder([]string{"b-inf"}, OffsetToAxial(15, 12), false); err != nil {
+		t.Fatal(err)
+	}
+	st := w.Step()
+	var red, blue *Unit
+	for i := range st.Units {
+		switch st.Units[i].ID {
+		case "r-inf":
+			red = &st.Units[i]
+		case "b-inf":
+			blue = &st.Units[i]
+		}
+	}
+	if red == nil || red.Strength >= 100 {
+		t.Fatalf("red infantry 2 hexes away should take fire damage, got %+v", red)
+	}
+	fired := false
+	for _, e := range st.Events {
+		if e.Kind == "ranged" && strings.Contains(e.Summary, "火力") {
+			fired = true
+		}
+	}
+	if !fired {
+		t.Fatalf("expected an infantry fire event, got %+v", st.Events)
+	}
+	if blue == nil || blue.MoveProgress == 0 {
+		t.Fatalf("firing infantry must keep advancing (move progress > 0), got %+v", blue)
 	}
 }

@@ -21,6 +21,14 @@ func randomSeedPair() (uint64, uint64) {
 	return s1, s2
 }
 
+// 地图留白（单位：格，1 格约 0.5 km）。炮兵射程 10 格，所以开局两军之间要远大于 10 格，
+// 让双方有一段机动、接敌、炮兵抢射程的过程；南北走廊留给迂回包抄。
+const (
+	FrontGapCols   = 24 // 两军前沿之间的接敌带（约 12 km）
+	FlankRows      = 6  // 南北各留的包抄走廊行数（约 2.6 km）
+	RearMarginCols = 6  // 东西两端炮线后方的空地（约 3 km）
+)
+
 // DefaultUnitsPerSide 是标准会战的每方兵力（80 步兵连 + 20 炮兵连）。
 const DefaultUnitsPerSide = 100
 
@@ -50,7 +58,7 @@ func EchelonName(perSide int) string {
 
 // scenarioLayout 依据每方兵力推导棋盘与阵型：
 // 部署带 depRows 行（100 时为 20），步兵占若干纵深列，炮兵在其后占若干列；
-// 前后各留 2 行包抄走廊，两军之间留 12 列接敌带，左右各留 5 列后方空地。
+// 南北各留 FlankRows 行包抄走廊，两军之间留 FrontGapCols 列接敌带，东西各留 RearMarginCols 列后方空地。
 type scenarioLayout struct {
 	perSide, inf, art         int
 	depRows, infCols, artCols int
@@ -70,13 +78,17 @@ func newScenarioLayout(perSide int) scenarioLayout {
 	if depRows < 4 {
 		depRows = 4
 	}
+	// 行数必须为偶数：奇数行右移半格的六角格只有在偶数行时才能做精确的 180° 中心对称部署。
+	if depRows%2 == 1 {
+		depRows++
+	}
 	infCols := (inf + depRows - 1) / depRows
 	artCols := (art + depRows - 1) / depRows
 	return scenarioLayout{
 		perSide: perSide, inf: inf, art: art,
 		depRows: depRows, infCols: infCols, artCols: artCols,
-		cols: 2*(5+artCols+infCols) + 12,
-		rows: depRows + 4,
+		cols: 2*(RearMarginCols+artCols+infCols) + FrontGapCols,
+		rows: depRows + 2*FlankRows,
 	}
 }
 
@@ -152,7 +164,7 @@ func NewScaledScenarioSeeded(mode GameMode, blueAI, redAI AIDoctrine, perSide in
 	}
 
 	// 蓝方：步兵由最前列（最靠近中线）向后逐列填充，炮兵占据最靠后的若干列；红方按棋盘中心镜像。
-	frontCol := 5 + lay.artCols + lay.infCols - 1
+	frontCol := RearMarginCols + lay.artCols + lay.infCols - 1
 	idWidth := len(fmt.Sprint(lay.inf))
 	if idWidth < 3 {
 		idWidth = 3
@@ -167,6 +179,14 @@ func NewScaledScenarioSeeded(mode GameMode, blueAI, redAI AIDoctrine, perSide in
 		mirror  bool
 	}
 	for _, sd := range []side{{FactionBlue, "蓝", false}, {FactionRed, "红", true}} {
+		// 红方取蓝方部署绕棋盘中心旋转 180° 的位置（奇数行右移的六角格无法精确左右镜像，
+		// 左右镜像会让一方在奇数行上更近，实测西侧胜率可达 60%~80%）。
+		rowOf := func(r int) int {
+			if sd.mirror {
+				return rows - 1 - r
+			}
+			return r
+		}
 		colOf := func(c int) int {
 			if sd.mirror {
 				return cols - 1 - c
@@ -180,29 +200,29 @@ func NewScaledScenarioSeeded(mode GameMode, blueAI, redAI AIDoctrine, perSide in
 		infNo := 1
 	infLoop:
 		for c := frontCol; c > frontCol-lay.infCols; c-- {
-			for row := 2; row < 2+lay.depRows; row++ {
+			for row := FlankRows; row < FlankRows+lay.depRows; row++ {
 				if infNo > lay.inf {
 					break infLoop
 				}
 				spawn(
 					fmt.Sprintf("%s-inf-%0*d", idPrefix, idWidth, infNo),
 					fmt.Sprintf("%s步兵连 #%0*d", sd.tag, idWidth, infNo),
-					sd.faction, UnitInfantry, colOf(c), row,
+					sd.faction, UnitInfantry, colOf(c), rowOf(row),
 				)
 				infNo++
 			}
 		}
 		artNo := 1
 	artLoop:
-		for c := 5 + lay.artCols - 1; c >= 5; c-- {
-			for row := 2; row < 2+lay.depRows; row++ {
+		for c := RearMarginCols + lay.artCols - 1; c >= RearMarginCols; c-- {
+			for row := FlankRows; row < FlankRows+lay.depRows; row++ {
 				if artNo > lay.art {
 					break artLoop
 				}
 				spawn(
 					fmt.Sprintf("%s-art-%0*d", idPrefix, artWidth, artNo),
 					fmt.Sprintf("%s炮兵连 #%0*d", sd.tag, artWidth, artNo),
-					sd.faction, UnitArtillery, colOf(c), row,
+					sd.faction, UnitArtillery, colOf(c), rowOf(row),
 				)
 				artNo++
 			}

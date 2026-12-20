@@ -1073,7 +1073,10 @@ function renderInspector(st: GameState) {
     header.innerHTML = `<strong>${selectedUnitIds.length > 1 ? `框选编队 (${selectedUnitIds.length} 个连)` : unit.name}</strong><span class="faction-pill ${unit.faction}">${unit.faction === 'blue' ? '蓝方' : '红方'}</span>`;
     box.append(header);
 
-    const rangeDesc = tpl.range >= 2 ? `${tpl.range} 格（跨格炮击）` : '1 格（相邻近战）';
+    const rangeDesc =
+      unit.kind === 'artillery'
+        ? `${tpl.range} 格（约 ${tpl.range * 0.5} km，跨格炮击）`
+        : `${tpl.range} 格（约 ${tpl.range * 0.5} km）：相邻近战 + 隔格火力`;
     const atkEffDesc = `${Math.round(unit.attack_penalty * 100)}%（防御 100%）`;
 
     const stats = document.createElement('div');
