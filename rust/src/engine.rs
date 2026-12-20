@@ -213,7 +213,7 @@ pub const ARTILLERY: UnitTemplate = UnitTemplate {
     max_morale: 100.0,
     attack: 26.0,
     defense: 10.0,
-    range: 3,
+    range: 10, // 约 5 km（1 格约 0.5 km）
     speed: 2,
 };
 
@@ -1749,7 +1749,7 @@ impl World {
             let upos = self.units[i].pos;
             let u_idx = self.grid_index(upos);
 
-            // ---------------- 普通炮兵（射程 3） ----------------
+            // ---------------- 普通炮兵（射程 10 格 ≈ 5 km） ----------------
             if t.range >= 2 {
                 let mut adjacent_threats: Vec<Axial> = Vec::new();
                 for nb in upos.neighbors() {

@@ -696,22 +696,22 @@ function renderBoard(st: GameState) {
   const primarySelected = st.units.find((u) => u.id === selectedUnitIds[0]) ?? null;
   const primaryTpl = primarySelected ? st.templates[primarySelected.kind] : null;
 
-  // 单选 1 门炮兵时绘制 3 格射程圈
+  // 单选 1 门炮兵时绘制射程圈（合并为一条 path，射程 10 格时也只有 1 个节点）
   if (selectedUnitIds.length === 1 && primarySelected && primaryTpl && primaryTpl.range >= 2) {
+    let rangeD = '';
     for (const tile of st.tiles) {
       const d = hexDistance(primarySelected.pos, tile.pos);
       if (d >= 2 && d <= primaryTpl.range) {
-        rangeLayer.append(
-          svgNode('polygon', {
-            points: hexPolygonPoints(px(tile.pos), HEX_SIZE - 1.8),
-            fill: 'rgba(251, 146, 60, 0.11)',
-            stroke: 'rgba(251, 146, 60, 0.6)',
-            'stroke-width': 1,
-            'pointer-events': 'none',
-          }),
-        );
+        const v = hexVertices(px(tile.pos), HEX_SIZE - 1.8);
+        rangeD += `M${v.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join('L')}Z`;
       }
     }
+    const rangePath = mergedPath(rangeD, {
+      fill: 'rgba(251, 146, 60, 0.11)',
+      stroke: 'rgba(251, 146, 60, 0.6)',
+      'stroke-width': 1,
+    });
+    if (rangePath) rangeLayer.append(rangePath);
   }
 
   // 高亮已选中部队所在格

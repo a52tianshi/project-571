@@ -138,7 +138,7 @@ func DefaultTemplates() map[UnitKind]UnitTemplate {
 			MaxMorale:   100,
 			Attack:      26,
 			Defense:     10,
-			Range:       3,
+			Range:       10, // 约 5 km（1 格约 0.5 km）
 			Speed:       2,
 		},
 	}

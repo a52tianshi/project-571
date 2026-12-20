@@ -9,9 +9,9 @@
 1. **战术 AI 决策（`runFactionAI`）**：
    - `人打 AI (pve)` 模式：仅运行红方战术 AI；
    - `AI 打 AI (eve)` 模式：先运行蓝方战术 AI，再运行红方战术 AI；
-2. **远程停步校验（`checkRangedStandoff`）**：行军途中的普通炮兵若终点目标敌军已进入 `2..3` 格射程，自动停步并转入跨格轰击；
+2. **远程停步校验（`checkRangedStandoff`）**：行军途中的普通炮兵若终点目标敌军已进入 `2..10` 格射程，自动停步并转入跨格轰击；
 3. **刷新全图堆叠攻击系数（`refreshStackPenalties`）**：按各六角格当前存活部队数重算每队 `AttackPenalty`；
-4. **远程跨格轰击结算（`resolveRangedBombardments`）**：结算所有 `2 <= 距离 <= 3` 的炮兵单向轰击；
+4. **远程跨格轰击结算（`resolveRangedBombardments`）**：结算所有 `2 <= 距离 <= 10` 的炮兵单向轰击；
 5. **相邻格近战交锋结算（`resolveMeleeCombats`）**：结算所有 `距离 == 1` 的双向交火；若某目标格守军在近战中被全部打空，存活的近战攻方立即推进占格；
 6. **阵亡清理与非交战部队机动（`pruneDestroyedUnits` + `resolveMovement`）**：移除 `Strength <= 0` 的阵亡部队，未参战部队推进 `MoveProgress`；
 7. **全歼胜负判定（`checkVictory`）**：检查是否有一方 100 个连全部覆没。
@@ -64,7 +64,7 @@ $$\Delta S = \Delta S_0(A, D) \times R$$
 
 ## 5. 远程跨格炮击 vs 相邻近战交锋
 
-1. **普通炮兵跨格轰击（距离 `2..3` 格）**：
+1. **普通炮兵跨格轰击（距离 `2..10` 格）**：
    - 单向投射火力，**不承受守军反击**；
    - 伤害集中打击目标格内当前兵力最高的主守军（对抗其 `100%` 未打折防御力 $D = \text{Defense}_{\text{lead}} \cdot \text{StrRatio}_{\text{lead}}$）。
 2. **普通步兵相邻近战（距离 `1` 格）**：
