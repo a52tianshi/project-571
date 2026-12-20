@@ -1042,16 +1042,23 @@ type doctrineWeights struct {
 	focusSinglePoint bool
 }
 
+// 弱点突破参数：统计敌方局部兵力的半径、离己方中心距离的权重、突破口周围加分的扇区半径。
+const (
+	BreachRadius       = 3
+	BreachDistWeight   = 4.0
+	BreachSectorRadius = 2
+)
+
 func getDoctrineWeights(d AIDoctrine) doctrineWeights {
 	switch d {
 	case AISpearhead:
 		return doctrineWeights{
 			distPenalty:      9.0,
 			woundedBonus:     28.0,
-			artilleryBonus:   105.0,
-			slotCrowdCost:    5,
-			pathCrowdWeight:  0,
-			focusSinglePoint: true,
+			artilleryBonus:   40.0,
+			slotCrowdCost:    35,
+			pathCrowdWeight:  4,
+			focusSinglePoint: true, // 弱点突破：按敌方局部兵力找突破口
 		}
 	case AIDispersed:
 		return doctrineWeights{
@@ -1111,9 +1118,9 @@ func (w *World) runFactionAI(faction Faction, doctrine AIDoctrine) {
 		}
 	}
 
+	// 弱点突破：对每个敌军统计其周围 BreachRadius 格内的敌方总兵力，选“最薄弱且离己方中心近”的位置为突破口。
 	var spearheadAnchor *Axial
 	if cfg.focusSinglePoint {
-		bestAnchorScore := -999999.0
 		var sumQ, sumR, cnt int
 		for i := range w.Units {
 			if w.Units[i].Faction == faction && w.Units[i].Strength > 0 {
@@ -1124,14 +1131,26 @@ func (w *World) runFactionAI(faction Faction, doctrine AIDoctrine) {
 		}
 		// 四舍五入（而非向零截断），使中心在 180° 中心对称下也对称
 		center := Axial{Q: int(math.Round(float64(sumQ) / float64(max(1, cnt)))), R: int(math.Round(float64(sumR) / float64(max(1, cnt))))}
+		enemyStr := make([]float64, w.Cols*w.Rows)
 		for _, eIdx := range enemyIndices {
-			e := w.Units[eIdx]
-			eTpl := w.tplOf(e.Kind)
-			hpRatio := e.Strength / math.Max(1, eTpl.MaxStrength)
-			sc := 150.0 - float64(HexDistance(center, e.Pos))*8.0 + (1.0-hpRatio)*35.0
-			if e.Kind == UnitArtillery {
-				sc += 140.0
+			if c := w.gridIndex(w.Units[eIdx].Pos); c >= 0 {
+				enemyStr[c] += w.Units[eIdx].Strength
 			}
+		}
+		const rad = BreachRadius
+		bestAnchorScore := -1e18
+		for _, eIdx := range enemyIndices {
+			e := &w.Units[eIdx]
+			local := 0.0
+			for dq := -rad; dq <= rad; dq++ {
+				lo, hi := max(-rad, -dq-rad), min(rad, -dq+rad)
+				for dr := lo; dr <= hi; dr++ {
+					if c := w.gridIndex(Axial{Q: e.Pos.Q + dq, R: e.Pos.R + dr}); c >= 0 {
+						local += enemyStr[c]
+					}
+				}
+			}
+			sc := -local - float64(HexDistance(center, e.Pos))*BreachDistWeight
 			if sc > bestAnchorScore {
 				bestAnchorScore = sc
 				p := e.Pos
@@ -1170,7 +1189,7 @@ func (w *World) runFactionAI(faction Faction, doctrine AIDoctrine) {
 		if e.Kind == UnitArtillery {
 			ev.art = cfg.artilleryBonus
 		}
-		if spearheadAnchor != nil && e.Pos == *spearheadAnchor {
+		if spearheadAnchor != nil && HexDistance(e.Pos, *spearheadAnchor) <= BreachSectorRadius {
 			ev.anc = 65.0
 		}
 		if cfg.protectOwnArt && hasOwnArt {
@@ -1327,7 +1346,7 @@ func (w *World) runFactionAI(faction Faction, doctrine AIDoctrine) {
 
 		dist := HexDistance(u.Pos, *targetPos)
 		if dist == 1 {
-			if !cfg.focusSinglePoint && uIdx >= 0 && slotLoad[uIdx] > 1 {
+			if uIdx >= 0 && slotLoad[uIdx] > 1 {
 				var flankStep *Axial
 				for _, nb := range neighborsFor(*targetPos, faction) {
 					nbIdx := w.gridIndex(nb)

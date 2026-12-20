@@ -38,7 +38,7 @@ type AIDoctrine string
 
 const (
 	AIBalanced  AIDoctrine = "balanced"  // 均衡协同：兼顾距离、残血、切炮与反堆叠
-	AISpearhead AIDoctrine = "spearhead" // 集中突破·直扑炮兵：无惧局部堆叠，重兵锥形突击强切敌后排炮兵
+	AISpearhead AIDoctrine = "spearhead" // 弱点突破：侦测敌军最薄弱地段，集中兵力分格展开打穿
 	AIDispersed AIDoctrine = "dispersed" // 严禁堆叠·扇形包抄：极度排斥同格堆叠，宽正面散开两翼夹击
 	AIAttrition AIDoctrine = "attrition" // 稳扎护炮·集火残血：步兵护卫己方炮阵前线，专盯突前与残血敌军点名
 )
@@ -51,7 +51,7 @@ type AIDoctrineSpec struct {
 
 func AllDoctrines() []AIDoctrineSpec {
 	return []AIDoctrineSpec{
-		{ID: AISpearhead, Name: "集中突破·直扑炮兵", Description: "容忍同格堆叠，重兵抱团锥形强突，锁定敌方炮兵猛扑"},
+		{ID: AISpearhead, Name: "弱点突破", Description: "侦测敌军兵力最薄弱的地段，集中兵力分格展开打穿，再向纵深扩张"},
 		{ID: AIDispersed, Name: "严禁堆叠·扇形包抄", Description: "极力避免同格拥挤，两翼大范围散开打多路夹击"},
 		{ID: AIAttrition, Name: "稳扎护炮·集火残血", Description: "步兵贴近己方炮阵结阵防守反击，极高优先级收割残血"},
 		{ID: AIBalanced, Name: "均衡协同", Description: "兼顾阵线展开、残血集火与切后排"},

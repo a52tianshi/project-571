@@ -158,7 +158,7 @@ impl Doctrine {
     }
     pub fn name(self) -> &'static str {
         match self {
-            Doctrine::Spearhead => "集中突破·直扑炮兵",
+            Doctrine::Spearhead => "弱点突破",
             Doctrine::Dispersed => "严禁堆叠·扇形包抄",
             Doctrine::Attrition => "稳扎护炮·集火残血",
             Doctrine::Balanced => "均衡协同",
@@ -175,7 +175,7 @@ pub struct DoctrineSpec {
 
 pub fn all_doctrines() -> Vec<DoctrineSpec> {
     vec![
-        DoctrineSpec { id: Doctrine::Spearhead, name: "集中突破·直扑炮兵", description: "容忍同格堆叠，重兵抱团锥形强突，锁定敌方炮兵猛扑" },
+        DoctrineSpec { id: Doctrine::Spearhead, name: "弱点突破", description: "侦测敌军兵力最薄弱的地段，集中兵力分格展开打穿，再向纵深扩张" },
         DoctrineSpec { id: Doctrine::Dispersed, name: "严禁堆叠·扇形包抄", description: "极力避免同格拥挤，两翼大范围散开打多路夹击" },
         DoctrineSpec { id: Doctrine::Attrition, name: "稳扎护炮·集火残血", description: "步兵贴近己方炮阵结阵防守反击，极高优先级收割残血" },
         DoctrineSpec { id: Doctrine::Balanced, name: "均衡协同", description: "兼顾阵线展开、残血集火与切后排" },
@@ -639,9 +639,9 @@ fn doctrine_weights(d: Doctrine) -> DoctrineWeights {
         Doctrine::Spearhead => DoctrineWeights {
             dist_penalty: 9.0,
             wounded_bonus: 28.0,
-            artillery_bonus: 105.0,
-            slot_crowd_cost: 5,
-            path_crowd_weight: 0,
+            artillery_bonus: 40.0,
+            slot_crowd_cost: 35,
+            path_crowd_weight: 4,
             protect_own_art: false,
             focus_single_point: true,
         },
@@ -689,6 +689,11 @@ fn compute_casualties(attack_power: f64, defense_power: f64) -> f64 {
 }
 
 pub const DEFAULT_UNITS_PER_SIDE: i32 = 100;
+
+/// 弱点突破参数（与 Go 版一致）：局部兵力统计半径、离己方中心距离的权重、突破口加分扇区半径。
+pub const BREACH_RADIUS: i32 = 3;
+pub const BREACH_DIST_WEIGHT: f64 = 4.0;
+pub const BREACH_SECTOR_RADIUS: i32 = 2;
 
 /// 地图留白（单位：格），与 Go 版 `FrontGapCols` / `FlankRows` / `RearMarginCols` 一致。
 pub const FRONT_GAP_COLS: i32 = 24;
@@ -1818,9 +1823,10 @@ impl World {
             }
         }
 
+        // 弱点突破（与 Go 版一致）：对每个敌军统计其周围 BREACH_RADIUS 格内的敌方总兵力，
+        // 选“最薄弱且离己方中心近”的位置为突破口。
         let mut spearhead_anchor: Option<Axial> = None;
         if cfg.focus_single_point {
-            let mut best_anchor_score = -999999.0f64;
             let (mut sum_q, mut sum_r, mut cnt) = (0i32, 0i32, 0i32);
             for u in &self.units {
                 if u.faction == faction && u.strength > 0.0 {
@@ -1830,19 +1836,33 @@ impl World {
                 }
             }
             let c = cnt.max(1);
-            // 四舍五入（与 Go 版一致），使中心在 180° 中心对称下也对称
             let center = Axial { q: (sum_q as f64 / c as f64).round() as i32, r: (sum_r as f64 / c as f64).round() as i32 };
+            let mut enemy_str = vec![0.0f64; (self.cols * self.rows) as usize];
             for &e_idx in &enemy_indices {
-                let e = &self.units[e_idx];
-                let e_tpl = tpl(e.kind);
-                let hp_ratio = e.strength / f64::max(1.0, e_tpl.max_strength);
-                let mut sc = 150.0 - hex_distance(center, e.pos) as f64 * 8.0 + (1.0 - hp_ratio) * 35.0;
-                if e.kind == UnitKind::Artillery {
-                    sc += 140.0;
+                let cell = self.grid_index(self.units[e_idx].pos);
+                if cell >= 0 {
+                    enemy_str[cell as usize] += self.units[e_idx].strength;
                 }
+            }
+            let rad = BREACH_RADIUS;
+            let mut best_anchor_score = -1e18f64;
+            for &e_idx in &enemy_indices {
+                let epos = self.units[e_idx].pos;
+                let mut local = 0.0f64;
+                for dq in -rad..=rad {
+                    let lo = i32::max(-rad, -dq - rad);
+                    let hi = i32::min(rad, -dq + rad);
+                    for dr in lo..=hi {
+                        let cell = self.grid_index(Axial { q: epos.q + dq, r: epos.r + dr });
+                        if cell >= 0 {
+                            local += enemy_str[cell as usize];
+                        }
+                    }
+                }
+                let sc = -local - hex_distance(center, epos) as f64 * BREACH_DIST_WEIGHT;
                 if sc > best_anchor_score {
                     best_anchor_score = sc;
-                    spearhead_anchor = Some(e.pos);
+                    spearhead_anchor = Some(epos);
                 }
             }
         }
@@ -1893,7 +1913,7 @@ impl World {
                     s: -e.pos.q - e.pos.r,
                     wound: (1.0 - hp_ratio) * cfg.wounded_bonus,
                     art: if e.kind == UnitKind::Artillery { cfg.artillery_bonus } else { 0.0 },
-                    anc: if spearhead_anchor == Some(e.pos) { 65.0 } else { 0.0 },
+                    anc: match spearhead_anchor { Some(a) if hex_distance(e.pos, a) <= BREACH_SECTOR_RADIUS => 65.0, _ => 0.0 },
                     prt,
                 }
             })
@@ -2034,7 +2054,7 @@ impl World {
 
             let dist = hex_distance(upos, tp);
             if dist == 1 {
-                if !cfg.focus_single_point && u_idx >= 0 && slot_load[u_idx as usize] > 1 {
+                if u_idx >= 0 && slot_load[u_idx as usize] > 1 {
                     let mut flank_step: Option<Axial> = None;
                     for nb in neighbors_for(tp, faction) {
                         let nb_idx = self.grid_index(nb);
