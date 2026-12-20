@@ -26,6 +26,7 @@
 | `GET /api/matches/history` | SQLite 读 | 查询最近 15 场已结算的人打 AI 战役记录 |
 | `GET /api/state` | **纯内存** | 拉取当前活跃对局快照 |
 | `POST /api/order` | **纯内存** | `pve` 模式下向单支或多支蓝方部队（`unit_ids`）下达行军/进攻/炮击/固守命令 |
+| `POST /api/ai` | **纯内存** | 实时切换蓝方（`blue_ai`）与红方（`red_ai`）的 AI 战术流派 |
 | `POST /api/tick` | **纯内存**（仅 `pve` 刚分胜负时落库 1 次） | 推进 `steps`（默认 1）个脉冲回合 |
 | `POST /api/surrender` | **纯内存** + 1 次 SQLite 结算 | `pve` 模式下主动收兵结束并归档结算 |
-| `POST /api/reset` | **纯内存** | 重开一局 24v24 沙盘，支持传入 `{"mode": "pve"}` 或 `{"mode": "eve"}` 切换模式 |
+| `POST /api/reset` | **纯内存** | 重开一局新随机种子的 24v24 沙盘，支持传入 `mode`、`blue_ai`、`red_ai` |

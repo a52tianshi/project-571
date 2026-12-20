@@ -8,7 +8,7 @@ import {
   hexVertices,
   sameAxial,
 } from './hex.ts';
-import type { Axial, GameMode, GameState, MatchRecord, Tile, Unit, User } from './types.ts';
+import type { AIDoctrine, Axial, GameMode, GameState, MatchRecord, Tile, Unit, User } from './types.ts';
 
 const HEX_SIZE = 31;
 const HEX_BASE_FILL = '#1d2734';
@@ -63,7 +63,7 @@ app.innerHTML = `
       </div>
       <button type="button" id="btn-step" title="单步推进 1 回合 (快捷键 N)">⏭ +1</button>
       <button type="button" id="btn-surrender" title="主动结束当前人机局并写入 SQLite 结算战绩">收兵结算</button>
-      <button type="button" id="btn-reset">重开本模式</button>
+      <button type="button" id="btn-reset">重开新局</button>
       <div class="auth-bar" id="auth-bar"></div>
     </div>
   </header>
@@ -79,9 +79,9 @@ app.innerHTML = `
       <section class="card">
         <h3><span>核心规则 (24 vs 24)</span><span>ANNIHILATION</span></h3>
         <div style="font-size:12px;color:var(--muted);line-height:1.55;">
-          • <strong>双兵种大会战</strong>：双方各 <strong>20 支普通步兵</strong>（近战1格）+ <strong>4 支普通炮兵</strong>（跨格3格轰击，无反击伤亡），全歼对方即获胜。<br/>
-          • <strong>堆叠仅降攻击、防御不变</strong>：蓝红双方同格每多 1 队，攻击力 <code>-18%</code>（保底 20%），<strong>防御力保持 100% 不变</strong>；分格多路围攻享 <code>+20%/路</code> 夹击加成。<br/>
-          • <strong>双模式</strong>：顶栏可随时切换 <strong>人打 AI</strong> 或 <strong>AI 打 AI</strong> 观战推演。
+          • <strong>双兵种全歼</strong>：双方各 <strong>20 步兵 + 4 炮兵</strong>，每局带 <code>±10%</code> 战场伤害浮动与随机种子。<br/>
+          • <strong>堆叠仅降攻击、防御不变</strong>：同格每多 1 队攻击 <code>-18%</code>，<strong>防御 100% 不变</strong>；分格多路围攻享 <code>+20%/路</code> 夹击加成。<br/>
+          • <strong>可选 AI 性格</strong>：右侧可随时为蓝/红 AI 切换「集中突破切炮兵」「严禁堆叠包抄」「稳扎护炮收残血」等流派。
         </div>
       </section>
       <section class="card">
@@ -272,9 +272,20 @@ async function issueOrder(unitIds: string[], target: Axial, hold = false) {
 
 async function startMode(mode?: GameMode) {
   setPaused(true);
-  state = await api<GameState>('/api/reset', mode ? { mode } : {});
+  const payload: Record<string, string> = {};
+  if (mode) payload.mode = mode;
+  if (state) {
+    payload.blue_ai = state.blue_ai;
+    payload.red_ai = state.red_ai;
+  }
+  state = await api<GameState>('/api/reset', payload);
   selectedUnitIds = state.mode === 'pve' ? ['b-art-01'] : [];
   selectedHex = null;
+  render();
+}
+
+async function updateDoctrines(blueAI: AIDoctrine, redAI: AIDoctrine) {
+  state = await api<GameState>('/api/ai', { blue_ai: blueAI, red_ai: redAI });
   render();
 }
 
@@ -432,7 +443,6 @@ function renderBoard(st: GameState) {
     }
   }
 
-  // 行军与炮击瞄准线（AI vs AI 模式下完整显示双方 AI 的全路径与炮击弧线）
   for (const u of st.units) {
     const showFullIntel = u.faction === 'blue' || st.mode === 'eve';
     if (u.bombard_target && showFullIntel) {
@@ -545,7 +555,6 @@ function renderBoard(st: GameState) {
       }),
     );
 
-    // 简洁 NATO 兵种符号：普通步兵(X) vs 普通炮兵(实心圆点)
     const sym = { x: -11, y: -11, w: 22, h: 11 };
     g.append(
       svgNode('rect', {
@@ -605,7 +614,6 @@ function renderBoard(st: GameState) {
       }
       if (isBlue) {
         if (ev.shiftKey) {
-          // Shift+点击支持多选任意多支蓝方部队编队协同进军！
           const id = stack[0].id;
           if (selectedUnitIds.includes(id)) {
             selectedUnitIds = selectedUnitIds.filter((x) => x !== id);
@@ -679,16 +687,49 @@ function renderBatchCard(st: GameState) {
   const card = document.getElementById('batch-card')!;
   card.replaceChildren();
   const h3 = document.createElement('h3');
-  h3.innerHTML = `<span>模式与快捷编队</span><span>${st.mode === 'eve' ? 'AI VS AI' : 'PVE COMMAND'}</span>`;
+  h3.innerHTML = `<span>AI 战术流派与编队</span><span>${st.mode === 'eve' ? 'AI VS AI' : 'PVE'}</span>`;
   card.append(h3);
 
+  const docBox = document.createElement('div');
+  docBox.className = 'doctrine-row';
+
+  const makeSelect = (label: string, color: string, current: AIDoctrine, onChange: (val: AIDoctrine) => void) => {
+    const field = document.createElement('div');
+    field.className = 'doctrine-field';
+    const lbl = document.createElement('span');
+    lbl.style.cssText = `font-weight:700;color:${color};`;
+    lbl.textContent = label;
+    const sel = document.createElement('select');
+    sel.className = 'doctrine-select';
+    for (const d of st.doctrines) {
+      const opt = document.createElement('option');
+      opt.value = d.id;
+      opt.textContent = d.name;
+      opt.title = d.description;
+      if (d.id === current) opt.selected = true;
+      sel.append(opt);
+    }
+    sel.onchange = () => onChange(sel.value as AIDoctrine);
+    field.append(lbl, sel);
+    return field;
+  };
+
   if (st.mode === 'eve') {
+    docBox.append(
+      makeSelect('蓝方 AI', 'var(--blue-bright)', st.blue_ai, (val) => void updateDoctrines(val, st.red_ai)),
+      makeSelect('红方 AI', 'var(--red-bright)', st.red_ai, (val) => void updateDoctrines(st.blue_ai, val)),
+    );
+    card.append(docBox);
+
     const p = document.createElement('div');
-    p.style.cssText = 'font-size:12px;color:var(--muted);line-height:1.5;';
-    p.innerHTML = '当前为 <strong>AI 打 AI 自动推演模式</strong>：蓝红双方各 20 步兵 + 4 炮兵均由战术 AI 实时操控。按 <code>Space</code> 或顶栏 <code>1× / 2× / 4×</code> 即可观战。';
+    p.style.cssText = 'font-size:11.5px;color:var(--muted);line-height:1.45;';
+    p.innerHTML = '选好双方流派后按 <code>Space</code>（或点「重开新局」换新随机种子）即可对比不同流派胜率。';
     card.append(p);
     return;
   }
+
+  docBox.append(makeSelect('红方 AI', 'var(--red-bright)', st.red_ai, (val) => void updateDoctrines(st.blue_ai, val)));
+  card.append(docBox);
 
   const row = document.createElement('div');
   row.className = 'bn-add-row';
@@ -840,9 +881,9 @@ function render() {
 
   const hintEl = document.getElementById('board-hint')!;
   if (state.mode === 'eve') {
-    hintEl.innerHTML = '观战模式（AI 打 AI）：双方各 20 步兵 + 4 炮兵自动博弈 · 按 <code>Space</code> 开始/暂停 · <code>N</code> 单步推演';
+    hintEl.innerHTML = '观战模式（AI 打 AI）：可在右侧分别指定蓝/红 AI 战术流派 · 按 <code>Space</code> 开始/暂停 · <code>N</code> 单步';
   } else {
-    hintEl.innerHTML = '人打 AI：点蓝方兵牌选中（<code>Shift+点击</code>多选，或右侧一键全选） → 点目标格行军/近战/炮击 · <code>Space</code> 1秒脉冲 · <code>N</code> 单步';
+    hintEl.innerHTML = '人打 AI：右侧可选红方 AI 流派 · 点蓝方兵牌选中（<code>Shift+点击</code>多选） → 点目标格行军/近战/炮击 · <code>Space</code> 推进';
   }
 
   const banner = document.getElementById('victory-banner')!;
@@ -932,7 +973,7 @@ document.getElementById('history-close')!.addEventListener('click', () => {
 });
 
 window.addEventListener('keydown', (ev) => {
-  if (ev.target instanceof HTMLInputElement || ev.target instanceof HTMLTextAreaElement) return;
+  if (ev.target instanceof HTMLInputElement || ev.target instanceof HTMLTextAreaElement || ev.target instanceof HTMLSelectElement) return;
   if (ev.code === 'Space') {
     ev.preventDefault();
     setPaused(!paused);

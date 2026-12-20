@@ -2,6 +2,14 @@ export type Faction = 'blue' | 'red' | 'neutral';
 
 export type GameMode = 'pve' | 'eve';
 
+export type AIDoctrine = 'spearhead' | 'dispersed' | 'attrition' | 'balanced';
+
+export interface AIDoctrineSpec {
+  id: AIDoctrine;
+  name: string;
+  description: string;
+}
+
 export type UnitKind = 'infantry' | 'artillery';
 
 export interface Axial {
@@ -55,6 +63,9 @@ export interface CombatEvent {
 export interface GameState {
   match_id: string;
   mode: GameMode;
+  blue_ai: AIDoctrine;
+  red_ai: AIDoctrine;
+  doctrines: AIDoctrineSpec[];
   scenario_title: string;
   scenario_desc: string;
   morale_active: boolean;

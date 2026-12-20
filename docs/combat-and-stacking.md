@@ -47,12 +47,17 @@ $$\text{FlankBonus}(K) = 1.0 + 0.20 \times (K - 1)$$
 
 ---
 
-## 4. 攻防伤害分段公式（`computeCasualties`）
+## 4. 攻防伤害分段公式与战场随机浮动（`computeCasualties`）
 
-给定有效总攻击力 $A$ 与受击方有效防御力 $D$，单回合造成的兵力（`Strength`）杀伤 $\Delta S$ 为：
+给定有效总攻击力 $A$ 与受击方有效防御力 $D$，基础兵力杀伤 $\Delta S_0$ 为：
 
-$$\Delta S(A, D) = \begin{cases} \max(1.5,\; 0.14 A), & 0 < A \le D \\[6pt] \max\bigl(1.5,\; 0.14 D + 0.38 (A - D)\bigr), & A > D \end{cases}$$
+$$\Delta S_0(A, D) = \begin{cases} \max(1.5,\; 0.14 A), & 0 < A \le D \\[6pt] \max\bigl(1.5,\; 0.14 D + 0.38 (A - D)\bigr), & A > D \end{cases}$$
 
+实际结算杀伤乘以每局独立 PCG 随机种子的 **`±10%` 战场浮动系数** $R \sim \mathcal{U}(0.90, 1.10)$：
+
+$$\Delta S = \Delta S_0(A, D) \times R$$
+
+- 既保留了阵型与战术的决定性主导地位，又保证每次重开新局都有自然的战线演化差异。
 - **残血比例折算**：$\text{StrRatio} = \max\left(r_{\min},\; \frac{\text{Strength}}{\text{MaxStrength}}\right)$（炮兵远程攻击 $r_{\min} = 0.30$，近战攻防 $r_{\min} = 0.25$）。
 
 ---

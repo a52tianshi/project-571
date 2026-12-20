@@ -29,14 +29,57 @@ func (f Faction) Enemy() Faction {
 type GameMode string
 
 const (
-	ModePvE GameMode = "pve" // 玩家控制蓝方 vs AI 控制红方
-	ModeEvE GameMode = "eve" // AI 控制蓝方 vs AI 控制红方
+	ModePvE GameMode = "pve"
+	ModeEvE GameMode = "eve"
 )
 
-// HexMoveCost 全图每格统一机动距离（步兵速度 3 需 2 回合/格，炮兵速度 2 需 3 回合/格）。
+// AIDoctrine AI 战术流派标识。
+type AIDoctrine string
+
+const (
+	AIBalanced  AIDoctrine = "balanced"  // 均衡协同：兼顾距离、残血、切炮与反堆叠
+	AISpearhead AIDoctrine = "spearhead" // 集中突破·直扑炮兵：无惧局部堆叠，重兵锥形突击强切敌后排炮兵
+	AIDispersed AIDoctrine = "dispersed" // 严禁堆叠·扇形包抄：极度排斥同格堆叠，宽正面散开两翼夹击
+	AIAttrition AIDoctrine = "attrition" // 稳扎护炮·集火残血：步兵护卫己方炮阵前线，专盯突前与残血敌军点名
+)
+
+type AIDoctrineSpec struct {
+	ID          AIDoctrine `json:"id"`
+	Name        string     `json:"name"`
+	Description string     `json:"description"`
+}
+
+func AllDoctrines() []AIDoctrineSpec {
+	return []AIDoctrineSpec{
+		{ID: AISpearhead, Name: "集中突破·直扑炮兵", Description: "容忍同格堆叠，重兵抱团锥形强突，锁定敌方炮兵猛扑"},
+		{ID: AIDispersed, Name: "严禁堆叠·扇形包抄", Description: "极力避免同格拥挤，两翼大范围散开打多路夹击"},
+		{ID: AIAttrition, Name: "稳扎护炮·集火残血", Description: "步兵贴近己方炮阵结阵防守反击，极高优先级收割残血"},
+		{ID: AIBalanced, Name: "均衡协同", Description: "兼顾阵线展开、残血集火与切后排"},
+	}
+}
+
+func NormalizeDoctrine(d AIDoctrine, fallback AIDoctrine) AIDoctrine {
+	switch d {
+	case AIBalanced, AISpearhead, AIDispersed, AIAttrition:
+		return d
+	default:
+		return fallback
+	}
+}
+
+func DoctrineName(d AIDoctrine) string {
+	for _, spec := range AllDoctrines() {
+		if spec.ID == d {
+			return spec.Name
+		}
+	}
+	return "均衡协同"
+}
+
+// HexMoveCost 全图每格统一机动距离。
 const HexMoveCost = 6
 
-// Tile 纯净六角格（无地形、无据点）。
+// Tile 纯净六角格。
 type Tile struct {
 	Pos        Axial   `json:"pos"`
 	Col        int     `json:"col"`
@@ -58,20 +101,19 @@ func StackAttackEfficiency(friendlyCount int) float64 {
 type UnitKind string
 
 const (
-	UnitInfantry  UnitKind = "infantry"  // 普通步兵（近战 1 格）
-	UnitArtillery UnitKind = "artillery" // 普通炮兵（远程 3 格）
+	UnitInfantry  UnitKind = "infantry"
+	UnitArtillery UnitKind = "artillery"
 )
 
-// UnitTemplate 兵种固定模板属性。
 type UnitTemplate struct {
 	ID          UnitKind `json:"id"`
 	Name        string   `json:"name"`
-	Icon        string   `json:"icon"` // "inf" | "art"
+	Icon        string   `json:"icon"`
 	MaxStrength float64  `json:"max_strength"`
 	MaxMorale   float64  `json:"max_morale"`
 	Attack      float64  `json:"attack"`
 	Defense     float64  `json:"defense"`
-	Range       int      `json:"range"` // 1=相邻近战，3=跨格远程轰击
+	Range       int      `json:"range"`
 	Speed       int      `json:"speed"`
 }
 
@@ -102,36 +144,36 @@ func DefaultTemplates() map[UnitKind]UnitTemplate {
 	}
 }
 
-// Unit 战场上的单支部队实例（同格允许无限堆叠）。
 type Unit struct {
 	ID            string   `json:"id"`
 	Name          string   `json:"name"`
 	Faction       Faction  `json:"faction"`
 	Kind          UnitKind `json:"kind"`
 	Pos           Axial    `json:"pos"`
-	Strength      float64  `json:"strength"`                // 兵力值（归零即歼灭）
-	Morale        float64  `json:"morale"`                  // 士气值（本版本保留展示，暂不生效）
-	Path          []Axial  `json:"path"`                    // 行军路线
-	BombardTarget *Axial   `json:"bombard_target,omitempty"` // 炮兵锁定的轰击目标格
+	Strength      float64  `json:"strength"`
+	Morale        float64  `json:"morale"`
+	Path          []Axial  `json:"path"`
+	BombardTarget *Axial   `json:"bombard_target,omitempty"`
 	MoveProgress  int      `json:"move_progress"`
 	MoveRequired  int      `json:"move_required"`
-	AttackPenalty float64  `json:"attack_penalty"` // 当前所在格堆叠攻击效率乘子 0.20..1.00（防御不变！）
+	AttackPenalty float64  `json:"attack_penalty"`
 }
 
-// CombatEvent 单回合发生的近战或远程轰击事件。
 type CombatEvent struct {
 	Tick      int     `json:"tick"`
-	Kind      string  `json:"kind"` // "melee" | "ranged"
+	Kind      string  `json:"kind"`
 	At        Axial   `json:"at"`
 	From      []Axial `json:"from"`
 	Summary   string  `json:"summary"`
 	Destroyed int     `json:"destroyed"`
 }
 
-// GameState 完整单局内存快照。
 type GameState struct {
 	MatchID       string                    `json:"match_id"`
-	Mode          GameMode                  `json:"mode"` // "pve" | "eve"
+	Mode          GameMode                  `json:"mode"`
+	BlueAI        AIDoctrine                `json:"blue_ai"`
+	RedAI         AIDoctrine                `json:"red_ai"`
+	Doctrines     []AIDoctrineSpec          `json:"doctrines"`
 	ScenarioTitle string                    `json:"scenario_title"`
 	ScenarioDesc  string                    `json:"scenario_desc"`
 	MoraleActive  bool                      `json:"morale_active"`

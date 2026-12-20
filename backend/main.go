@@ -84,32 +84,38 @@ func (s *Server) getOrCreateMatch(r *http.Request) (*engine.World, store.User, b
 	defer s.mu.Unlock()
 	w, exists := s.matches[key]
 	if !exists {
-		w = engine.NewBattleScenario(engine.ModePvE)
+		w = engine.NewBattleScenario(engine.ModePvE, engine.AISpearhead, engine.AIDispersed)
 		s.matches[key] = w
 	}
 	return w, u, loggedIn
 }
 
-func (s *Server) resetMatch(r *http.Request, requestedMode engine.GameMode) engine.GameState {
+func (s *Server) resetMatch(r *http.Request, requestedMode engine.GameMode, blueAI, redAI engine.AIDoctrine) engine.GameState {
 	u, loggedIn := s.currentUser(r)
 	key := matchBucketKey(u, loggedIn)
 
 	s.mu.Lock()
 	mode := requestedMode
-	if mode != engine.ModePvE && mode != engine.ModeEvE {
-		if prev, ok := s.matches[key]; ok {
-			mode = prev.Snapshot().Mode
-		} else {
-			mode = engine.ModePvE
+	prevBlue := engine.AISpearhead
+	prevRed := engine.AIDispersed
+	if prev, ok := s.matches[key]; ok {
+		snap := prev.Snapshot()
+		prevBlue = snap.BlueAI
+		prevRed = snap.RedAI
+		if mode != engine.ModePvE && mode != engine.ModeEvE {
+			mode = snap.Mode
 		}
+	} else if mode != engine.ModePvE && mode != engine.ModeEvE {
+		mode = engine.ModePvE
 	}
-	w := engine.NewBattleScenario(mode)
+	bDoc := engine.NormalizeDoctrine(blueAI, prevBlue)
+	rDoc := engine.NormalizeDoctrine(redAI, prevRed)
+	w := engine.NewBattleScenario(mode, bDoc, rDoc)
 	s.matches[key] = w
 	s.mu.Unlock()
 	return w.Snapshot()
 }
 
-// maybeSettleMatch 仅在人打 AI (ModePvE) 内存局结束且玩家已登录时写入一次 SQLite 结算表；AI vs AI 观战局不计入个人胜负。
 func (s *Server) maybeSettleMatch(w *engine.World, u store.User, loggedIn bool) engine.GameState {
 	snap := w.Snapshot()
 	if snap.Mode != engine.ModePvE || !loggedIn || s.store == nil {
@@ -351,6 +357,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, state)
 		return
 
+	case path == "/api/ai" && r.Method == http.MethodPost:
+		var req struct {
+			BlueAI engine.AIDoctrine `json:"blue_ai"`
+			RedAI  engine.AIDoctrine `json:"red_ai"`
+		}
+		if err := decodeBody(r, &req); err != nil {
+			writeErr(w, http.StatusBadRequest, "请求参数解析失败")
+			return
+		}
+		world, _, _ := s.getOrCreateMatch(r)
+		writeJSON(w, http.StatusOK, world.SetDoctrines(req.BlueAI, req.RedAI))
+		return
+
 	case path == "/api/surrender" && r.Method == http.MethodPost:
 		world, u, loggedIn := s.getOrCreateMatch(r)
 		_ = world.Surrender()
@@ -360,10 +379,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	case path == "/api/reset" && r.Method == http.MethodPost:
 		var req struct {
-			Mode engine.GameMode `json:"mode"`
+			Mode   engine.GameMode   `json:"mode"`
+			BlueAI engine.AIDoctrine `json:"blue_ai"`
+			RedAI  engine.AIDoctrine `json:"red_ai"`
 		}
 		_ = decodeBody(r, &req)
-		writeJSON(w, http.StatusOK, s.resetMatch(r, req.Mode))
+		writeJSON(w, http.StatusOK, s.resetMatch(r, req.Mode, req.BlueAI, req.RedAI))
 		return
 
 	case strings.HasPrefix(path, "/api/"):

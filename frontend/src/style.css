@@ -164,6 +164,33 @@ button:disabled {
   cursor: not-allowed;
 }
 
+select.doctrine-select {
+  font-family: inherit;
+  font-size: 12px;
+  color: var(--text);
+  background: var(--panel-alt);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 8px;
+  width: 100%;
+  cursor: pointer;
+}
+
+.doctrine-row {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-bottom: 8px;
+}
+
+.doctrine-field {
+  display: grid;
+  grid-template-columns: 66px 1fr;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
 .speed-group button {
   border: none;
   border-right: 1px solid var(--border);

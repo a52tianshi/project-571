@@ -1,43 +1,63 @@
 package engine
 
 import (
-	"crypto/rand"
+	crand "crypto/rand"
 	"encoding/hex"
 	"fmt"
 	"math"
+	mrand "math/rand/v2"
 	"sort"
 	"sync"
 	"time"
 )
 
-// World 表示单场对局的纯内存状态机（推演期间零数据库 I/O，唯一胜负条件为全歼对手）。
+// World 表示单场对局的纯内存状态机。
 type World struct {
-	mu            sync.Mutex
-	MatchID       string
-	Mode          GameMode
-	ScenarioTitle string
-	ScenarioDesc  string
-	Cols          int
-	Rows          int
-	Tick          int
-	Winner        Faction
-	WinReason     string
-	Settled       bool
-	BlueLost      int
-	RedDestroyed  int
-	StartedAt     time.Time
-	Tiles         []Tile
-	tileIndex     map[Axial]int
-	Templates     map[UnitKind]UnitTemplate
-	Units         []Unit
-	Events        []CombatEvent
-	Logs          []string
+	mu              sync.Mutex
+	MatchID         string
+	Mode            GameMode
+	BlueAI          AIDoctrine
+	RedAI           AIDoctrine
+	ScenarioTitle   string
+	ScenarioDesc    string
+	Cols            int
+	Rows            int
+	Tick            int
+	Winner          Faction
+	WinReason       string
+	Settled         bool
+	BlueLost        int
+	RedDestroyed    int
+	StartedAt       time.Time
+	Tiles           []Tile
+	tileIndex       map[Axial]int
+	Templates       map[UnitKind]UnitTemplate
+	Units           []Unit
+	Events          []CombatEvent
+	Logs            []string
+	rng             *mrand.Rand
+	DisableVariance bool // 仅用于需要精确比对无随机伤害的单元测试
 }
 
 func newMatchID() string {
 	var b [8]byte
-	_, _ = rand.Read(b[:])
+	_, _ = crand.Read(b[:])
 	return "m-" + hex.EncodeToString(b[:])
+}
+
+func (w *World) rollDamageFactor() float64 {
+	if w.DisableVariance || w.rng == nil {
+		return 1.0
+	}
+	// ±10% 战场伤害随机浮动（0.90 ~ 1.10），让每局交锋走势自然分化但仍由战术主导
+	return 0.90 + w.rng.Float64()*0.20
+}
+
+func (w *World) rollJitter(scale float64) float64 {
+	if w.DisableVariance || w.rng == nil {
+		return 0
+	}
+	return (w.rng.Float64()*2.0 - 1.0) * scale
 }
 
 func (w *World) rebuildIndex() {
@@ -91,6 +111,24 @@ func (w *World) addLog(msg string) {
 func (w *World) Snapshot() GameState {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	return w.snapshotLocked()
+}
+
+// SetDoctrines 允许在对局中或开局前随时热切换蓝红双方的 AI 战术流派。
+func (w *World) SetDoctrines(blueAI, redAI AIDoctrine) GameState {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if blueAI != "" {
+		w.BlueAI = NormalizeDoctrine(blueAI, w.BlueAI)
+	}
+	if redAI != "" {
+		w.RedAI = NormalizeDoctrine(redAI, w.RedAI)
+	}
+	if w.Mode == ModeEvE {
+		w.addLog(fmt.Sprintf("战术流派更新：蓝方【%s】 vs 红方【%s】", DoctrineName(w.BlueAI), DoctrineName(w.RedAI)))
+	} else {
+		w.addLog(fmt.Sprintf("红方 AI 战术切换为：【%s】", DoctrineName(w.RedAI)))
+	}
 	return w.snapshotLocked()
 }
 
@@ -159,6 +197,9 @@ func (w *World) snapshotLocked() GameState {
 	return GameState{
 		MatchID:       w.MatchID,
 		Mode:          w.Mode,
+		BlueAI:        w.BlueAI,
+		RedAI:         w.RedAI,
+		Doctrines:     AllDoctrines(),
 		ScenarioTitle: w.ScenarioTitle,
 		ScenarioDesc:  w.ScenarioDesc,
 		MoraleActive:  false,
@@ -245,7 +286,7 @@ func (w *World) assignTargetLocked(u *Unit, target Axial) {
 	}
 
 	u.BombardTarget = nil
-	path := w.planPathForUnit(*u, target, false)
+	path := w.planPathWithCrowdWeight(*u, target, 0)
 	if len(path) == 0 {
 		return
 	}
@@ -256,7 +297,7 @@ func (w *World) assignTargetLocked(u *Unit, target Axial) {
 	u.MoveRequired = HexMoveCost
 }
 
-func (w *World) planPathForUnit(u Unit, goal Axial, avoidFriendlyCrowding bool) []Axial {
+func (w *World) planPathWithCrowdWeight(u Unit, goal Axial, crowdWeight int) []Axial {
 	enemy := u.Faction.Enemy()
 	return FindPath(
 		u.Pos,
@@ -267,9 +308,9 @@ func (w *World) planPathForUnit(u Unit, goal Axial, avoidFriendlyCrowding bool) 
 			if to != goal && len(w.unitsAt(to, enemy)) > 0 {
 				cost += 24
 			}
-			if avoidFriendlyCrowding && to != goal {
+			if crowdWeight > 0 && to != goal {
 				friendlyCnt := len(w.unitsAt(to, u.Faction))
-				cost += friendlyCnt * 4
+				cost += friendlyCnt * crowdWeight
 			}
 			return cost
 		},
@@ -288,11 +329,10 @@ func (w *World) Step() GameState {
 	w.Tick++
 	w.Events = nil
 
-	// AI 决策：人机模式仅运行红方 AI；AI 对决模式（EvE）蓝红双方同步运行战术 AI！
 	if w.Mode == ModeEvE {
-		w.runFactionAI(FactionBlue)
+		w.runFactionAI(FactionBlue, w.BlueAI)
 	}
-	w.runFactionAI(FactionRed)
+	w.runFactionAI(FactionRed, w.RedAI)
 
 	w.checkRangedStandoff()
 	w.refreshStackPenalties()
@@ -330,8 +370,6 @@ func (w *World) checkRangedStandoff() {
 	}
 }
 
-// computeCasualties 攻防伤害分段公式：
-// 防御以内的攻击造成 0.14 常规消耗，超出防御的溢出火力造成 0.38 突破杀伤。
 func computeCasualties(attackPower, defensePower float64) float64 {
 	if attackPower <= 0 {
 		return 0
@@ -425,7 +463,6 @@ func (w *World) resolveRangedBombardments(engaged map[string]bool) {
 			sh := &w.Units[sIdx]
 			shTpl := w.Templates[sh.Kind]
 			strRatio := math.Max(0.30, sh.Strength/math.Max(1, shTpl.MaxStrength))
-			// 堆叠仅衰减发射方的攻击力！
 			totalRangedAtk += shTpl.Attack * strRatio * sh.AttackPenalty
 			if !fromSet[sh.Pos] {
 				fromSet[sh.Pos] = true
@@ -433,10 +470,9 @@ func (w *World) resolveRangedBombardments(engaged map[string]bool) {
 			}
 		}
 
-		// 防御力完全不受同格堆叠惩罚影响！且无额外溅射扣血。
 		defStrRatio := math.Max(0.25, leadDef.Strength/math.Max(1, leadDefTpl.MaxStrength))
 		effDef := leadDefTpl.Defense * defStrRatio
-		dmg := computeCasualties(totalRangedAtk, effDef)
+		dmg := computeCasualties(totalRangedAtk, effDef) * w.rollDamageFactor()
 
 		engaged[leadDef.ID] = true
 		prev := leadDef.Strength
@@ -450,7 +486,7 @@ func (w *World) resolveRangedBombardments(engaged map[string]bool) {
 		if g.shooterFaction == FactionRed {
 			sideName = "红方"
 		}
-		msg := fmt.Sprintf("【%s炮击】%d 支炮兵轰击 (%d,%d)，杀伤 %.0f 兵力",
+		msg := fmt.Sprintf("【%s炮击】%d 门炮兵轰击 (%d,%d)，杀伤 %.0f",
 			sideName, len(g.shooters), defTile.Col, defTile.Row, dmg)
 		if destroyedNow > 0 {
 			msg += "（歼灭 1 队！）"
@@ -541,7 +577,6 @@ func (w *World) resolveMeleeCombats(engaged map[string]bool) {
 			att := &w.Units[idx]
 			attTpl := w.Templates[att.Kind]
 			strRatio := math.Max(0.25, att.Strength/math.Max(1, attTpl.MaxStrength))
-			// 堆叠仅降低攻击力，攻方自身防御力不变！
 			totalAtkPower += attTpl.Attack * strRatio * att.AttackPenalty * flankBonus
 			totalAttDef += attTpl.Defense * strRatio
 		}
@@ -552,16 +587,14 @@ func (w *World) resolveMeleeCombats(engaged map[string]bool) {
 			engaged[dUnit.ID] = true
 			dTpl := w.Templates[dUnit.Kind]
 			dRatio := math.Max(0.25, dUnit.Strength/math.Max(1, dTpl.MaxStrength))
-			// 守方若同格堆叠，其反击攻击力同样受 AttackPenalty 衰减！
 			totalDefFire += dTpl.Attack * dRatio * dUnit.AttackPenalty
 		}
 
-		// 守方防御力不受同格堆叠惩罚影响！
 		leadDefRatio := math.Max(0.25, leadDef.Strength/math.Max(1, leadDefTpl.MaxStrength))
 		effDef := leadDefTpl.Defense * leadDefRatio
 
-		dmgToDef := computeCasualties(totalAtkPower, effDef)
-		dmgToAtt := computeCasualties(totalDefFire, totalAttDef)
+		dmgToDef := computeCasualties(totalAtkPower, effDef) * w.rollDamageFactor()
+		dmgToAtt := computeCasualties(totalDefFire, totalAttDef) * w.rollDamageFactor()
 
 		prev := leadDef.Strength
 		leadDef.Strength = math.Max(0, leadDef.Strength-dmgToDef)
@@ -655,7 +688,7 @@ func (w *World) resolveMovement(engaged map[string]bool) {
 		next := u.Path[0]
 		if HexDistance(u.Pos, next) != 1 {
 			goal := u.Path[len(u.Path)-1]
-			u.Path = w.planPathForUnit(*u, goal, false)
+			u.Path = w.planPathWithCrowdWeight(*u, goal, 0)
 			u.MoveProgress = 0
 			if len(u.Path) == 0 {
 				u.MoveRequired = 0
@@ -707,27 +740,86 @@ func (w *World) checkVictory() {
 	}
 	if redAlive == 0 {
 		w.Winner = FactionBlue
-		w.WinReason = "蓝方全歼红方全部 24 支部队，赢得会战胜利！"
+		w.WinReason = fmt.Sprintf("蓝方【%s】全歼红方全部 24 支部队，赢得会战！", DoctrineName(w.BlueAI))
+		if w.Mode == ModePvE {
+			w.WinReason = "蓝方全歼红方全部 24 支部队，赢得会战胜利！"
+		}
 		w.addLog(w.WinReason)
 		return
 	}
 	if blueAlive == 0 {
 		w.Winner = FactionRed
-		w.WinReason = "红方全歼蓝方全部 24 支部队，赢得会战胜利！"
+		w.WinReason = fmt.Sprintf("红方【%s】全歼蓝方全部 24 支部队，赢得会战！", DoctrineName(w.RedAI))
 		w.addLog(w.WinReason)
 	}
 }
 
-// runFactionAI 通用阵营战术 AI（供 PvE 红方，以及 AI vs AI 模式下蓝红双边共同使用）：
-// - 全图索敌，按距离 + 残血优先收割 + 优先打击脆皮炮兵评分；
-// - 步兵自动预订目标周围不同的相邻进攻格，避免同格堆叠掉攻击力，并形成多向夹击；
-// - 炮兵若被近战贴脸到 1 格则优先后撤拉扯，射程内集火轰击，射程外保持队形跟进。
-func (w *World) runFactionAI(faction Faction) {
+type doctrineWeights struct {
+	distPenalty      float64
+	woundedBonus     float64
+	artilleryBonus   float64
+	slotCrowdCost    int
+	pathCrowdWeight  int
+	protectOwnArt    bool
+	focusSinglePoint bool
+}
+
+func getDoctrineWeights(d AIDoctrine) doctrineWeights {
+	switch d {
+	case AISpearhead:
+		// 集中突破·直扑炮兵：不惧同格堆叠，全军抱团锁死主攻点强行撕裂阵线直扑敌方炮兵
+		return doctrineWeights{
+			distPenalty:      9.0,
+			woundedBonus:     28.0,
+			artilleryBonus:   105.0,
+			slotCrowdCost:    5,
+			pathCrowdWeight:  0,
+			focusSinglePoint: true,
+		}
+	case AIDispersed:
+		// 严禁堆叠·扇形包抄：极度厌恶同格堆叠，宁绕大外圈也要分格散开打 100% 攻效 + 多路夹击
+		return doctrineWeights{
+			distPenalty:     12.0,
+			woundedBonus:    42.0,
+			artilleryBonus:  24.0,
+			slotCrowdCost:   85,
+			pathCrowdWeight: 14,
+		}
+	case AIAttrition:
+		// 稳扎护炮·集火残血：步兵围绕己方炮兵结成防线拦截突前敌军，极高权重集火秒残血
+		return doctrineWeights{
+			distPenalty:     15.0,
+			woundedBonus:    88.0,
+			artilleryBonus:  18.0,
+			slotCrowdCost:   40,
+			pathCrowdWeight: 5,
+			protectOwnArt:   true,
+		}
+	default: // AIBalanced
+		return doctrineWeights{
+			distPenalty:     13.0,
+			woundedBonus:    48.0,
+			artilleryBonus:  28.0,
+			slotCrowdCost:   35,
+			pathCrowdWeight: 4,
+		}
+	}
+}
+
+func (w *World) runFactionAI(faction Faction, doctrine AIDoctrine) {
+	cfg := getDoctrineWeights(doctrine)
 	enemyFaction := faction.Enemy()
+
 	var enemyIndices []int
+	var ownArtPositions []Axial
 	for i := range w.Units {
-		if w.Units[i].Faction == enemyFaction && w.Units[i].Strength > 0 {
+		if w.Units[i].Strength <= 0 {
+			continue
+		}
+		if w.Units[i].Faction == enemyFaction {
 			enemyIndices = append(enemyIndices, i)
+		} else if w.Units[i].Faction == faction && w.Units[i].Kind == UnitArtillery {
+			ownArtPositions = append(ownArtPositions, w.Units[i].Pos)
 		}
 	}
 	if len(enemyIndices) == 0 {
@@ -741,13 +833,59 @@ func (w *World) runFactionAI(faction Faction) {
 		}
 	}
 
+	// 若为【集中突破·直扑炮兵】流派，先选出一个全军共享的主突破锚点（优先挑选敌方存活炮兵；若敌炮兵已死光则挑残血敌军）
+	var spearheadAnchor *Axial
+	if cfg.focusSinglePoint {
+		bestAnchorScore := -999999.0
+		// 取己方存活部队的平均中心作为距离参考
+		var sumQ, sumR, cnt int
+		for i := range w.Units {
+			if w.Units[i].Faction == faction && w.Units[i].Strength > 0 {
+				sumQ += w.Units[i].Pos.Q
+				sumR += w.Units[i].Pos.R
+				cnt++
+			}
+		}
+		center := Axial{Q: sumQ / max(1, cnt), R: sumR / max(1, cnt)}
+		for _, eIdx := range enemyIndices {
+			e := w.Units[eIdx]
+			eTpl := w.Templates[e.Kind]
+			hpRatio := e.Strength / math.Max(1, eTpl.MaxStrength)
+			sc := 150.0 - float64(HexDistance(center, e.Pos))*8.0 + (1.0-hpRatio)*35.0
+			if e.Kind == UnitArtillery {
+				sc += 140.0
+			}
+			if sc > bestAnchorScore {
+				bestAnchorScore = sc
+				p := e.Pos
+				spearheadAnchor = &p
+			}
+		}
+	}
+
 	scoreEnemy := func(from Axial, enemy Unit) float64 {
 		eTpl := w.Templates[enemy.Kind]
 		dist := HexDistance(from, enemy.Pos)
 		hpRatio := enemy.Strength / math.Max(1, eTpl.MaxStrength)
-		score := 130.0 - float64(dist*13) + (1.0-hpRatio)*48.0
-		if eTpl.Range >= 2 {
-			score += 24.0 // 优先切敌方普通炮兵
+		score := 140.0 - float64(dist)*cfg.distPenalty + (1.0-hpRatio)*cfg.woundedBonus + w.rollJitter(2.5)
+		if enemy.Kind == UnitArtillery {
+			score += cfg.artilleryBonus
+		}
+		if spearheadAnchor != nil && enemy.Pos == *spearheadAnchor {
+			score += 65.0 // 全军协同向主突破口靠拢猛攻
+		}
+		if cfg.protectOwnArt && len(ownArtPositions) > 0 {
+			minArtDist := 999
+			for _, ap := range ownArtPositions {
+				if d := HexDistance(ap, enemy.Pos); d < minArtDist {
+					minArtDist = d
+				}
+			}
+			if minArtDist <= 3 {
+				score += float64(4-minArtDist) * 26.0 // 优先拦截逼近己方炮阵的敌军！
+			} else if minArtDist > 6 {
+				score -= float64(minArtDist-6) * 10.0 // 不轻易脱离己方炮兵掩护孤军深入
+			}
 		}
 		return score
 	}
@@ -759,7 +897,7 @@ func (w *World) runFactionAI(faction Faction) {
 		}
 		tpl := w.Templates[u.Kind]
 
-		// ---------------- 普通炮兵（射程 3）：拉扯风筝 + 集火轰击 ----------------
+		// ---------------- 普通炮兵（射程 3） ----------------
 		if tpl.Range >= 2 {
 			var adjacentThreats []Axial
 			for _, eIdx := range enemyIndices {
@@ -783,7 +921,7 @@ func (w *World) runFactionAI(faction Faction) {
 					if minDist < 2 {
 						continue
 					}
-					sc := minDist*20 - slotLoad[nb]*18
+					sc := minDist*20 - slotLoad[nb]*22
 					if sc > bestRetreatScore {
 						bestRetreatScore = sc
 						nbCopy := nb
@@ -836,7 +974,7 @@ func (w *World) runFactionAI(faction Faction) {
 			}
 			if bestFar != nil && (len(u.Path) == 0 || w.Tick%2 == 0) {
 				u.BombardTarget = nil
-				u.Path = w.planPathForUnit(*u, *bestFar, true)
+				u.Path = w.planPathWithCrowdWeight(*u, *bestFar, max(4, cfg.pathCrowdWeight))
 				if len(u.Path) > 0 {
 					u.MoveRequired = HexMoveCost
 				}
@@ -844,7 +982,7 @@ func (w *World) runFactionAI(faction Faction) {
 			continue
 		}
 
-		// ---------------- 普通步兵（射程 1）：分格展开战线 + 多路包抄 ----------------
+		// ---------------- 普通步兵（射程 1） ----------------
 		var targetPos *Axial
 		bestScore := -999999.0
 		for _, eIdx := range enemyIndices {
@@ -861,7 +999,8 @@ func (w *World) runFactionAI(faction Faction) {
 
 		dist := HexDistance(u.Pos, *targetPos)
 		if dist == 1 {
-			if slotLoad[u.Pos] > 1 {
+			// 非集中突破流派在同格拥挤时会主动横移展开；集中突破流派则直接原地强攻不耽误回合！
+			if !cfg.focusSinglePoint && slotLoad[u.Pos] > 1 {
 				var flankStep *Axial
 				for _, nb := range targetPos.Neighbors() {
 					if w.tileAt(nb) == nil || HexDistance(u.Pos, nb) != 1 {
@@ -891,12 +1030,12 @@ func (w *World) runFactionAI(faction Faction) {
 			continue
 		}
 		var bestSlot *Axial
-		bestSlotCost := 999999
+		bestSlotCost := 999999.0
 		for _, nb := range targetPos.Neighbors() {
 			if w.tileAt(nb) == nil || len(w.unitsAt(nb, enemyFaction)) > 0 {
 				continue
 			}
-			c := HexDistance(u.Pos, nb)*10 + slotLoad[nb]*35
+			c := float64(HexDistance(u.Pos, nb)*10+slotLoad[nb]*cfg.slotCrowdCost) + w.rollJitter(1.8)
 			if c < bestSlotCost {
 				bestSlotCost = c
 				nbCopy := nb
@@ -907,7 +1046,7 @@ func (w *World) runFactionAI(faction Faction) {
 		if bestSlot != nil {
 			slotLoad[u.Pos]--
 			slotLoad[*bestSlot]++
-			path := w.planPathForUnit(*u, *bestSlot, true)
+			path := w.planPathWithCrowdWeight(*u, *bestSlot, cfg.pathCrowdWeight)
 			path = append(path, *targetPos)
 			if len(u.Path) == 0 || (len(path) > 0 && u.Path[0] != path[0]) {
 				u.MoveProgress = 0
@@ -915,7 +1054,7 @@ func (w *World) runFactionAI(faction Faction) {
 			u.Path = path
 			u.MoveRequired = HexMoveCost
 		} else {
-			path := w.planPathForUnit(*u, *targetPos, true)
+			path := w.planPathWithCrowdWeight(*u, *targetPos, cfg.pathCrowdWeight)
 			if len(path) > 0 {
 				u.Path = path
 				u.MoveRequired = HexMoveCost
