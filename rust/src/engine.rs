@@ -141,6 +141,7 @@ pub enum Doctrine {
     Spearhead,
     Dispersed,
     Attrition,
+    Counter,
 }
 
 impl Doctrine {
@@ -150,6 +151,7 @@ impl Doctrine {
             "spearhead" => Some(Doctrine::Spearhead),
             "dispersed" => Some(Doctrine::Dispersed),
             "attrition" => Some(Doctrine::Attrition),
+            "counter" => Some(Doctrine::Counter),
             _ => None,
         }
     }
@@ -161,6 +163,7 @@ impl Doctrine {
             Doctrine::Spearhead => "弱点突破",
             Doctrine::Dispersed => "严禁堆叠·扇形包抄",
             Doctrine::Attrition => "稳扎护炮·集火残血",
+            Doctrine::Counter => "机动防御·集火反击",
             Doctrine::Balanced => "均衡协同",
         }
     }
@@ -178,6 +181,7 @@ pub fn all_doctrines() -> Vec<DoctrineSpec> {
         DoctrineSpec { id: Doctrine::Spearhead, name: "弱点突破", description: "侦测敌军兵力最薄弱的地段，集中兵力分格展开打穿，再向纵深扩张" },
         DoctrineSpec { id: Doctrine::Dispersed, name: "严禁堆叠·扇形包抄", description: "极力避免同格拥挤，两翼大范围散开打多路夹击" },
         DoctrineSpec { id: Doctrine::Attrition, name: "稳扎护炮·集火残血", description: "步兵贴近己方炮阵结阵防守反击，极高优先级收割残血" },
+        DoctrineSpec { id: Doctrine::Counter, name: "机动防御·集火反击", description: "以逸待劳：敌军逼近己方炮阵前原地待命，炮兵专轰敌军扎堆的格子，敌军进入炮阵 12 格内再出击护炮" },
         DoctrineSpec { id: Doctrine::Balanced, name: "均衡协同", description: "兼顾阵线展开、残血集火与切后排" },
     ]
 }
@@ -632,6 +636,8 @@ struct DoctrineWeights {
     path_crowd_weight: i32,
     protect_own_art: bool,
     focus_single_point: bool,
+    density_bonus: f64,  // 炮兵选目标时，目标格每多一个敌连的额外加分
+    hold_defense: bool,  // 机动防御：敌军未逼近己方炮阵前，步兵与炮兵原地待命
 }
 
 fn doctrine_weights(d: Doctrine) -> DoctrineWeights {
@@ -644,6 +650,8 @@ fn doctrine_weights(d: Doctrine) -> DoctrineWeights {
             path_crowd_weight: 4,
             protect_own_art: false,
             focus_single_point: true,
+            density_bonus: 0.0,
+            hold_defense: false,
         },
         Doctrine::Dispersed => DoctrineWeights {
             dist_penalty: 12.0,
@@ -653,6 +661,8 @@ fn doctrine_weights(d: Doctrine) -> DoctrineWeights {
             path_crowd_weight: 14,
             protect_own_art: false,
             focus_single_point: false,
+            density_bonus: 0.0,
+            hold_defense: false,
         },
         Doctrine::Attrition => DoctrineWeights {
             dist_penalty: 15.0,
@@ -662,6 +672,19 @@ fn doctrine_weights(d: Doctrine) -> DoctrineWeights {
             path_crowd_weight: 5,
             protect_own_art: true,
             focus_single_point: false,
+            density_bonus: 0.0,
+            hold_defense: false,
+        },
+        Doctrine::Counter => DoctrineWeights {
+            dist_penalty: 13.0,
+            wounded_bonus: 48.0,
+            artillery_bonus: 28.0,
+            slot_crowd_cost: 35,
+            path_crowd_weight: 4,
+            protect_own_art: true,
+            focus_single_point: false,
+            density_bonus: COUNTER_DENSITY_BONUS,
+            hold_defense: true,
         },
         Doctrine::Balanced => DoctrineWeights {
             dist_penalty: 13.0,
@@ -671,6 +694,8 @@ fn doctrine_weights(d: Doctrine) -> DoctrineWeights {
             path_crowd_weight: 4,
             protect_own_art: false,
             focus_single_point: false,
+            density_bonus: 0.0,
+            hold_defense: false,
         },
     }
 }
@@ -699,6 +724,11 @@ pub const GROUP_ASSAULT_RADIUS: i32 = 3;
 pub const BREACH_RADIUS: i32 = 3;
 pub const BREACH_DIST_WEIGHT: f64 = 4.0;
 pub const BREACH_SECTOR_RADIUS: i32 = 2;
+/// 机动防御：炮兵目标格每多一个敌连的加分。
+pub const COUNTER_DENSITY_BONUS: f64 = 12.0;
+/// 机动防御：待命的判定半径（离己方炮阵中心几格内出现敌军就出击）与最长待命回合数。
+pub const COUNTER_HOLD_RADIUS: i32 = 12;
+pub const COUNTER_HOLD_TICKS: i32 = 90;
 
 /// 地图留白（单位：格），与 Go 版 `FrontGapCols` / `FlankRows` / `RearMarginCols` 一致。
 pub const FRONT_GAP_COLS: i32 = 24;
@@ -2009,6 +2039,12 @@ impl World {
             art_center = Axial { q: (sq as f64 / n as f64).round() as i32, r: (sr as f64 / n as f64).round() as i32 };
         }
 
+        // 机动防御：开战 COUNTER_HOLD_TICKS 回合内，若没有敌军进入己方炮阵 COUNTER_HOLD_RADIUS 格内，就原地待命
+        let holding = cfg.hold_defense
+            && self.tick <= COUNTER_HOLD_TICKS
+            && has_own_art
+            && !enemy_indices.iter().any(|&e| hex_distance(self.units[e].pos, art_center) <= COUNTER_HOLD_RADIUS);
+
         // 敌军紧凑视图：与"打分点"无关的各项预先算好（浮点运算顺序与 Go 版 scoreEnemy 完全一致，
         // 未命中的加项为 0，x+0.0 恒等于 x），热循环只剩距离、一次随机抖动和三次加法。
         struct EnemyView {
@@ -2020,6 +2056,7 @@ impl World {
             art: f64,
             anc: f64,
             prt: f64,
+            dens: f64, // 炮兵用：目标格扎堆加分
         }
         let enemies: Vec<EnemyView> = enemy_indices
             .iter()
@@ -2045,6 +2082,7 @@ impl World {
                     art: if e.kind == UnitKind::Artillery { cfg.artillery_bonus } else { 0.0 },
                     anc: match spearhead_anchor { Some(a) if hex_distance(e.pos, a) <= BREACH_SECTOR_RADIUS => 65.0, _ => 0.0 },
                     prt,
+                    dens: (self.faction_count_at(e.pos, enemy_faction) - 1).max(0) as f64 * cfg.density_bonus,
                 }
             })
             .collect();
@@ -2128,7 +2166,7 @@ impl World {
                     let d = hex_distance(upos, e.pos);
                     if d >= 2 && d <= t.range {
                         let jitter = self.roll_jitter(2.5);
-                        let sc = score_enemy(jitter, uq, ur, us, e);
+                        let sc = score_enemy(jitter, uq, ur, us, e) + e.dens;
                         if sc > best_in_range_score {
                             best_in_range_score = sc;
                             best_in_range = Some(e.pos);
@@ -2154,7 +2192,7 @@ impl World {
                         best_far = Some(e.pos);
                     }
                 }
-                if let Some(bf) = best_far {
+                if let (Some(bf), false) = (best_far, holding) {
                     if self.units[i].path.is_empty() || (self.tick + ord) % 3 == 0 {
                         self.units[i].bombard_target = None;
                         let path = self.plan_path(upos, faction, bf, i32::max(4, cfg.path_crowd_weight));
@@ -2168,7 +2206,14 @@ impl World {
                 continue;
             }
 
-            // ---------------- 普通步兵（射程 1） ----------------
+            // ---------------- 普通步兵（射程 2） ----------------
+            if holding {
+                let u = &mut self.units[i];
+                u.path.clear();
+                u.move_progress = 0;
+                u.move_required = 0;
+                continue;
+            }
             let (uq, ur, us) = (upos.q, upos.r, -upos.q - upos.r);
             let mut target_pos: Option<Axial> = None;
             let mut best_score = -999999.0f64;

@@ -58,6 +58,8 @@ func TestDumpGolden(t *testing.T) {
 		specs = append(specs, spec{b, docs[(i+1)%4], 100, uint64(571 + i), uint64(1000 + 7*i), []int{1, 10, 40, 120, 400}})
 	}
 	specs = append(specs,
+		spec{AICounter, AISpearhead, 100, 99, 199, []int{1, 30, 90, 200, 400}},
+		spec{AISpearhead, AICounter, 100, 98, 198, []int{1, 30, 90, 200, 400}},
 		spec{AISpearhead, AIDispersed, 30, 7, 9, []int{1, 25, 100, 300}},
 		spec{AIBalanced, AIAttrition, 250, 42, 4242, []int{1, 30, 90}},
 	)

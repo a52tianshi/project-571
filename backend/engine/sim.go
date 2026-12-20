@@ -1171,7 +1171,16 @@ type doctrineWeights struct {
 	pathCrowdWeight  int
 	protectOwnArt    bool
 	focusSinglePoint bool
+	densityBonus     float64 // 炮兵选目标时，目标格每多一个敌连的额外加分
+	holdDefense      bool    // 机动防御：敌军未逼近己方炮阵前，步兵与炮兵原地待命
 }
+
+// 机动防御参数：炮兵目标格每多一个敌连的加分；待命判定半径（离己方炮阵中心几格内出现敌军就出击）；最长待命回合数。
+const (
+	CounterDensityBonus = 12.0
+	CounterHoldRadius   = 12
+	CounterHoldTicks    = 90
+)
 
 // 弱点突破参数：统计敌方局部兵力的半径、离己方中心距离的权重、突破口周围加分的扇区半径。
 const (
@@ -1198,6 +1207,17 @@ func getDoctrineWeights(d AIDoctrine) doctrineWeights {
 			artilleryBonus:  24.0,
 			slotCrowdCost:   85,
 			pathCrowdWeight: 14,
+		}
+	case AICounter:
+		return doctrineWeights{
+			distPenalty:     13.0,
+			woundedBonus:    48.0,
+			artilleryBonus:  28.0,
+			slotCrowdCost:   35,
+			pathCrowdWeight: 4,
+			protectOwnArt:   true,
+			densityBonus:    CounterDensityBonus,
+			holdDefense:     true,
 		}
 	case AIAttrition:
 		return doctrineWeights{
@@ -1302,6 +1322,18 @@ func (w *World) runFactionAI(faction Faction, doctrine AIDoctrine) {
 		artCenter = Axial{Q: int(math.Round(float64(sq) / float64(len(ownArtPositions)))), R: int(math.Round(float64(sr) / float64(len(ownArtPositions))))}
 	}
 
+	// 机动防御：开战 CounterHoldTicks 回合内，若没有敌军进入己方炮阵 CounterHoldRadius 格内，就原地待命
+	holding := false
+	if cfg.holdDefense && w.Tick <= CounterHoldTicks && hasOwnArt {
+		holding = true
+		for _, eIdx := range enemyIndices {
+			if HexDistance(w.Units[eIdx].Pos, artCenter) <= CounterHoldRadius {
+				holding = false
+				break
+			}
+		}
+	}
+
 	// 敌军紧凑视图：把与"打分点"无关的各项预先算好（浮点运算顺序与原 scoreEnemy 完全一致，
 	// 未命中的加项为 0，x+0.0 恒等于 x），热循环只剩距离、一次随机抖动和三次加法。
 	type enemyView struct {
@@ -1309,6 +1341,7 @@ func (w *World) runFactionAI(faction Faction, doctrine AIDoctrine) {
 		q, r, s       int
 		wound         float64
 		art, anc, prt float64
+		dens          float64 // 炮兵用：目标格扎堆加分
 	}
 	enemies := make([]enemyView, len(enemyIndices))
 	for k, eIdx := range enemyIndices {
@@ -1331,6 +1364,7 @@ func (w *World) runFactionAI(faction Faction, doctrine AIDoctrine) {
 				ev.prt = -(float64(artDist-9) * 9.0)
 			}
 		}
+		ev.dens = float64(max(0, w.factionCountAt(e.Pos, enemyFaction)-1)) * cfg.densityBonus
 		enemies[k] = ev
 	}
 	variance := !w.DisableVariance && w.rng != nil
@@ -1423,7 +1457,7 @@ func (w *World) runFactionAI(faction Faction, doctrine AIDoctrine) {
 				e := &enemies[k]
 				d := HexDistance(u.Pos, e.pos)
 				if d >= 2 && d <= tpl.Range {
-					if sc := scoreEnemy(uq, ur, us, e); sc > bestInRangeScore {
+					if sc := scoreEnemy(uq, ur, us, e) + e.dens; sc > bestInRangeScore {
 						bestInRangeScore = sc
 						p := e.pos
 						bestInRange = &p
@@ -1449,7 +1483,7 @@ func (w *World) runFactionAI(faction Faction, doctrine AIDoctrine) {
 				}
 			}
 			// 按部队下标错峰重寻路（(w.Tick + i) % 3 == 0），把 200 部队并发 A* 负载均摊为 1/3！
-			if bestFar != nil && (len(u.Path) == 0 || (w.Tick+ord)%3 == 0) {
+			if bestFar != nil && !holding && (len(u.Path) == 0 || (w.Tick+ord)%3 == 0) {
 				u.BombardTarget = nil
 				u.Path = w.planPathWithCrowdWeight(*u, *bestFar, max(4, cfg.pathCrowdWeight))
 				if len(u.Path) > 0 {
@@ -1459,7 +1493,13 @@ func (w *World) runFactionAI(faction Faction, doctrine AIDoctrine) {
 			continue
 		}
 
-		// ---------------- 普通步兵（射程 1） ----------------
+		// ---------------- 普通步兵（射程 2） ----------------
+		if holding {
+			u.Path = nil
+			u.MoveProgress = 0
+			u.MoveRequired = 0
+			continue
+		}
 		var targetPos *Axial
 		bestScore := -999999.0
 		uq, ur, us := u.Pos.Q, u.Pos.R, -u.Pos.Q-u.Pos.R

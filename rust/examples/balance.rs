@@ -1,7 +1,7 @@
 //! 数值体检：统计对局时长、击杀来源（炮击 / 步兵火力 / 近战）、伤害来源、兵种存活、堆叠程度，以及流派克制矩阵。
 use project571_rs::engine::*;
 
-const DOCS: [Doctrine; 4] = [Doctrine::Balanced, Doctrine::Spearhead, Doctrine::Dispersed, Doctrine::Attrition];
+const DOCS: [Doctrine; 5] = [Doctrine::Balanced, Doctrine::Spearhead, Doctrine::Dispersed, Doctrine::Attrition, Doctrine::Counter];
 
 #[derive(Default)]
 struct Agg {

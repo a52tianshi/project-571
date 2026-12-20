@@ -2,7 +2,7 @@ export type Faction = 'blue' | 'red' | 'neutral';
 
 export type GameMode = 'pve' | 'eve';
 
-export type AIDoctrine = 'spearhead' | 'dispersed' | 'attrition' | 'balanced';
+export type AIDoctrine = 'spearhead' | 'dispersed' | 'attrition' | 'balanced' | 'counter';
 
 export interface AIDoctrineSpec {
   id: AIDoctrine;
