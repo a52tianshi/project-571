@@ -1,0 +1,11 @@
+[package]
+name = "project571-rs"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+axum = "0.8.9"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "net"] }
+tower-http = { version = "0.7.1", features = ["fs"] }

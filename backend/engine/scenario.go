@@ -67,6 +67,13 @@ func newScenarioLayout(perSide int) scenarioLayout {
 // NewScaledScenario 创建每方 perSide 支部队（80% 步兵 + 20% 炮兵）的对称会战沙盘。
 // perSide = 100 时与标准 NewBattleScenario 的部署逐格一致。
 func NewScaledScenario(mode GameMode, blueAI, redAI AIDoctrine, perSide int) *World {
+	s1, s2 := randomSeedPair()
+	return NewScaledScenarioSeeded(mode, blueAI, redAI, perSide, s1, s2)
+}
+
+// NewScaledScenarioSeeded 与 NewScaledScenario 相同，但使用指定随机种子，
+// 供跨语言（Go / Rust）一致性比对与可复现推演使用。
+func NewScaledScenarioSeeded(mode GameMode, blueAI, redAI AIDoctrine, perSide int, s1, s2 uint64) *World {
 	if mode != ModeEvE {
 		mode = ModePvE
 	}
@@ -93,7 +100,6 @@ func NewScaledScenario(mode GameMode, blueAI, redAI AIDoctrine, perSide int) *Wo
 		}
 	}
 
-	s1, s2 := randomSeedPair()
 	w := &World{
 		MatchID:       newMatchID(),
 		Mode:          mode,
