@@ -1,7 +1,5 @@
 export type Faction = 'blue' | 'red' | 'neutral';
 
-export type Terrain = 'plains' | 'road' | 'forest' | 'hills' | 'marsh' | 'depot';
-
 export type BattalionType = 'rifle' | 'assault' | 'mortar' | 'heavy_art';
 
 export interface Axial {
@@ -13,7 +11,6 @@ export interface Tile {
   pos: Axial;
   col: number;
   row: number;
-  terrain: Terrain;
   name?: string;
   controller: Faction;
   is_hq?: Faction;
@@ -27,13 +24,8 @@ export interface DivisionTemplate {
   battalions: BattalionType[];
   max_strength: number;
   max_morale: number;
-  soft_attack: number;
-  hard_attack: number;
+  attack: number;
   defense: number;
-  breakthrough: number;
-  armor: number;
-  piercing: number;
-  hardness: number;
   range: number;
   speed: number;
 }
@@ -46,7 +38,6 @@ export interface Unit {
   pos: Axial;
   strength: number;
   morale: number;
-  entrenchment: number;
   path: Axial[];
   bombard_target?: Axial;
   move_progress: number;

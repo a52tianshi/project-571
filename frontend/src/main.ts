@@ -8,18 +8,10 @@ import {
   hexVertices,
   sameAxial,
 } from './hex.ts';
-import type { Axial, BattalionType, GameState, MatchRecord, Terrain, Tile, Unit, User } from './types.ts';
+import type { Axial, BattalionType, GameState, MatchRecord, Tile, Unit, User } from './types.ts';
 
 const HEX_SIZE = 37;
-
-const TERRAIN_META: Record<Terrain, { label: string; fill: string; def: string }> = {
-  plains: { label: '开阔平原', fill: '#354233', def: '+0%' },
-  road: { label: '干线道路', fill: '#474b41', def: '+0% (快速行军)' },
-  forest: { label: '森林', fill: '#223427', def: '+25%' },
-  hills: { label: '丘陵高地', fill: '#4d4639', def: '+40%' },
-  marsh: { label: '河沼湿地', fill: '#233b42', def: '+15% (迟滞机动)' },
-  depot: { label: '据点城镇', fill: '#575045', def: '+35%' },
-};
+const HEX_BASE_FILL = '#1d2734';
 
 const BN_LABEL: Record<BattalionType, string> = {
   rifle: '步枪营(近1)',
@@ -30,10 +22,9 @@ const BN_LABEL: Record<BattalionType, string> = {
 
 let state: GameState | null = null;
 let currentUser: User | null = null;
-let selectedUnitIds: string[] = []; // 支持单选某支部队，或一键全选同格堆叠编队
+let selectedUnitIds: string[] = [];
 let selectedHex: Axial | null = null;
 
-// 信长式脉冲时钟：默认评定暂停，启动后 1000ms (1秒 = 1回合)
 let paused = true;
 let tickIntervalMs = 1000;
 let pulseElapsedMs = 0;
@@ -86,33 +77,23 @@ app.innerHTML = `
       <div id="victory-banner" class="victory-banner" hidden></div>
       <svg id="hex-svg" xmlns="http://www.w3.org/2000/svg"></svg>
       <div class="board-hint">
-        操作：点<strong>蓝方兵牌</strong>选中（同格多队可在右侧切换单队或全栈） → 点目标格下达<strong>行军 / 近战 / 跨格炮击</strong> · <code>Space</code> 1秒脉冲 · <code>N</code> 单步 · <code>H</code> 固守
+        操作：点<strong>蓝方兵牌</strong>选中 → 点目标格下达<strong>行军 / 近战 / 跨格炮击</strong> · <code>Space</code> 1秒脉冲 · <code>N</code> 单步 · <code>H</code> 固守
       </div>
     </div>
     <aside class="inspector">
       <section class="card" id="selection-card"></section>
       <section class="card">
-        <h3><span>本版战斗规则摘要</span><span>RULES v0.2</span></h3>
+        <h3><span>核心规则</span><span>CORE</span></h3>
         <div style="font-size:12px;color:var(--muted);line-height:1.55;">
-          • <strong>近战 + 远程</strong>：步兵团/突击营相邻 1 格近战互射；迫击炮(2格)、山炮(3格)橙圈内跨格单向轰击不吃反击。<br/>
-          • <strong>无限堆叠惩罚</strong>：同格允许任意多支友军通行驻扎，但每多 1 队攻防效率 <code>-18%</code>（保底 20%），分路合击则享 <code>+20%/路</code> 夹击加成。<br/>
-          • <strong>纯步兵软攻</strong>：保留钢四软硬攻+穿深公式与双血条，当前全纯步兵仅软攻生效，<strong>士气条暂不触发溃退</strong>（兵力归零全歼）。
+          • <strong>极简攻防</strong>：仅保留<strong>攻击、防御、射程、速度、兵力</strong>（无地形、无复杂穿深）。<br/>
+          • <strong>近战 + 远程</strong>：步兵相邻 1 格近战互射；迫击炮(2格)、山炮(3格)橙圈内跨格轰击不吃反击。<br/>
+          • <strong>堆叠与夹击</strong>：同格无限堆叠，但每多 1 队攻防 <code>-18%</code>；分格多路围攻享 <code>+20%/路</code> 夹击加成。<br/>
+          • <strong>士气条</strong>：本版保留展示但暂不生效，兵力归零即全歼。
         </div>
       </section>
       <section class="card">
         <h3><span>前线电讯战报</span><span>IN-MEMORY</span></h3>
         <ul class="log-list" id="log-list"></ul>
-      </section>
-      <section class="card">
-        <h3><span>地形图例</span></h3>
-        <div class="legend-row">
-          <span class="legend-swatch"><i style="background:#354233"></i>平原</span>
-          <span class="legend-swatch"><i style="background:#c49a45"></i>道路</span>
-          <span class="legend-swatch"><i style="background:#223427"></i>森林(+25%)</span>
-          <span class="legend-swatch"><i style="background:#4d4639"></i>高地(+40%)</span>
-          <span class="legend-swatch"><i style="background:#233b42"></i>河沼(+15%)</span>
-          <span class="legend-swatch"><i style="background:#eab308"></i>据点</span>
-        </div>
       </section>
     </aside>
   </div>
@@ -276,7 +257,6 @@ async function advanceTick() {
     if (state.winner) {
       setPaused(true);
       if (!wasFinished && currentUser) {
-        // 对局刚结束触发了一次 SQLite 结算，同步刷新顶栏胜负场次
         await refreshUser();
       }
     }
@@ -344,7 +324,6 @@ function renderBoard(st: GameState) {
   const tileMap = new Map<string, Tile>();
   for (const t of st.tiles) tileMap.set(axialKey(t.pos), t);
 
-  // 按六角格聚合部队栈（支持无限堆叠展示）
   const stacksByHex = new Map<string, Unit[]>();
   for (const u of st.units) {
     const key = axialKey(u.pos);
@@ -357,7 +336,6 @@ function renderBoard(st: GameState) {
   const primaryTpl = primarySelected ? st.templates[primarySelected.template_id] : null;
 
   const tileLayer = svgNode('g');
-  const roadLayer = svgNode('g');
   const frontLayer = svgNode('g');
   const rangeLayer = svgNode('g');
   const routeLayer = svgNode('g');
@@ -372,14 +350,14 @@ function renderBoard(st: GameState) {
       svgNode('polygon', {
         class: 'hex-poly',
         points: hexPolygonPoints(center, HEX_SIZE - 0.6),
-        fill: TERRAIN_META[tile.terrain].fill,
-        stroke: '#1c2632',
+        fill: HEX_BASE_FILL,
+        stroke: '#2a384a',
         'stroke-width': 1.1,
       }),
     );
 
     if (tile.controller === 'blue' || tile.controller === 'red') {
-      const tint = tile.controller === 'blue' ? 'rgba(74, 144, 226, 0.17)' : 'rgba(224, 86, 86, 0.17)';
+      const tint = tile.controller === 'blue' ? 'rgba(74, 144, 226, 0.20)' : 'rgba(224, 86, 86, 0.20)';
       g.append(
         svgNode('polygon', {
           points: hexPolygonPoints(center, HEX_SIZE - 1),
@@ -389,15 +367,14 @@ function renderBoard(st: GameState) {
       );
     }
 
-    // 选中远程部队（射程 >= 2）时，高亮其跨格轰击有效射程环（2..Range 格）
     if (primarySelected && primaryTpl && primaryTpl.range >= 2) {
       const d = hexDistance(primarySelected.pos, tile.pos);
       if (d >= 2 && d <= primaryTpl.range) {
         rangeLayer.append(
           svgNode('polygon', {
             points: hexPolygonPoints(center, HEX_SIZE - 3),
-            fill: 'rgba(251, 146, 60, 0.08)',
-            stroke: 'rgba(251, 146, 60, 0.55)',
+            fill: 'rgba(251, 146, 60, 0.09)',
+            stroke: 'rgba(251, 146, 60, 0.58)',
             'stroke-width': 1.3,
             'stroke-dasharray': '4 3',
             'pointer-events': 'none',
@@ -406,28 +383,15 @@ function renderBoard(st: GameState) {
       }
     }
 
-    if (tile.terrain === 'forest') {
-      g.append(svgNode('text', { x: center.x, y: center.y + 25, 'text-anchor': 'middle', fill: '#52795c', 'font-size': 10, 'pointer-events': 'none' }, '▲▲'));
-    } else if (tile.terrain === 'hills') {
-      g.append(
-        svgNode('path', {
-          d: `M ${center.x - 11} ${center.y + 24} L ${center.x - 3} ${center.y + 16} L ${center.x + 4} ${center.y + 23} L ${center.x + 10} ${center.y + 17} L ${center.x + 15} ${center.y + 24}`,
-          fill: 'none',
-          stroke: '#9b8e78',
-          'stroke-width': 1.4,
-          'pointer-events': 'none',
-        }),
-      );
-    } else if (tile.terrain === 'marsh') {
-      g.append(svgNode('text', { x: center.x, y: center.y + 24, 'text-anchor': 'middle', fill: '#5ea3b5', 'font-size': 10, 'pointer-events': 'none' }, '≈≈'));
-    } else if (tile.terrain === 'depot') {
+    // 战略据点 / 大本营简洁标识（无地形符号）
+    if (tile.victory_point > 0 || tile.name) {
       g.append(
         svgNode('circle', {
           cx: center.x,
           cy: center.y - 21,
-          r: tile.is_hq ? 5 : 3.8,
+          r: tile.is_hq ? 5 : 3.6,
           fill: tile.is_hq ? '#facc15' : '#e2e8f0',
-          stroke: '#111',
+          stroke: '#0f172a',
           'stroke-width': 1,
           'pointer-events': 'none',
         }),
@@ -436,7 +400,7 @@ function renderBoard(st: GameState) {
         g.append(
           svgNode(
             'text',
-            { x: center.x, y: center.y + 27, 'text-anchor': 'middle', fill: '#fef08a', 'font-size': 9.5, 'font-weight': '700', 'pointer-events': 'none' },
+            { x: center.x, y: center.y + 26, 'text-anchor': 'middle', fill: '#fef08a', 'font-size': 9.5, 'font-weight': '700', 'pointer-events': 'none' },
             `${tile.name}${tile.victory_point ? ` ★${tile.victory_point}` : ''}`,
           ),
         );
@@ -470,27 +434,6 @@ function renderBoard(st: GameState) {
 
     tileLayer.append(g);
 
-    if (tile.terrain === 'road' || tile.terrain === 'depot') {
-      for (const delta of [EDGE_NEIGHBORS[0], EDGE_NEIGHBORS[1], EDGE_NEIGHBORS[2]]) {
-        const nb = tileMap.get(axialKey({ q: tile.pos.q + delta.q, r: tile.pos.r + delta.r }));
-        if (nb && (nb.terrain === 'road' || nb.terrain === 'depot')) {
-          const c2 = axialToPixel(nb.pos, HEX_SIZE);
-          roadLayer.append(
-            svgNode('line', {
-              x1: center.x,
-              y1: center.y,
-              x2: c2.x,
-              y2: c2.y,
-              stroke: 'rgba(218, 176, 92, 0.50)',
-              'stroke-width': 4,
-              'stroke-linecap': 'round',
-              'pointer-events': 'none',
-            }),
-          );
-        }
-      }
-    }
-
     if (tile.controller === 'blue') {
       const verts = hexVertices(center, HEX_SIZE - 0.5);
       EDGE_NEIGHBORS.forEach((delta, edgeIdx) => {
@@ -506,7 +449,7 @@ function renderBoard(st: GameState) {
               y2: v2.y,
               stroke: '#f8fafc',
               'stroke-width': 2.5,
-              'stroke-opacity': 0.82,
+              'stroke-opacity': 0.85,
               'pointer-events': 'none',
             }),
           );
@@ -515,7 +458,6 @@ function renderBoard(st: GameState) {
     }
   }
 
-  // 行军箭头与远程炮兵瞄准弧线
   for (const u of st.units) {
     if (u.bombard_target && u.faction === 'blue') {
       const p1 = axialToPixel(u.pos, HEX_SIZE);
@@ -551,7 +493,6 @@ function renderBoard(st: GameState) {
     );
   }
 
-  // 本回合近战与远程轰击弹道特效
   for (const ev of st.events) {
     const cTarget = axialToPixel(ev.at, HEX_SIZE);
     if (ev.kind === 'ranged') {
@@ -584,7 +525,6 @@ function renderBoard(st: GameState) {
     );
   }
 
-  // 按六角格绘制兵牌栈（同格多队时显示底层叠影、×N 数量角标与 -18% 堆叠惩罚角标）
   for (const [, stack] of stacksByHex.entries()) {
     const topUnit = stack.find((u) => selectedUnitIds.includes(u.id)) ?? stack[0];
     const c = axialToPixel(topUnit.pos, HEX_SIZE);
@@ -599,7 +539,6 @@ function renderBoard(st: GameState) {
 
     const w = 42;
     const h = 30;
-    // 若同格堆叠多支友军，先画一层错位叠牌底影体现兵力堆叠
     if (stack.length > 1) {
       g.append(
         svgNode('rect', {
@@ -629,7 +568,6 @@ function renderBoard(st: GameState) {
       }),
     );
 
-    // NATO 战术符号（inf: 步兵交叉X; assault: 步兵X+突击箭头; art: 实心圆炮兵点）
     const sym = { x: -13, y: -13, w: 26, h: 13 };
     g.append(
       svgNode('rect', {
@@ -655,7 +593,6 @@ function renderBoard(st: GameState) {
       }
     }
 
-    // 双血条：兵力条（橙色主生效血条） + 士气条（青灰，本版本恒定满条暂不生效）
     const maxStr = Math.max(1, tpl?.max_strength ?? 300);
     const maxMor = Math.max(1, tpl?.max_morale ?? 100);
     const strRatio = Math.max(0, Math.min(1, topUnit.strength / maxStr));
@@ -674,7 +611,6 @@ function renderBoard(st: GameState) {
       g.append(svgNode('rect', { x: -barW / 2, y: 11.8, width: barW * mvRatio, height: 2, fill: '#38bdf8' }));
     }
 
-    // 同格多队堆叠角标 ×N 与 -XX% 拥挤惩罚标签
     if (stack.length > 1) {
       const debuffPct = Math.round((1 - topUnit.stack_penalty) * 100);
       g.append(
@@ -688,7 +624,6 @@ function renderBoard(st: GameState) {
     g.addEventListener('click', (ev) => {
       ev.stopPropagation();
       if (isBlue) {
-        // 若已在当前格选中了其中一队，再次点击自动在栈内轮换选中下一队；否则默认选中栈顶第一队
         const idxInStack = stack.findIndex((u) => selectedUnitIds.length === 1 && u.id === selectedUnitIds[0]);
         const nextUnit = idxInStack >= 0 ? stack[(idxInStack + 1) % stack.length] : stack[0];
         selectedUnitIds = [nextUnit.id];
@@ -714,14 +649,13 @@ function renderBoard(st: GameState) {
     unitLayer.append(g);
   }
 
-  svgEl.append(tileLayer, roadLayer, frontLayer, rangeLayer, routeLayer, combatLayer, unitLayer);
+  svgEl.append(tileLayer, frontLayer, rangeLayer, routeLayer, combatLayer, unitLayer);
 }
 
 function handleHexClick(tile: Tile) {
   if (!state) return;
   const friendlyAtTile = state.units.filter((u) => u.faction === 'blue' && sameAxial(u.pos, tile.pos));
 
-  // 若已选中蓝方部队，点击非当前所在格（包括已有友军的其他格！因为允许无限堆叠）直接下达行军/集结或进攻命令！
   if (selectedUnitIds.length > 0) {
     const first = state.units.find((u) => u.id === selectedUnitIds[0]);
     if (first && !sameAxial(first.pos, tile.pos)) {
@@ -754,15 +688,14 @@ function renderInspector(st: GameState) {
 
   box.replaceChildren();
   const h3 = document.createElement('h3');
-  h3.innerHTML = `<span>${stack.length > 0 ? `同格驻军 (${stack.length} 队)` : '战区地块侦察'}</span><span>(${tile.col}, ${tile.row})</span>`;
+  h3.innerHTML = `<span>${stack.length > 0 ? `同格驻军 (${stack.length} 队)` : '坐标格信息'}</span><span>(${tile.col}, ${tile.row})</span>`;
   box.append(h3);
 
-  // 同格堆叠切换器（支持单选某队单独撤开消惩罚，或全栈一起行动）
   if (stack.length > 1) {
     const debuffPct = Math.round((1 - stack[0].stack_penalty) * 100);
     const warn = document.createElement('div');
     warn.className = 'stack-warn';
-    warn.textContent = `拥挤堆叠警告：当前格堆叠 ${stack.length} 支部队，全栈攻防效率 -${debuffPct}%（仅剩 ${Math.round(stack[0].stack_penalty * 100)}%）。建议分格展开！`;
+    warn.textContent = `拥挤堆叠：当前格有 ${stack.length} 支部队，攻防效率 -${debuffPct}%（剩余 ${Math.round(stack[0].stack_penalty * 100)}%）。`;
     box.append(warn);
 
     const tabs = document.createElement('div');
@@ -799,22 +732,18 @@ function renderInspector(st: GameState) {
     header.innerHTML = `<strong>${selectedUnitIds.length > 1 ? `已选全栈 (${selectedUnitIds.length} 支部队)` : unit.name}</strong><span class="faction-pill ${unit.faction}">${unit.faction === 'blue' ? '蓝方' : '红方'}</span>`;
     box.append(header);
 
-    const rangeDesc = tpl.range >= 2 ? `${tpl.range} 格（跨格轰击）` : '1 格（相邻近战）';
-    const stackEffDesc = `${Math.round(unit.stack_penalty * 100)}%${stack.length > 1 ? ` (${stack.length}队同格)` : ''}`;
+    const rangeDesc = tpl.range >= 2 ? `${tpl.range} 格（跨格轰击）` : '1 格（近战）';
+    const stackEffDesc = `${Math.round(unit.stack_penalty * 100)}%${stack.length > 1 ? ` (${stack.length}队)` : ''}`;
 
     const stats = document.createElement('div');
     stats.className = 'stat-grid';
     for (const [k, v] of [
-      ['编制模板', tpl.name],
-      ['交战射程', rangeDesc],
-      ['兵力 (生效)', `${unit.strength.toFixed(0)} / ${tpl.max_strength.toFixed(0)}`],
+      ['编制', tpl.name],
+      ['射程', rangeDesc],
+      ['兵力', `${unit.strength.toFixed(0)} / ${tpl.max_strength.toFixed(0)}`],
       ['士气 (暂冻结)', `${unit.morale.toFixed(0)} / ${tpl.max_morale.toFixed(0)}`],
-      ['堆叠效率', stackEffDesc],
-      ['行军速度', `${tpl.speed} 点/秒`],
-      ['软攻 / 硬攻', `${tpl.soft_attack.toFixed(0)} / ${tpl.hard_attack.toFixed(0)}`],
-      ['防御 / 突破', `${tpl.defense.toFixed(0)} / ${tpl.breakthrough.toFixed(0)}`],
-      ['装甲 / 穿深', `${tpl.armor.toFixed(0)} / ${tpl.piercing.toFixed(0)} (纯步兵)`],
-      ['地形 / 堑壕', `${TERRAIN_META[tile.terrain].def} / +${unit.entrenchment * 5}%`],
+      ['攻击 / 防御', `${tpl.attack.toFixed(0)} / ${tpl.defense.toFixed(0)}`],
+      ['速度 / 堆叠', `${tpl.speed} / ${stackEffDesc}`],
     ]) {
       const row = document.createElement('div');
       row.className = 'stat-row';
@@ -827,14 +756,14 @@ function renderInspector(st: GameState) {
       const actions = document.createElement('div');
       actions.className = 'unit-actions';
       const holdBtn = document.createElement('button');
-      holdBtn.textContent = '原地固守 / 停火待命 (H)';
+      holdBtn.textContent = '原地固守 / 停火 (H)';
       holdBtn.onclick = () => void issueOrder(selectedUnitIds.length ? selectedUnitIds : [unit.id], unit.pos, true);
       actions.append(holdBtn);
       box.append(actions);
 
       const designerTitle = document.createElement('div');
       designerTitle.style.cssText = 'margin-top:11px;font-size:11px;color:var(--muted);';
-      designerTitle.textContent = `纯步兵营级编制（${tpl.battalions.length}/8 营；全远程营时自动拥有 2–3 格跨格射程）：`;
+      designerTitle.textContent = `营级编制（${tpl.battalions.length}/8 营）：`;
       box.append(designerTitle);
 
       const chips = document.createElement('div');
@@ -872,10 +801,10 @@ function renderInspector(st: GameState) {
     const info = document.createElement('div');
     info.className = 'stat-grid';
     for (const [k, v] of [
-      ['地形', `${TERRAIN_META[tile.terrain].label}${tile.name ? ` · ${tile.name}` : ''}`],
-      ['防御修正', TERRAIN_META[tile.terrain].def],
+      ['位置', tile.name || `网格 (${tile.col}, ${tile.row})`],
       ['当前控制', tile.controller === 'blue' ? '蓝方控制' : '红方控制'],
-      ['战略分值', tile.victory_point ? `★ ${tile.victory_point} VP` : '—'],
+      ['战略据点分', tile.victory_point ? `★ ${tile.victory_point}` : '—'],
+      ['行军耗时', '统一 6 点距离'],
     ]) {
       const row = document.createElement('div');
       row.className = 'stat-row';
@@ -921,7 +850,6 @@ function render() {
   }
 }
 
-// 顶栏与弹窗交互事件
 document.getElementById('speed-group')!.addEventListener('click', (ev) => {
   const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>('button');
   if (!btn) return;
@@ -1018,7 +946,7 @@ function loop(now: number) {
 (async () => {
   await refreshUser();
   state = await api<GameState>('/api/state');
-  selectedUnitIds = ['b-art-1']; // 默认选中 (3,4) 堆叠中的山炮队，直接展示射程圈与同格堆叠切换提示
+  selectedUnitIds = ['b-art-1'];
   updateClockUI();
   render();
   lastFrameTs = performance.now();
