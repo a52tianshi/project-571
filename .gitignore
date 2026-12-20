@@ -1,0 +1,13 @@
+# Binaries
+backend/project-571
+*.exe
+*.out
+
+# Frontend dependencies
+frontend/node_modules/
+
+# OS & Editor
+.DS_Store
+.idea/
+.vscode/
+*.log
