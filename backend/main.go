@@ -90,7 +90,7 @@ func (s *Server) getOrCreateMatch(r *http.Request) (*engine.World, store.User, b
 	return w, u, loggedIn
 }
 
-func (s *Server) resetMatch(r *http.Request, requestedMode engine.GameMode, blueAI, redAI engine.AIDoctrine) engine.GameState {
+func (s *Server) resetMatch(r *http.Request, requestedMode engine.GameMode, blueAI, redAI engine.AIDoctrine, unitsPerSide int) engine.GameState {
 	u, loggedIn := s.currentUser(r)
 	key := matchBucketKey(u, loggedIn)
 
@@ -98,10 +98,12 @@ func (s *Server) resetMatch(r *http.Request, requestedMode engine.GameMode, blue
 	mode := requestedMode
 	prevBlue := engine.AISpearhead
 	prevRed := engine.AIDispersed
+	prevSize := engine.DefaultUnitsPerSide
 	if prev, ok := s.matches[key]; ok {
 		snap := prev.Snapshot()
 		prevBlue = snap.BlueAI
 		prevRed = snap.RedAI
+		prevSize = snap.UnitsPerSide
 		if mode != engine.ModePvE && mode != engine.ModeEvE {
 			mode = snap.Mode
 		}
@@ -110,7 +112,11 @@ func (s *Server) resetMatch(r *http.Request, requestedMode engine.GameMode, blue
 	}
 	bDoc := engine.NormalizeDoctrine(blueAI, prevBlue)
 	rDoc := engine.NormalizeDoctrine(redAI, prevRed)
-	w := engine.NewBattleScenario(mode, bDoc, rDoc)
+	size := prevSize
+	if unitsPerSide > 0 {
+		size = unitsPerSide // NewScaledScenario 内部会夹到 [10, MaxUnitsPerSide]
+	}
+	w := engine.NewScaledScenario(mode, bDoc, rDoc, size)
 	s.matches[key] = w
 	s.mu.Unlock()
 	return w.Snapshot()
@@ -382,9 +388,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Mode   engine.GameMode   `json:"mode"`
 			BlueAI engine.AIDoctrine `json:"blue_ai"`
 			RedAI  engine.AIDoctrine `json:"red_ai"`
+			Size   int               `json:"units_per_side"`
 		}
 		_ = decodeBody(r, &req)
-		writeJSON(w, http.StatusOK, s.resetMatch(r, req.Mode, req.BlueAI, req.RedAI))
+		writeJSON(w, http.StatusOK, s.resetMatch(r, req.Mode, req.BlueAI, req.RedAI, req.Size))
 		return
 
 	case strings.HasPrefix(path, "/api/"):

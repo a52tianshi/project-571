@@ -28,6 +28,7 @@ type World struct {
 	Settled         bool
 	BlueLost        int
 	RedDestroyed    int
+	PerSide         int // 每方开局兵力，用于胜负文案
 	StartedAt       time.Time
 	Tiles           []Tile
 	Templates       map[UnitKind]UnitTemplate
@@ -264,6 +265,7 @@ func (w *World) snapshotLocked() GameState {
 		RedAI:         w.RedAI,
 		Doctrines:     AllDoctrines(),
 		ScenarioTitle: w.ScenarioTitle,
+		UnitsPerSide:  w.perSideCount(),
 		ScenarioDesc:  w.ScenarioDesc,
 		MoraleActive:  false,
 		Cols:          w.Cols,
@@ -816,6 +818,13 @@ func (w *World) resolveMovement(engaged map[string]bool) {
 	}
 }
 
+func (w *World) perSideCount() int {
+	if w.PerSide > 0 {
+		return w.PerSide
+	}
+	return len(w.Units) / 2
+}
+
 func (w *World) checkVictory() {
 	blueAlive, redAlive := 0, 0
 	for _, u := range w.Units {
@@ -834,16 +843,16 @@ func (w *World) checkVictory() {
 	}
 	if redAlive == 0 {
 		w.Winner = FactionBlue
-		w.WinReason = fmt.Sprintf("蓝方【%s】全歼红方全部 100 支部队，赢得大会战！", DoctrineName(w.BlueAI))
+		w.WinReason = fmt.Sprintf("蓝方【%s】全歼红方全部 %d 支部队，赢得大会战！", DoctrineName(w.BlueAI), w.perSideCount())
 		if w.Mode == ModePvE {
-			w.WinReason = "蓝方全歼红方全部 100 支部队，赢得大会战胜利！"
+			w.WinReason = fmt.Sprintf("蓝方全歼红方全部 %d 支部队，赢得大会战胜利！", w.perSideCount())
 		}
 		w.addLog(w.WinReason)
 		return
 	}
 	if blueAlive == 0 {
 		w.Winner = FactionRed
-		w.WinReason = fmt.Sprintf("红方【%s】全歼蓝方全部 100 支部队，赢得大会战！", DoctrineName(w.RedAI))
+		w.WinReason = fmt.Sprintf("红方【%s】全歼蓝方全部 %d 支部队，赢得大会战！", DoctrineName(w.RedAI), w.perSideCount())
 		w.addLog(w.WinReason)
 	}
 }

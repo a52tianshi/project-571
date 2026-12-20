@@ -29,4 +29,4 @@
 | `POST /api/ai` | **纯内存** | 实时切换蓝方（`blue_ai`）与红方（`red_ai`）的 AI 战术流派 |
 | `POST /api/tick` | **纯内存**（仅 `pve` 刚分胜负时落库 1 次） | 推进 `steps`（默认 1）个脉冲回合 |
 | `POST /api/surrender` | **纯内存** + 1 次 SQLite 结算 | `pve` 模式下主动收兵结束并归档结算 |
-| `POST /api/reset` | **纯内存** | 重开一局新随机种子的 100v100 沙盘，支持传入 `mode`、`blue_ai`、`red_ai` |
+| `POST /api/reset` | **纯内存** | 重开一局新随机种子的沙盘，支持传入 `mode`、`blue_ai`、`red_ai`、`units_per_side`（每方兵力，默认 `100`；省略则沿用上一局，范围 `10..2500`，超出自动夹取） |

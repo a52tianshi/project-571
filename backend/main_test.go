@@ -74,3 +74,33 @@ func TestInMemoryMatchModesAndSQLiteSettlementFlow(t *testing.T) {
 		t.Fatalf("expected EvE 100v100 reset, got mode=%s blue=%d red=%d", game.Mode, game.BlueUnits, game.RedUnits)
 	}
 }
+
+func TestResetHonorsUnitsPerSideAndKeepsItAcrossResets(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	srv := NewServer(st, "")
+	post := func(body string) engine.GameState {
+		req := httptest.NewRequest(http.MethodPost, "/api/reset", bytes.NewReader([]byte(body)))
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		var g engine.GameState
+		if err := json.Unmarshal(rec.Body.Bytes(), &g); err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+	if g := post(`{"mode":"eve","units_per_side":250}`); g.BlueUnits != 250 || g.RedUnits != 250 || g.UnitsPerSide != 250 {
+		t.Fatalf("want 250v250, got %d v %d (per_side=%d)", g.BlueUnits, g.RedUnits, g.UnitsPerSide)
+	}
+	// 不再显式指定规模时沿用上一局
+	if g := post(`{}`); g.UnitsPerSide != 250 {
+		t.Fatalf("size should persist across resets, got %d", g.UnitsPerSide)
+	}
+	// 超上限被夹住
+	if g := post(`{"units_per_side":999999}`); g.UnitsPerSide != engine.MaxUnitsPerSide {
+		t.Fatalf("size should clamp to %d, got %d", engine.MaxUnitsPerSide, g.UnitsPerSide)
+	}
+}

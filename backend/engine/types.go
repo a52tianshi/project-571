@@ -175,6 +175,7 @@ type GameState struct {
 	RedAI         AIDoctrine                `json:"red_ai"`
 	Doctrines     []AIDoctrineSpec          `json:"doctrines"`
 	ScenarioTitle string                    `json:"scenario_title"`
+	UnitsPerSide  int                       `json:"units_per_side"`
 	ScenarioDesc  string                    `json:"scenario_desc"`
 	MoraleActive  bool                      `json:"morale_active"`
 	Cols          int                       `json:"cols"`

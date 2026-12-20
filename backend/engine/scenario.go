@@ -4,6 +4,7 @@ import (
 	crand "crypto/rand"
 	"encoding/binary"
 	"fmt"
+	"math"
 	mrand "math/rand/v2"
 	"time"
 )
@@ -20,18 +21,60 @@ func randomSeedPair() (uint64, uint64) {
 	return s1, s2
 }
 
-// NewBattleScenario 创建 100 vs 100 集团军级会战沙盘（32×24 六角格，全场 200 支部队）：
-// 蓝红双方各配置【80 支普通步兵 + 20 支普通炮兵】：
-// - 80 支普通步兵在中央第 2..21 行排成 4 列 × 20 行纵深战线（上下留出第 0..1 行与第 22..23 行双车道包抄走廊）；
-// - 20 支普通炮兵在步兵方阵后方一字排开（射程 3）。
+// DefaultUnitsPerSide 是标准会战的每方兵力（80 步兵 + 20 炮兵）。
+const DefaultUnitsPerSide = 100
+
+// MaxUnitsPerSide 限制可配置规模的上限，防止一次请求拖垮服务端内存与单步耗时。
+const MaxUnitsPerSide = 2500
+
+// NewBattleScenario 创建标准 100 vs 100 集团军级会战沙盘（32×24 六角格，全场 200 支部队）。
 func NewBattleScenario(mode GameMode, blueAI, redAI AIDoctrine) *World {
+	return NewScaledScenario(mode, blueAI, redAI, DefaultUnitsPerSide)
+}
+
+// scenarioLayout 依据每方兵力推导棋盘与阵型：
+// 部署带 depRows 行（100 时为 20），步兵占若干纵深列，炮兵在其后占若干列；
+// 前后各留 2 行包抄走廊，两军之间留 12 列接敌带，左右各留 5 列后方空地。
+type scenarioLayout struct {
+	perSide, inf, art         int
+	depRows, infCols, artCols int
+	cols, rows                int
+}
+
+func newScenarioLayout(perSide int) scenarioLayout {
+	if perSide < 10 {
+		perSide = 10
+	}
+	if perSide > MaxUnitsPerSide {
+		perSide = MaxUnitsPerSide
+	}
+	art := perSide / 5
+	inf := perSide - art
+	depRows := int(math.Round(20 * math.Sqrt(float64(perSide)/DefaultUnitsPerSide)))
+	if depRows < 4 {
+		depRows = 4
+	}
+	infCols := (inf + depRows - 1) / depRows
+	artCols := (art + depRows - 1) / depRows
+	return scenarioLayout{
+		perSide: perSide, inf: inf, art: art,
+		depRows: depRows, infCols: infCols, artCols: artCols,
+		cols: 2*(5+artCols+infCols) + 12,
+		rows: depRows + 4,
+	}
+}
+
+// NewScaledScenario 创建每方 perSide 支部队（80% 步兵 + 20% 炮兵）的对称会战沙盘。
+// perSide = 100 时与标准 NewBattleScenario 的部署逐格一致。
+func NewScaledScenario(mode GameMode, blueAI, redAI AIDoctrine, perSide int) *World {
 	if mode != ModeEvE {
 		mode = ModePvE
 	}
 	blueAI = NormalizeDoctrine(blueAI, AISpearhead)
 	redAI = NormalizeDoctrine(redAI, AIDispersed)
 
-	const cols, rows = 32, 24
+	lay := newScenarioLayout(perSide)
+	cols, rows := lay.cols, lay.rows
 	templates := DefaultTemplates()
 
 	tiles := make([]Tile, 0, cols*rows)
@@ -56,15 +99,17 @@ func NewBattleScenario(mode GameMode, blueAI, redAI AIDoctrine) *World {
 		Mode:          mode,
 		BlueAI:        blueAI,
 		RedAI:         redAI,
-		ScenarioTitle: "571号大会战 · 100 vs 100 步炮全歼",
-		ScenarioDesc:  "32×24 宏大棋盘，双方各 80 支普通步兵 + 20 支普通炮兵（共 200 支部队）。堆叠仅降攻击、防御不变；全歼对手获胜。",
-		Cols:          cols,
-		Rows:          rows,
-		StartedAt:     time.Now().UTC(),
-		Tiles:         tiles,
-		Templates:     templates,
-		Units:         make([]Unit, 0, 200),
-		rng:           mrand.New(mrand.NewPCG(s1, s2)),
+		PerSide:       lay.perSide,
+		ScenarioTitle: fmt.Sprintf("571号大会战 · %d vs %d 步炮全歼", lay.perSide, lay.perSide),
+		ScenarioDesc: fmt.Sprintf("%d×%d 战场，双方各 %d 支普通步兵 + %d 支普通炮兵（共 %d 支部队）。堆叠仅降攻击、防御不变；全歼对手获胜。",
+			cols, rows, lay.inf, lay.art, lay.perSide*2),
+		Cols:      cols,
+		Rows:      rows,
+		StartedAt: time.Now().UTC(),
+		Tiles:     tiles,
+		Templates: templates,
+		Units:     make([]Unit, 0, lay.perSide*2),
+		rng:       mrand.New(mrand.NewPCG(s1, s2)),
 	}
 	w.rebuildIndex()
 
@@ -82,60 +127,74 @@ func NewBattleScenario(mode GameMode, blueAI, redAI AIDoctrine) *World {
 		})
 	}
 
-	// 蓝方 100 支部队：80 支普通步兵（第 9、8、7、6 列 × 第 2..21 行） + 20 支普通炮兵（第 5 列 × 第 2..21 行）
-	blueInfNo := 1
-	for _, col := range []int{9, 8, 7, 6} {
-		for row := 2; row <= 21; row++ {
-			spawn(
-				fmt.Sprintf("b-inf-%03d", blueInfNo),
-				fmt.Sprintf("蓝步兵 #%03d", blueInfNo),
-				FactionBlue, UnitInfantry, col, row,
-			)
-			blueInfNo++
+	// 蓝方：步兵由最前列（最靠近中线）向后逐列填充，炮兵占据最靠后的若干列；红方按棋盘中心镜像。
+	frontCol := 5 + lay.artCols + lay.infCols - 1
+	idWidth := len(fmt.Sprint(lay.inf))
+	if idWidth < 3 {
+		idWidth = 3
+	}
+	artWidth := len(fmt.Sprint(lay.art))
+	if artWidth < 2 {
+		artWidth = 2
+	}
+	type side struct {
+		faction Faction
+		tag     string
+		mirror  bool
+	}
+	for _, sd := range []side{{FactionBlue, "蓝", false}, {FactionRed, "红", true}} {
+		colOf := func(c int) int {
+			if sd.mirror {
+				return cols - 1 - c
+			}
+			return c
 		}
-	}
-	blueArtNo := 1
-	for row := 2; row <= 21; row++ {
-		spawn(
-			fmt.Sprintf("b-art-%02d", blueArtNo),
-			fmt.Sprintf("蓝炮兵 #%02d", blueArtNo),
-			FactionBlue, UnitArtillery, 5, row,
-		)
-		blueArtNo++
-	}
-
-	// 红方 100 支部队：对称部署 80 支普通步兵（第 22、23、24、25 列 × 第 2..21 行） + 20 支普通炮兵（第 26 列 × 第 2..21 行）
-	redInfNo := 1
-	for _, col := range []int{22, 23, 24, 25} {
-		for row := 2; row <= 21; row++ {
-			spawn(
-				fmt.Sprintf("r-inf-%03d", redInfNo),
-				fmt.Sprintf("红步兵 #%03d", redInfNo),
-				FactionRed, UnitInfantry, col, row,
-			)
-			redInfNo++
+		idPrefix := "b"
+		if sd.mirror {
+			idPrefix = "r"
 		}
-	}
-	redArtNo := 1
-	for row := 2; row <= 21; row++ {
-		spawn(
-			fmt.Sprintf("r-art-%02d", redArtNo),
-			fmt.Sprintf("红炮兵 #%02d", redArtNo),
-			FactionRed, UnitArtillery, 26, row,
-		)
-		redArtNo++
+		infNo := 1
+	infLoop:
+		for c := frontCol; c > frontCol-lay.infCols; c-- {
+			for row := 2; row < 2+lay.depRows; row++ {
+				if infNo > lay.inf {
+					break infLoop
+				}
+				spawn(
+					fmt.Sprintf("%s-inf-%0*d", idPrefix, idWidth, infNo),
+					fmt.Sprintf("%s步兵 #%0*d", sd.tag, idWidth, infNo),
+					sd.faction, UnitInfantry, colOf(c), row,
+				)
+				infNo++
+			}
+		}
+		artNo := 1
+	artLoop:
+		for c := 5 + lay.artCols - 1; c >= 5; c-- {
+			for row := 2; row < 2+lay.depRows; row++ {
+				if artNo > lay.art {
+					break artLoop
+				}
+				spawn(
+					fmt.Sprintf("%s-art-%0*d", idPrefix, artWidth, artNo),
+					fmt.Sprintf("%s炮兵 #%0*d", sd.tag, artWidth, artNo),
+					sd.faction, UnitArtillery, colOf(c), row,
+				)
+				artNo++
+			}
+		}
 	}
 
 	w.rebuildOccupancy()
 	if mode == ModeEvE {
 		w.Logs = []string{
-			fmt.Sprintf("[T+00] 100 vs 100 军团级推演就绪（共 200 支部队）：蓝方【%s】 vs 红方【%s】。可开启 4× 或 10× 超频观战！",
-				DoctrineName(blueAI), DoctrineName(redAI)),
+			fmt.Sprintf("[T+00] %d vs %d 军团级推演就绪（共 %d 支部队）：蓝方【%s】 vs 红方【%s】。可开启 4× 或 10× 超频观战！",
+				lay.perSide, lay.perSide, lay.perSide*2, DoctrineName(blueAI), DoctrineName(redAI)),
 		}
 	} else {
 		w.Logs = []string{
-			fmt.Sprintf("[T+00] 100 vs 100 大会战就绪：支持在空白处【按住鼠标左键拖拽框选】成片部队下令！对手红方为【%s】。",
-				DoctrineName(redAI)),
+			fmt.Sprintf("[T+00] %d vs %d 大会战就绪：支持在空白处【按住鼠标左键拖拽框选】成片部队下令！对手红方为【%s】。",
+				lay.perSide, lay.perSide, DoctrineName(redAI)),
 		}
 	}
 	return w

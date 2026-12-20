@@ -90,3 +90,68 @@ func Test100vs100PerformanceAndVariance(t *testing.T) {
 		t.Fatalf("expected stochastic variance across independent 100v100 EvE matches, both got blue=%d red=%d", s1.BlueStrength, s2.RedStrength)
 	}
 }
+
+func TestScaledScenarioDeploysSymmetricallyAtEverySize(t *testing.T) {
+	// 100 档必须与标准会战逐格一致。
+	std := NewBattleScenario(ModeEvE, AIBalanced, AIBalanced)
+	sc := NewScaledScenario(ModeEvE, AIBalanced, AIBalanced, 100)
+	if std.Cols != sc.Cols || std.Rows != sc.Rows || len(std.Units) != len(sc.Units) {
+		t.Fatalf("size mismatch: %dx%d/%d vs %dx%d/%d", std.Cols, std.Rows, len(std.Units), sc.Cols, sc.Rows, len(sc.Units))
+	}
+	if std.Cols != 32 || std.Rows != 24 {
+		t.Fatalf("standard board must stay 32x24, got %dx%d", std.Cols, std.Rows)
+	}
+
+	for _, n := range []int{10, 50, 100, 250, 400, 1000, 2500} {
+		w := NewScaledScenario(ModeEvE, AIBalanced, AIBalanced, n)
+		if len(w.Units) != 2*n {
+			t.Fatalf("n=%d: want %d units, got %d", n, 2*n, len(w.Units))
+		}
+		seen := make(map[Axial]string, len(w.Units))
+		ids := make(map[string]bool, len(w.Units))
+		blue, red, art := 0, 0, 0
+		for _, u := range w.Units {
+			if ids[u.ID] {
+				t.Fatalf("n=%d: duplicate id %s", n, u.ID)
+			}
+			ids[u.ID] = true
+			if prev, dup := seen[u.Pos]; dup {
+				t.Fatalf("n=%d: %s and %s share %v at start", n, prev, u.ID, u.Pos)
+			}
+			seen[u.Pos] = u.ID
+			col, row := AxialToOffset(u.Pos)
+			if col < 0 || col >= w.Cols || row < 2 || row >= w.Rows-2 {
+				t.Fatalf("n=%d: %s out of deployment zone (%d,%d) on %dx%d", n, u.ID, col, row, w.Cols, w.Rows)
+			}
+			if u.Faction == FactionBlue {
+				blue++
+				if col >= w.Cols/2 {
+					t.Fatalf("n=%d: blue unit %s on red half", n, u.ID)
+				}
+			} else {
+				red++
+				if col < w.Cols/2 {
+					t.Fatalf("n=%d: red unit %s on blue half", n, u.ID)
+				}
+			}
+			if u.Kind == UnitArtillery {
+				art++
+			}
+		}
+		if blue != n || red != n || art != 2*(n/5) {
+			t.Fatalf("n=%d: blue=%d red=%d art=%d", n, blue, red, art)
+		}
+		// 镜像对称：红方每个单位在蓝方有关于棋盘中心的镜像格。
+		mirror := make(map[[2]int]Faction)
+		for _, u := range w.Units {
+			c, r := AxialToOffset(u.Pos)
+			mirror[[2]int{c, r}] = u.Faction
+		}
+		for _, u := range w.Units {
+			c, r := AxialToOffset(u.Pos)
+			if mirror[[2]int{w.Cols - 1 - c, r}] != u.Faction.Enemy() {
+				t.Fatalf("n=%d: unit %s has no mirrored enemy at (%d,%d)", n, u.ID, w.Cols-1-c, r)
+			}
+		}
+	}
+}

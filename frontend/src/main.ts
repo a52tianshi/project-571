@@ -88,6 +88,14 @@ app.innerHTML = `
       </div>
       <button type="button" id="btn-step" title="单步推进 1 回合 (快捷键 N)">⏭ +1</button>
       <button type="button" id="btn-surrender" title="主动结束当前人机局并写入 SQLite 结算战绩">收兵结算</button>
+      <select id="scale-select" title="每方兵力（80% 步兵 + 20% 炮兵）；规模越大单步越慢">
+        <option value="50">50 vs 50</option>
+        <option value="100" selected>100 vs 100</option>
+        <option value="250">250 vs 250</option>
+        <option value="500">500 vs 500</option>
+        <option value="1000">1000 vs 1000</option>
+        <option value="2500">2500 vs 2500</option>
+      </select>
       <button type="button" id="btn-reset">重开新局</button>
       <div class="auth-bar" id="auth-bar"></div>
     </div>
@@ -296,16 +304,23 @@ async function issueOrder(unitIds: string[], target: Axial, hold = false) {
   render();
 }
 
+function firstBlueArtillery(st: GameState): string[] {
+  const art = st.units.find((u) => u.faction === 'blue' && u.kind === 'artillery');
+  return art ? [art.id] : [];
+}
+
 async function startMode(mode?: GameMode) {
   setPaused(true);
-  const payload: Record<string, string> = {};
+  const payload: Record<string, string | number> = {};
   if (mode) payload.mode = mode;
+  const scaleSel = document.getElementById('scale-select') as HTMLSelectElement | null;
+  if (scaleSel) payload.units_per_side = Number(scaleSel.value);
   if (state) {
     payload.blue_ai = state.blue_ai;
     payload.red_ai = state.red_ai;
   }
   state = await api<GameState>('/api/reset', payload);
-  selectedUnitIds = state.mode === 'pve' ? ['b-art-01'] : [];
+  selectedUnitIds = state.mode === 'pve' ? firstBlueArtillery(state) : [];
   selectedHex = null;
   render();
 }
@@ -947,6 +962,8 @@ function renderInspector(st: GameState) {
 
 function render() {
   if (!state) return;
+  const scaleSel = document.getElementById('scale-select') as HTMLSelectElement | null;
+  if (scaleSel && scaleSel.value !== String(state.units_per_side)) scaleSel.value = String(state.units_per_side);
   document.getElementById('force-blue')!.textContent = `蓝 ${state.blue_units}队 (${state.blue_strength})`;
   document.getElementById('force-red')!.textContent = `红 ${state.red_units}队 (${state.red_strength})`;
   document.getElementById('casualty-stat')!.textContent = `蓝歼 ${state.red_destroyed} · 红歼 ${state.blue_lost}`;
@@ -1092,7 +1109,7 @@ function loop(now: number) {
 (async () => {
   await refreshUser();
   state = await api<GameState>('/api/state');
-  selectedUnitIds = state.mode === 'pve' ? ['b-art-01'] : [];
+  selectedUnitIds = state.mode === 'pve' ? firstBlueArtillery(state) : [];
   updateClockUI();
   render();
   lastFrameTs = performance.now();

@@ -67,6 +67,7 @@ export interface GameState {
   red_ai: AIDoctrine;
   doctrines: AIDoctrineSpec[];
   scenario_title: string;
+  units_per_side: number;
   scenario_desc: string;
   morale_active: boolean;
   cols: number;
