@@ -134,7 +134,7 @@ func DefaultTemplates() map[UnitKind]UnitTemplate {
 			ID:          UnitArtillery,
 			Name:        "普通炮兵",
 			Icon:        "art",
-			MaxStrength: 60,
+			MaxStrength: 20, // 由 60 下调：炮兵脆，贴脸和挨炮都更快被打掉
 			MaxMorale:   100,
 			Attack:      16, // 由 26 下调：炮击改为覆盖整格后单发威力降低
 			Defense:     10,

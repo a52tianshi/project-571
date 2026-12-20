@@ -35,7 +35,7 @@ func TestStackingReducesAttackOnlyNotDefense(t *testing.T) {
 		artPos := OffsetToAxial(4, 4)
 		defPos := OffsetToAxial(7, 4)
 		w.Units = []Unit{
-			{ID: "b-art", Name: "蓝炮", Faction: FactionBlue, Kind: UnitArtillery, Pos: artPos, Strength: 60, Morale: 100},
+			{ID: "b-art", Name: "蓝炮", Faction: FactionBlue, Kind: UnitArtillery, Pos: artPos, Strength: 20, Morale: 100},
 		}
 		for k := 0; k < defenderStack; k++ {
 			w.Units = append(w.Units, Unit{
@@ -232,7 +232,7 @@ func TestArtilleryFireSuppressesButDoesNotPin(t *testing.T) {
 	artPos := OffsetToAxial(30, 16)
 	infPos := OffsetToAxial(22, 16) // 距离 8：在炮兵射程内、步兵火力射程外
 	w.Units = []Unit{
-		{ID: "r-art", Name: "红炮", Faction: FactionRed, Kind: UnitArtillery, Pos: artPos, Strength: 60, Morale: 100},
+		{ID: "r-art", Name: "红炮", Faction: FactionRed, Kind: UnitArtillery, Pos: artPos, Strength: 20, Morale: 100},
 		{ID: "b-inf", Name: "蓝步", Faction: FactionBlue, Kind: UnitInfantry, Pos: infPos, Strength: 100, Morale: 100},
 	}
 	if _, err := w.IssueOrder([]string{"b-inf"}, artPos, false); err != nil {
@@ -298,33 +298,5 @@ func TestGroupOrderSpreadsInfantry(t *testing.T) {
 	}
 	if len(dirs) < 3 {
 		t.Fatalf("expected the assault to come from several adjacent hexes, got %d", len(dirs))
-	}
-}
-
-// 冲垮炮兵：满编步兵连贴脸近战一个落单的满编炮兵连，2 回合内应将其消灭。
-func TestInfantryOverrunsArtilleryInTwoTicks(t *testing.T) {
-	w := NewBattleScenario(ModePvE, AIBalanced, AIBalanced)
-	w.DisableVariance = true
-	artPos := OffsetToAxial(30, 16)
-	infPos := OffsetToAxial(29, 16)
-	w.Units = []Unit{
-		{ID: "r-art", Name: "红炮", Faction: FactionRed, Kind: UnitArtillery, Pos: artPos, Strength: 60, Morale: 100},
-		{ID: "b-inf", Name: "蓝步", Faction: FactionBlue, Kind: UnitInfantry, Pos: infPos, Strength: 100, Morale: 100},
-	}
-	alive := true
-	for tick := 0; tick < 2 && alive; tick++ {
-		if _, err := w.IssueOrder([]string{"b-inf"}, w.Units[0].Pos, false); err != nil {
-			break
-		}
-		st := w.Step()
-		alive = false
-		for _, u := range st.Units {
-			if u.ID == "r-art" {
-				alive = true
-			}
-		}
-	}
-	if alive {
-		t.Fatalf("artillery in melee contact should be overrun within 2 ticks")
 	}
 }

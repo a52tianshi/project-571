@@ -222,7 +222,7 @@ pub const ARTILLERY: UnitTemplate = UnitTemplate {
     id: UnitKind::Artillery,
     name: "普通炮兵",
     icon: "art",
-    max_strength: 60.0,
+    max_strength: 20.0, // 由 60 下调（与 Go 版一致）
     max_morale: 100.0,
     attack: 16.0, // 由 26 下调：炮击改为覆盖整格后单发威力降低（与 Go 版一致）
     defense: 10.0,
@@ -677,9 +677,6 @@ fn doctrine_weights(d: Doctrine) -> DoctrineWeights {
 
 /// 全局杀伤系数（与 Go `LethalityFactor` 一致）：所有伤害统一乘以它。
 pub const LETHALITY_FACTOR: f64 = 0.4;
-
-/// 炮兵被步兵贴脸近战时，每个满编进攻连每回合至少造成的伤害（与 Go `ArtilleryOverrunDamage` 一致）。
-pub const ARTILLERY_OVERRUN_DAMAGE: f64 = 35.0;
 
 fn compute_casualties(attack_power: f64, defense_power: f64) -> f64 {
     if attack_power <= 0.0 {
@@ -1720,17 +1717,7 @@ impl World {
             let lead_def_ratio = f64::max(0.25, self.units[lead].strength / f64::max(1.0, lead_tpl.max_strength));
             let eff_def = lead_tpl.defense * lead_def_ratio;
 
-            let def_factor = self.roll_damage_factor();
-            let mut dmg_to_def = compute_casualties(total_atk_power, eff_def) * def_factor;
-            // 冲垮炮兵（与 Go 版一致）
-            if self.units[lead].kind == UnitKind::Artillery {
-                let mut overrun = 0.0;
-                for &idx in &valid_att {
-                    let att = &self.units[idx];
-                    overrun += ARTILLERY_OVERRUN_DAMAGE * f64::max(0.25, att.strength / f64::max(1.0, tpl(att.kind).max_strength));
-                }
-                dmg_to_def = f64::max(dmg_to_def, overrun * def_factor);
-            }
+            let dmg_to_def = compute_casualties(total_atk_power, eff_def) * self.roll_damage_factor();
             let dmg_to_att = compute_casualties(total_def_fire, total_att_def) * self.roll_damage_factor();
             results.push(ClashResult {
                 target_pos: c.target_pos,

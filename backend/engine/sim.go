@@ -586,10 +586,6 @@ func (w *World) checkRangedStandoff() {
 // 按 1 回合≈5 分钟，原数值下一个连从受伤到覆没中位数只要约 50 分钟，下调到 40%。
 const LethalityFactor = 0.4
 
-// ArtilleryOverrunDamage：炮兵被步兵贴脸近战时，每个满编进攻连每回合至少造成的伤害。
-// 炮兵满编 60：取 35 保证接近满编的步兵连在随机浮动最低（×0.9）时也能 2 回合冲垮。
-const ArtilleryOverrunDamage = 35.0
-
 func computeCasualties(attackPower, defensePower float64) float64 {
 	if attackPower <= 0 {
 		return 0
@@ -943,17 +939,7 @@ func (w *World) resolveMeleeCombats(engaged map[string]bool) {
 		leadDefRatio := math.Max(0.25, leadDef.Strength/math.Max(1, leadDefTpl.MaxStrength))
 		effDef := leadDefTpl.Defense * leadDefRatio
 
-		defFactor := w.rollDamageFactor()
-		dmgToDef := computeCasualties(totalAtkPower, effDef) * defFactor
-		// 冲垮炮兵：被近战的主守军是炮兵时，每个进攻连每回合至少造成 ArtilleryOverrunDamage × 自身兵力比例 的伤害
-		if leadDef.Kind == UnitArtillery {
-			overrun := 0.0
-			for _, idx := range validAtt {
-				att := &w.Units[idx]
-				overrun += ArtilleryOverrunDamage * math.Max(0.25, att.Strength/math.Max(1, w.tplOf(att.Kind).MaxStrength))
-			}
-			dmgToDef = math.Max(dmgToDef, overrun*defFactor)
-		}
+		dmgToDef := computeCasualties(totalAtkPower, effDef) * w.rollDamageFactor()
 		dmgToAtt := computeCasualties(totalDefFire, totalAttDef) * w.rollDamageFactor()
 		results = append(results, clashResult{
 			c: c, defIndices: defIndices, validAtt: validAtt, fromPositions: fromPositions,

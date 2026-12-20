@@ -7,7 +7,7 @@ fn duel(n_inf: usize, n_art: usize, dist: i32, verbose: bool) {
     let art_col = 30;
     for k in 0..n_art {
         w.units.push(Unit { id: format!("r-art-{k}"), name: "红炮".into(), faction: Faction::Red, kind: UnitKind::Artillery,
-            pos: offset_to_axial(art_col, 4 + k as i32), strength: 60.0, morale: 100.0, path: vec![], bombard_target: None,
+            pos: offset_to_axial(art_col, 4 + k as i32), strength: 20.0, morale: 100.0, path: vec![], bombard_target: None,
             move_progress: 0, move_required: 0, attack_penalty: 1.0 });
     }
     let mut ids = vec![];
