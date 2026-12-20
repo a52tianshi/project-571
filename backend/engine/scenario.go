@@ -20,8 +20,10 @@ func randomSeedPair() (uint64, uint64) {
 	return s1, s2
 }
 
-// NewBattleScenario 创建 24 vs 24 规模会战沙盘（18×12 六角格）：
-// 蓝红双方各配置【20 支普通步兵 + 4 支普通炮兵】，支持为蓝红双方分别指定不同的 AI 战术流派，且每局带有独立随机种子。
+// NewBattleScenario 创建 100 vs 100 集团军级会战沙盘（32×24 六角格，全场 200 支部队）：
+// 蓝红双方各配置【80 支普通步兵 + 20 支普通炮兵】：
+// - 80 支普通步兵在中央第 2..21 行排成 4 列 × 20 行纵深战线（上下留出第 0..1 行与第 22..23 行双车道包抄走廊）；
+// - 20 支普通炮兵在步兵方阵后方一字排开（射程 3）。
 func NewBattleScenario(mode GameMode, blueAI, redAI AIDoctrine) *World {
 	if mode != ModeEvE {
 		mode = ModePvE
@@ -29,10 +31,10 @@ func NewBattleScenario(mode GameMode, blueAI, redAI AIDoctrine) *World {
 	blueAI = NormalizeDoctrine(blueAI, AISpearhead)
 	redAI = NormalizeDoctrine(redAI, AIDispersed)
 
-	const cols, rows = 18, 12
+	const cols, rows = 32, 24
 	templates := DefaultTemplates()
 
-	var tiles []Tile
+	tiles := make([]Tile, 0, cols*rows)
 	for r := 0; r < rows; r++ {
 		for c := 0; c < cols; c++ {
 			ctrl := FactionRed
@@ -54,13 +56,14 @@ func NewBattleScenario(mode GameMode, blueAI, redAI AIDoctrine) *World {
 		Mode:          mode,
 		BlueAI:        blueAI,
 		RedAI:         redAI,
-		ScenarioTitle: "571号会战 · 24v24 步炮全歼",
-		ScenarioDesc:  "双方各 20 支普通步兵 + 4 支普通炮兵。同格堆叠仅降低攻击力、防御力不变；每局含 ±10% 战场伤害浮动与可选 AI 战术流派。",
+		ScenarioTitle: "571号大会战 · 100 vs 100 步炮全歼",
+		ScenarioDesc:  "32×24 宏大棋盘，双方各 80 支普通步兵 + 20 支普通炮兵（共 200 支部队）。堆叠仅降攻击、防御不变；全歼对手获胜。",
 		Cols:          cols,
 		Rows:          rows,
 		StartedAt:     time.Now().UTC(),
 		Tiles:         tiles,
 		Templates:     templates,
+		Units:         make([]Unit, 0, 200),
 		rng:           mrand.New(mrand.NewPCG(s1, s2)),
 	}
 	w.rebuildIndex()
@@ -79,55 +82,59 @@ func NewBattleScenario(mode GameMode, blueAI, redAI AIDoctrine) *World {
 		})
 	}
 
+	// 蓝方 100 支部队：80 支普通步兵（第 9、8、7、6 列 × 第 2..21 行） + 20 支普通炮兵（第 5 列 × 第 2..21 行）
 	blueInfNo := 1
-	for _, col := range []int{5, 4} {
-		for row := 1; row <= 10; row++ {
+	for _, col := range []int{9, 8, 7, 6} {
+		for row := 2; row <= 21; row++ {
 			spawn(
-				fmt.Sprintf("b-inf-%02d", blueInfNo),
-				fmt.Sprintf("蓝步兵 #%02d", blueInfNo),
+				fmt.Sprintf("b-inf-%03d", blueInfNo),
+				fmt.Sprintf("蓝步兵 #%03d", blueInfNo),
 				FactionBlue, UnitInfantry, col, row,
 			)
 			blueInfNo++
 		}
 	}
-	for idx, row := range []int{2, 4, 7, 9} {
-		no := idx + 1
+	blueArtNo := 1
+	for row := 2; row <= 21; row++ {
 		spawn(
-			fmt.Sprintf("b-art-%02d", no),
-			fmt.Sprintf("蓝炮兵 #%02d", no),
-			FactionBlue, UnitArtillery, 3, row,
+			fmt.Sprintf("b-art-%02d", blueArtNo),
+			fmt.Sprintf("蓝炮兵 #%02d", blueArtNo),
+			FactionBlue, UnitArtillery, 5, row,
 		)
+		blueArtNo++
 	}
 
+	// 红方 100 支部队：对称部署 80 支普通步兵（第 22、23、24、25 列 × 第 2..21 行） + 20 支普通炮兵（第 26 列 × 第 2..21 行）
 	redInfNo := 1
-	for _, col := range []int{12, 13} {
-		for row := 1; row <= 10; row++ {
+	for _, col := range []int{22, 23, 24, 25} {
+		for row := 2; row <= 21; row++ {
 			spawn(
-				fmt.Sprintf("r-inf-%02d", redInfNo),
-				fmt.Sprintf("红步兵 #%02d", redInfNo),
+				fmt.Sprintf("r-inf-%03d", redInfNo),
+				fmt.Sprintf("红步兵 #%03d", redInfNo),
 				FactionRed, UnitInfantry, col, row,
 			)
 			redInfNo++
 		}
 	}
-	for idx, row := range []int{2, 4, 7, 9} {
-		no := idx + 1
+	redArtNo := 1
+	for row := 2; row <= 21; row++ {
 		spawn(
-			fmt.Sprintf("r-art-%02d", no),
-			fmt.Sprintf("红炮兵 #%02d", no),
-			FactionRed, UnitArtillery, 14, row,
+			fmt.Sprintf("r-art-%02d", redArtNo),
+			fmt.Sprintf("红炮兵 #%02d", redArtNo),
+			FactionRed, UnitArtillery, 26, row,
 		)
+		redArtNo++
 	}
 
-	w.refreshStackPenalties()
+	w.rebuildOccupancy()
 	if mode == ModeEvE {
 		w.Logs = []string{
-			fmt.Sprintf("[T+00] AI vs AI 推演就绪：蓝方【%s】 vs 红方【%s】（带每局随机战场浮动，每次交锋走势不同）。",
+			fmt.Sprintf("[T+00] 100 vs 100 军团级推演就绪（共 200 支部队）：蓝方【%s】 vs 红方【%s】。可开启 4× 或 10× 超频观战！",
 				DoctrineName(blueAI), DoctrineName(redAI)),
 		}
 	} else {
 		w.Logs = []string{
-			fmt.Sprintf("[T+00] 人机对战就绪：对手红方采用【%s】流派。可在顶栏随时切换对手流派，按空格开始推进。",
+			fmt.Sprintf("[T+00] 100 vs 100 大会战就绪：支持在空白处【按住鼠标左键拖拽框选】成片部队下令！对手红方为【%s】。",
 				DoctrineName(redAI)),
 		}
 	}

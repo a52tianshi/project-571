@@ -1,8 +1,11 @@
 package engine
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
-func TestScenarioInitialArmyComposition20Inf4Art(t *testing.T) {
+func TestScenarioInitialArmyComposition100vs100(t *testing.T) {
 	w := NewBattleScenario(ModePvE, AISpearhead, AIDispersed)
 	st := w.Snapshot()
 
@@ -19,15 +22,15 @@ func TestScenarioInitialArmyComposition20Inf4Art(t *testing.T) {
 			redArt++
 		}
 	}
-	if blueInf != 20 || blueArt != 4 || redInf != 20 || redArt != 4 {
-		t.Fatalf("expected 20 inf + 4 art per side, got blue=(%d,%d) red=(%d,%d)", blueInf, blueArt, redInf, redArt)
+	if blueInf != 80 || blueArt != 20 || redInf != 80 || redArt != 20 {
+		t.Fatalf("expected 80 inf + 20 art (100) per side, got blue=(%d,%d) red=(%d,%d)", blueInf, blueArt, redInf, redArt)
 	}
 }
 
 func TestStackingReducesAttackOnlyNotDefense(t *testing.T) {
 	runDefenseTrial := func(defenderStack int) float64 {
 		w := NewBattleScenario(ModePvE, AIBalanced, AIBalanced)
-		w.DisableVariance = true // 关闭随机浮动以精确核对防御不变性质
+		w.DisableVariance = true
 		artPos := OffsetToAxial(4, 4)
 		defPos := OffsetToAxial(7, 4)
 		w.Units = []Unit{
@@ -63,26 +66,27 @@ func TestStackingReducesAttackOnlyNotDefense(t *testing.T) {
 	}
 }
 
-func TestSpearheadVsDispersedDoctrinesAndMatchVariance(t *testing.T) {
-	// 验证两次独立开局的 AI vs AI 推演具有随机浮动（不会完全帧级复刻同一兵力数字）
+func Test100vs100PerformanceAndVariance(t *testing.T) {
 	w1 := NewBattleScenario(ModeEvE, AISpearhead, AIDispersed)
 	w2 := NewBattleScenario(ModeEvE, AISpearhead, AIDispersed)
-	for step := 0; step < 8; step++ {
+
+	start := time.Now()
+	const steps = 25
+	for step := 0; step < steps; step++ {
 		w1.Step()
 		w2.Step()
 	}
+	elapsed := time.Since(start)
+	avgPerTick := elapsed / (steps * 2)
+	t.Logf("100v100 (200 units on 32x24 grid) average Step() latency: %v", avgPerTick)
+
+	if avgPerTick > 25*time.Millisecond {
+		t.Fatalf("100v100 Step() too slow: %v per tick", avgPerTick)
+	}
+
 	s1 := w1.Snapshot()
 	s2 := w2.Snapshot()
 	if s1.BlueStrength == s2.BlueStrength && s1.RedStrength == s2.RedStrength {
-		// 极小概率巧合相等时再推进 5 步检查
-		for step := 0; step < 5; step++ {
-			w1.Step()
-			w2.Step()
-		}
-		s1 = w1.Snapshot()
-		s2 = w2.Snapshot()
-		if s1.BlueStrength == s2.BlueStrength && s1.RedStrength == s2.RedStrength {
-			t.Fatalf("expected stochastic variance across independent EvE matches, both got blue=%d red=%d", s1.BlueStrength, s1.RedStrength)
-		}
+		t.Fatalf("expected stochastic variance across independent 100v100 EvE matches, both got blue=%d red=%d", s1.BlueStrength, s2.RedStrength)
 	}
 }

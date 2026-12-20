@@ -29,10 +29,10 @@ func TestInMemoryMatchModesAndSQLiteSettlementFlow(t *testing.T) {
 	}
 	authCookie := rec.Result().Cookies()[0]
 
-	// 1. PvE 模式给蓝步兵与蓝炮兵下令并推进 2 回合
-	target := engine.OffsetToAxial(8, 4)
+	// 1. PvE 模式给 100v100 中的蓝步兵与蓝炮兵下令并推进 2 回合
+	target := engine.OffsetToAxial(15, 10)
 	orderPayload, _ := json.Marshal(map[string]any{
-		"unit_ids": []string{"b-inf-01", "b-art-01"},
+		"unit_ids": []string{"b-inf-001", "b-art-01"},
 		"q":        target.Q,
 		"r":        target.R,
 	})
@@ -50,7 +50,7 @@ func TestInMemoryMatchModesAndSQLiteSettlementFlow(t *testing.T) {
 	srv.ServeHTTP(rec, req)
 	var game engine.GameState
 	_ = json.Unmarshal(rec.Body.Bytes(), &game)
-	if game.Tick != 2 || game.Mode != engine.ModePvE || game.BlueUnits != 24 || game.RedUnits != 24 {
+	if game.Tick != 2 || game.Mode != engine.ModePvE || game.BlueUnits != 100 || game.RedUnits != 100 {
 		t.Fatalf("unexpected PvE state: tick=%d mode=%s blue=%d red=%d", game.Tick, game.Mode, game.BlueUnits, game.RedUnits)
 	}
 
@@ -64,13 +64,13 @@ func TestInMemoryMatchModesAndSQLiteSettlementFlow(t *testing.T) {
 		t.Fatalf("expected PvE match settled")
 	}
 
-	// 3. 切换为 AI vs AI (eve) 模式并推进，不计入个人 SQLite 结算
+	// 3. 切换为 AI vs AI (eve) 模式，验证 100 vs 100 初始化
 	req = httptest.NewRequest(http.MethodPost, "/api/reset", bytes.NewReader([]byte(`{"mode":"eve"}`)))
 	req.AddCookie(authCookie)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	_ = json.Unmarshal(rec.Body.Bytes(), &game)
-	if game.Mode != engine.ModeEvE || game.BlueUnits != 24 {
-		t.Fatalf("expected EvE mode reset, got mode=%s blue=%d", game.Mode, game.BlueUnits)
+	if game.Mode != engine.ModeEvE || game.BlueUnits != 100 || game.RedUnits != 100 {
+		t.Fatalf("expected EvE 100v100 reset, got mode=%s blue=%d red=%d", game.Mode, game.BlueUnits, game.RedUnits)
 	}
 }

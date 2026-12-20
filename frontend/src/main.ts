@@ -7,11 +7,17 @@ import {
   hexPolygonPoints,
   hexVertices,
   sameAxial,
+  type Point,
 } from './hex.ts';
 import type { AIDoctrine, Axial, GameMode, GameState, MatchRecord, Tile, Unit, User } from './types.ts';
 
-const HEX_SIZE = 31;
-const HEX_BASE_FILL = '#1d2734';
+const HEX_SIZE = 19;
+const PAD_X = 32;
+const PAD_Y = 30;
+
+const FILL_NEUTRAL = '#1d2734';
+const FILL_BLUE = '#213652';
+const FILL_RED = '#3e242c';
 
 let state: GameState | null = null;
 let currentUser: User | null = null;
@@ -24,6 +30,22 @@ let pulseElapsedMs = 0;
 let lastFrameTs = performance.now();
 let tickInFlight = false;
 
+// 拖拽框选状态（支持鼠标拉框一次圈选几十支部队）
+let dragStart: Point | null = null;
+let dragCurrent: Point | null = null;
+let suppressClickOnce = false;
+
+// 768 格静态 SVG 底图缓存（避免 10× 倍速下每秒重建上千个 polygon DOM 节点）
+let cachedGridKey = '';
+let cachedTilePolys = new Map<string, SVGPolygonElement>();
+let frontLayer!: SVGGElement;
+let selectionLayer!: SVGGElement;
+let rangeLayer!: SVGGElement;
+let routeLayer!: SVGGElement;
+let combatLayer!: SVGGElement;
+let unitLayer!: SVGGElement;
+let dragLayer!: SVGGElement;
+
 function hexDistance(a: Axial, b: Axial): number {
   const dq = Math.abs(a.q - b.q);
   const dr = Math.abs(a.r - b.r);
@@ -31,22 +53,24 @@ function hexDistance(a: Axial, b: Axial): number {
   return (dq + dr + ds) / 2;
 }
 
+const px = (pos: Axial) => axialToPixel(pos, HEX_SIZE, PAD_X, PAD_Y);
+
 const app = document.querySelector<HTMLDivElement>('#app')!;
 app.innerHTML = `
   <header class="topbar">
     <div class="brand-group">
-      <span class="code-badge">PROJECT 571</span>
-      <div class="speed-group" id="mode-group" title="切换对战模式并重开 24v24 沙盘">
+      <span class="code-badge">PROJECT 571 · 100v100</span>
+      <div class="speed-group" id="mode-group" title="切换对战模式并重开 100v100 沙盘">
         <button type="button" data-mode="pve" class="active">人打 AI</button>
         <button type="button" data-mode="eve">AI 打 AI</button>
       </div>
       <div class="vp-bar">
         <span>兵力</span>
-        <span class="vp-blue" id="force-blue">蓝 24队 (2240)</span>
+        <span class="vp-blue" id="force-blue">蓝 100队 (9200)</span>
         <span>vs</span>
-        <span class="vp-red" id="force-red">红 24队 (2240)</span>
+        <span class="vp-red" id="force-red">红 100队 (9200)</span>
         <span style="color:var(--border)">|</span>
-        <span id="casualty-stat" style="color:var(--muted)">歼敌 0 · 战损 0</span>
+        <span id="casualty-stat" style="color:var(--muted)">蓝歼 0 · 红歼 0</span>
       </div>
     </div>
     <div class="clock-controls">
@@ -60,6 +84,7 @@ app.innerHTML = `
         <button type="button" data-speed="1000">1× (1s)</button>
         <button type="button" data-speed="500">2×</button>
         <button type="button" data-speed="250">4×</button>
+        <button type="button" data-speed="100" title="超频极速：每秒推进 10 回合">10×</button>
       </div>
       <button type="button" id="btn-step" title="单步推进 1 回合 (快捷键 N)">⏭ +1</button>
       <button type="button" id="btn-surrender" title="主动结束当前人机局并写入 SQLite 结算战绩">收兵结算</button>
@@ -77,11 +102,11 @@ app.innerHTML = `
       <section class="card" id="batch-card"></section>
       <section class="card" id="selection-card"></section>
       <section class="card">
-        <h3><span>核心规则 (24 vs 24)</span><span>ANNIHILATION</span></h3>
+        <h3><span>核心规则 (100 vs 100)</span><span>200 UNITS</span></h3>
         <div style="font-size:12px;color:var(--muted);line-height:1.55;">
-          • <strong>双兵种全歼</strong>：双方各 <strong>20 步兵 + 4 炮兵</strong>，每局带 <code>±10%</code> 战场伤害浮动与随机种子。<br/>
+          • <strong>百团大战</strong>：<code>32×24</code> 棋盘，双方各 <strong>80 步兵 + 20 炮兵</strong>（共 200 队），支持 <strong>鼠标左键拉框圈选</strong> 与 <code>10×</code> 超频推演。<br/>
           • <strong>堆叠仅降攻击、防御不变</strong>：同格每多 1 队攻击 <code>-18%</code>，<strong>防御 100% 不变</strong>；分格多路围攻享 <code>+20%/路</code> 夹击加成。<br/>
-          • <strong>可选 AI 性格</strong>：右侧可随时为蓝/红 AI 切换「集中突破切炮兵」「严禁堆叠包抄」「稳扎护炮收残血」等流派。
+          • <strong>可选 AI 流派</strong>：上方可随时切换蓝/红 AI 战术风格与每局独立随机种子。
         </div>
       </section>
       <section class="card">
@@ -246,7 +271,8 @@ async function advanceTick() {
   try {
     const wasFinished = !!state.winner;
     state = await api<GameState>('/api/tick', { steps: 1 });
-    selectedUnitIds = selectedUnitIds.filter((id) => state!.units.some((u) => u.id === id));
+    const aliveSet = new Set(state.units.map((u) => u.id));
+    selectedUnitIds = selectedUnitIds.filter((id) => aliveSet.has(id));
     if (state.winner) {
       setPaused(true);
       if (!wasFinished && currentUser && state.mode === 'pve') {
@@ -302,8 +328,13 @@ function svgNode<K extends keyof SVGElementTagNameMap>(
   return el;
 }
 
-function renderBoard(st: GameState) {
-  const { width, height } = boardDimensions(st.cols, st.rows, HEX_SIZE, 44, 42);
+function ensureStaticGrid(st: GameState) {
+  const gridKey = `${st.cols}x${st.rows}`;
+  if (cachedGridKey === gridKey) return;
+  cachedGridKey = gridKey;
+  cachedTilePolys.clear();
+
+  const { width, height } = boardDimensions(st.cols, st.rows, HEX_SIZE, PAD_X, PAD_Y);
   svgEl.setAttribute('viewBox', `0 0 ${width} ${height}`);
   svgEl.replaceChildren();
 
@@ -314,8 +345,8 @@ function renderBoard(st: GameState) {
       viewBox: '0 0 10 10',
       refX: 8,
       refY: 5,
-      markerWidth: 5,
-      markerHeight: 5,
+      markerWidth: 4.5,
+      markerHeight: 4.5,
       orient: 'auto-start-reverse',
     });
     m.append(svgNode('path', { d: 'M 0 1 L 10 5 L 0 9 z', fill: color }));
@@ -326,154 +357,197 @@ function renderBoard(st: GameState) {
     makeMarker('arrow-red', '#ff7b7b'),
     makeMarker('arrow-art', '#fb923c'),
   );
-  svgEl.append(defs);
 
-  const px = (pos: Axial) => axialToPixel(pos, HEX_SIZE, 44, 42);
-
-  const tileMap = new Map<string, Tile>();
-  for (const t of st.tiles) tileMap.set(axialKey(t.pos), t);
-
-  const stacksByHex = new Map<string, Unit[]>();
-  for (const u of st.units) {
-    const key = axialKey(u.pos);
-    const arr = stacksByHex.get(key) ?? [];
-    arr.push(u);
-    stacksByHex.set(key, arr);
+  const tileLayer = svgNode('g');
+  for (const tile of st.tiles) {
+    const center = px(tile.pos);
+    const key = axialKey(tile.pos);
+    const poly = svgNode('polygon', {
+      class: 'hex-poly hex-cell',
+      points: hexPolygonPoints(center, HEX_SIZE - 0.35),
+      fill: FILL_NEUTRAL,
+      stroke: '#283648',
+      'stroke-width': 0.8,
+    });
+    poly.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      if (suppressClickOnce) {
+        suppressClickOnce = false;
+        return;
+      }
+      const latestTile = state?.tiles.find((t) => sameAxial(t.pos, tile.pos));
+      if (latestTile) handleHexClick(latestTile);
+    });
+    poly.addEventListener('contextmenu', (ev) => {
+      ev.preventDefault();
+      if (state && state.mode === 'pve' && selectedUnitIds.length > 0) {
+        void issueOrder(selectedUnitIds, tile.pos);
+      }
+    });
+    cachedTilePolys.set(key, poly);
+    tileLayer.append(poly);
   }
 
+  frontLayer = svgNode('g');
+  rangeLayer = svgNode('g');
+  selectionLayer = svgNode('g');
+  routeLayer = svgNode('g');
+  combatLayer = svgNode('g');
+  unitLayer = svgNode('g');
+  dragLayer = svgNode('g');
+
+  svgEl.append(defs, tileLayer, frontLayer, rangeLayer, selectionLayer, routeLayer, combatLayer, unitLayer, dragLayer);
+}
+
+function renderDragBox() {
+  if (!dragLayer) return;
+  dragLayer.replaceChildren();
+  if (!dragStart || !dragCurrent) return;
+  const x = Math.min(dragStart.x, dragCurrent.x);
+  const y = Math.min(dragStart.y, dragCurrent.y);
+  const w = Math.abs(dragCurrent.x - dragStart.x);
+  const h = Math.abs(dragCurrent.y - dragStart.y);
+  if (w < 4 && h < 4) return;
+  dragLayer.append(
+    svgNode('rect', {
+      x,
+      y,
+      width: w,
+      height: h,
+      fill: 'rgba(111, 177, 255, 0.16)',
+      stroke: '#6fb1ff',
+      'stroke-width': 1.4,
+      'stroke-dasharray': '4 3',
+      'pointer-events': 'none',
+    }),
+  );
+}
+
+function renderBoard(st: GameState) {
+  ensureStaticGrid(st);
+
+  frontLayer.replaceChildren();
+  rangeLayer.replaceChildren();
+  selectionLayer.replaceChildren();
+  routeLayer.replaceChildren();
+  combatLayer.replaceChildren();
+  unitLayer.replaceChildren();
+
+  const tileMap = new Map<string, Tile>();
+  for (const t of st.tiles) {
+    const key = axialKey(t.pos);
+    tileMap.set(key, t);
+    const poly = cachedTilePolys.get(key);
+    if (poly) {
+      const wantFill = t.controller === 'blue' ? FILL_BLUE : t.controller === 'red' ? FILL_RED : FILL_NEUTRAL;
+      if (poly.getAttribute('fill') !== wantFill) {
+        poly.setAttribute('fill', wantFill);
+      }
+    }
+  }
+
+  // 合并蓝红交界战线为单条 SVG <path>（768 格仅 1 个 DOM 节点，极速渲染！）
+  let frontPathD = '';
+  for (const tile of st.tiles) {
+    if (tile.controller !== 'blue') continue;
+    const center = px(tile.pos);
+    const verts = hexVertices(center, HEX_SIZE - 0.3);
+    EDGE_NEIGHBORS.forEach((delta, edgeIdx) => {
+      const nb = tileMap.get(axialKey({ q: tile.pos.q + delta.q, r: tile.pos.r + delta.r }));
+      if (nb && nb.controller === 'red') {
+        const v1 = verts[edgeIdx];
+        const v2 = verts[(edgeIdx + 1) % 6];
+        frontPathD += `M${v1.x.toFixed(1)},${v1.y.toFixed(1)}L${v2.x.toFixed(1)},${v2.y.toFixed(1)}`;
+      }
+    });
+  }
+  if (frontPathD) {
+    frontLayer.append(
+      svgNode('path', {
+        d: frontPathD,
+        fill: 'none',
+        stroke: '#f8fafc',
+        'stroke-width': 1.9,
+        'stroke-opacity': 0.82,
+        'pointer-events': 'none',
+      }),
+    );
+  }
+
+  const selectedSet = new Set(selectedUnitIds);
   const primarySelected = st.units.find((u) => u.id === selectedUnitIds[0]) ?? null;
   const primaryTpl = primarySelected ? st.templates[primarySelected.kind] : null;
 
-  const tileLayer = svgNode('g');
-  const frontLayer = svgNode('g');
-  const rangeLayer = svgNode('g');
-  const routeLayer = svgNode('g');
-  const combatLayer = svgNode('g');
-  const unitLayer = svgNode('g');
-
-  for (const tile of st.tiles) {
-    const center = px(tile.pos);
-    const g = svgNode('g', { class: 'hex-cell' });
-
-    g.append(
-      svgNode('polygon', {
-        class: 'hex-poly',
-        points: hexPolygonPoints(center, HEX_SIZE - 0.5),
-        fill: HEX_BASE_FILL,
-        stroke: '#2a384a',
-        'stroke-width': 1,
-      }),
-    );
-
-    if (tile.controller === 'blue' || tile.controller === 'red') {
-      const tint = tile.controller === 'blue' ? 'rgba(74, 144, 226, 0.19)' : 'rgba(224, 86, 86, 0.19)';
-      g.append(
-        svgNode('polygon', {
-          points: hexPolygonPoints(center, HEX_SIZE - 1),
-          fill: tint,
-          'pointer-events': 'none',
-        }),
-      );
-    }
-
-    if (selectedUnitIds.length === 1 && primarySelected && primaryTpl && primaryTpl.range >= 2) {
+  // 单选 1 门炮兵时绘制 3 格射程圈
+  if (selectedUnitIds.length === 1 && primarySelected && primaryTpl && primaryTpl.range >= 2) {
+    for (const tile of st.tiles) {
       const d = hexDistance(primarySelected.pos, tile.pos);
       if (d >= 2 && d <= primaryTpl.range) {
         rangeLayer.append(
           svgNode('polygon', {
-            points: hexPolygonPoints(center, HEX_SIZE - 2.6),
-            fill: 'rgba(251, 146, 60, 0.09)',
-            stroke: 'rgba(251, 146, 60, 0.58)',
-            'stroke-width': 1.2,
-            'stroke-dasharray': '4 3',
+            points: hexPolygonPoints(px(tile.pos), HEX_SIZE - 1.8),
+            fill: 'rgba(251, 146, 60, 0.11)',
+            stroke: 'rgba(251, 146, 60, 0.6)',
+            'stroke-width': 1,
             'pointer-events': 'none',
           }),
         );
       }
     }
-
-    const isSelectedHex =
-      sameAxial(selectedHex, tile.pos) || st.units.some((u) => selectedUnitIds.includes(u.id) && sameAxial(u.pos, tile.pos));
-    if (isSelectedHex) {
-      g.append(
-        svgNode('polygon', {
-          points: hexPolygonPoints(center, HEX_SIZE - 2),
-          fill: 'none',
-          stroke: '#fde047',
-          'stroke-width': 2.2,
-          'pointer-events': 'none',
-        }),
-      );
-    }
-
-    g.addEventListener('click', (ev) => {
-      ev.preventDefault();
-      handleHexClick(tile);
-    });
-    g.addEventListener('contextmenu', (ev) => {
-      ev.preventDefault();
-      if (st.mode === 'pve' && selectedUnitIds.length > 0) {
-        void issueOrder(selectedUnitIds, tile.pos);
-      }
-    });
-
-    tileLayer.append(g);
-
-    if (tile.controller === 'blue') {
-      const verts = hexVertices(center, HEX_SIZE - 0.4);
-      EDGE_NEIGHBORS.forEach((delta, edgeIdx) => {
-        const nb = tileMap.get(axialKey({ q: tile.pos.q + delta.q, r: tile.pos.r + delta.r }));
-        if (nb && nb.controller === 'red') {
-          const v1 = verts[edgeIdx];
-          const v2 = verts[(edgeIdx + 1) % 6];
-          frontLayer.append(
-            svgNode('line', {
-              x1: v1.x,
-              y1: v1.y,
-              x2: v2.x,
-              y2: v2.y,
-              stroke: '#f8fafc',
-              'stroke-width': 2.3,
-              'stroke-opacity': 0.85,
-              'pointer-events': 'none',
-            }),
-          );
-        }
-      });
-    }
   }
 
+  // 高亮已选中部队所在格
+  const highlightedHexes = new Set<string>();
+  if (selectedHex) highlightedHexes.add(axialKey(selectedHex));
+  for (const u of st.units) {
+    if (selectedSet.has(u.id)) highlightedHexes.add(axialKey(u.pos));
+  }
+  for (const key of highlightedHexes) {
+    const t = tileMap.get(key);
+    if (!t) continue;
+    selectionLayer.append(
+      svgNode('polygon', {
+        points: hexPolygonPoints(px(t.pos), HEX_SIZE - 1.4),
+        fill: 'none',
+        stroke: '#fde047',
+        'stroke-width': 1.8,
+        'pointer-events': 'none',
+      }),
+    );
+  }
+
+  // 行军路线与炮击瞄准线（200 部队同屏优化：选中部队显示完整多步路径，未选中部队显示紧凑下一步矢量箭头）
   for (const u of st.units) {
     const showFullIntel = u.faction === 'blue' || st.mode === 'eve';
+    const isSel = selectedSet.has(u.id);
     if (u.bombard_target && showFullIntel) {
       const p1 = px(u.pos);
       const p2 = px(u.bombard_target);
       const midX = (p1.x + p2.x) / 2;
-      const midY = (p1.y + p2.y) / 2 - 22;
+      const midY = (p1.y + p2.y) / 2 - 15;
       routeLayer.append(
         svgNode('path', {
           d: `M ${p1.x.toFixed(1)} ${p1.y.toFixed(1)} Q ${midX.toFixed(1)} ${midY.toFixed(1)} ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`,
           fill: 'none',
           stroke: '#fb923c',
-          'stroke-width': 2,
-          'stroke-dasharray': '5 4',
+          'stroke-width': isSel ? 1.8 : 1.1,
+          'stroke-opacity': isSel ? 0.95 : 0.45,
+          'stroke-dasharray': '4 3',
           'marker-end': 'url(#arrow-art)',
           'pointer-events': 'none',
         }),
       );
     }
     if (!u.path || u.path.length === 0) continue;
-    const steps = showFullIntel ? u.path : u.path.slice(0, 1);
+    const steps = isSel ? u.path : u.path.slice(0, 1);
     const pts = [px(u.pos), ...steps.map((p) => px(p))];
-    const isSel = selectedUnitIds.includes(u.id);
     routeLayer.append(
       svgNode('polyline', {
         points: pts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' '),
         fill: 'none',
         stroke: u.faction === 'blue' ? (isSel ? '#93c5fd' : '#4a90e2') : '#ff7b7b',
-        'stroke-width': isSel ? 2.8 : 1.7,
-        'stroke-opacity': isSel ? 1 : 0.72,
-        'stroke-dasharray': '5 3',
+        'stroke-width': isSel ? 2.2 : 1.25,
+        'stroke-opacity': isSel ? 0.95 : 0.58,
         'marker-end': u.faction === 'blue' ? 'url(#arrow-blue)' : 'url(#arrow-red)',
         'pointer-events': 'none',
       }),
@@ -486,13 +560,14 @@ function renderBoard(st: GameState) {
       for (const src of ev.from) {
         const cSrc = px(src);
         const mx = (cSrc.x + cTarget.x) / 2;
-        const my = (cSrc.y + cTarget.y) / 2 - 26;
+        const my = (cSrc.y + cTarget.y) / 2 - 18;
         combatLayer.append(
           svgNode('path', {
             d: `M ${cSrc.x.toFixed(1)} ${cSrc.y.toFixed(1)} Q ${mx.toFixed(1)} ${my.toFixed(1)} ${cTarget.x.toFixed(1)} ${cTarget.y.toFixed(1)}`,
             fill: 'none',
             stroke: '#f97316',
-            'stroke-width': 2.3,
+            'stroke-width': 1.6,
+            'stroke-opacity': 0.78,
             'pointer-events': 'none',
           }),
         );
@@ -502,41 +577,49 @@ function renderBoard(st: GameState) {
       svgNode('circle', {
         cx: cTarget.x,
         cy: cTarget.y,
-        r: ev.kind === 'ranged' ? 20 : 17,
+        r: ev.kind === 'ranged' ? 12.5 : 10.5,
         fill: 'none',
         stroke: ev.kind === 'ranged' ? '#fb923c' : '#facc15',
-        'stroke-width': 2.2,
-        'stroke-dasharray': '4 3',
+        'stroke-width': 1.6,
+        'stroke-dasharray': '3 2',
         'pointer-events': 'none',
       }),
     );
   }
 
+  const stacksByHex = new Map<string, Unit[]>();
+  for (const u of st.units) {
+    const key = axialKey(u.pos);
+    const arr = stacksByHex.get(key) ?? [];
+    arr.push(u);
+    stacksByHex.set(key, arr);
+  }
+
   for (const [, stack] of stacksByHex.entries()) {
-    const topUnit = stack.find((u) => selectedUnitIds.includes(u.id)) ?? stack[0];
+    const topUnit = stack.find((u) => selectedSet.has(u.id)) ?? stack[0];
     const c = px(topUnit.pos);
     const tpl = st.templates[topUnit.kind];
     const isBlue = topUnit.faction === 'blue';
-    const hasSelectedInStack = stack.some((u) => selectedUnitIds.includes(u.id));
+    const hasSelectedInStack = stack.some((u) => selectedSet.has(u.id));
 
     const g = svgNode('g', {
       class: 'unit-counter',
       transform: `translate(${c.x.toFixed(1)}, ${c.y.toFixed(1)})`,
     });
 
-    const w = 36;
-    const h = 26;
+    const w = 23;
+    const h = 17;
     if (stack.length > 1) {
       g.append(
         svgNode('rect', {
-          x: -w / 2 + 3,
-          y: -h / 2 - 4.5,
+          x: -w / 2 + 2,
+          y: -h / 2 - 2.5,
           width: w,
           height: h,
-          rx: 3.5,
+          rx: 2.5,
           fill: isBlue ? '#13315c' : '#5c1515',
           stroke: isBlue ? '#60a5fa' : '#f87171',
-          'stroke-width': 1,
+          'stroke-width': 0.8,
         }),
       );
     }
@@ -545,67 +628,46 @@ function renderBoard(st: GameState) {
       svgNode('rect', {
         class: 'counter-body',
         x: -w / 2,
-        y: -h / 2 - 1.5,
+        y: -h / 2 - 0.5,
         width: w,
         height: h,
-        rx: 3.5,
+        rx: 2.5,
         fill: isBlue ? '#1d4d8c' : '#8c2323',
         stroke: hasSelectedInStack ? '#fde047' : isBlue ? '#7cb8ff' : '#ff9494',
-        'stroke-width': hasSelectedInStack ? 2.3 : 1.2,
+        'stroke-width': hasSelectedInStack ? 1.8 : 0.95,
       }),
     );
 
-    const sym = { x: -11, y: -11, w: 22, h: 11 };
-    g.append(
-      svgNode('rect', {
-        x: sym.x,
-        y: sym.y,
-        width: sym.w,
-        height: sym.h,
-        fill: 'rgba(10, 15, 22, 0.34)',
-        stroke: '#e2e8f0',
-        'stroke-width': 0.9,
-      }),
-    );
     if (topUnit.kind === 'artillery') {
-      g.append(svgNode('circle', { cx: 0, cy: -5.5, r: 3.1, fill: '#fdba74' }));
+      g.append(svgNode('circle', { cx: 0, cy: -3.2, r: 2.6, fill: '#fdba74' }));
     } else {
       g.append(
-        svgNode('line', { x1: sym.x, y1: sym.y, x2: sym.x + sym.w, y2: sym.y + sym.h, stroke: '#e2e8f0', 'stroke-width': 0.95 }),
-        svgNode('line', { x1: sym.x + sym.w, y1: sym.y, x2: sym.x, y2: sym.y + sym.h, stroke: '#e2e8f0', 'stroke-width': 0.95 }),
+        svgNode('line', { x1: -6.5, y1: -6.5, x2: 6.5, y2: 0.2, stroke: '#e2e8f0', 'stroke-width': 0.9 }),
+        svgNode('line', { x1: 6.5, y1: -6.5, x2: -6.5, y2: 0.2, stroke: '#e2e8f0', 'stroke-width': 0.9 }),
       );
     }
 
     const maxStr = Math.max(1, tpl?.max_strength ?? 100);
-    const maxMor = Math.max(1, tpl?.max_morale ?? 100);
     const strRatio = Math.max(0, Math.min(1, topUnit.strength / maxStr));
-    const morRatio = Math.max(0, Math.min(1, topUnit.morale / maxMor));
-    const barW = 28;
-
+    const barW = 18;
     g.append(
-      svgNode('rect', { x: -barW / 2, y: 3.4, width: barW, height: 2.8, fill: '#0f172a' }),
-      svgNode('rect', { x: -barW / 2, y: 3.4, width: barW * strRatio, height: 2.8, fill: '#f59e0b' }),
-      svgNode('rect', { x: -barW / 2, y: 7.2, width: barW, height: 2, fill: '#0f172a' }),
-      svgNode('rect', { x: -barW / 2, y: 7.2, width: barW * morRatio, height: 2, fill: '#5eead4', opacity: 0.55 }),
+      svgNode('rect', { x: -barW / 2, y: 3, width: barW, height: 2.2, fill: '#0f172a' }),
+      svgNode('rect', { x: -barW / 2, y: 3, width: barW * strRatio, height: 2.2, fill: '#f59e0b' }),
     );
 
-    if (topUnit.move_required > 0 && topUnit.move_progress > 0) {
-      const mvRatio = Math.min(1, topUnit.move_progress / topUnit.move_required);
-      g.append(svgNode('rect', { x: -barW / 2, y: 10, width: barW * mvRatio, height: 1.8, fill: '#38bdf8' }));
-    }
-
     if (stack.length > 1) {
-      const debuffPct = Math.round((1 - topUnit.attack_penalty) * 100);
       g.append(
-        svgNode('rect', { x: 6, y: -22, width: 16, height: 10, rx: 2.5, fill: '#eab308' }),
-        svgNode('text', { x: 14, y: -14.5, 'text-anchor': 'middle', fill: '#111', 'font-size': 7.8, 'font-weight': '800' }, `×${stack.length}`),
-        svgNode('rect', { x: -25, y: -22, width: 30, height: 10, rx: 2.5, fill: '#dc2626' }),
-        svgNode('text', { x: -10, y: -14.5, 'text-anchor': 'middle', fill: '#fff', 'font-size': 7.4, 'font-weight': '700' }, `攻-${debuffPct}%`),
+        svgNode('rect', { x: 3, y: -14.5, width: 12, height: 7.5, rx: 2, fill: '#eab308' }),
+        svgNode('text', { x: 9, y: -8.6, 'text-anchor': 'middle', fill: '#111', 'font-size': 6.2, 'font-weight': '800' }, `×${stack.length}`),
       );
     }
 
     g.addEventListener('click', (ev) => {
       ev.stopPropagation();
+      if (suppressClickOnce) {
+        suppressClickOnce = false;
+        return;
+      }
       if (st.mode === 'eve') {
         selectedUnitIds = [];
         selectedHex = topUnit.pos;
@@ -614,11 +676,12 @@ function renderBoard(st: GameState) {
       }
       if (isBlue) {
         if (ev.shiftKey) {
-          const id = stack[0].id;
-          if (selectedUnitIds.includes(id)) {
-            selectedUnitIds = selectedUnitIds.filter((x) => x !== id);
+          const idsInHex = stack.map((u) => u.id);
+          const allSelected = idsInHex.every((id) => selectedUnitIds.includes(id));
+          if (allSelected) {
+            selectedUnitIds = selectedUnitIds.filter((id) => !idsInHex.includes(id));
           } else {
-            selectedUnitIds = [...selectedUnitIds, id];
+            selectedUnitIds = [...new Set([...selectedUnitIds, ...idsInHex])];
           }
         } else {
           const idxInStack = stack.findIndex((u) => selectedUnitIds.length === 1 && u.id === selectedUnitIds[0]);
@@ -647,8 +710,68 @@ function renderBoard(st: GameState) {
     unitLayer.append(g);
   }
 
-  svgEl.append(tileLayer, frontLayer, rangeLayer, routeLayer, combatLayer, unitLayer);
+  renderDragBox();
 }
+
+// SVG 坐标转换（用于鼠标拖拽拉框选兵）
+function clientToSvgPoint(clientX: number, clientY: number): Point | null {
+  const ctm = svgEl.getScreenCTM();
+  if (!ctm) return null;
+  const pt = svgEl.createSVGPoint();
+  pt.x = clientX;
+  pt.y = clientY;
+  const res = pt.matrixTransform(ctm.inverse());
+  return { x: res.x, y: res.y };
+}
+
+svgEl.addEventListener('mousedown', (ev) => {
+  if (ev.button !== 0 || !state || state.mode !== 'pve') return;
+  const p = clientToSvgPoint(ev.clientX, ev.clientY);
+  if (!p) return;
+  dragStart = p;
+  dragCurrent = p;
+});
+
+window.addEventListener('mousemove', (ev) => {
+  if (!dragStart) return;
+  const p = clientToSvgPoint(ev.clientX, ev.clientY);
+  if (!p) return;
+  dragCurrent = p;
+  renderDragBox();
+});
+
+window.addEventListener('mouseup', (ev) => {
+  if (!dragStart || !dragCurrent || !state) {
+    dragStart = null;
+    dragCurrent = null;
+    return;
+  }
+  const minX = Math.min(dragStart.x, dragCurrent.x);
+  const maxX = Math.max(dragStart.x, dragCurrent.x);
+  const minY = Math.min(dragStart.y, dragCurrent.y);
+  const maxY = Math.max(dragStart.y, dragCurrent.y);
+  const movedEnough = maxX - minX >= 8 || maxY - minY >= 8;
+
+  dragStart = null;
+  dragCurrent = null;
+  renderDragBox();
+
+  if (!movedEnough || state.mode !== 'pve') return;
+  suppressClickOnce = true;
+
+  const hits = state.units
+    .filter((u) => {
+      if (u.faction !== 'blue') return false;
+      const c = px(u.pos);
+      return c.x >= minX && c.x <= maxX && c.y >= minY && c.y <= maxY;
+    })
+    .map((u) => u.id);
+
+  if (hits.length > 0) {
+    selectedUnitIds = ev.shiftKey ? [...new Set([...selectedUnitIds, ...hits])] : hits;
+    render();
+  }
+});
 
 function handleHexClick(tile: Tile) {
   if (!state) return;
@@ -687,7 +810,7 @@ function renderBatchCard(st: GameState) {
   const card = document.getElementById('batch-card')!;
   card.replaceChildren();
   const h3 = document.createElement('h3');
-  h3.innerHTML = `<span>AI 战术流派与编队</span><span>${st.mode === 'eve' ? 'AI VS AI' : 'PVE'}</span>`;
+  h3.innerHTML = `<span>AI 战术流派与大兵团编组</span><span>${st.mode === 'eve' ? 'AI VS AI' : 'PVE'}</span>`;
   card.append(h3);
 
   const docBox = document.createElement('div');
@@ -723,7 +846,7 @@ function renderBatchCard(st: GameState) {
 
     const p = document.createElement('div');
     p.style.cssText = 'font-size:11.5px;color:var(--muted);line-height:1.45;';
-    p.innerHTML = '选好双方流派后按 <code>Space</code>（或点「重开新局」换新随机种子）即可对比不同流派胜率。';
+    p.innerHTML = '100 vs 100 推演：按 <code>Space</code> 或开启顶栏 <code>4× / 10×</code> 超频，观察 200 支部队阵线对撞！';
     card.append(p);
     return;
   }
@@ -771,7 +894,7 @@ function renderInspector(st: GameState) {
 
   box.replaceChildren();
   const h3 = document.createElement('h3');
-  h3.innerHTML = `<span>${selectedUnitIds.length > 1 ? `已多选编队 (${selectedUnitIds.length} 队)` : stack.length > 0 ? `同格驻军 (${stack.length} 队)` : '网格信息'}</span><span>(${tile.col}, ${tile.row})</span>`;
+  h3.innerHTML = `<span>${selectedUnitIds.length > 1 ? `已框选集团 (${selectedUnitIds.length} 队)` : stack.length > 0 ? `同格驻军 (${stack.length} 队)` : '网格信息'}</span><span>(${tile.col}, ${tile.row})</span>`;
   box.append(h3);
 
   if (stack.length > 1) {
@@ -780,33 +903,6 @@ function renderInspector(st: GameState) {
     warn.className = 'stack-warn';
     warn.textContent = `同格堆叠 ${stack.length} 队：攻击力 -${debuffPct}%（剩余 ${Math.round(stack[0].attack_penalty * 100)}%），防御力 100% 不变。`;
     box.append(warn);
-
-    const tabs = document.createElement('div');
-    tabs.className = 'stack-tabs';
-    for (const u of stack) {
-      const btn = document.createElement('button');
-      btn.className = `stack-tab ${selectedUnitIds.length === 1 && selectedUnitIds[0] === u.id ? 'active' : ''}`;
-      btn.textContent = u.name;
-      btn.onclick = () => {
-        if (st.mode === 'pve' && u.faction === 'blue') {
-          selectedUnitIds = [u.id];
-        }
-        selectedHex = u.pos;
-        render();
-      };
-      tabs.append(btn);
-    }
-    if (st.mode === 'pve' && stack[0].faction === 'blue') {
-      const allBtn = document.createElement('button');
-      allBtn.className = `stack-tab ${selectedUnitIds.length === stack.length ? 'active' : ''}`;
-      allBtn.textContent = `全选本栈 (${stack.length}队)`;
-      allBtn.onclick = () => {
-        selectedUnitIds = stack.map((u) => u.id);
-        render();
-      };
-      tabs.append(allBtn);
-    }
-    box.append(tabs);
   }
 
   const unit = primary ?? stack[0] ?? null;
@@ -814,7 +910,7 @@ function renderInspector(st: GameState) {
     const tpl = st.templates[unit.kind];
     const header = document.createElement('div');
     header.className = 'unit-header';
-    header.innerHTML = `<strong>${selectedUnitIds.length > 1 ? `协同编队 (${selectedUnitIds.length} 支部队)` : unit.name}</strong><span class="faction-pill ${unit.faction}">${unit.faction === 'blue' ? '蓝方' : '红方'}</span>`;
+    header.innerHTML = `<strong>${selectedUnitIds.length > 1 ? `框选编队 (${selectedUnitIds.length} 支部队)` : unit.name}</strong><span class="faction-pill ${unit.faction}">${unit.faction === 'blue' ? '蓝方' : '红方'}</span>`;
     box.append(header);
 
     const rangeDesc = tpl.range >= 2 ? `${tpl.range} 格（跨格炮击）` : '1 格（相邻近战）';
@@ -846,21 +942,6 @@ function renderInspector(st: GameState) {
       actions.append(holdBtn);
       box.append(actions);
     }
-  } else {
-    const info = document.createElement('div');
-    info.className = 'stat-grid';
-    for (const [k, v] of [
-      ['坐标', `(${tile.col}, ${tile.row})`],
-      ['控制方', tile.controller === 'blue' ? '蓝方' : '红方'],
-      ['驻军', '空地'],
-      ['移动距离', '6 点/格'],
-    ]) {
-      const row = document.createElement('div');
-      row.className = 'stat-row';
-      row.innerHTML = `<span>${k}</span><b>${v}</b>`;
-      info.append(row);
-    }
-    box.append(info);
   }
 }
 
@@ -881,9 +962,9 @@ function render() {
 
   const hintEl = document.getElementById('board-hint')!;
   if (state.mode === 'eve') {
-    hintEl.innerHTML = '观战模式（AI 打 AI）：可在右侧分别指定蓝/红 AI 战术流派 · 按 <code>Space</code> 开始/暂停 · <code>N</code> 单步';
+    hintEl.innerHTML = '100 vs 100 观战推演：右侧可分别切换蓝/红 AI 战术流派 · 按 <code>Space</code> 或点 <code>10×</code> 超频观战';
   } else {
-    hintEl.innerHTML = '人打 AI：右侧可选红方 AI 流派 · 点蓝方兵牌选中（<code>Shift+点击</code>多选） → 点目标格行军/近战/炮击 · <code>Space</code> 推进';
+    hintEl.innerHTML = '100 vs 100 人打 AI：<strong>按住鼠标左键拖拽拉框</strong>圈选成片部队 → 右键或左键点击目标格进军/炮击 · <code>Space</code> 推进';
   }
 
   const banner = document.getElementById('victory-banner')!;
