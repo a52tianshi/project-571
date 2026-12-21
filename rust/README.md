@@ -6,12 +6,13 @@
 |---|---|
 | `src/engine.rs` | 规则引擎：开局部署、寻路、炮击 / 步兵火力 / 近战、堆叠、胜负、五个 AI 流派 |
 | `src/arena.rs` | 游戏本体与对战协议（TCP + 每行一条 JSON，实时结算），见 `../docs/protocol.md` |
+| `src/encircle.rs` | 新 AI「合围歼灭」（独立实现，不依赖内置五个流派的代码） |
 | `src/host.rs` | 主机模式：本体常驻、启动双方指挥官、接受观众与控制命令 |
 | `src/bin/p571-match.rs` | 游戏本体（对战模式 / `--host` 主机模式） |
 | `src/bin/p571-bot.rs` | 自带 AI 指挥官 |
 | `src/bin/p571-desktop.rs` | 桌面观战程序（egui / eframe），只做显示与操作，以观众身份连接本体 |
 | `tests/` | 规则测试（`engine.rs`）与真实 TCP 对战测试（`arena.rs`） |
-| `examples/` | 统计与诊断工具：`balance`（流派克制矩阵）、`fairness`（同流派蓝红胜率）、`duel`（兵种单挑）、`lethality`（杀伤速度）、`breach`、`stall`、`bench`、`one_game` |
+| `examples/` | 统计与诊断工具：`balance`（流派克制矩阵）、`fairness`（同流派蓝红胜率）、`duel`（兵种单挑）、`lethality`（杀伤速度）、`breach`、`stall`、`bench`、`one_game`；`encircle_eval`（合围歼灭对五个流派的战绩）、`encircle_trace`（单局诊断） |
 
 ## 运行
 

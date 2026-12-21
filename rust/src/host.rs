@@ -6,7 +6,7 @@
 //!
 //! 游戏本体线程只做“处理控制命令 → 到点推进回合 → 生成局面数据”，序列化与网络收发都在连接线程里。
 
-use crate::arena::{ClientMsg, Conn, Control, Remote, Session};
+use crate::arena::{builtin_ai_name, ClientMsg, Conn, Control, Remote, Session};
 use crate::engine::*;
 use std::io;
 use std::net::TcpListener;
@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 /// 一方的指挥官。
 #[derive(Clone, Debug)]
 pub enum Commander {
-    /// 自带 AI：与本程序同目录的 `p571-bot --doctrine <id>`
-    Builtin(Doctrine),
+    /// 自带 AI：与本程序同目录的 `p571-bot --doctrine <id>`，id 见 `arena::builtin_ais()`
+    Builtin(String),
     /// 自定义命令（`sh -c`，带 P571_ADDR / P571_SIDE 环境变量），如你自己写的 AI
     Cmd(String),
 }
@@ -40,8 +40,8 @@ impl Default for HostConfig {
     fn default() -> Self {
         HostConfig {
             units_per_side: DEFAULT_UNITS_PER_SIDE,
-            blue: Commander::Builtin(Doctrine::Spearhead),
-            red: Commander::Builtin(Doctrine::Counter),
+            blue: Commander::Builtin(crate::encircle::ID.to_string()),
+            red: Commander::Builtin(Doctrine::Spearhead.id().to_string()),
             tick_ms: 1000,
             max_ticks: i32::MAX,
             start_paused: true,
@@ -50,10 +50,23 @@ impl Default for HostConfig {
     }
 }
 
+/// 世界里记录的流派（只用于开局战报等文字；新 AI 不属于五个流派，记为均衡）。
 fn doctrine_of(c: &Commander) -> Doctrine {
     match c {
-        Commander::Builtin(d) => *d,
+        Commander::Builtin(id) => Doctrine::parse(id).unwrap_or(Doctrine::Balanced),
         Commander::Cmd(_) => Doctrine::Balanced,
+    }
+}
+
+/// 校验并规范化自带 AI 的 ID；未知 ID 沿用 `fallback`。
+pub fn ai_id(s: &str, fallback: &str) -> String {
+    if builtin_ai_name(s).is_some() { s.to_string() } else { fallback.to_string() }
+}
+
+fn builtin_id(c: &Commander) -> &str {
+    match c {
+        Commander::Builtin(id) => id,
+        Commander::Cmd(_) => "",
     }
 }
 
@@ -68,7 +81,7 @@ fn new_session(cfg: &HostConfig) -> (Option<Session>, Option<String>) {
     let mut err = None;
     for (side, c) in [(Faction::Blue, &cfg.blue), (Faction::Red, &cfg.red)] {
         let r = match c {
-            Commander::Builtin(d) => sess.launch_builtin(side, *d),
+            Commander::Builtin(id) => sess.launch_builtin(side, id),
             Commander::Cmd(cmd) => sess.launch(side, cmd, Duration::from_secs(60)),
         };
         match r {
@@ -160,10 +173,10 @@ pub fn run_host(listener: TcpListener, mut cfg: HostConfig) -> io::Result<()> {
                         cfg.units_per_side = n.clamp(1, MAX_UNITS_PER_SIDE);
                     }
                     if let Some(b) = blue {
-                        cfg.blue = Commander::Builtin(Doctrine::normalize(&b, doctrine_of(&cfg.blue)));
+                        cfg.blue = Commander::Builtin(ai_id(&b, builtin_id(&cfg.blue)));
                     }
                     if let Some(r) = red {
-                        cfg.red = Commander::Builtin(Doctrine::normalize(&r, doctrine_of(&cfg.red)));
+                        cfg.red = Commander::Builtin(ai_id(&r, builtin_id(&cfg.red)));
                     }
                     drop(sess.take()); // 先关掉旧对局的指挥官进程
                     let (s, e) = new_session(&cfg);
@@ -172,14 +185,14 @@ pub fn run_host(listener: TcpListener, mut cfg: HostConfig) -> io::Result<()> {
                     paused = true;
                 }
                 Control::Doctrine { side, doctrine } => {
-                    let d = Doctrine::normalize(&doctrine, Doctrine::Balanced);
+                    let d = ai_id(&doctrine, "balanced");
                     if side == Faction::Blue {
-                        cfg.blue = Commander::Builtin(d);
+                        cfg.blue = Commander::Builtin(d.clone());
                     } else {
-                        cfg.red = Commander::Builtin(d);
+                        cfg.red = Commander::Builtin(d.clone());
                     }
                     if let Some(s) = sess.as_mut() {
-                        match s.launch_builtin(side, d) {
+                        match s.launch_builtin(side, &d) {
                             Ok(_) => {
                                 let (b, r) = (doctrine_of(&cfg.blue), doctrine_of(&cfg.red));
                                 let _ = s.world.set_doctrines(b.id(), r.id());
@@ -230,14 +243,8 @@ pub fn run_host(listener: TcpListener, mut cfg: HostConfig) -> io::Result<()> {
             let mut wf = sess.as_ref().map(|s| s.watch_frame()).unwrap_or_default();
             wf.paused = paused;
             wf.tick_ms = cfg.tick_ms;
-            wf.blue_doctrine = match &cfg.blue {
-                Commander::Builtin(d) => d.id().to_string(),
-                Commander::Cmd(_) => String::new(),
-            };
-            wf.red_doctrine = match &cfg.red {
-                Commander::Builtin(d) => d.id().to_string(),
-                Commander::Cmd(_) => String::new(),
-            };
+            wf.blue_doctrine = builtin_id(&cfg.blue).to_string();
+            wf.red_doctrine = builtin_id(&cfg.red).to_string();
             wf.error = error.clone();
             let wf = Arc::new(wf);
             for (r, _) in &watchers {

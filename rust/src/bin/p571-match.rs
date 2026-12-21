@@ -19,8 +19,8 @@
 //!   观众连到 --port 后可暂停、调速、单步、重开、换流派。启动后第一行输出 `P571_HOST <地址>`。
 
 use project571_rs::arena::{run_match, MatchConfig, SideStats};
-use project571_rs::engine::{Doctrine, Faction};
-use project571_rs::host::{run_host, Commander, HostConfig};
+use project571_rs::engine::Faction;
+use project571_rs::host::{ai_id, run_host, Commander, HostConfig};
 use std::net::TcpListener;
 use std::process::Command;
 
@@ -44,8 +44,8 @@ fn main() {
                 i += 1;
                 continue;
             }
-            "--blue-ai" => hcfg.blue = Commander::Builtin(Doctrine::normalize(&v, Doctrine::Spearhead)),
-            "--red-ai" => hcfg.red = Commander::Builtin(Doctrine::normalize(&v, Doctrine::Counter)),
+            "--blue-ai" => hcfg.blue = Commander::Builtin(ai_id(&v, "encircle")),
+            "--red-ai" => hcfg.red = Commander::Builtin(ai_id(&v, "spearhead")),
             "--port" => port = v.parse().expect("--port"),
             "--size" => cfg.units_per_side = v.parse().expect("--size"),
             "--max-ticks" => cfg.max_ticks = v.parse().expect("--max-ticks"),

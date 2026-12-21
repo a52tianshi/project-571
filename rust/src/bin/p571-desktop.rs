@@ -12,12 +12,12 @@
 //! 操作：鼠标拖动平移地图，滚轮 / 触控板捏合缩放，点击格子查看驻军；空格暂停 / 继续，N 单步，F 适配全图。
 //!
 //! 启动参数（都可省略）：
-//!   --size 100 --blue spearhead --red counter --speed 100（每回合毫秒）--play（启动即开始）
+//!   --size 100 --blue encircle --red spearhead --speed 100（每回合毫秒）--play（启动即开始）
 //!   --blue-cmd "<命令>" / --red-cmd "<命令>"：该方改由你自己的指挥官程序指挥
 //!   --connect 127.0.0.1:5800：不启动本体，连接一个已在运行的 `p571-match --host`
 
 use eframe::egui::{self, epaint::Mesh, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2};
-use project571_rs::arena::{ClientMsg, Control, ServerMsg, WatchFrame, WatchUnit};
+use project571_rs::arena::{builtin_ai_name, builtin_ais, ClientMsg, Control, ServerMsg, WatchFrame, WatchUnit};
 use project571_rs::engine::*;
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Write};
@@ -104,7 +104,7 @@ fn spawn_host(o: &Opts) -> io::Result<(Child, String)> {
     let mut cmd = Command::new(sibling("p571-match")?);
     cmd.args(["--host", "--port", "0", "--exit-when-alone"])
         .args(["--size", &o.size.to_string(), "--tick-ms", &(o.speed_ms as u64).to_string()])
-        .args(["--blue-ai", o.blue.id(), "--red-ai", o.red.id()]);
+        .args(["--blue-ai", o.blue.as_str(), "--red-ai", o.red.as_str()]);
     if let Some(c) = &o.blue_cmd {
         cmd.args(["--blue", c]);
     }
@@ -285,7 +285,7 @@ impl App {
     }
 
     fn side_panel(&mut self, ui: &mut egui::Ui) {
-        let mut change: Option<(Faction, Doctrine)> = None;
+        let mut change: Option<(Faction, &'static str)> = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
             if let Some(err) = &self.error {
                 ui.colored_label(ERROR, err);
@@ -301,14 +301,13 @@ impl App {
             }
             ui.heading("AI 流派");
             for (side, label, color, id) in [(Faction::Blue, "蓝方", BLUE_EDGE, &w.blue_doctrine), (Faction::Red, "红方", RED_EDGE, &w.red_doctrine)] {
-                let current = if id.is_empty() { None } else { Some(Doctrine::normalize(id, Doctrine::Balanced)) };
                 ui.horizontal(|ui| {
                     ui.colored_label(color, label);
-                    let text = current.map(|d| d.name().to_string()).unwrap_or_else(|| "自定义指挥官".into());
+                    let text = builtin_ai_name(id).unwrap_or("自定义指挥官");
                     egui::ComboBox::from_id_salt(label).selected_text(text).width(200.0).show_ui(ui, |ui| {
-                        for d in Doctrine::ALL {
-                            if ui.selectable_label(Some(d) == current, d.name()).clicked() && Some(d) != current {
-                                change = Some((side, d));
+                        for (aid, name) in builtin_ais() {
+                            if ui.selectable_label(aid == id.as_str(), name).clicked() && aid != id.as_str() {
+                                change = Some((side, aid));
                             }
                         }
                     });
@@ -373,7 +372,7 @@ impl App {
             }
         });
         if let Some((side, d)) = change {
-            self.send(Control::Doctrine { side, doctrine: d.id().to_string() });
+            self.send(Control::Doctrine { side, doctrine: d.to_string() });
         }
     }
 
@@ -715,8 +714,8 @@ fn install_cjk_font(ctx: &egui::Context) {
 #[derive(Clone)]
 struct Opts {
     size: i32,
-    blue: Doctrine,
-    red: Doctrine,
+    blue: String,
+    red: String,
     speed_ms: f64,
     play: bool,
     blue_cmd: Option<String>,
@@ -727,15 +726,15 @@ struct Opts {
 }
 
 fn parse_opts() -> Opts {
-    let mut o = Opts { size: 100, blue: Doctrine::Spearhead, red: Doctrine::Counter, speed_ms: 1000.0, play: false, blue_cmd: None, red_cmd: None, connect: None, screenshot: None };
+    let mut o = Opts { size: 100, blue: "encircle".into(), red: "spearhead".into(), speed_ms: 1000.0, play: false, blue_cmd: None, red_cmd: None, connect: None, screenshot: None };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
         let v = args.get(i + 1).cloned().unwrap_or_default();
         match args[i].as_str() {
             "--size" => o.size = v.parse().unwrap_or(100),
-            "--blue" => o.blue = Doctrine::normalize(&v, o.blue),
-            "--red" => o.red = Doctrine::normalize(&v, o.red),
+            "--blue" => o.blue = v,
+            "--red" => o.red = v,
             "--speed" => o.speed_ms = v.parse().unwrap_or(1000.0),
             "--blue-cmd" => o.blue_cmd = Some(v),
             "--red-cmd" => o.red_cmd = Some(v),

@@ -746,10 +746,11 @@ impl Session {
         Ok(format!("{name}（进程 {pid}）"))
     }
 
-    /// 启动一个自带 AI 指挥官进程（与本程序同目录的 `p571-bot`）指挥 `side`。
-    pub fn launch_builtin(&mut self, side: Faction, doctrine: Doctrine) -> io::Result<String> {
+    /// 启动一个自带 AI 指挥官进程（与本程序同目录的 `p571-bot`）指挥 `side`。`ai` 为 `builtin_ais()` 里的 ID。
+    pub fn launch_builtin(&mut self, side: Faction, ai: &str) -> io::Result<String> {
         let bot = bot_path()?;
-        let cmd = format!("'{}' --doctrine {} --name '自带AI·{}'", bot.display(), doctrine.id(), doctrine.name());
+        let name = builtin_ai_name(ai).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("未知 AI {ai}")))?;
+        let cmd = format!("'{}' --doctrine {} --name '自带AI·{}'", bot.display(), ai, name);
         self.launch(side, &cmd, Duration::from_secs(10))
     }
 
@@ -1003,8 +1004,41 @@ pub struct BotSummary {
     pub orders_sent: usize,
 }
 
-/// 自带 AI 指挥官：连上游戏本体后，每回合在自己进程里还原局面、运行指定流派的 AI，把结果作为命令发回。
-pub fn run_bot(addr: &str, name: &str, side: Option<Faction>, doctrine: Doctrine, seed: u64) -> io::Result<BotSummary> {
+/// 自带 AI 的“大脑”：内置五个流派之一，或独立实现的新 AI。
+pub enum Brain {
+    Doctrine(Doctrine),
+    Encircle(crate::encircle::Encircle),
+}
+
+impl From<Doctrine> for Brain {
+    fn from(d: Doctrine) -> Brain {
+        Brain::Doctrine(d)
+    }
+}
+
+/// 全部自带 AI：(ID, 名称)。界面下拉框与命令行 `--doctrine` 都用它。
+pub fn builtin_ais() -> Vec<(&'static str, &'static str)> {
+    let mut v: Vec<(&'static str, &'static str)> = vec![(crate::encircle::ID, crate::encircle::NAME)];
+    v.extend(Doctrine::ALL.iter().map(|d| (d.id(), d.name())));
+    v
+}
+
+/// 按 ID 取自带 AI 的大脑；未知 ID 返回 None。
+pub fn brain_by_id(id: &str) -> Option<Brain> {
+    if id == crate::encircle::ID {
+        return Some(Brain::Encircle(crate::encircle::Encircle::new()));
+    }
+    Doctrine::parse(id).map(Brain::Doctrine)
+}
+
+/// 自带 AI 的显示名称。
+pub fn builtin_ai_name(id: &str) -> Option<&'static str> {
+    builtin_ais().into_iter().find(|(i, _)| *i == id).map(|(_, n)| n)
+}
+
+/// 自带 AI 指挥官：连上游戏本体后，每回合在自己进程里还原局面、运行指定的 AI，把结果作为命令发回。
+pub fn run_bot(addr: &str, name: &str, side: Option<Faction>, brain: impl Into<Brain>, seed: u64) -> io::Result<BotSummary> {
+    let mut brain = brain.into();
     let stream = TcpStream::connect(addr)?;
     let mut conn = Conn::new(stream)?;
     conn.send(&ClientMsg::Hello { name: name.to_string(), side })?;
@@ -1054,7 +1088,10 @@ pub fn run_bot(addr: &str, name: &str, side: Option<Faction>, doctrine: Doctrine
                     })
                     .collect();
                 let mut local = World::from_units(GameMode::Ext, cols, rows, obs.tick, per_side, units, seed ^ obs.tick as u64, seed.rotate_left(13));
-                let orders = local.plan_ai_orders(me, doctrine);
+                let orders = match &mut brain {
+                    Brain::Doctrine(d) => local.plan_ai_orders(me, *d),
+                    Brain::Encircle(e) => e.plan(&local, me),
+                };
                 sent += orders.len();
                 conn.send(&ClientMsg::Orders { tick: obs.tick, orders })?;
             }
