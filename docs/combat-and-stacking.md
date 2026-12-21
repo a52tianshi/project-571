@@ -1,6 +1,6 @@
 # 战斗结算、堆叠惩罚与全歼胜负规则
 
-对应源码：`backend/engine/sim.go`、`backend/engine/types.go`。
+对应源码：`rust/src/engine.rs`。
 
 ---
 

@@ -1,13 +1,13 @@
-//! Project 571 战斗引擎的 Rust 版：与 `backend/engine/*.go` 逐函数对应、逻辑一致。
-//! 关键对齐点：PCG-DXSM 随机数（与 Go math/rand/v2 位级一致）、字符串键排序、浮点运算顺序、
-//! 同分时的取舍次序，因此在相同种子下应得到与 Go 相同的对局。
+//! Project 571 战斗规则引擎。
+//! 随机数为 PCG-DXSM（最初移植自 Go math/rand/v2，保持位级一致）；结算顺序、浮点运算顺序与同分取舍都是确定的，
+//! 因此相同种子必得相同对局（见 tests/engine.rs）。
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
 // ---------------------------------------------------------------- 随机数
 
-/// 与 Go `math/rand/v2` 的 `PCG`（128 位 LCG + DXSM 输出）位级一致。
+/// PCG-DXSM 随机数（128 位 LCG + DXSM 输出），与 Go math/rand/v2 的 PCG 位级一致。
 #[derive(Clone)]
 pub struct Pcg {
     hi: u64,
@@ -87,7 +87,7 @@ impl Axial {
     }
 }
 
-/// 按阵营定序的 6 个邻格：红方用蓝方顺序旋转 180°，与 Go `neighborsFor` 一致。
+/// 按阵营定序的 6 个邻格：红方用蓝方顺序旋转 180°。
 pub fn neighbors_for(a: Axial, f: Faction) -> [Axial; 6] {
     let nb = a.neighbors();
     if f == Faction::Red {
@@ -191,7 +191,7 @@ pub fn all_doctrines() -> Vec<DoctrineSpec> {
 
 pub const HEX_MOVE_COST: i32 = 6;
 
-/// 步兵远程火力相对其近战攻击力的折扣（与 Go `InfantryFireFactor` 一致）。
+/// 步兵远程火力相对其近战攻击力的折扣。
 pub const INFANTRY_FIRE_FACTOR: f64 = 0.5;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -229,9 +229,9 @@ pub const ARTILLERY: UnitTemplate = UnitTemplate {
     id: UnitKind::Artillery,
     name: "普通炮兵",
     icon: "art",
-    max_strength: 20.0, // 由 60 下调（与 Go 版一致）
+    max_strength: 20.0, // 由 60 下调
     max_morale: 100.0,
-    attack: 16.0, // 由 26 下调：炮击改为覆盖整格后单发威力降低（与 Go 版一致）
+    attack: 16.0, // 由 26 下调：炮击改为覆盖整格后单发威力降低
     defense: 10.0,
     range: 10, // 约 5 km（1 格约 0.5 km）
     speed: 2,
@@ -364,7 +364,7 @@ fn grid_cell(pos: Axial, cols: i32, rows: i32) -> i32 {
 }
 
 impl PathScratch {
-    // 堆算法与 Go container/heap 完全一致（同分时的出堆次序也一致）。
+    // 二叉堆（同分时的出堆次序固定，保证寻路结果确定）。
     fn push(&mut self, n: i32) {
         let f = self.nodes[n as usize].f;
         self.open.push((f, n));
@@ -457,7 +457,7 @@ impl PathScratch {
         enemy_cnt: &[i32],
         own_cnt: &[i32],
         crowd: i32,
-        rot: usize, // 邻格遍历起始偏移：红方用 3（方向顺序旋转 180°），与 Go 版一致
+        rot: usize, // 邻格遍历起始偏移：红方用 3（方向顺序旋转 180°）
     ) -> Vec<Axial> {
         let start_cell = grid_cell(start, cols, rows);
         let goal_cell = grid_cell(goal, cols, rows);
@@ -729,7 +729,7 @@ fn doctrine_weights(d: Doctrine) -> DoctrineWeights {
     }
 }
 
-/// 全局杀伤系数（与 Go `LethalityFactor` 一致）：所有伤害统一乘以它。
+/// 全局杀伤系数：所有伤害统一乘以它。
 pub const LETHALITY_FACTOR: f64 = 0.4;
 
 fn compute_casualties(attack_power: f64, defense_power: f64) -> f64 {
@@ -744,12 +744,12 @@ fn compute_casualties(attack_power: f64, defense_power: f64) -> f64 {
 
 pub const DEFAULT_UNITS_PER_SIDE: i32 = 100;
 
-/// 一组步兵下同一命令时，每个目标格最多分配的连数（与 Go `GroupSlotCap` 一致）。
+/// 一组步兵下同一命令时，每个目标格最多分配的连数。
 pub const GROUP_SLOT_CAP: i32 = 2;
-/// 右键敌占格时整组进攻的敌军范围（与 Go `GroupAssaultRadius` 一致）。
+/// 右键敌占格时整组进攻的敌军范围。
 pub const GROUP_ASSAULT_RADIUS: i32 = 3;
 
-/// 弱点突破参数（与 Go 版一致）：局部兵力统计半径、离己方中心距离的权重、突破口加分扇区半径。
+/// 弱点突破参数：局部兵力统计半径、离己方中心距离的权重、突破口加分扇区半径。
 pub const BREACH_RADIUS: i32 = 3;
 pub const BREACH_DIST_WEIGHT: f64 = 4.0;
 pub const BREACH_SECTOR_RADIUS: i32 = 2;
@@ -759,11 +759,11 @@ pub const COUNTER_DENSITY_BONUS: f64 = 12.0;
 pub const COUNTER_HOLD_RADIUS: i32 = 12;
 pub const COUNTER_HOLD_TICKS: i32 = 90;
 
-/// 地图留白（单位：格），与 Go 版 `FrontGapCols` / `FlankRows` / `RearMarginCols` 一致。
+/// 地图留白（单位：格）。
 pub const FRONT_GAP_COLS: i32 = 24;
 pub const FLANK_ROWS: i32 = 6;
 pub const REAR_MARGIN_COLS: i32 = 6;
-/// 基础地图长宽各放大的倍数（与 Go `MapScale` 一致）。
+/// 基础地图长宽各放大的倍数。
 pub const MAP_SCALE: i32 = 2;
 pub const MAX_UNITS_PER_SIDE: i32 = 2500;
 
@@ -815,7 +815,7 @@ fn now_rfc3339() -> String {
     )
 }
 
-/// 按每方连数给出相当的建制层级（与 Go 版 `EchelonName` 一致）。
+/// 按每方连数给出相当的建制层级。
 pub fn echelon_name(per_side: i32) -> &'static str {
     match per_side {
         n if n <= 40 => "团级",
@@ -846,7 +846,7 @@ fn scenario_layout(per_side: i32) -> ScenarioLayout {
     if dep_rows < 4 {
         dep_rows = 4;
     }
-    // 行数必须为偶数，才能做精确的 180° 中心对称部署（与 Go 版一致）。
+    // 行数必须为偶数，才能做精确的 180° 中心对称部署。
     if dep_rows % 2 == 1 {
         dep_rows += 1;
     }
@@ -1290,7 +1290,7 @@ impl World {
         Ok(self.snapshot())
     }
 
-    /// 一组步兵下同一命令时自动分散站位（与 Go `assignGroupSlots` 一致）。
+    /// 一组步兵下同一命令时自动分散站位。
     fn assign_group_slots(&mut self, idxs: &[usize], target: Axial) {
         let enemy = Faction::Red;
         let enemy_at = self.faction_count_at(target, enemy) > 0;
@@ -1304,7 +1304,7 @@ impl World {
         let need = (idxs.len() as i32 + GROUP_SLOT_CAP - 1) / GROUP_SLOT_CAP;
         let mut slots: Vec<Slot> = Vec::new();
         if enemy_at {
-            // 进攻“那一片”（与 Go 版一致）
+            // 进攻“那一片”
             let mut seen: HashSet<Axial> = HashSet::new();
             for ring in 0..=GROUP_ASSAULT_RADIUS {
                 for dq in -ring..=ring {
@@ -1349,7 +1349,7 @@ impl World {
             return;
         }
         let mut order: Vec<usize> = idxs.to_vec();
-        order.sort_by_key(|&i| hex_distance(self.units[i].pos, target)); // 稳定排序，与 Go SliceStable 一致
+        order.sort_by_key(|&i| hex_distance(self.units[i].pos, target)); // 稳定排序
         for i in order {
             let upos = self.units[i].pos;
             let mut best: i32 = -1;
@@ -1586,7 +1586,7 @@ impl World {
 
     // ------------------------------------------------------------ 推进一回合
 
-    /// 推进 1 回合并返回完整快照（等价于 Go 的 `World.Step`）。
+    /// 推进 1 回合并返回完整快照。
     pub fn step(&mut self) -> GameState<'_> {
         self.advance();
         self.snapshot()
@@ -1645,7 +1645,7 @@ impl World {
         }
     }
 
-    /// 步兵在 [2, rng] 格内最近的敌占格（同距取遍历序靠前者，与 Go 版一致）；
+    /// 步兵在 [2, rng] 格内最近的敌占格（同距取遍历序靠前者）；
     /// 若本回合即将在相邻格发起近战（下一步就是敌占相邻格），则不开火。
     fn infantry_fire_target(&self, i: usize, rng: i32) -> Option<Axial> {
         let u = &self.units[i];
@@ -1655,7 +1655,7 @@ impl World {
         }
         let mut best_dist = 999;
         let mut best = None;
-        // 红方逆序扫描（相对偏移取反），与中心对称部署配合使双方取舍对称（与 Go 版一致）
+        // 红方逆序扫描（相对偏移取反），与中心对称部署配合使双方取舍对称
         let sgn = if u.faction == Faction::Red { -1 } else { 1 };
         for dq0 in -rng..=rng {
             let lo = i32::max(-rng, -dq0 - rng);
@@ -1676,7 +1676,7 @@ impl World {
         best
     }
 
-    /// 被炮击命中的部队记入 suppressed（压制：本回合行军速度 -1），而不是 engaged（原地不动），与 Go 版一致。
+    /// 被炮击命中的部队记入 suppressed（压制：本回合行军速度 -1），而不是 engaged（原地不动）。
     fn resolve_ranged_bombardments(&mut self, engaged: &mut [bool], suppressed: &mut [bool]) {
         struct Group {
             target: Axial,
@@ -1735,7 +1735,7 @@ impl World {
                 .push(i);
         }
 
-        // 同时开火：先按本阶段开始时的兵力算出每一轮齐射的伤害（随机数按键序抽取），再统一扣血（与 Go 版一致）。
+        // 同时开火：先按本阶段开始时的兵力算出每一轮齐射的伤害（随机数按键序抽取），再统一扣血。
         struct Volley {
             target: Axial,
             shooters: usize,
@@ -1766,7 +1766,7 @@ impl World {
             }
             let lead_tpl = tpl(self.units[lead].kind);
 
-            // 远程火力逐门结算（与 Go 版一致）：每门炮单独与目标防御比、各算一份伤害再相加。
+            // 远程火力逐门结算：每门炮单独与目标防御比、各算一份伤害再相加。
             let mut shot_atk: Vec<f64> = Vec::with_capacity(g.shooters.len());
             let mut from_list: Vec<Axial> = Vec::new();
             let mut from_set: HashSet<Axial> = HashSet::new();
@@ -1892,7 +1892,7 @@ impl World {
             }
         }
 
-        // 同时结算（与 Go 版一致）：① 按本阶段开始时的兵力算出每处交战的双向伤害（随机数按键序抽取）；
+        // 同时结算：① 按本阶段开始时的兵力算出每处交战的双向伤害（随机数按键序抽取）；
         // ② 统一扣血；③ 再判断各处守军是否被清空并推进。
         struct ClashResult {
             target_pos: Axial,
@@ -2066,7 +2066,7 @@ impl World {
         self.units = alive;
     }
 
-    /// 同时移动（与 Go 版一致）：敌方占用判断与重新寻路都基于本阶段开始时的占位；
+    /// 同时移动：敌方占用判断与重新寻路都基于本阶段开始时的占位；
     /// 同一回合敌我双方都要进入的同一空格，双方都不进。
     fn resolve_movement(&mut self, engaged: &[bool], suppressed: &[bool]) {
         let mut moves: Vec<(usize, Axial, i32)> = Vec::new();
@@ -2202,7 +2202,7 @@ impl World {
             }
         }
 
-        // 弱点突破（与 Go 版一致）：对每个敌军统计其周围 BREACH_RADIUS 格内的敌方总兵力，
+        // 弱点突破：对每个敌军统计其周围 BREACH_RADIUS 格内的敌方总兵力，
         // 选“最薄弱且离己方中心近”的位置为突破口。
         let mut spearhead_anchor: Option<Axial> = None;
         if cfg.focus_single_point {
@@ -2264,7 +2264,7 @@ impl World {
             && has_own_art
             && !enemy_indices.iter().any(|&e| hex_distance(self.units[e].pos, art_center) <= COUNTER_HOLD_RADIUS);
 
-        // 敌军紧凑视图：与"打分点"无关的各项预先算好（浮点运算顺序与 Go 版 scoreEnemy 完全一致，
+        // 敌军紧凑视图：与"打分点"无关的各项预先算好（浮点运算顺序与逐项计算时完全一致，
         // 未命中的加项为 0，x+0.0 恒等于 x），热循环只剩距离、一次随机抖动和三次加法。
         struct EnemyView {
             pos: Axial,
@@ -2320,7 +2320,7 @@ impl World {
             if self.units[i].faction != faction || self.units[i].strength <= 0.0 {
                 continue;
             }
-            // 己方内部序号，用于错峰重寻路（与 Go 版一致）
+            // 己方内部序号，用于错峰重寻路
             ord += 1;
             let kind = self.units[i].kind;
             let t = tpl(kind);

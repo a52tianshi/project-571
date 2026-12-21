@@ -1,6 +1,6 @@
 # Project 571
 
-极简六角格脉冲歼灭兵棋（Go + TypeScript + SQLite）。
+极简六角格脉冲歼灭兵棋（Rust + TypeScript）。
 
 ## 规则与设计文档（`docs/`）
 
@@ -10,7 +10,7 @@
 - [兵种属性与 100v100 初始编制](./docs/units-and-templates.md) — 仅保留 **普通步兵** 与 **普通炮兵** 两种纯粹兵种，双方各 `80 步兵 + 20 炮兵` 对称列阵
 - [战斗结算、堆叠惩罚与全歼胜负规则](./docs/combat-and-stacking.md) — 单回合结算时序、**同格堆叠仅降攻击（`-18%/队`）防御不变**、多路 `+20%/路` 夹击加成、攻防伤害公式、全歼判定
 - [双边通用战术 AI 决策逻辑](./docs/ai-opponent.md) — 集火目标评分公式、步兵 `slotLoad` 反堆叠分格包抄、炮兵被贴脸后撤拉扯（风筝）状态机
-- [动静分离架构与 SQLite 结算存储规范](./docs/architecture-and-storage.md) — 单局纯内存零 I/O 运行机制、SQLite 低频表结构（仅记录人打 AI 战绩）与 HTTP 接口清单
+- [服务端架构与接口](./docs/architecture-and-storage.md) — 网页服务、游戏本体与指挥官进程的分工，HTTP 接口清单
 
 ## 程序对战（游戏本体 + 两个独立指挥官进程）
 
@@ -27,11 +27,11 @@ cd rust && cargo build --release
 
 ```bash
 cd frontend && npm install && npm run build
-cd ../backend && go run .
-# 浏览器打开 http://127.0.0.1:5710
+cd ../rust && cargo build --release && ./target/release/project571-rs
+# 浏览器打开 http://127.0.0.1:5711
 ```
 
 ```bash
-cd backend && go vet ./... && go test -v ./...
+cd rust && cargo test --release
 cd frontend && npm test && npm run check
 ```

@@ -1,6 +1,6 @@
 # 可选战术 AI 流派与决策逻辑
 
-对应源码：`backend/engine/types.go`、`backend/engine/sim.go`（`getDoctrineWeights`、`runFactionAI`）。
+对应源码：`rust/src/engine.rs`（`doctrine_weights`、`run_faction_ai`）；作为独立进程出招见 `rust/src/bin/p571-bot.rs`。
 
 在 **人打 AI (`pve`)** 模式下可自由指定红方 AI 流派；在 **AI 打 AI (`eve`)** 模式下可分别为**蓝方 AI** 与 **红方 AI** 指定不同（或相同）的战术流派，测试流派克制与阵型演化。
 

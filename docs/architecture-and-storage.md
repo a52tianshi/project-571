@@ -1,32 +1,32 @@
-# 动静分离架构与 SQLite 结算存储规范
+# 服务端架构与接口
 
-对应源码：`backend/main.go`、`backend/store/sqlite.go`。
-
----
-
-## 1. 高频纯内存 vs 低频 SQLite 边界
-
-| 数据类别 | 存储介质 | 触发时机 | 数据库读写频率 |
-|---|---|---|---|
-| **单局活跃沙盘**（默认 5888 格地图、200 个连的坐标/兵力/命令、交战事件、日志） | Go 内存 `Server.matches` | `/api/state`、`/api/order`、`/api/tick` | **0 次 SQLite 读写** |
-| **会话鉴权缓存** | Go 内存 `Server.sessions` | 每次请求读 Cookie 命中内存 Map | **对局期间 0 次 SQLite 读取** |
-| **账号注册 / 登录 / 登出** | SQLite（`users`、`sessions`） | 用户主动操作 | 低频单次写入 |
-| **人打 AI (`pve`) 胜负结算归档** | SQLite（`match_records` + `users` 胜负场次） | `pve` 对局一方全灭或点击「收兵结算」时 | **每局仅 1 次 SQLite 事务写入**（`AI 打 AI` 观战局不写库） |
+对应源码：`rust/src/main.rs`（网页服务）、`rust/src/arena.rs`（游戏本体与对战协议）、`rust/src/engine.rs`（规则引擎）。
 
 ---
 
-## 2. HTTP 接口清单
+## 1. 组成
 
-| 方法与路径 | 访问存储 | 功能说明 |
-|---|---|---|
-| `GET /api/auth/me` | 内存缓存 | 获取当前登录指挥官信息与胜负总战绩 |
-| `POST /api/auth/register` | SQLite 写 + 内存缓存 | 注册指挥官账号并下发会话 Cookie |
-| `POST /api/auth/login` | SQLite 读/写 + 内存缓存 | 登录账号并下发会话 Cookie |
-| `POST /api/auth/logout` | SQLite 删 + 内存清理 | 退出登录 |
-| `GET /api/matches/history` | SQLite 读 | 查询最近 15 场已结算的人打 AI 战役记录 |
-| `GET /api/state` | **纯内存** | 拉取当前活跃对局快照 |
-| `POST /api/order` | **纯内存** | `pve` 模式下向单支或多支蓝方部队（`unit_ids`）下达行军/进攻/炮击/固守命令 |
-| `POST /api/ai` | **纯内存** | 实时切换蓝方（`blue_ai`）与红方（`red_ai`）的 AI 战术流派 |
-| `POST /api/tick` | **纯内存**（仅 `pve` 刚分胜负时落库 1 次） | 推进 `steps`（默认 1）个脉冲回合 |
-| `POST /api/surrender` | **纯内存** + 1 次 SQLite 结算 | `pve` 模式下主动收兵结束并归档结算 |
-| `POST /api/reset` | **纯内存** | 重开一局新随机种子的沙盘，支持传入 `mode`、`blue_ai`、`red_ai`、`units_per_side`（每方兵力，默认 `100`；省略则沿用上一局，范围 `10..2500`，超出自动夹取） |
+| 程序 | 作用 |
+|---|---|
+| `project571-rs` | 网页服务（默认 `http://127.0.0.1:5711`，环境变量 `P571_PORT` 可改）：提供前端页面与 `/api/*` 接口；每局内含一个游戏本体（`arena::Session`），AI 方由它启动的 `p571-bot` 进程指挥 |
+| `p571-match` | 命令行游戏本体：开 TCP 端口等两名指挥官连入，按固定节奏实时推进一局 |
+| `p571-bot` | 自带 AI 指挥官：用内置流派按对战协议下令 |
+
+- 游戏本体只做结算：每回合取出已送到的命令 → 执行 → 推进 → 发布新局面，**不等任何一方**；JSON 解析、序列化与网络收发在每个连接自己的线程里。协议详见 [`protocol.md`](./protocol.md)。
+- 对局状态全部在内存里，不落库。
+
+> 账号注册 / 登录与人打 AI 战绩存档原先只在已移除的 Go 版服务里实现，Rust 版暂未实现：`/api/auth/me` 恒返回未登录，`register` / `login` 返回 501，`/api/matches/history` 返回空列表。
+
+---
+
+## 2. HTTP 接口
+
+| 方法与路径 | 功能 |
+|---|---|
+| `GET /api/state` | 当前对局完整快照（含全部格子数据） |
+| `POST /api/tick` | 推进 `steps`（默认 1，最多 20）个回合；返回**轻量快照**：不带 `tiles`，改给 `tile_ctrl`（每格一个字母，`b` 蓝 / `r` 红） |
+| `POST /api/order` | 人打 AI 模式下给蓝方部队（`unit_ids`）下令：前往 / 进攻 / 炮击（`q`、`r`）或固守（`hold`）；一组步兵会自动分散站位 |
+| `POST /api/ai` | 切换蓝方（`blue_ai`）/ 红方（`red_ai`）流派：关掉该方旧的指挥官进程，换新流派的进程接入 |
+| `POST /api/reset` | 重开一局：`mode`（`pve` 人打 AI / `eve` AI 打 AI）、`blue_ai`、`red_ai`、`units_per_side`（每方连数，默认 `100`，范围 `10..2500`，省略则沿用上一局） |
+| `POST /api/surrender` | 人打 AI 模式下收兵认输 |
+| `GET /api/auth/me`、`POST /api/auth/*`、`GET /api/matches/history` | 占位（见上方说明） |

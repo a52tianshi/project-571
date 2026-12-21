@@ -1,6 +1,6 @@
 # 棋盘坐标、脉冲时钟、机动与双模式
 
-对应源码：`backend/engine/hex.go`、`backend/engine/types.go`、`backend/engine/sim.go`、`frontend/src/main.ts`。
+对应源码：`rust/src/engine.rs`、`frontend/src/main.ts`。
 
 ---
 

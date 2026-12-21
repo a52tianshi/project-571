@@ -1,4 +1,4 @@
-//! 与 Go 的 BenchmarkStepScaled 对应：每档规模取 150 个回合的平均单步耗时（局终自动重开）。
+//! 引擎内运行双方 AI 时的单步耗时：每档规模取 150 个回合的平均（局终自动重开）。
 use project571_rs::engine::*;
 use std::time::Instant;
 

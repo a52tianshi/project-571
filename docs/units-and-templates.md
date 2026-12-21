@@ -18,7 +18,7 @@
 
 ---
 
-对应源码：`backend/engine/types.go`、`backend/engine/scenario.go`。
+对应源码：`rust/src/engine.rs`（兵种模板 `INFANTRY` / `ARTILLERY`，开局部署 `World::new_scaled_seeded`）。
 
 ---
 
@@ -51,7 +51,7 @@
 >
 > 为什么是中心对称而不是左右镜像：本棋盘是“奇数行右移半格”的六角格，左右镜像在奇数行上并不对等（实测会让西侧一方胜率高 10%~20%），只有绕中心旋转 180°（且行数为偶数）才精确对称。
 
-> 部署以 `backend/engine/scenario.go` 的 `NewBattleScenario` 为准；`Test*100vs100*` 单测会校验双方各 `80 + 20` 队。
+> 部署以 `rust/src/engine.rs` 的 `World::new_scaled_seeded` 为准；`rust/tests/engine.rs` 会校验编制、标题与各规模下的中心对称。
 
 ---
 
@@ -66,4 +66,4 @@
 | 棋盘 | 先算基础地图：行数 `depRows + 2 × 6`，列数 `2 × (6 + 炮兵列 + 步兵列) + 24`；再把长、宽各乘 `MapScale = 2`。阵型大小不变，多出的行平分给南北走廊，后方空地也乘 2（12 列），其余列全部加到两军之间的接敌带。常量见 `FrontGapCols` / `FlankRows` / `RearMarginCols` / `MapScale` |
 | 编号 | 步兵 `b-inf-%03d`（超过 999 自动加宽），炮兵 `b-art-%02d`；红方同理 |
 
-实测（Apple M5，10 核，Go 版）单回合 `Step()`：`100v100 ≈ 0.5 ms`，`250v250 ≈ 1.6 ms`，`500v500 ≈ 3.5 ms`，`1000v1000 ≈ 8.4 ms`，`2500v2500 ≈ 49 ms`（均为开局 150 回合平均，含状态快照；接敌后更重）；`2500v2500` 单次状态响应约 `3 MB`。Rust 版见 [`rust/README.md`](../rust/README.md)。前端在大规模下的渲染帧率尚未专门测试。
+实测（Apple M5，10 核，Rust）：在引擎内同时运行双方 AI 时单回合约 `100v100 ≈ 1.8 ms`、`250v250 ≈ 7 ms`、`500v500 ≈ 19 ms`、`1000v1000 ≈ 63 ms`、`2500v2500 ≈ 330 ms`（主要是 AI 打分与寻路）。对战模式下 AI 在各自的指挥官进程里运行，游戏本体只做结算：`2500v2500` 每回合中位数约 `1.5 ms`、最慢约 `9.4 ms`（见 [对战协议](./protocol.md)）。前端在大规模下的渲染帧率尚未专门测试。

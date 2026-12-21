@@ -1,64 +1,33 @@
-# Project 571 · Rust 版
+# Project 571 · Rust
 
-`backend/`（Go）的**逻辑等价**重写，Go 代码原样保留。Rust 版只替换对局引擎与 HTTP 接口，复用同一份前端（`frontend/dist`）。
+游戏的全部服务端代码：规则引擎、游戏本体（对战协议）、自带 AI 指挥官与网页服务，复用 `../frontend/dist` 前端。
 
-## 范围
-
-| 模块 | Go 版 | Rust 版 |
-|---|---|---|
-| 战斗引擎（六角格、A*、炮击/近战、堆叠、AI 四流派、规模化开局） | ✅ | ✅ `src/engine.rs`，逐函数对应 |
-| 对局接口 `/api/state` `/api/tick` `/api/order` `/api/ai` `/api/surrender` `/api/reset` | ✅ | ✅ `src/main.rs`（单局，无会话分桶） |
-| 账号注册/登录、SQLite 战绩（`/api/auth/*`、`/api/matches/history`） | ✅ | ❌ 未移植：`me` 恒返回未登录，`register/login` 返回 501，`history` 返回空 |
+| 路径 | 内容 |
+|---|---|
+| `src/engine.rs` | 规则引擎：开局部署、寻路、炮击 / 步兵火力 / 近战、堆叠、胜负、五个 AI 流派 |
+| `src/arena.rs` | 游戏本体与对战协议（TCP + 每行一条 JSON，实时结算），见 `../docs/protocol.md` |
+| `src/main.rs` | 网页服务 `project571-rs`（默认 5711） |
+| `src/bin/p571-match.rs` | 命令行游戏本体 |
+| `src/bin/p571-bot.rs` | 自带 AI 指挥官 |
+| `tests/` | 规则测试（`engine.rs`）与真实 TCP 对战测试（`arena.rs`） |
+| `examples/` | 统计与诊断工具：`balance`（流派克制矩阵）、`fairness`（同流派蓝红胜率）、`duel`（兵种单挑）、`lethality`（杀伤速度）、`breach`、`stall`、`bench`、`one_game` |
 
 ## 运行
 
 ```bash
-cd rust
-cargo run --release          # http://127.0.0.1:5711（Go 版是 5710，可并存）
+cargo build --release
+./target/release/project571-rs           # 网页：http://127.0.0.1:5711（P571_PORT / P571_DIST 可改端口与前端目录）
+./target/release/p571-match --port 0 \
+  --blue "./target/release/p571-bot --doctrine counter" \
+  --red  "./target/release/p571-bot --doctrine spearhead"
 ```
 
-环境变量：`P571_PORT`（默认 `5711`）、`P571_DIST`（前端目录，默认 `frontend/dist`）。
-
-## 一致性验证
-
-Rust 引擎与 Go 引擎在**同一随机种子**下逐回合比对：部队位置、兵力（浮点逐位相等）、路径、炮击目标、行军进度、堆叠惩罚、战斗事件与日志。
-
-- 随机数：`Pcg` 是 Go `math/rand/v2` 的 PCG-DXSM 的位级移植（`pcg_matches_go_reference_stream` 校验）。
-- 基准文件 `tests/golden/go_amd64.json` 由 Go 侧 `TestDumpGolden` 生成。**必须用 `GOARCH=amd64`**：Go 在 arm64 上会把 `x*y+z` 融合成 FMA，Rust 不会，浮点末位会不同。
+## 测试与统计
 
 ```bash
-cargo test --release                       # 与基准文件比对（4 组流派对战 100v100 + 30v30 + 250v250）
-
-# 重新生成基准（需要 Rosetta 或 x86_64 机器）
-cd ../backend
-P571_GOLDEN_OUT=$PWD/../rust/tests/golden/go_amd64.json GOARCH=amd64 \
-  go test ./engine -run TestDumpGolden -count=1
-# 逐回合基准：再加 P571_GOLDEN_ALL=1，并以 P571_GOLDEN_FILE=<文件> 运行 cargo test
+cargo test --release
+cargo run --release --example balance -- 100 30     # 每对流派双方各执蓝红 30 局
+cargo run --release --example fairness -- 100 300   # 同流派对打，检查蓝红是否公平
 ```
 
-## 性能
-
-```bash
-cargo run --release --example bench
-```
-
-Apple M5（10 核）单回合平均耗时，EvE 开局 150 回合，含状态快照（ms）：
-
-| 每方兵力 | Go（优化前） | Go（优化后） | Rust（优化前） | Rust（优化后） |
-|---:|---:|---:|---:|---:|
-| 100 | 0.84 | 0.47 | 0.57 | 0.42 |
-| 250 | 3.60 | 1.57 | 1.54 | 1.08 |
-| 500 | 8.21 | 3.48 | 3.07 | 2.77 |
-| 1000 | 24.7 | 8.4 | 7.07 | 5.5 |
-| 2500 | 143.7 | 48.9 | 32.7 | 24.0 |
-
-两边做的是同一组**不改变结果**的优化（Go 的对照数据文件重新生成后逐字节不变，Rust 的一致性测试仍通过）：
-
-- 兵种模板由字符串键 map 查找改为数组式查表（Go）/ 枚举（Rust）。
-- AI 评分：把与打分位置无关的项预先算进“敌军紧凑视图”，热循环只剩距离、一次随机抖动和三次加法（未命中的加项为 0，`x + 0.0 == x`，运算顺序不变，因此浮点结果逐位相同）。
-- A*：预计算每格轴向坐标和 6 个邻格表，全程在格下标上运算；步进代价直接读占位计数表，不再走闭包；堆项里缓存 `f`。`FindPathCells` 与旧 `FindPath` 在随机用例上逐点给出相同路径（有单测）。
-- 随机数：Go 直接持有 `*rand.PCG`，不经 `rand.Rand` 的接口调用，`Float64` 构造与标准库一致。
-- 连续推进多回合（`/api/tick` 的 `steps`）只在最后生成一次快照（Go `Advance`）；Rust 快照改为借用世界内部数据、序列化时才逐项写出。
-- Rust 开启 `lto = "fat"`、`codegen-units = 1`。
-
-目前剩下的底线：AI 评分是 `O(单位 × 敌军)`，且每次评分都要消耗一个随机数（为了与既有对局逐位一致，不能省），随机数的状态更新是串行依赖链。要再快一个数量级需要改变随机数使用方式或评分算法，那样会与现有 Go/Rust 对局不再逐位一致。
+规则是确定的：相同种子必得相同对局（`tests/engine.rs` 的 `same_seed_gives_identical_battle`）。

@@ -1,7 +1,7 @@
-//! Project 571 的 Rust 版服务端：接口与 `backend/main.go` 的对局部分一致，
+//! Project 571 网页服务：提供前端页面与 /api/* 接口，
 //! 直接复用同一份前端（`frontend/dist`）。账号/SQLite 战绩暂未移植。
 //! 对局由游戏本体（`arena::Session`）推进；AI 方是独立的 `p571-bot` 进程，经 TCP 协议下令（见 docs/protocol.md）。
-//! 默认端口 5711（与 Go 版 5710 并存），可用环境变量 `P571_PORT` 修改。
+//! 默认端口 5711，可用环境变量 `P571_PORT` 修改。
 
 use axum::{
     body::Bytes,
@@ -246,7 +246,7 @@ async fn auth_me() -> Response {
 }
 
 async fn auth_unsupported() -> Response {
-    err(StatusCode::NOT_IMPLEMENTED, "Rust 版暂未实现账号与战绩存档，请使用 Go 版（端口 5710）")
+    err(StatusCode::NOT_IMPLEMENTED, "暂未实现账号与战绩存档")
 }
 
 async fn history() -> Response {
