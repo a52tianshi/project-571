@@ -158,6 +158,20 @@ impl Doctrine {
             _ => None,
         }
     }
+    /// 全部流派（界面列表用）。
+    pub const ALL: [Doctrine; 5] = [Doctrine::Spearhead, Doctrine::Dispersed, Doctrine::Attrition, Doctrine::Counter, Doctrine::Balanced];
+
+    /// 协议与命令行里用的英文 ID。
+    pub fn id(self) -> &'static str {
+        match self {
+            Doctrine::Balanced => "balanced",
+            Doctrine::Spearhead => "spearhead",
+            Doctrine::Dispersed => "dispersed",
+            Doctrine::Attrition => "attrition",
+            Doctrine::Counter => "counter",
+        }
+    }
+
     pub fn normalize(s: &str, fallback: Doctrine) -> Doctrine {
         Doctrine::parse(s).unwrap_or(fallback)
     }

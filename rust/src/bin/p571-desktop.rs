@@ -1,0 +1,681 @@
+//! Project 571 桌面观战程序（egui / eframe，跨平台：macOS / Windows / Linux）。
+//!
+//! 游戏本体在本程序内运行；蓝红双方各由一个独立的 `p571-bot` 进程按对战协议指挥（与网页版同一套机制）。
+//!
+//! 编译与运行：
+//!   cargo build --release --features desktop
+//!   ./target/release/p571-desktop
+//!
+//! 操作：鼠标拖动平移地图，滚轮 / 触控板捏合缩放，点击格子查看驻军；空格暂停 / 继续，N 单步，F 适配全图。
+//!
+//! 启动参数（都可省略）：--size 100 --blue spearhead --red counter --speed 100（每回合毫秒）--play（启动即开始）
+
+use eframe::egui::{self, epaint::Mesh, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2};
+use project571_rs::arena::Session;
+use project571_rs::engine::*;
+use std::collections::HashMap;
+use std::time::Instant;
+
+const HEX: f32 = 10.0; // 世界坐标里一格的“半径”（尖顶六角格中心到顶点）
+const SQRT3: f32 = 1.732_050_8;
+
+const BG: Color32 = Color32::from_rgb(13, 17, 23);
+const TILE_BLUE: Color32 = Color32::from_rgb(33, 54, 82);
+const TILE_RED: Color32 = Color32::from_rgb(62, 36, 44);
+const GRID: Color32 = Color32::from_rgb(40, 54, 72);
+const FRONT: Color32 = Color32::from_rgb(248, 250, 252);
+const BLUE_BODY: Color32 = Color32::from_rgb(29, 77, 140);
+const BLUE_EDGE: Color32 = Color32::from_rgb(124, 184, 255);
+const RED_BODY: Color32 = Color32::from_rgb(140, 35, 35);
+const RED_EDGE: Color32 = Color32::from_rgb(255, 148, 148);
+const ART: Color32 = Color32::from_rgb(253, 186, 116);
+const BAR: Color32 = Color32::from_rgb(245, 158, 11);
+const ORANGE: Color32 = Color32::from_rgb(249, 115, 22);
+const YELLOW: Color32 = Color32::from_rgb(250, 204, 21);
+const SELECT: Color32 = Color32::from_rgb(253, 224, 71);
+
+/// 6 个邻格方向，与 `corner(k)`、`corner(k+1)` 构成的边一一对应（同前端 EDGE_NEIGHBORS）。
+const EDGE_DIRS: [(i32, i32); 6] = [(1, 0), (0, 1), (-1, 1), (-1, 0), (0, -1), (1, -1)];
+
+fn hex_center(a: Axial) -> Vec2 {
+    Vec2::new(HEX * SQRT3 * (a.q as f32 + a.r as f32 / 2.0), HEX * 1.5 * a.r as f32)
+}
+
+fn corner(k: usize) -> Vec2 {
+    let ang = (60.0 * k as f32 - 30.0).to_radians();
+    Vec2::new(ang.cos(), ang.sin())
+}
+
+/// 世界坐标 → 最近的六角格（立方坐标取整）。
+fn pixel_to_axial(p: Vec2) -> Axial {
+    let q = (SQRT3 / 3.0 * p.x - p.y / 3.0) / HEX;
+    let r = (2.0 / 3.0 * p.y) / HEX;
+    let s = -q - r;
+    let (mut rq, mut rr, rs) = (q.round(), r.round(), s.round());
+    let (dq, dr, ds) = ((rq - q).abs(), (rr - r).abs(), (rs - s).abs());
+    if dq > dr && dq > ds {
+        rq = -rr - rs;
+    } else if dr > ds {
+        rr = -rq - rs;
+    }
+    Axial { q: rq as i32, r: rr as i32 }
+}
+
+struct Camera {
+    center: Vec2, // 视口中心对应的世界坐标
+    zoom: f32,    // 每个世界单位对应多少屏幕像素
+}
+
+impl Camera {
+    fn to_screen(&self, rect: Rect, w: Vec2) -> Pos2 {
+        rect.center() + (w - self.center) * self.zoom
+    }
+    fn to_world(&self, rect: Rect, s: Pos2) -> Vec2 {
+        (s - rect.center()) / self.zoom + self.center
+    }
+}
+
+struct App {
+    sess: Option<Session>,
+    error: Option<String>,
+    blue: Doctrine,
+    red: Doctrine,
+    size: i32,
+    paused: bool,
+    speed_ms: f64,
+    acc_ms: f64,
+    cam: Camera,
+    fit_pending: bool,
+    /// 用户还没手动平移 / 缩放时，窗口尺寸变化就自动重新适配全图。
+    auto_fit: bool,
+    last_board_size: Vec2,
+    selected: Option<Axial>,
+    round_ms: f64, // 最近一次推进回合的耗时（游戏本体，含收发队列）
+    started_at: Instant,
+    screenshot: Option<(String, f32)>,
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>, opts: &Opts) -> App {
+        install_cjk_font(&cc.egui_ctx);
+        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        let mut app = App {
+            sess: None,
+            error: None,
+            blue: opts.blue,
+            red: opts.red,
+            size: opts.size,
+            paused: true,
+            speed_ms: opts.speed_ms,
+            acc_ms: 0.0,
+            cam: Camera { center: Vec2::ZERO, zoom: 1.0 },
+            fit_pending: true,
+            auto_fit: true,
+            last_board_size: Vec2::ZERO,
+            selected: None,
+            round_ms: 0.0,
+            started_at: Instant::now(),
+            screenshot: opts.screenshot.clone().filter(|(p, _)| !p.is_empty()),
+        };
+        app.new_game();
+        app.paused = !opts.play;
+        app
+    }
+
+    /// 重开一局：新建游戏本体，为蓝红双方各启动一个 p571-bot 进程。
+    fn new_game(&mut self) {
+        self.sess = None; // 旧对局的指挥官进程随旧 Session 一起关闭
+        self.error = None;
+        let world = World::new_scaled(GameMode::Eve, self.blue, self.red, self.size);
+        let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
+            Ok(l) => l,
+            Err(e) => {
+                self.error = Some(format!("无法监听本地端口：{e}"));
+                return;
+            }
+        };
+        let mut sess = Session::new(world, listener, self.speed_ms as u64, i32::MAX);
+        for (side, d) in [(Faction::Blue, self.blue), (Faction::Red, self.red)] {
+            if let Err(e) = sess.launch_builtin(side, d) {
+                self.error = Some(format!("启动指挥官进程失败：{e}"));
+                return;
+            }
+        }
+        sess.start();
+        self.sess = Some(sess);
+        self.paused = true;
+        self.acc_ms = 0.0;
+        self.selected = None;
+        self.fit_pending = true;
+        self.auto_fit = true;
+    }
+
+    /// 对局中更换某一方流派：替换该方的指挥官进程。
+    fn change_doctrine(&mut self, side: Faction, d: Doctrine) {
+        if let Some(sess) = self.sess.as_mut() {
+            match sess.launch_builtin(side, d) {
+                Ok(_) => {
+                    let (b, r) = (if side == Faction::Blue { d } else { sess.world.blue_ai }, if side == Faction::Red { d } else { sess.world.red_ai });
+                    let _ = sess.world.set_doctrines(b.id(), r.id());
+                }
+                Err(e) => self.error = Some(format!("更换流派失败：{e}")),
+            }
+        }
+    }
+
+    fn step_rounds(&mut self, n: usize) {
+        if let Some(sess) = self.sess.as_mut() {
+            let t0 = Instant::now();
+            for _ in 0..n {
+                if sess.world.winner.is_some() {
+                    break;
+                }
+                sess.round();
+            }
+            self.round_ms = t0.elapsed().as_secs_f64() * 1000.0 / n.max(1) as f64;
+        }
+    }
+
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("PROJECT 571");
+            ui.separator();
+            let pause_label = if self.paused { "▶ 继续" } else { "⏸ 暂停" };
+            if ui.button(pause_label).clicked() {
+                self.paused = !self.paused;
+            }
+            for (label, ms) in [("0.5×", 2000.0), ("1×", 1000.0), ("2×", 500.0), ("4×", 250.0), ("10×", 100.0), ("30×", 33.0)] {
+                if ui.selectable_label(!self.paused && (self.speed_ms - ms).abs() < 0.5, label).clicked() {
+                    self.speed_ms = ms;
+                    self.paused = false;
+                }
+            }
+            if ui.button("⏭ +1").clicked() {
+                self.paused = true;
+                self.step_rounds(1);
+            }
+            ui.separator();
+            ui.label("规模");
+            egui::ComboBox::from_id_salt("size")
+                .selected_text(format!("{0} vs {0}", self.size))
+                .show_ui(ui, |ui| {
+                    for n in [50, 100, 250, 500, 1000, 2500] {
+                        ui.selectable_value(&mut self.size, n, format!("{n} vs {n}"));
+                    }
+                });
+            if ui.button("重开新局").clicked() {
+                self.new_game();
+            }
+            if ui.button("适配全图 (F)").clicked() {
+                self.fit_pending = true;
+                self.auto_fit = true;
+            }
+        });
+    }
+
+    fn side_panel(&mut self, ui: &mut egui::Ui) {
+        let mut change: Option<(Faction, Doctrine)> = None;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            if let Some(err) = &self.error {
+                ui.colored_label(Color32::from_rgb(255, 120, 120), err);
+                ui.separator();
+            }
+            ui.heading("AI 流派");
+            for (side, label, color) in [(Faction::Blue, "蓝方", BLUE_EDGE), (Faction::Red, "红方", RED_EDGE)] {
+                let current = if side == Faction::Blue { self.blue } else { self.red };
+                ui.horizontal(|ui| {
+                    ui.colored_label(color, label);
+                    egui::ComboBox::from_id_salt(label).selected_text(current.name()).width(200.0).show_ui(ui, |ui| {
+                        for d in Doctrine::ALL {
+                            if ui.selectable_label(d == current, d.name()).clicked() && d != current {
+                                change = Some((side, d));
+                            }
+                        }
+                    });
+                });
+            }
+            ui.separator();
+
+            let Some(sess) = self.sess.as_ref() else { return };
+            let w = &sess.world;
+            let (mut bu, mut ru, mut bs, mut rs) = (0, 0, 0.0, 0.0);
+            for u in &w.units {
+                if u.faction == Faction::Blue {
+                    bu += 1;
+                    bs += u.strength;
+                } else {
+                    ru += 1;
+                    rs += u.strength;
+                }
+            }
+            ui.heading(format!("T+{}  ·  {}", w.tick, w.scenario_title.trim_start_matches("571号")));
+            ui.colored_label(BLUE_EDGE, format!("蓝方 {bu} 连（兵力 {bs:.0}）· 战损 {}", w.blue_lost));
+            ui.colored_label(RED_EDGE, format!("红方 {ru} 连（兵力 {rs:.0}）· 战损 {}", w.red_destroyed));
+            ui.label(format!("指挥官：{} / {}", sess.side_name(Faction::Blue), sess.side_name(Faction::Red)));
+            ui.label(format!("地图 {} × {}，每回合本体耗时 {:.2} ms", w.cols, w.rows, self.round_ms));
+            if let Some(f) = w.winner {
+                ui.colored_label(SELECT, format!("{} 胜：{}", if f == Faction::Blue { "蓝方" } else { "红方" }, w.win_reason));
+            }
+            ui.separator();
+
+            ui.heading("选中格");
+            match self.selected {
+                None => {
+                    ui.weak("点击地图上的格子查看驻军");
+                }
+                Some(a) => {
+                    let here: Vec<&Unit> = w.units.iter().filter(|u| u.pos == a).collect();
+                    let (c, r) = axial_to_offset(a);
+                    ui.label(format!("格子 ({c}, {r})，驻军 {} 个连", here.len()));
+                    for u in here {
+                        let t = tpl(u.kind);
+                        let color = if u.faction == Faction::Blue { BLUE_EDGE } else { RED_EDGE };
+                        let doing = if let Some(b) = u.bombard_target {
+                            let (bc, br) = axial_to_offset(b);
+                            format!("炮击 ({bc},{br})")
+                        } else if let Some(n) = u.path.first() {
+                            let (nc, nr) = axial_to_offset(*n);
+                            format!("前往 ({nc},{nr})，剩余 {} 步", u.path.len())
+                        } else {
+                            "待命".to_string()
+                        };
+                        ui.colored_label(color, format!("{}  {:.0}/{:.0}  {}", u.name, u.strength, t.max_strength, doing));
+                    }
+                }
+            }
+            ui.separator();
+            ui.heading("战报");
+            for line in w.logs.iter().take(40) {
+                ui.label(egui::RichText::new(line).size(12.0));
+            }
+        });
+        if let Some((side, d)) = change {
+            if side == Faction::Blue {
+                self.blue = d;
+            } else {
+                self.red = d;
+            }
+            self.change_doctrine(side, d);
+        }
+    }
+
+    fn board(&mut self, ui: &mut egui::Ui) {
+        let (resp, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
+        let rect = resp.rect;
+        painter.rect_filled(rect, 0.0, BG);
+        let Some(sess) = self.sess.as_ref() else {
+            painter.text(rect.center(), Align2::CENTER_CENTER, "没有进行中的对局", FontId::proportional(18.0), Color32::GRAY);
+            return;
+        };
+        let w = &sess.world;
+        let (cols, rows) = (w.cols, w.rows);
+        let world_size = Vec2::new(HEX * SQRT3 * (cols as f32 + 0.5), HEX * (1.5 * rows as f32 + 0.5));
+
+        // ---- 相机：适配全图 / 拖动 / 缩放
+        if self.auto_fit && (rect.size() - self.last_board_size).length() > 0.5 {
+            self.fit_pending = true;
+        }
+        self.last_board_size = rect.size();
+        if self.fit_pending {
+            self.cam.zoom = (rect.width() / world_size.x).min(rect.height() / world_size.y) * 0.96;
+            self.cam.center = Vec2::new(world_size.x / 2.0 - HEX * SQRT3 / 2.0, world_size.y / 2.0 - HEX);
+            self.fit_pending = false;
+        }
+        if resp.dragged() {
+            self.cam.center -= resp.drag_delta() / self.cam.zoom;
+            self.auto_fit = false;
+        }
+        if let Some(hover) = resp.hover_pos() {
+            let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+            let factor = pinch * (scroll * 0.002).exp();
+            if (factor - 1.0).abs() > 1e-4 {
+                let before = self.cam.to_world(rect, hover);
+                self.cam.zoom = (self.cam.zoom * factor).clamp(0.05, 12.0);
+                let after = self.cam.to_world(rect, hover);
+                self.cam.center += before - after;
+                self.auto_fit = false;
+            }
+        }
+        if resp.clicked() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let a = pixel_to_axial(self.cam.to_world(rect, p));
+                let (c, r) = axial_to_offset(a);
+                self.selected = if c >= 0 && c < cols && r >= 0 && r < rows { Some(a) } else { None };
+            }
+        }
+
+        let cam = &self.cam;
+        let px = HEX * cam.zoom; // 一格在屏幕上的像素半径
+        let tl = cam.to_world(rect, rect.min);
+        let br = cam.to_world(rect, rect.max);
+        let row_lo = ((tl.y / (1.5 * HEX)).floor() as i32 - 1).max(0);
+        let row_hi = ((br.y / (1.5 * HEX)).ceil() as i32 + 1).min(rows - 1);
+        let col_lo = ((tl.x / (SQRT3 * HEX)).floor() as i32 - 1).max(0);
+        let col_hi = ((br.x / (SQRT3 * HEX)).ceil() as i32 + 1).min(cols - 1);
+        let visible = |a: Axial| {
+            let (c, r) = axial_to_offset(a);
+            c >= col_lo && c <= col_hi && r >= row_lo && r <= row_hi
+        };
+
+        // ---- 底图：只画可见格子，整片合成一个网格（Mesh）一次提交给 GPU
+        let shrink = if px > 6.0 { 0.94 } else { 1.0 };
+        let corners: Vec<Vec2> = (0..6).map(|k| corner(k) * HEX * shrink).collect();
+        let mut mesh = Mesh::default();
+        if row_lo <= row_hi && col_lo <= col_hi {
+            let n = ((row_hi - row_lo + 1) * (col_hi - col_lo + 1)) as usize;
+            mesh.reserve_vertices(n * 6);
+            mesh.reserve_triangles(n * 4);
+        }
+        for r in row_lo..=row_hi {
+            for c in col_lo..=col_hi {
+                let t = &w.tiles[(r * cols + c) as usize];
+                let color = if t.controller == Faction::Blue { TILE_BLUE } else { TILE_RED };
+                let base = mesh.vertices.len() as u32;
+                let center = hex_center(t.pos);
+                for k in 0..6 {
+                    mesh.colored_vertex(cam.to_screen(rect, center + corners[k]), color);
+                }
+                for (a, b, cc) in [(0, 1, 2), (0, 2, 3), (0, 3, 4), (0, 4, 5)] {
+                    mesh.add_triangle(base + a, base + b, base + cc);
+                }
+            }
+        }
+        painter.add(Shape::mesh(mesh));
+        if px > 14.0 {
+            // 放大后画格线
+            for r in row_lo..=row_hi {
+                for c in col_lo..=col_hi {
+                    let center = hex_center(offset_to_axial(c, r));
+                    let pts: Vec<Pos2> = (0..6).map(|k| cam.to_screen(rect, center + corner(k) * HEX)).collect();
+                    painter.add(Shape::closed_line(pts, Stroke::new(0.6, GRID)));
+                }
+            }
+        }
+
+        // ---- 战线：蓝格与红格之间的边
+        let front_w = (1.2 + px * 0.08).min(3.0);
+        for r in row_lo..=row_hi {
+            for c in col_lo..=col_hi {
+                let t = &w.tiles[(r * cols + c) as usize];
+                if t.controller != Faction::Blue {
+                    continue;
+                }
+                for (k, (dq, dr)) in EDGE_DIRS.iter().enumerate() {
+                    let nb = Axial { q: t.pos.q + dq, r: t.pos.r + dr };
+                    let (nc, nr) = axial_to_offset(nb);
+                    if nc < 0 || nc >= cols || nr < 0 || nr >= rows {
+                        continue;
+                    }
+                    if w.tiles[(nr * cols + nc) as usize].controller == Faction::Red {
+                        let center = hex_center(t.pos);
+                        let a = cam.to_screen(rect, center + corner(k) * HEX);
+                        let b = cam.to_screen(rect, center + corner((k + 1) % 6) * HEX);
+                        painter.line_segment([a, b], Stroke::new(front_w, FRONT.gamma_multiply(0.8)));
+                    }
+                }
+            }
+        }
+
+        // ---- 行军箭头与炮击瞄准线（放大到一定程度才画，避免一片乱线）
+        if px > 5.0 {
+            for u in w.units.iter().filter(|u| visible(u.pos)) {
+                let from = cam.to_screen(rect, hex_center(u.pos));
+                if let Some(b) = u.bombard_target {
+                    let to = cam.to_screen(rect, hex_center(b));
+                    painter.line_segment([from, to], Stroke::new(1.0, ORANGE.gamma_multiply(0.45)));
+                } else if let Some(n) = u.path.first() {
+                    let to = cam.to_screen(rect, hex_center(*n));
+                    let col = if u.faction == Faction::Blue { BLUE_EDGE } else { RED_EDGE };
+                    painter.line_segment([from, from + (to - from) * 0.8], Stroke::new(1.0, col.gamma_multiply(0.55)));
+                }
+            }
+        }
+
+        // ---- 本回合战斗
+        for e in &w.events {
+            let at = cam.to_screen(rect, hex_center(e.at));
+            if e.kind == "ranged" {
+                for f in &e.from {
+                    painter.line_segment([cam.to_screen(rect, hex_center(*f)), at], Stroke::new(1.2, ORANGE.gamma_multiply(0.75)));
+                }
+                painter.circle_stroke(at, (px * 0.7).max(2.0), Stroke::new(1.2, ORANGE));
+            } else {
+                painter.circle_stroke(at, (px * 0.6).max(2.0), Stroke::new(1.2, YELLOW));
+            }
+        }
+
+        // ---- 兵牌：按格合并成一摞，缩得很小时退化成色块
+        let mut stacks: HashMap<Axial, Vec<&Unit>> = HashMap::new();
+        for u in w.units.iter().filter(|u| visible(u.pos)) {
+            stacks.entry(u.pos).or_default().push(u);
+        }
+        for (pos, stack) in &stacks {
+            let top = stack[0];
+            let blue = top.faction == Faction::Blue;
+            let c = cam.to_screen(rect, hex_center(*pos));
+            if px < 4.0 {
+                let s = (px * 1.4).max(1.5);
+                painter.rect_filled(Rect::from_center_size(c, Vec2::splat(s)), 0.0, if blue { BLUE_EDGE } else { RED_EDGE });
+                continue;
+            }
+            let size = Vec2::new(px * 1.25, px * 0.92);
+            let body = Rect::from_center_size(c, size);
+            if stack.len() > 1 {
+                painter.rect_filled(body.translate(Vec2::new(px * 0.1, -px * 0.12)), px * 0.12, if blue { BLUE_EDGE.gamma_multiply(0.5) } else { RED_EDGE.gamma_multiply(0.5) });
+            }
+            painter.rect_filled(body, px * 0.12, if blue { BLUE_BODY } else { RED_BODY });
+            painter.rect_stroke(body, px * 0.12, Stroke::new(1.0, if blue { BLUE_EDGE } else { RED_EDGE }), egui::StrokeKind::Inside);
+            if top.kind == UnitKind::Artillery {
+                painter.circle_filled(c + Vec2::new(0.0, -px * 0.15), px * 0.14, ART);
+            } else {
+                let (dx, dy) = (px * 0.34, px * 0.28);
+                let o = c + Vec2::new(0.0, -px * 0.1);
+                let st = Stroke::new(1.0, Color32::from_rgb(226, 232, 240));
+                painter.line_segment([o + Vec2::new(-dx, -dy), o + Vec2::new(dx, dy)], st);
+                painter.line_segment([o + Vec2::new(dx, -dy), o + Vec2::new(-dx, dy)], st);
+            }
+            let ratio = (top.strength / tpl(top.kind).max_strength).clamp(0.0, 1.0) as f32;
+            let bar = Rect::from_min_size(Pos2::new(body.left() + px * 0.12, body.bottom() - px * 0.22), Vec2::new((size.x - px * 0.24) * ratio, px * 0.1));
+            painter.rect_filled(bar, 0.0, BAR);
+            if stack.len() > 1 && px > 10.0 {
+                painter.text(Pos2::new(body.right(), body.top()), Align2::RIGHT_BOTTOM, format!("×{}", stack.len()), FontId::proportional((px * 0.55).clamp(8.0, 14.0)), YELLOW);
+            }
+        }
+
+        // ---- 选中格
+        if let Some(a) = self.selected {
+            let center = hex_center(a);
+            let pts: Vec<Pos2> = (0..6).map(|k| cam.to_screen(rect, center + corner(k) * HEX * 0.92)).collect();
+            painter.add(Shape::closed_line(pts, Stroke::new(2.0, SELECT)));
+        }
+
+        // ---- 悬停坐标
+        if let Some(h) = resp.hover_pos() {
+            let a = pixel_to_axial(cam.to_world(rect, h));
+            let (c, r) = axial_to_offset(a);
+            if c >= 0 && c < cols && r >= 0 && r < rows {
+                painter.text(rect.left_bottom() + Vec2::new(8.0, -8.0), Align2::LEFT_BOTTOM, format!("({c}, {r})  缩放 {:.2}×", cam.zoom), FontId::proportional(13.0), Color32::GRAY);
+            }
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // 键盘
+        let (space, n_key, f_key, dt) = ui.input(|i| (i.key_pressed(egui::Key::Space), i.key_pressed(egui::Key::N), i.key_pressed(egui::Key::F), i.stable_dt));
+        if space {
+            self.paused = !self.paused;
+        }
+        if n_key {
+            self.paused = true;
+            self.step_rounds(1);
+        }
+        if f_key {
+            self.fit_pending = true;
+            self.auto_fit = true;
+        }
+
+        // 按倍速推进：保留余数，欠下的回合一次补推（最多 20）
+        let running = !self.paused && self.sess.as_ref().is_some_and(|s| s.world.winner.is_none());
+        if running {
+            self.acc_ms += (dt.min(0.25) as f64) * 1000.0;
+            let due = ((self.acc_ms / self.speed_ms).floor() as usize).min(20);
+            if due > 0 {
+                self.acc_ms -= due as f64 * self.speed_ms;
+                self.step_rounds(due);
+            }
+            ui.ctx().request_repaint();
+        } else {
+            self.acc_ms = 0.0;
+        }
+        if let Some((path, after)) = self.screenshot.clone() {
+            if self.started_at.elapsed().as_secs_f32() >= after {
+                self.screenshot = None;
+                ui.ctx().request_screenshot(move |img| {
+                    let [w, h] = img.resolution();
+                    let mut rgba = Vec::with_capacity(w * h * 4);
+                    for p in img.pixels() {
+                        rgba.extend_from_slice(&p.to_array());
+                    }
+                    match std::fs::write(&path, encode_png(w as u32, h as u32, &rgba)) {
+                        Ok(_) => eprintln!("[p571-desktop] 已保存截图 {path}（{w}×{h}）"),
+                        Err(e) => eprintln!("[p571-desktop] 保存截图失败：{e}"),
+                    }
+                    std::process::exit(0);
+                });
+            }
+            ui.ctx().request_repaint();
+        }
+
+        egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
+        egui::Panel::right("side").resizable(true).default_size(360.0).show(ui, |ui| self.side_panel(ui));
+        egui::CentralPanel::default().show(ui, |ui| self.board(ui));
+    }
+}
+
+/// 最小 PNG 编码（不压缩的 deflate 块），只用于调试截图，避免引入图片库。
+fn encode_png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut c = 0xffff_ffffu32;
+        for &b in data {
+            c ^= b as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 };
+            }
+        }
+        !c
+    }
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let mut body = kind.to_vec();
+        body.extend_from_slice(data);
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&crc32(&body).to_be_bytes());
+    }
+    let mut raw = Vec::with_capacity((w as usize * 4 + 1) * h as usize);
+    for y in 0..h as usize {
+        raw.push(0);
+        raw.extend_from_slice(&rgba[y * w as usize * 4..(y + 1) * w as usize * 4]);
+    }
+    let mut z = vec![0x78, 0x01];
+    for (i, block) in raw.chunks(65535).enumerate() {
+        let last = (i + 1) * 65535 >= raw.len();
+        z.push(if last { 1 } else { 0 });
+        z.extend_from_slice(&(block.len() as u16).to_le_bytes());
+        z.extend_from_slice(&(!(block.len() as u16)).to_le_bytes());
+        z.extend_from_slice(block);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &x in &raw {
+        a = (a + x as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    z.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    let mut out = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    chunk(&mut out, b"IHDR", &ihdr);
+    chunk(&mut out, b"IDAT", &z);
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+/// 加载系统里的中文字体（egui 自带字体不含中文）。按平台依次尝试常见字体文件。
+fn install_cjk_font(ctx: &egui::Context) {
+    let candidates = [
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        "C:\\Windows\\Fonts\\msyh.ttc",
+        "C:\\Windows\\Fonts\\simhei.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+    ];
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            ctx.add_font(egui::epaint::text::FontInsert::new(
+                "cjk",
+                egui::FontData::from_owned(bytes),
+                vec![
+                    egui::epaint::text::InsertFontFamily { family: egui::FontFamily::Proportional, priority: egui::epaint::text::FontPriority::Lowest },
+                    egui::epaint::text::InsertFontFamily { family: egui::FontFamily::Monospace, priority: egui::epaint::text::FontPriority::Lowest },
+                ],
+            ));
+            return;
+        }
+    }
+    eprintln!("[p571-desktop] 没找到中文字体，中文可能显示为方块");
+}
+
+#[derive(Clone)]
+struct Opts {
+    size: i32,
+    blue: Doctrine,
+    red: Doctrine,
+    speed_ms: f64,
+    play: bool,
+    /// 调试用：运行若干秒后把窗口画面存成 PNG 并退出。
+    screenshot: Option<(String, f32)>,
+}
+
+fn parse_opts() -> Opts {
+    let mut o = Opts { size: 100, blue: Doctrine::Spearhead, red: Doctrine::Counter, speed_ms: 1000.0, play: false, screenshot: None };
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut i = 0;
+    while i < args.len() {
+        let v = args.get(i + 1).cloned().unwrap_or_default();
+        match args[i].as_str() {
+            "--size" => o.size = v.parse().unwrap_or(100),
+            "--blue" => o.blue = Doctrine::normalize(&v, o.blue),
+            "--red" => o.red = Doctrine::normalize(&v, o.red),
+            "--speed" => o.speed_ms = v.parse().unwrap_or(1000.0),
+            "--screenshot" => o.screenshot = Some((v, o.screenshot.as_ref().map(|s| s.1).unwrap_or(5.0))),
+            "--after" => {
+                let secs = v.parse().unwrap_or(5.0);
+                o.screenshot = o.screenshot.take().map(|(p, _)| (p, secs)).or(Some((String::new(), secs)));
+            }
+            "--play" => {
+                o.play = true;
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        i += 2;
+    }
+    o
+}
+
+fn main() -> eframe::Result {
+    let opts = parse_opts();
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_title("Project 571 · 观战").with_inner_size([1600.0, 1000.0]).with_min_inner_size([900.0, 600.0]),
+        ..Default::default()
+    };
+    eframe::run_native("Project 571", options, Box::new(move |cc| Ok(Box::new(App::new(cc, &opts)))))
+}

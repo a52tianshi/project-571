@@ -12,6 +12,15 @@
 - [双边通用战术 AI 决策逻辑](./docs/ai-opponent.md) — 集火目标评分公式、步兵 `slotLoad` 反堆叠分格包抄、炮兵被贴脸后撤拉扯（风筝）状态机
 - [服务端架构与接口](./docs/architecture-and-storage.md) — 网页服务、游戏本体与指挥官进程的分工，HTTP 接口清单
 
+## 桌面观战程序（egui，跨平台）
+
+原生桌面版，macOS / Windows / Linux 通用；游戏本体在程序内运行，蓝红双方仍是两个独立的 `p571-bot` 进程。支持滚轮缩放、拖动平移、点击格子查看驻军，大规模时自动简化兵牌。
+
+```bash
+cd rust && cargo build --release --features desktop
+./target/release/p571-desktop                       # 可选：--size 1000 --blue counter --red spearhead --speed 100 --play
+```
+
 ## 程序对战（游戏本体 + 两个独立指挥官进程）
 
 游戏本体只管规则和推进回合，蓝红双方各由一个独立进程下令，指挥官可以用任何语言写（TCP + 每行一条 JSON）。人机、PvP、机机都走同一套流程，详见 [`docs/protocol.md`](./docs/protocol.md)。

@@ -645,6 +645,18 @@ impl Session {
         Ok(format!("{name}（进程 {pid}）"))
     }
 
+    /// 启动一个自带 AI 指挥官进程（与本程序同目录的 `p571-bot`）指挥 `side`。
+    pub fn launch_builtin(&mut self, side: Faction, doctrine: Doctrine) -> io::Result<String> {
+        let bot = bot_path()?;
+        let cmd = format!("'{}' --doctrine {} --name '自带AI·{}'", bot.display(), doctrine.id(), doctrine.name());
+        self.launch(side, &cmd, Duration::from_secs(10))
+    }
+
+    /// 当前指挥 `side` 的指挥官名字。
+    pub fn side_name(&self, side: Faction) -> &str {
+        &self.sides[side_idx(side)].stats.name
+    }
+
     /// 该方改为本地指挥（网页玩家）：不收发消息，命令由调用方直接改世界。
     pub fn set_local(&mut self, side: Faction, name: &str) {
         let i = side_idx(side);
@@ -792,6 +804,17 @@ impl Drop for Session {
         for i in 0..2 {
             self.drop_side(i);
         }
+    }
+}
+
+/// 自带 AI 指挥官程序 `p571-bot` 的路径：与当前可执行文件同目录。
+pub fn bot_path() -> io::Result<std::path::PathBuf> {
+    let exe = std::env::current_exe()?;
+    let p = exe.with_file_name(if cfg!(windows) { "p571-bot.exe" } else { "p571-bot" });
+    if p.exists() {
+        Ok(p)
+    } else {
+        Err(io::Error::new(io::ErrorKind::NotFound, format!("找不到指挥官程序 {}，请先在 rust/ 下运行 cargo build --release", p.display())))
     }
 }
 
