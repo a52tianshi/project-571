@@ -257,6 +257,13 @@ async fn api_not_found() -> Response {
     err(StatusCode::NOT_FOUND, "未知接口")
 }
 
+/// 静态文件（页面入口与脚本）默认要求浏览器每次向服务端确认是否有新版本，
+/// 避免前端更新后浏览器仍用缓存里的旧脚本（旧脚本与新接口不兼容时画面会停住不动）。
+async fn no_cache_static(mut res: Response) -> Response {
+    res.headers_mut().entry(header::CACHE_CONTROL).or_insert(header::HeaderValue::from_static("no-cache"));
+    res
+}
+
 fn dist_root() -> String {
     if let Ok(p) = std::env::var("P571_DIST") {
         return p;
@@ -294,6 +301,7 @@ async fn main() {
         .route("/api/matches/history", get(history))
         .route("/api/{*rest}", get(api_not_found).post(api_not_found))
         .fallback_service(static_files)
+        .layer(axum::middleware::map_response(no_cache_static))
         .with_state(world);
 
     let port = std::env::var("P571_PORT").unwrap_or_else(|_| "5711".to_string());
