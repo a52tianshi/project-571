@@ -12,6 +12,17 @@
 - [双边通用战术 AI 决策逻辑](./docs/ai-opponent.md) — 集火目标评分公式、步兵 `slotLoad` 反堆叠分格包抄、炮兵被贴脸后撤拉扯（风筝）状态机
 - [动静分离架构与 SQLite 结算存储规范](./docs/architecture-and-storage.md) — 单局纯内存零 I/O 运行机制、SQLite 低频表结构（仅记录人打 AI 战绩）与 HTTP 接口清单
 
+## 程序对战（游戏本体 + 两个独立指挥官进程）
+
+游戏本体只管规则和推进回合，蓝红双方各由一个独立进程下令，指挥官可以用任何语言写（TCP + 每行一条 JSON）。人机、PvP、机机都走同一套流程，详见 [`docs/protocol.md`](./docs/protocol.md)。
+
+```bash
+cd rust && cargo build --release
+./target/release/p571-match --port 0 \
+  --blue "python3 ../bots/python/charge_bot.py" \
+  --red  "./target/release/p571-bot --doctrine counter"
+```
+
 ## 启动与测试
 
 ```bash

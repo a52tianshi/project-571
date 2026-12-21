@@ -12,3 +12,5 @@
    供 PvE 红方及 AI vs AI 双边共同使用的集火评分、分格包抄反堆叠算法与炮兵后撤拉扯状态机。
 5. [动静分离架构与 SQLite 结算存储规范](./architecture-and-storage.md)  
    单局纯内存零 I/O 运行机制、SQLite 低频表结构与 HTTP 接口清单。
+6. [对战协议：游戏本体 + 两个独立指挥官进程](./protocol.md)  
+   人机、PvP、机机对战的 TCP + JSON 行协议、命令语义、坐标换算与示例指挥官。

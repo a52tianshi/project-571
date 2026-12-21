@@ -2,12 +2,13 @@
 //! 关键对齐点：PCG-DXSM 随机数（与 Go math/rand/v2 位级一致）、字符串键排序、浮点运算顺序、
 //! 同分时的取舍次序，因此在相同种子下应得到与 Go 相同的对局。
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
 // ---------------------------------------------------------------- 随机数
 
 /// 与 Go `math/rand/v2` 的 `PCG`（128 位 LCG + DXSM 输出）位级一致。
+#[derive(Clone)]
 pub struct Pcg {
     hi: u64,
     lo: u64,
@@ -53,7 +54,7 @@ impl Pcg {
 
 // ---------------------------------------------------------------- 六角格
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, Default)]
 pub struct Axial {
     pub q: i32,
     pub r: i32,
@@ -105,7 +106,7 @@ pub fn hex_distance(a: Axial, b: Axial) -> i32 {
 
 // ---------------------------------------------------------------- 类型
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Faction {
     Blue,
@@ -132,6 +133,8 @@ impl Faction {
 pub enum GameMode {
     Pve,
     Eve,
+    /// 外部对战：双方都由独立进程通过协议下令，引擎内不运行任何 AI。
+    Ext,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
@@ -191,7 +194,7 @@ pub const HEX_MOVE_COST: i32 = 6;
 /// 步兵远程火力相对其近战攻击力的折扣（与 Go `InfantryFireFactor` 一致）。
 pub const INFANTRY_FIRE_FACTOR: f64 = 0.5;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UnitKind {
     Infantry,
@@ -596,6 +599,25 @@ impl PathScratch {
 }
 
 // ---------------------------------------------------------------- 世界
+
+/// 外部指挥官的一条命令。四个字段只取其一，优先级：hold > bombard > path > move。
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Order {
+    /// 部队 ID，如 `b-inf-001`。
+    pub unit: String,
+    /// 原地固守：清空路线与炮击目标。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hold: bool,
+    /// 炮击某格（仅炮兵；目标格须有敌军且距离在 2..=射程 内）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bombard: Option<Axial>,
+    /// 按指定路线走：每一步必须与上一步相邻；遇到第一个非法步即截断。最后一步可以是敌占格（发起近战）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<Vec<Axial>>,
+    /// 前往某格，由引擎寻路（目标有敌军时：炮兵在射程内直接炮击，步兵走到相邻格后进攻）。
+    #[serde(default, rename = "move", skip_serializing_if = "Option::is_none")]
+    pub move_to: Option<Axial>,
+}
 
 pub struct World {
     pub match_id: String,
@@ -1377,6 +1399,163 @@ impl World {
         u.move_required = HEX_MOVE_COST;
     }
 
+    // ------------------------------------------------------------ 外部指挥（对战进程）
+
+    /// 由一组部队直接构造世界（外部指挥官用它在自己进程里还原局面、运行 AI）。
+    pub fn from_units(mode: GameMode, cols: i32, rows: i32, tick: i32, per_side: i32, units: Vec<Unit>, s1: u64, s2: u64) -> World {
+        let mut tiles = Vec::with_capacity((cols * rows) as usize);
+        for r in 0..rows {
+            for c in 0..cols {
+                tiles.push(Tile {
+                    pos: offset_to_axial(c, r),
+                    col: c,
+                    row: r,
+                    controller: if c < cols / 2 { Faction::Blue } else { Faction::Red },
+                });
+            }
+        }
+        let mut w = World {
+            match_id: String::new(),
+            mode,
+            blue_ai: Doctrine::Balanced,
+            red_ai: Doctrine::Balanced,
+            per_side,
+            scenario_title: String::new(),
+            scenario_desc: String::new(),
+            cols,
+            rows,
+            tick,
+            winner: None,
+            win_reason: String::new(),
+            settled: false,
+            blue_lost: 0,
+            red_destroyed: 0,
+            started_at: String::new(),
+            tiles,
+            units,
+            events: Vec::new(),
+            logs: Vec::new(),
+            rng: Some(Pcg::new(s1, s2)),
+            disable_variance: false,
+            blue_count: Vec::new(),
+            red_count: Vec::new(),
+            blue_units: Vec::new(),
+            red_units: Vec::new(),
+            scratch: PathScratch::default(),
+        };
+        w.rebuild_index();
+        w.rebuild_occupancy();
+        w
+    }
+
+    /// 执行外部指挥官给 `faction` 下达的命令；只能指挥本方存活部队。返回被拒绝或被截断的命令说明。
+    pub fn apply_orders(&mut self, faction: Faction, orders: &[Order]) -> Vec<String> {
+        self.rebuild_occupancy();
+        let mut rejected = Vec::new();
+        let index: std::collections::HashMap<String, usize> =
+            self.units.iter().enumerate().map(|(i, u)| (u.id.clone(), i)).collect();
+        for o in orders {
+            let Some(&i) = index.get(&o.unit) else {
+                rejected.push(format!("{}：部队不存在或已覆没", o.unit));
+                continue;
+            };
+            if self.units[i].faction != faction || self.units[i].strength <= 0.0 {
+                rejected.push(format!("{}：不是本方存活部队", o.unit));
+                continue;
+            }
+            if o.hold {
+                let u = &mut self.units[i];
+                u.path.clear();
+                u.bombard_target = None;
+                u.move_progress = 0;
+                u.move_required = 0;
+            } else if let Some(b) = o.bombard {
+                let (kind, pos) = (self.units[i].kind, self.units[i].pos);
+                let d = hex_distance(pos, b);
+                if kind != UnitKind::Artillery {
+                    rejected.push(format!("{}：只有炮兵能炮击", o.unit));
+                } else if d < 2 || d > tpl(kind).range {
+                    rejected.push(format!("{}：目标距离 {} 不在 2..={} 内", o.unit, d, tpl(kind).range));
+                } else if self.faction_count_at(b, faction.enemy()) == 0 {
+                    rejected.push(format!("{}：目标格没有敌军", o.unit));
+                } else {
+                    let u = &mut self.units[i];
+                    u.bombard_target = Some(b);
+                    u.path.clear();
+                    u.move_progress = 0;
+                    u.move_required = 0;
+                }
+            } else if let Some(p) = &o.path {
+                let mut cur = self.units[i].pos;
+                let mut ok: Vec<Axial> = Vec::with_capacity(p.len());
+                for &step in p {
+                    if hex_distance(cur, step) != 1 || self.grid_index(step) < 0 {
+                        rejected.push(format!("{}：路线第 {} 步 ({},{}) 不相邻或越界，已截断", o.unit, ok.len() + 1, step.q, step.r));
+                        break;
+                    }
+                    ok.push(step);
+                    cur = step;
+                }
+                let u = &mut self.units[i];
+                u.bombard_target = None;
+                if ok.is_empty() {
+                    u.path.clear();
+                    u.move_progress = 0;
+                    u.move_required = 0;
+                } else {
+                    if u.path.is_empty() || u.path[0] != ok[0] {
+                        u.move_progress = 0;
+                    }
+                    u.path = ok;
+                    u.move_required = HEX_MOVE_COST;
+                }
+            } else if let Some(t) = o.move_to {
+                if self.grid_index(t) < 0 {
+                    rejected.push(format!("{}：目标 ({},{}) 越界", o.unit, t.q, t.r));
+                } else if t == self.units[i].pos {
+                    let u = &mut self.units[i];
+                    u.path.clear();
+                    u.bombard_target = None;
+                    u.move_progress = 0;
+                    u.move_required = 0;
+                } else {
+                    self.assign_target(i, t);
+                }
+            } else {
+                rejected.push(format!("{}：空命令（hold / bombard / path / move 至少给一个）", o.unit));
+            }
+        }
+        rejected
+    }
+
+    /// 在本世界里为 `faction` 运行内置 AI 流派，并把它对路线 / 炮击目标的改动翻译成外部命令。
+    /// 自带 AI 指挥官进程就是用它出招的。
+    pub fn plan_ai_orders(&mut self, faction: Faction, doctrine: Doctrine) -> Vec<Order> {
+        self.rebuild_occupancy();
+        let before: Vec<(Vec<Axial>, Option<Axial>)> =
+            self.units.iter().map(|u| (u.path.clone(), u.bombard_target)).collect();
+        self.run_faction_ai(faction, doctrine);
+        let mut orders = Vec::new();
+        for (i, u) in self.units.iter().enumerate() {
+            if u.faction != faction || u.strength <= 0.0 {
+                continue;
+            }
+            let (bp, bb) = &before[i];
+            if u.bombard_target.is_some() {
+                if u.bombard_target != *bb {
+                    orders.push(Order { unit: u.id.clone(), bombard: u.bombard_target, ..Default::default() });
+                }
+            } else if u.path != *bp || bb.is_some() {
+                if u.path.is_empty() {
+                    orders.push(Order { unit: u.id.clone(), hold: true, ..Default::default() });
+                } else {
+                    orders.push(Order { unit: u.id.clone(), path: Some(u.path.clone()), ..Default::default() });
+                }
+            }
+        }
+        orders
+    }
+
     // ------------------------------------------------------------ 推进一回合
 
     /// 推进 1 回合并返回完整快照（等价于 Go 的 `World.Step`）。
@@ -1397,7 +1576,9 @@ impl World {
         if self.mode == GameMode::Eve {
             self.run_faction_ai(Faction::Blue, self.blue_ai);
         }
-        self.run_faction_ai(Faction::Red, self.red_ai);
+        if self.mode != GameMode::Ext {
+            self.run_faction_ai(Faction::Red, self.red_ai);
+        }
 
         self.check_ranged_standoff();
         self.rebuild_occupancy();
@@ -1943,7 +2124,7 @@ impl World {
         if red_alive == 0 {
             self.winner = Some(Faction::Blue);
             self.win_reason = format!("蓝方【{}】全歼红方全部 {} 个连，赢得会战！", self.blue_ai.name(), n);
-            if self.mode == GameMode::Pve {
+            if self.mode == GameMode::Pve || self.mode == GameMode::Ext {
                 self.win_reason = format!("蓝方全歼红方全部 {} 个连，赢得会战胜利！", n);
             }
             self.add_log(self.win_reason.clone());
@@ -1951,7 +2132,11 @@ impl World {
         }
         if blue_alive == 0 {
             self.winner = Some(Faction::Red);
-            self.win_reason = format!("红方【{}】全歼蓝方全部 {} 个连，赢得会战！", self.red_ai.name(), n);
+            self.win_reason = if self.mode == GameMode::Ext {
+                format!("红方全歼蓝方全部 {} 个连，赢得会战！", n)
+            } else {
+                format!("红方【{}】全歼蓝方全部 {} 个连，赢得会战！", self.red_ai.name(), n)
+            };
             self.add_log(self.win_reason.clone());
         }
     }
