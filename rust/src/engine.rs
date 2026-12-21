@@ -642,6 +642,8 @@ pub struct World {
     pub logs: Vec<String>,
     pub rng: Option<Pcg>,
     pub disable_variance: bool,
+    /// 为真时引擎内不运行任何 AI，双方命令全部来自外部（指挥官进程或网页玩家）；`mode` 仍可是 pve / eve 供界面显示。
+    pub ai_external: bool,
 
     blue_count: Vec<i32>,
     red_count: Vec<i32>,
@@ -915,6 +917,7 @@ impl World {
             logs: Vec::new(),
             rng: Some(Pcg::new(s1, s2)),
             disable_variance: false,
+            ai_external: false,
             blue_count: Vec::new(),
             red_count: Vec::new(),
             blue_units: Vec::new(),
@@ -1437,6 +1440,7 @@ impl World {
             logs: Vec::new(),
             rng: Some(Pcg::new(s1, s2)),
             disable_variance: false,
+            ai_external: false,
             blue_count: Vec::new(),
             red_count: Vec::new(),
             blue_units: Vec::new(),
@@ -1573,10 +1577,10 @@ impl World {
         self.events.clear();
         self.rebuild_occupancy();
 
-        if self.mode == GameMode::Eve {
-            self.run_faction_ai(Faction::Blue, self.blue_ai);
-        }
-        if self.mode != GameMode::Ext {
+        if !self.ai_external && self.mode != GameMode::Ext {
+            if self.mode == GameMode::Eve {
+                self.run_faction_ai(Faction::Blue, self.blue_ai);
+            }
             self.run_faction_ai(Faction::Red, self.red_ai);
         }
 

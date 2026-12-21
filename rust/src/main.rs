@@ -1,5 +1,6 @@
 //! Project 571 的 Rust 版服务端：接口与 `backend/main.go` 的对局部分一致，
 //! 直接复用同一份前端（`frontend/dist`）。账号/SQLite 战绩暂未移植。
+//! 对局由游戏本体（`arena::Session`）推进；AI 方是独立的 `p571-bot` 进程，经 TCP 协议下令（见 docs/protocol.md）。
 //! 默认端口 5711（与 Go 版 5710 并存），可用环境变量 `P571_PORT` 修改。
 
 use axum::{
@@ -10,12 +11,14 @@ use axum::{
     routing::{get, post},
     Router,
 };
+use project571_rs::arena::Session;
 use project571_rs::engine::*;
+use std::time::Duration;
 use serde::Deserialize;
 use std::sync::{Arc, Mutex};
 use tower_http::services::{ServeDir, ServeFile};
 
-type Shared = Arc<Mutex<World>>;
+type Shared = Arc<Mutex<Game>>;
 
 fn json_response(status: StatusCode, body: Vec<u8>) -> Response {
     (
@@ -48,9 +51,66 @@ fn decode<T: for<'de> Deserialize<'de>>(body: &Bytes) -> Result<T, ()> {
     serde_json::from_slice(body).map_err(|_| ())
 }
 
+/// 网页对局：游戏本体（`Session`）+ 双方指挥官。AI 方是独立的 `p571-bot` 进程，人打 AI 时蓝方由网页玩家直接下令。
+struct Game {
+    sess: Session,
+}
+
+fn bot_path() -> Result<std::path::PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let p = exe.with_file_name("p571-bot");
+    if p.exists() {
+        Ok(p)
+    } else {
+        Err(format!("找不到指挥官程序 {}，请先在 rust/ 下运行 cargo build --release", p.display()))
+    }
+}
+
+fn push_log(w: &mut World, msg: String) {
+    w.logs.insert(0, format!("[T+{:02}] {}", w.tick, msg));
+    w.logs.truncate(60);
+}
+
+fn side_name(f: Faction) -> &'static str {
+    if f == Faction::Blue { "蓝方" } else { "红方" }
+}
+
+/// 给 `side` 启动一个指定流派的指挥官进程并接入。
+fn launch_bot(sess: &mut Session, side: Faction, doctrine: Doctrine) -> Result<(), String> {
+    let bot = bot_path()?;
+    let cmd = format!("'{}' --doctrine {} --name '自带AI·{}'", bot.display(), doctrine_id(doctrine), doctrine.name());
+    let who = sess.launch(side, &cmd, Duration::from_secs(10)).map_err(|e| format!("{}指挥官进程启动失败：{e}", side_name(side)))?;
+    let addr = sess.addr();
+    push_log(&mut sess.world, format!("{}指挥官已接入：{}，经 {} 按协议下令", side_name(side), who, addr));
+    Ok(())
+}
+
+fn doctrine_id(d: Doctrine) -> &'static str {
+    match d {
+        Doctrine::Balanced => "balanced",
+        Doctrine::Spearhead => "spearhead",
+        Doctrine::Dispersed => "dispersed",
+        Doctrine::Attrition => "attrition",
+        Doctrine::Counter => "counter",
+    }
+}
+
+fn new_game(mode: GameMode, blue: Doctrine, red: Doctrine, size: i32) -> Result<Game, String> {
+    let world = World::new_scaled(mode, blue, red, size);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    let mut sess = Session::new(world, listener, Duration::from_millis(2000), i32::MAX);
+    if mode == GameMode::Eve {
+        launch_bot(&mut sess, Faction::Blue, blue)?;
+    } else {
+        sess.set_local(Faction::Blue, "网页玩家");
+    }
+    launch_bot(&mut sess, Faction::Red, red)?;
+    Ok(Game { sess })
+}
+
 async fn get_state(State(s): State<Shared>) -> Response {
-    let mut w = s.lock().unwrap();
-    let st = w.snapshot();
+    let mut g = s.lock().unwrap();
+    let st = g.sess.world.snapshot();
     ok(&st)
 }
 
@@ -63,14 +123,14 @@ struct TickReq {
 async fn post_tick(State(s): State<Shared>, body: Bytes) -> Response {
     let req: TickReq = decode(&body).unwrap_or_default();
     let steps = if req.steps <= 0 { 1 } else { req.steps.min(20) };
-    let mut w = s.lock().unwrap();
+    let mut g = s.lock().unwrap();
     for _ in 0..steps {
-        w.advance();
-        if w.winner.is_some() {
+        if g.sess.world.winner.is_some() {
             break;
         }
+        g.sess.round();
     }
-    let st = w.snapshot();
+    let st = g.sess.world.snapshot();
     ok(&st)
 }
 
@@ -99,8 +159,8 @@ async fn post_order(State(s): State<Shared>, body: Bytes) -> Response {
     if ids.is_empty() {
         return err(StatusCode::BAD_REQUEST, "需要指定 unit_id 或 unit_ids");
     }
-    let mut w = s.lock().unwrap();
-    match w.issue_order(&ids, Axial { q: req.q, r: req.r }, req.hold) {
+    let mut g = s.lock().unwrap();
+    match g.sess.world.issue_order(&ids, Axial { q: req.q, r: req.r }, req.hold) {
         Ok(st) => ok(&st),
         Err(e) => err(StatusCode::BAD_REQUEST, &e),
     }
@@ -114,18 +174,33 @@ struct AiReq {
     red_ai: String,
 }
 
+/// 对局中更换流派：关掉该方旧的指挥官进程，换一个新流派的进程接入。
 async fn post_ai(State(s): State<Shared>, body: Bytes) -> Response {
     let Ok(req) = decode::<AiReq>(&body) else {
         return err(StatusCode::BAD_REQUEST, "请求参数解析失败");
     };
-    let mut w = s.lock().unwrap();
-    let st = w.set_doctrines(&req.blue_ai, &req.red_ai);
+    let mut g = s.lock().unwrap();
+    let w = &g.sess.world;
+    let (old_b, old_r, mode) = (w.blue_ai, w.red_ai, w.mode);
+    let new_b = Doctrine::normalize(&req.blue_ai, old_b);
+    let new_r = Doctrine::normalize(&req.red_ai, old_r);
+    if mode == GameMode::Eve && new_b != old_b {
+        if let Err(e) = launch_bot(&mut g.sess, Faction::Blue, new_b) {
+            return err(StatusCode::INTERNAL_SERVER_ERROR, &e);
+        }
+    }
+    if new_r != old_r {
+        if let Err(e) = launch_bot(&mut g.sess, Faction::Red, new_r) {
+            return err(StatusCode::INTERNAL_SERVER_ERROR, &e);
+        }
+    }
+    let st = g.sess.world.set_doctrines(doctrine_id(new_b), doctrine_id(new_r));
     ok(&st)
 }
 
 async fn post_surrender(State(s): State<Shared>) -> Response {
-    let mut w = s.lock().unwrap();
-    let st = w.surrender();
+    let mut g = s.lock().unwrap();
+    let st = g.sess.world.surrender();
     ok(&st)
 }
 
@@ -143,7 +218,8 @@ struct ResetReq {
 
 async fn post_reset(State(s): State<Shared>, body: Bytes) -> Response {
     let req: ResetReq = decode(&body).unwrap_or_default();
-    let mut w = s.lock().unwrap();
+    let mut g = s.lock().unwrap();
+    let w = &g.sess.world;
     let mode = match req.mode.as_str() {
         "pve" => GameMode::Pve,
         "eve" => GameMode::Eve,
@@ -152,9 +228,14 @@ async fn post_reset(State(s): State<Shared>, body: Bytes) -> Response {
     let blue = Doctrine::normalize(&req.blue_ai, w.blue_ai);
     let red = Doctrine::normalize(&req.red_ai, w.red_ai);
     let size = if req.units_per_side > 0 { req.units_per_side } else { w.per_side_count() };
-    *w = World::new_scaled(mode, blue, red, size);
-    let st = w.snapshot();
-    ok(&st)
+    match new_game(mode, blue, red, size) {
+        Ok(ng) => {
+            *g = ng; // 旧对局的指挥官进程随旧 Session 一起关闭
+            let st = g.sess.world.snapshot();
+            ok(&st)
+        }
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
 }
 
 async fn auth_me() -> Response {
@@ -187,7 +268,11 @@ fn dist_root() -> String {
 
 #[tokio::main]
 async fn main() {
-    let world: Shared = Arc::new(Mutex::new(World::new_battle(GameMode::Pve, Doctrine::Spearhead, Doctrine::Dispersed)));
+    let game = new_game(GameMode::Pve, Doctrine::Spearhead, Doctrine::Dispersed, DEFAULT_UNITS_PER_SIDE).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(1);
+    });
+    let world: Shared = Arc::new(Mutex::new(game));
     let dist = dist_root();
     let index = format!("{}/index.html", dist);
     let static_files = ServeDir::new(&dist).not_found_service(ServeFile::new(index));
