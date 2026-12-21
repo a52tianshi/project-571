@@ -8,7 +8,9 @@ import {
   sameAxial,
   type Point,
 } from './hex.ts';
-import type { AIDoctrine, Axial, GameMode, GameState, MatchRecord, Tile, Unit, User } from './types.ts';
+import type { AIDoctrine, Axial, GameMode, GameState, Tile, Unit } from './types.ts';
+// 已停用：注册 / 登录与战绩档案。恢复时去掉本注释即可。
+// import type { MatchRecord, User } from './types.ts';
 
 const HEX_SIZE = 19;
 const PAD_X = 32;
@@ -19,7 +21,8 @@ const FILL_BLUE = '#213652';
 const FILL_RED = '#3e242c';
 
 let state: GameState | null = null;
-let currentUser: User | null = null;
+// 已停用：注册 / 登录与战绩档案。恢复时去掉本注释即可。
+// let currentUser: User | null = null;
 let selectedUnitIds: string[] = [];
 let selectedHex: Axial | null = null;
 
@@ -80,10 +83,12 @@ app.innerHTML = `
   <header class="topbar">
     <div class="brand-group">
       <span class="code-badge" id="code-badge">PROJECT 571 · 100v100</span>
+      <!-- 已停用：人机对战（人打 AI）。恢复时去掉本注释即可。
       <div class="speed-group" id="mode-group" title="切换对战模式并重开 100v100 沙盘">
         <button type="button" data-mode="pve" class="active">人打 AI</button>
         <button type="button" data-mode="eve">AI 打 AI</button>
       </div>
+      -->
       <div class="vp-bar">
         <span>兵力</span>
         <span class="vp-blue" id="force-blue">蓝 100队 (9200)</span>
@@ -107,7 +112,9 @@ app.innerHTML = `
         <button type="button" data-speed="100" title="超频极速：每秒推进 10 回合">10×</button>
       </div>
       <button type="button" id="btn-step" title="单步推进 1 回合 (快捷键 N)">⏭ +1</button>
+      <!-- 已停用：人机对战（人打 AI）。恢复时去掉本注释即可。
       <button type="button" id="btn-surrender" title="主动结束当前人机局并写入 SQLite 结算战绩">收兵结算</button>
+      -->
       <select id="scale-select" title="每方兵力（80% 步兵 + 20% 炮兵）；规模越大单步越慢">
         <option value="50">50 vs 50</option>
         <option value="100" selected>100 vs 100</option>
@@ -117,7 +124,9 @@ app.innerHTML = `
         <option value="2500">2500 vs 2500</option>
       </select>
       <button type="button" id="btn-reset">重开新局</button>
+      <!-- 已停用：注册 / 登录与战绩档案。恢复时去掉本注释即可。
       <div class="auth-bar" id="auth-bar"></div>
+      -->
     </div>
   </header>
   <div class="workspace">
@@ -132,7 +141,7 @@ app.innerHTML = `
       <section class="card">
         <h3><span id="rules-title">核心规则 (100 vs 100)</span><span id="rules-units">200 UNITS</span></h3>
         <div style="font-size:12px;color:var(--muted);line-height:1.55;">
-          • <strong id="rules-scale">师级会战</strong>：每牌 1 个连，<code id="rules-board">32×24</code> 棋盘，双方各 <strong id="rules-comp">80 步兵 + 20 炮兵</strong>（共 200 队），支持 <strong>鼠标左键拉框圈选</strong> 与 <code>10×</code> 超频推演。<br/>
+          • <strong id="rules-scale">师级会战</strong>：每牌 1 个连，<code id="rules-board">32×24</code> 棋盘，双方各 <strong id="rules-comp">80 步兵 + 20 炮兵</strong>（共 200 队），支持 <code>10×</code> 超频推演。<br/>
           • <strong>堆叠仅降攻击、防御不变</strong>：同格每多 1 队攻击 <code>-18%</code>，<strong>防御 100% 不变</strong>；分格多路围攻享 <code>+20%/路</code> 夹击加成。<br/>
           • <strong>可选 AI 流派</strong>：上方可随时切换蓝/红 AI 战术风格与每局独立随机种子。
         </div>
@@ -144,7 +153,8 @@ app.innerHTML = `
     </aside>
   </div>
 
-  <!-- 登录/注册弹窗 -->
+  <!-- 已停用：注册 / 登录与战绩档案。恢复时去掉本注释即可。
+  登录/注册弹窗
   <div class="modal-backdrop" id="auth-modal" hidden>
     <div class="modal">
       <h2>指挥官登录 / 注册</h2>
@@ -166,7 +176,7 @@ app.innerHTML = `
     </div>
   </div>
 
-  <!-- SQLite 历史对局结算档案弹窗 -->
+  SQLite 历史对局结算档案弹窗
   <div class="modal-backdrop" id="history-modal" hidden>
     <div class="modal" style="width:560px;">
       <h2>人机战役结算档案（SQLite）</h2>
@@ -176,6 +186,7 @@ app.innerHTML = `
       </div>
     </div>
   </div>
+  -->
 `;
 
 const svgEl = document.getElementById('hex-svg') as unknown as SVGSVGElement;
@@ -223,6 +234,7 @@ function updateClockUI() {
   });
 }
 
+/* 已停用：注册 / 登录与战绩档案。恢复时去掉本注释即可。
 async function refreshUser() {
   const res = await api<{ user: User | null }>('/api/auth/me');
   currentUser = res.user;
@@ -289,6 +301,7 @@ async function openHistoryModal() {
   }
 }
 
+*/
 /** 推进回合的响应只带每格控制方（tile_ctrl），在本地已有的格子数据上原地更新，省去每回合重传全部格子。 */
 async function withTiles(next: GameState): Promise<GameState> {
   if (next.tiles && next.tiles.length) return next;
@@ -314,15 +327,17 @@ async function advanceTick(steps = 1) {
   }
   tickInFlight = true;
   try {
-    const wasFinished = !!state.winner;
+    // 已停用：注册 / 登录与战绩档案。恢复时去掉本注释即可。
+    // const wasFinished = !!state.winner;
     state = await withTiles(await api<GameState>('/api/tick', { steps }));
     const aliveSet = new Set(state.units.map((u) => u.id));
     selectedUnitIds = selectedUnitIds.filter((id) => aliveSet.has(id));
     if (state.winner) {
       setPaused(true);
-      if (!wasFinished && currentUser && state.mode === 'pve') {
-        await refreshUser();
-      }
+      // 已停用：注册 / 登录与战绩档案。恢复时去掉本注释即可。
+      // if (!wasFinished && currentUser && state.mode === 'pve') {
+      //   await refreshUser();
+      // }
     }
     render();
   } finally {
@@ -330,6 +345,7 @@ async function advanceTick(steps = 1) {
   }
 }
 
+/* 已停用：人机对战（人打 AI）。恢复时去掉本注释即可。
 async function issueOrder(unitIds: string[], target: Axial, hold = false) {
   if (!state || state.mode === 'eve' || unitIds.length === 0) return;
   state = await api<GameState>('/api/order', {
@@ -346,6 +362,7 @@ function firstBlueArtillery(st: GameState): string[] {
   return art ? [art.id] : [];
 }
 
+*/
 async function startMode(mode?: GameMode) {
   setPaused(true);
   const payload: Record<string, string | number> = {};
@@ -357,7 +374,9 @@ async function startMode(mode?: GameMode) {
     payload.red_ai = state.red_ai;
   }
   state = await api<GameState>('/api/reset', payload);
-  selectedUnitIds = state.mode === 'pve' ? firstBlueArtillery(state) : [];
+  // 已停用：人机对战（人打 AI）。恢复时去掉本注释即可。
+  // selectedUnitIds = state.mode === 'pve' ? firstBlueArtillery(state) : [];
+  selectedUnitIds = [];
   selectedHex = null;
   render();
 }
@@ -467,6 +486,7 @@ function ensureStaticGrid(st: GameState) {
     const tile = state?.tiles[Number(poly.dataset.i)];
     if (tile) handleHexClick(tile);
   });
+/* 已停用：人机对战（人打 AI）。恢复时去掉本注释即可。
   tileLayer.addEventListener('contextmenu', (ev) => {
     const poly = (ev.target as Element).closest<SVGPolygonElement>('polygon.hex-cell');
     if (!poly) return;
@@ -476,6 +496,7 @@ function ensureStaticGrid(st: GameState) {
       void issueOrder(selectedUnitIds, tile.pos);
     }
   });
+*/
 
   frontLayer = svgNode('g');
   rangeLayer = svgNode('g');
@@ -621,6 +642,10 @@ function attachCounterHandlers(layer: SVGGElement) {
     if (!stack || stack.length === 0) return;
     const selectedSet = new Set(selectedUnitIds);
     const topUnit = stack.find((u) => selectedSet.has(u.id)) ?? stack[0];
+    selectedUnitIds = [];
+    selectedHex = topUnit.pos;
+    render();
+    /* 已停用：人机对战（人打 AI）。恢复时去掉本注释即可。
     const isBlue = topUnit.faction === 'blue';
     if (st.mode === 'eve') {
       selectedUnitIds = [];
@@ -651,7 +676,9 @@ function attachCounterHandlers(layer: SVGGElement) {
       selectedHex = topUnit.pos;
       render();
     }
+    */
   });
+/* 已停用：人机对战（人打 AI）。恢复时去掉本注释即可。
   layer.addEventListener('contextmenu', (ev) => {
     const g = (ev.target as Element).closest<SVGGElement>('g.unit-counter');
     const st = state;
@@ -666,6 +693,7 @@ function attachCounterHandlers(layer: SVGGElement) {
       void issueOrder(selectedUnitIds, topUnit.pos);
     }
   });
+*/
 }
 
 function renderBoard(st: GameState) {
@@ -890,6 +918,7 @@ function renderBoard(st: GameState) {
   renderDragBox();
 }
 
+/* 已停用：人机对战（人打 AI）。恢复时去掉本注释即可。
 // SVG 坐标转换（用于鼠标拖拽拉框选兵）
 function clientToSvgPoint(clientX: number, clientY: number): Point | null {
   const ctm = svgEl.getScreenCTM();
@@ -950,7 +979,16 @@ window.addEventListener('mouseup', (ev) => {
   }
 });
 
+*/
 function handleHexClick(tile: Tile) {
+  if (!state) return;
+  selectedUnitIds = [];
+  selectedHex = tile.pos;
+  render();
+}
+
+/* 已停用：人机对战（人打 AI）。恢复时去掉本注释即可。
+function handleHexClickPve(tile: Tile) {
   if (!state) return;
   if (state.mode === 'eve') {
     selectedUnitIds = [];
@@ -982,6 +1020,8 @@ function handleHexClick(tile: Tile) {
   selectedHex = tile.pos;
   render();
 }
+
+*/
 
 function renderBatchCard(st: GameState) {
   const card = document.getElementById('batch-card')!;
@@ -1113,6 +1153,7 @@ function renderInspector(st: GameState) {
     }
     box.append(stats);
 
+/* 已停用：人机对战（人打 AI）。恢复时去掉本注释即可。
     if (st.mode === 'pve' && unit.faction === 'blue') {
       const actions = document.createElement('div');
       actions.className = 'unit-actions';
@@ -1122,6 +1163,7 @@ function renderInspector(st: GameState) {
       actions.append(holdBtn);
       box.append(actions);
     }
+*/
   }
 }
 
@@ -1149,6 +1191,7 @@ function render() {
   document.getElementById('casualty-stat')!.textContent = `蓝歼 ${state.red_destroyed} · 红歼 ${state.blue_lost}`;
   document.getElementById('tick-num')!.textContent = `T+${String(state.tick).padStart(2, '0')}`;
 
+/* 已停用：人机对战（人打 AI）。恢复时去掉本注释即可。
   document.querySelectorAll<HTMLButtonElement>('#mode-group button').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.mode === state!.mode);
   });
@@ -1156,16 +1199,19 @@ function render() {
   const surrenderBtn = document.getElementById('btn-surrender') as HTMLButtonElement;
   surrenderBtn.hidden = state.mode === 'eve';
   surrenderBtn.disabled = !!state.winner;
+*/
 
   const hintEl = document.getElementById('board-hint')!;
-  if (state.mode === 'eve') {
-    hintEl.innerHTML = `${state.units_per_side} vs ${state.units_per_side} 观战推演：右侧可分别切换蓝/红 AI 战术流派 · 按 <code>Space</code> 或点 <code>10×</code> 超频观战`;
-  } else {
+  hintEl.innerHTML = `${state.units_per_side} vs ${state.units_per_side} 观战推演：右侧可分别切换蓝/红 AI 战术流派 · 按 <code>Space</code> 或点 <code>10×</code> 超频观战`;
+  /* 已停用：人机对战（人打 AI）。恢复时去掉本注释即可。
+  if (state.mode !== 'eve') {
     hintEl.innerHTML = `${state.units_per_side} vs ${state.units_per_side} 人打 AI：<strong>按住鼠标左键拖拽拉框</strong>圈选成片部队 → 右键或左键点击目标格进军/炮击 · <code>Space</code> 推进`;
   }
+  */
 
   const banner = document.getElementById('victory-banner')!;
   if (state.winner) {
+    /* 已停用：注册 / 登录与战绩档案。恢复时去掉本注释即可。
     const settleTip =
       state.mode === 'eve'
         ? '（AI 自动推演局，不计入个人战绩）'
@@ -1174,8 +1220,9 @@ function render() {
             ? '（已写入 SQLite 结算档案）'
             : ''
           : '（未登录游客局，不写入 SQLite）';
+    */
     banner.hidden = false;
-    banner.textContent = `${state.win_reason || '会战结束'} ${settleTip}`;
+    banner.textContent = state.win_reason || '会战结束';
   } else {
     banner.hidden = true;
   }
@@ -1197,11 +1244,13 @@ function render() {
   perfStats.renders++;
 }
 
+/* 已停用：人机对战（人打 AI）。恢复时去掉本注释即可。
 document.getElementById('mode-group')!.addEventListener('click', (ev) => {
   const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>('button');
   if (!btn || !btn.dataset.mode) return;
   void startMode(btn.dataset.mode as GameMode);
 });
+*/
 
 document.getElementById('speed-group')!.addEventListener('click', (ev) => {
   const btn = (ev.target as HTMLElement).closest<HTMLButtonElement>('button');
@@ -1218,6 +1267,7 @@ document.getElementById('btn-step')!.addEventListener('click', () => {
   void advanceTick();
 });
 
+/* 已停用：人机对战（人打 AI）。恢复时去掉本注释即可。
 document.getElementById('btn-surrender')!.addEventListener('click', async () => {
   if (!state || state.winner || state.mode === 'eve') return;
   setPaused(true);
@@ -1225,9 +1275,11 @@ document.getElementById('btn-surrender')!.addEventListener('click', async () => 
   if (currentUser) await refreshUser();
   render();
 });
+*/
 
 document.getElementById('btn-reset')!.addEventListener('click', () => void startMode());
 
+/* 已停用：注册 / 登录与战绩档案。恢复时去掉本注释即可。
 async function submitAuth(mode: 'login' | 'register') {
   const username = (document.getElementById('auth-username') as HTMLInputElement).value.trim();
   const password = (document.getElementById('auth-password') as HTMLInputElement).value;
@@ -1254,6 +1306,7 @@ document.getElementById('history-close')!.addEventListener('click', () => {
   document.getElementById('history-modal')!.hidden = true;
 });
 
+*/
 window.addEventListener('keydown', (ev) => {
   if (ev.target instanceof HTMLInputElement || ev.target instanceof HTMLTextAreaElement || ev.target instanceof HTMLSelectElement) return;
   if (ev.code === 'Space') {
@@ -1262,12 +1315,15 @@ window.addEventListener('keydown', (ev) => {
   } else if (ev.key === 'n' || ev.key === 'N') {
     setPaused(true);
     void advanceTick();
+  /* 已停用：人机对战（人打 AI）。恢复时去掉本注释即可。
   } else if ((ev.key === 'h' || ev.key === 'H') && selectedUnitIds.length > 0 && state && state.mode === 'pve') {
     const u = state.units.find((x) => x.id === selectedUnitIds[0]);
     if (u) void issueOrder(selectedUnitIds, u.pos, true);
+  */
   } else if (ev.key === 'Escape') {
-    document.getElementById('auth-modal')!.hidden = true;
-    document.getElementById('history-modal')!.hidden = true;
+    // 已停用：注册 / 登录与战绩档案。恢复时去掉本注释即可。
+    // document.getElementById('auth-modal')!.hidden = true;
+    // document.getElementById('history-modal')!.hidden = true;
     selectedUnitIds = [];
     render();
   }
@@ -1295,9 +1351,12 @@ function loop(now: number) {
 }
 
 (async () => {
-  await refreshUser();
+  // 已停用：注册 / 登录与战绩档案。恢复时去掉本注释即可。
+  // await refreshUser();
   state = await api<GameState>('/api/state');
-  selectedUnitIds = state.mode === 'pve' ? firstBlueArtillery(state) : [];
+  // 已停用：人机对战（人打 AI）。恢复时去掉本注释即可。
+  // selectedUnitIds = state.mode === 'pve' ? firstBlueArtillery(state) : [];
+  selectedUnitIds = [];
   updateClockUI();
   render();
   lastFrameTs = performance.now();

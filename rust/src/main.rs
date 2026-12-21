@@ -100,11 +100,14 @@ fn new_game(mode: GameMode, blue: Doctrine, red: Doctrine, size: i32) -> Result<
     let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     // 实时：网页按倍速推进回合，本体每回合只执行已送到的命令，不等指挥官；AI 慢了是 AI 自己的问题
     let mut sess = Session::new(world, listener, 1000, i32::MAX);
+    launch_bot(&mut sess, Faction::Blue, blue)?;
+    /* 已停用：人机对战（人打 AI）。恢复时去掉本注释即可。
     if mode == GameMode::Eve {
         launch_bot(&mut sess, Faction::Blue, blue)?;
     } else {
         sess.set_local(Faction::Blue, "网页玩家");
     }
+    */
     launch_bot(&mut sess, Faction::Red, red)?;
     sess.start();
     Ok(Game { sess })
@@ -137,6 +140,7 @@ async fn post_tick(State(s): State<Shared>, body: Bytes) -> Response {
     ok(&st)
 }
 
+/* 已停用：人机对战（人打 AI）。恢复时去掉本注释即可。
 #[derive(Deserialize, Default)]
 struct OrderReq {
     #[serde(default)]
@@ -168,6 +172,8 @@ async fn post_order(State(s): State<Shared>, body: Bytes) -> Response {
         Err(e) => err(StatusCode::BAD_REQUEST, &e),
     }
 }
+
+*/
 
 #[derive(Deserialize, Default)]
 struct AiReq {
@@ -201,11 +207,14 @@ async fn post_ai(State(s): State<Shared>, body: Bytes) -> Response {
     ok(&st)
 }
 
+/* 已停用：人机对战（人打 AI）。恢复时去掉本注释即可。
 async fn post_surrender(State(s): State<Shared>) -> Response {
     let mut g = s.lock().unwrap();
     let st = g.sess.world.surrender();
     ok(&st)
 }
+
+*/
 
 #[derive(Deserialize, Default)]
 struct ResetReq {
@@ -223,11 +232,15 @@ async fn post_reset(State(s): State<Shared>, body: Bytes) -> Response {
     let req: ResetReq = decode(&body).unwrap_or_default();
     let mut g = s.lock().unwrap();
     let w = &g.sess.world;
+    let mode = GameMode::Eve;
+    /* 已停用：人机对战（人打 AI）。恢复时去掉本注释即可。
     let mode = match req.mode.as_str() {
         "pve" => GameMode::Pve,
         "eve" => GameMode::Eve,
         _ => w.mode,
     };
+    */
+    let _ = &req.mode;
     let blue = Doctrine::normalize(&req.blue_ai, w.blue_ai);
     let red = Doctrine::normalize(&req.red_ai, w.red_ai);
     let size = if req.units_per_side > 0 { req.units_per_side } else { w.per_side_count() };
@@ -241,6 +254,7 @@ async fn post_reset(State(s): State<Shared>, body: Bytes) -> Response {
     }
 }
 
+/* 已停用：注册 / 登录与战绩档案。恢复时去掉本注释即可。
 async fn auth_me() -> Response {
     ok(&serde_json::json!({ "user": null }))
 }
@@ -252,6 +266,8 @@ async fn auth_unsupported() -> Response {
 async fn history() -> Response {
     ok(&serde_json::json!({ "records": [] }))
 }
+
+*/
 
 async fn api_not_found() -> Response {
     err(StatusCode::NOT_FOUND, "未知接口")
@@ -278,7 +294,7 @@ fn dist_root() -> String {
 
 #[tokio::main]
 async fn main() {
-    let game = new_game(GameMode::Pve, Doctrine::Spearhead, Doctrine::Dispersed, DEFAULT_UNITS_PER_SIDE).unwrap_or_else(|e| {
+    let game = new_game(GameMode::Eve, Doctrine::Spearhead, Doctrine::Dispersed, DEFAULT_UNITS_PER_SIDE).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(1);
     });
@@ -290,15 +306,18 @@ async fn main() {
     let app = Router::new()
         .route("/api/state", get(get_state))
         .route("/api/tick", post(post_tick))
-        .route("/api/order", post(post_order))
+        // 已停用：人机对战（人打 AI）。恢复时去掉本注释即可。
+        // .route("/api/order", post(post_order))
         .route("/api/ai", post(post_ai))
-        .route("/api/surrender", post(post_surrender))
+        // 已停用：人机对战（人打 AI）。恢复时去掉本注释即可。
+        // .route("/api/surrender", post(post_surrender))
         .route("/api/reset", post(post_reset))
-        .route("/api/auth/me", get(auth_me))
-        .route("/api/auth/register", post(auth_unsupported))
-        .route("/api/auth/login", post(auth_unsupported))
-        .route("/api/auth/logout", post(auth_me))
-        .route("/api/matches/history", get(history))
+        // 已停用：注册 / 登录与战绩档案。恢复时去掉本注释即可。
+        // .route("/api/auth/me", get(auth_me))
+        // .route("/api/auth/register", post(auth_unsupported))
+        // .route("/api/auth/login", post(auth_unsupported))
+        // .route("/api/auth/logout", post(auth_me))
+        // .route("/api/matches/history", get(history))
         .route("/api/{*rest}", get(api_not_found).post(api_not_found))
         .fallback_service(static_files)
         .layer(axum::middleware::map_response(no_cache_static))

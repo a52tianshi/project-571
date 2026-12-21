@@ -7,7 +7,7 @@
 ## 1. 单脉冲回合（1 Tick）严格结算时序
 
 1. **战术 AI 决策（`runFactionAI`）**：
-   - `人打 AI (pve)` 模式：仅运行红方战术 AI；
+   - `人打 AI (pve)` 模式（已停用）：仅运行红方战术 AI；
    - `AI 打 AI (eve)` 模式：先运行蓝方战术 AI，再运行红方战术 AI；
 2. **远程停步校验（`checkRangedStandoff`）**：行军途中的普通炮兵若终点目标敌军已进入 `2..10` 格射程，自动停步并转入跨格轰击；
 3. **刷新全图堆叠攻击系数（`refreshStackPenalties`）**：按各六角格当前存活部队数重算每队 `AttackPenalty`；
