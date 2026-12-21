@@ -10,9 +10,17 @@
 //! 给了 --blue / --red 时，本程序会在开好端口后自动启动这两个进程，并通过环境变量
 //! P571_ADDR（如 127.0.0.1:5800）和 P571_SIDE（blue / red）告诉它们连哪里、打哪方。
 //! 不给就只等待：你可以在别的终端（或别的电脑）自己启动指挥官连进来。
+//!
+//! 主机模式（给观众看，桌面观战程序就是这样启动本体的）：
+//!   p571-match --host [--port 5800] [--size 100] [--blue-ai spearhead] [--red-ai counter]
+//!              [--blue "<自定义蓝方指挥官命令>"] [--red "<自定义红方指挥官命令>"]
+//!              [--tick-ms 1000] [--play] [--exit-when-alone]
+//!   本体自己启动双方指挥官（默认自带 AI，--blue / --red 可换成你写的程序），
+//!   观众连到 --port 后可暂停、调速、单步、重开、换流派。启动后第一行输出 `P571_HOST <地址>`。
 
 use project571_rs::arena::{run_match, MatchConfig, SideStats};
-use project571_rs::engine::Faction;
+use project571_rs::engine::{Doctrine, Faction};
+use project571_rs::host::{run_host, Commander, HostConfig};
 use std::net::TcpListener;
 use std::process::Command;
 
@@ -20,11 +28,24 @@ fn main() {
     let mut cfg = MatchConfig::default();
     let mut port: u16 = 5800;
     let mut cmds: Vec<(String, String)> = Vec::new();
+    let mut host = false;
+    let mut hcfg = HostConfig::default();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
         let v = args.get(i + 1).cloned().unwrap_or_default();
         match args[i].as_str() {
+            "--host" | "--play" | "--exit-when-alone" => {
+                match args[i].as_str() {
+                    "--host" => host = true,
+                    "--play" => hcfg.start_paused = false,
+                    _ => hcfg.exit_when_alone = true,
+                }
+                i += 1;
+                continue;
+            }
+            "--blue-ai" => hcfg.blue = Commander::Builtin(Doctrine::normalize(&v, Doctrine::Spearhead)),
+            "--red-ai" => hcfg.red = Commander::Builtin(Doctrine::normalize(&v, Doctrine::Counter)),
             "--port" => port = v.parse().expect("--port"),
             "--size" => cfg.units_per_side = v.parse().expect("--size"),
             "--max-ticks" => cfg.max_ticks = v.parse().expect("--max-ticks"),
@@ -46,6 +67,24 @@ fn main() {
 
     let listener = TcpListener::bind(("127.0.0.1", port)).expect("端口被占用？");
     let addr = listener.local_addr().unwrap();
+
+    if host {
+        hcfg.units_per_side = cfg.units_per_side;
+        hcfg.max_ticks = if cfg.max_ticks == MatchConfig::default().max_ticks { i32::MAX } else { cfg.max_ticks };
+        if args.iter().any(|a| a == "--tick-ms") {
+            hcfg.tick_ms = cfg.tick_ms;
+        }
+        for (side, cmd) in cmds {
+            let c = Commander::Cmd(cmd);
+            if side == "blue" { hcfg.blue = c } else { hcfg.red = c }
+        }
+        println!("P571_HOST {addr}");
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        eprintln!("[p571-match] 主机模式：每方 {} 连，观众请连接 {addr}", hcfg.units_per_side);
+        run_host(listener, hcfg).expect("主机模式出错");
+        return;
+    }
     println!("[p571-match] 每方 {} 连，每回合 {} ms，等待两名指挥官连入 {addr} …", cfg.units_per_side, cfg.tick_ms);
 
     for (side, cmd) in &cmds {

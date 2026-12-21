@@ -4,19 +4,17 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-axum = "0.8.9"
 eframe = { version = "0.38.1", optional = true }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
-tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "net"] }
-tower-http = { version = "0.7.1", features = ["fs"] }
 
 [profile.release]
 lto = "fat"
 codegen-units = 1
 
 [features]
-# 桌面观战程序（egui / eframe）。编译：cargo build --release --features desktop --bin p571-desktop
+# 默认编译桌面观战程序（egui / eframe）。无图形界面的服务器上可用 --no-default-features 只编译本体与指挥官。
+default = ["desktop"]
 desktop = ["dep:eframe"]
 
 [[bin]]

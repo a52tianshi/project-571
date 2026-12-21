@@ -172,14 +172,27 @@ for line in f:
 
 自带 AI 指挥官（`p571-bot`）本身也是按这个协议写的：每回合在自己进程里还原局面、运行内置流派，把结果翻译成 `path` / `bombard` / `hold` 命令发回，可以当作参考实现。
 
-## 6. 网页观战（Rust 版服务，端口 5711）
+## 6. 观众与主机模式（桌面观战程序就是一个观众）
 
-网页只提供 AI 打 AI 观战：选好蓝红双方的 AI 流派，开始后观战（人打 AI 模式已停用）。背后的机制：
+`p571-match --host` 以主机模式运行：本体自己启动双方指挥官，常驻运行，并在 `--port` 上接受**观众**。
 
-- **AI 打 AI**：开局时服务会为蓝红双方各启动一个 `p571-bot` 进程（带你选的流派），它们按本协议连入、下令；
-- 网页上的暂停 / 倍速 / 单步，控制的是游戏本体何时推进下一回合；本体不等指挥官进程，它们慢了命令就晚几回合生效；
-- 对局中切换流派 = 关掉该方旧进程、换一个新流派的进程接入；重开新局时旧进程随之关闭；
-- 战报里会记录每个指挥官进程的进程号与连接地址。
+```bash
+./target/release/p571-match --host --port 5800 --size 100 --blue-ai spearhead --red-ai counter --tick-ms 100 --play
+# 换成自己的程序：--blue "python3 ../bots/python/charge_bot.py"
+```
 
-服务要求 `p571-bot` 与 `project571-rs` 在同一目录（`cargo build --release` 会一起生成）。
+启动后标准输出第一行是 `P571_HOST <地址>`。观众的消息（同样每行一条 JSON）：
 
+| 方向 | 消息 | 说明 |
+|---|---|---|
+| 观众 → 本体 | `{"type":"watch","name":"..."}` | 连上后第一条（代替 hello） |
+| 观众 → 本体 | `{"type":"control","cmd":{"action":"pause"}}` | 暂停；另有 `resume` |
+| 观众 → 本体 | `{"type":"control","cmd":{"action":"speed","tick_ms":100}}` | 每回合间隔（10..60000 毫秒） |
+| 观众 → 本体 | `{"type":"control","cmd":{"action":"step","n":1}}` | 暂停并推进 n 回合 |
+| 观众 → 本体 | `{"type":"control","cmd":{"action":"reset","size":1000,"blue":"counter","red":"spearhead"}}` | 重开（字段都可省略，省略则沿用） |
+| 观众 → 本体 | `{"type":"control","cmd":{"action":"doctrine","side":"red","doctrine":"dispersed"}}` | 对局中把一方换成某流派的自带 AI |
+| 本体 → 观众 | `{"type":"frame", ...}` | 完整局面：双方部队（含下一步与炮击目标）、`tile_ctrl`（每格 `b` / `r`）、交战、战报、双方指挥官名字与流派、`paused`、`tick_ms`、`engine_ms` 等，见 `arena::WatchFrame` |
+
+- 局面有变化（推进、控制命令）才发；观众读得慢时只保留最新一份。
+- 加 `--exit-when-alone` 时，观众全部离开后本体退出（桌面程序启动的本体就是这样，关掉窗口不会留下进程）。
+- 多个观众可同时连入，控制命令对所有观众生效。

@@ -1,19 +1,29 @@
 //! Project 571 桌面观战程序（egui / eframe，跨平台：macOS / Windows / Linux）。
 //!
-//! 游戏本体在本程序内运行；蓝红双方各由一个独立的 `p571-bot` 进程按对战协议指挥（与网页版同一套机制）。
+//! 本程序只负责显示与操作，不运行游戏规则：
+//!   - 游戏本体是独立进程 `p571-match --host`（默认由本程序启动，也可用 --connect 连接已在运行的本体）；
+//!   - 蓝红双方各由一个独立的指挥官进程指挥（由本体启动）；
+//!   - 本程序以“观众”身份连入本体：每回合收到完整局面，暂停 / 倍速 / 单步 / 重开 / 换流派作为控制命令发给本体。
 //!
 //! 编译与运行：
-//!   cargo build --release --features desktop
+//!   cargo build --release
 //!   ./target/release/p571-desktop
 //!
 //! 操作：鼠标拖动平移地图，滚轮 / 触控板捏合缩放，点击格子查看驻军；空格暂停 / 继续，N 单步，F 适配全图。
 //!
-//! 启动参数（都可省略）：--size 100 --blue spearhead --red counter --speed 100（每回合毫秒）--play（启动即开始）
+//! 启动参数（都可省略）：
+//!   --size 100 --blue spearhead --red counter --speed 100（每回合毫秒）--play（启动即开始）
+//!   --blue-cmd "<命令>" / --red-cmd "<命令>"：该方改由你自己的指挥官程序指挥
+//!   --connect 127.0.0.1:5800：不启动本体，连接一个已在运行的 `p571-match --host`
 
 use eframe::egui::{self, epaint::Mesh, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2};
-use project571_rs::arena::Session;
+use project571_rs::arena::{ClientMsg, Control, ServerMsg, WatchFrame, WatchUnit};
 use project571_rs::engine::*;
 use std::collections::HashMap;
+use std::io::{self, BufRead, BufReader, Write};
+use std::net::TcpStream;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 const HEX: f32 = 10.0; // 世界坐标里一格的“半径”（尖顶六角格中心到顶点）
@@ -33,8 +43,9 @@ const BAR: Color32 = Color32::from_rgb(245, 158, 11);
 const ORANGE: Color32 = Color32::from_rgb(249, 115, 22);
 const YELLOW: Color32 = Color32::from_rgb(250, 204, 21);
 const SELECT: Color32 = Color32::from_rgb(253, 224, 71);
+const ERROR: Color32 = Color32::from_rgb(255, 120, 120);
 
-/// 6 个邻格方向，与 `corner(k)`、`corner(k+1)` 构成的边一一对应（同前端 EDGE_NEIGHBORS）。
+/// 6 个邻格方向，与 `corner(k)`、`corner(k+1)` 构成的边一一对应。
 const EDGE_DIRS: [(i32, i32); 6] = [(1, 0), (0, 1), (-1, 1), (-1, 0), (0, -1), (1, -1)];
 
 fn hex_center(a: Axial) -> Vec2 {
@@ -75,22 +86,124 @@ impl Camera {
     }
 }
 
+// ---------------------------------------------------------------- 与游戏本体的连接
+
+/// 与本程序同目录的另一个程序（如 p571-match）。
+fn sibling(name: &str) -> io::Result<std::path::PathBuf> {
+    let exe = std::env::current_exe()?;
+    let p = exe.with_file_name(if cfg!(windows) { format!("{name}.exe") } else { name.to_string() });
+    if p.exists() {
+        Ok(p)
+    } else {
+        Err(io::Error::new(io::ErrorKind::NotFound, format!("找不到 {}，请先在 rust/ 下运行 cargo build --release", p.display())))
+    }
+}
+
+/// 启动游戏本体（主机模式），读第一行 `P571_HOST <地址>` 得到观众端口。
+fn spawn_host(o: &Opts) -> io::Result<(Child, String)> {
+    let mut cmd = Command::new(sibling("p571-match")?);
+    cmd.args(["--host", "--port", "0", "--exit-when-alone"])
+        .args(["--size", &o.size.to_string(), "--tick-ms", &(o.speed_ms as u64).to_string()])
+        .args(["--blue-ai", o.blue.id(), "--red-ai", o.red.id()]);
+    if let Some(c) = &o.blue_cmd {
+        cmd.args(["--blue", c]);
+    }
+    if let Some(c) = &o.red_cmd {
+        cmd.args(["--red", c]);
+    }
+    if o.play {
+        cmd.arg("--play");
+    }
+    let mut child = cmd.stdout(Stdio::piped()).spawn()?;
+    let mut out = BufReader::new(child.stdout.take().expect("stdout"));
+    let mut line = String::new();
+    out.read_line(&mut line)?;
+    let Some(addr) = line.trim().strip_prefix("P571_HOST ").map(str::to_string) else {
+        let _ = child.kill();
+        return Err(io::Error::other(format!("游戏本体没有报告端口：{line:?}")));
+    };
+    // 继续转发本体（和它启动的指挥官）的输出，避免管道写满卡住它们
+    std::thread::spawn(move || {
+        let mut l = String::new();
+        while out.read_line(&mut l).map(|n| n > 0).unwrap_or(false) {
+            print!("{l}");
+            l.clear();
+        }
+    });
+    Ok((child, addr))
+}
+
+/// 观众连接：读线程把最新局面放进 `latest`，界面线程取用；控制命令直接写 socket。
+struct Link {
+    addr: String,
+    writer: TcpStream,
+    latest: Arc<Mutex<Option<Arc<WatchFrame>>>>,
+    lost: Arc<Mutex<Option<String>>>,
+    child: Option<Child>,
+}
+
+impl Link {
+    fn connect(addr: &str, child: Option<Child>, ctx: egui::Context) -> io::Result<Link> {
+        let stream = TcpStream::connect(addr)?;
+        stream.set_nodelay(true)?;
+        let mut writer = stream.try_clone()?;
+        let hello = serde_json::to_string(&ClientMsg::Watch { name: "桌面观战".into() }).unwrap();
+        writer.write_all(format!("{hello}\n").as_bytes())?;
+        let latest = Arc::new(Mutex::new(None));
+        let lost = Arc::new(Mutex::new(None));
+        let (latest_r, lost_r) = (latest.clone(), lost.clone());
+        std::thread::spawn(move || {
+            let mut reader = BufReader::with_capacity(1 << 20, stream);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if let Ok(ServerMsg::Frame(f)) = serde_json::from_str::<ServerMsg>(&line) {
+                            *latest_r.lock().unwrap() = Some(Arc::new(f));
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            }
+            *lost_r.lock().unwrap() = Some("与游戏本体的连接已断开".into());
+            ctx.request_repaint();
+        });
+        Ok(Link { addr: addr.to_string(), writer, latest, lost, child })
+    }
+
+    fn send(&mut self, cmd: Control) {
+        if let Ok(s) = serde_json::to_string(&ClientMsg::Control { cmd }) {
+            let _ = self.writer.write_all(format!("{s}\n").as_bytes());
+        }
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        let _ = self.writer.shutdown(std::net::Shutdown::Both);
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill(); // 本体关闭时会一并关掉它启动的指挥官进程
+            let _ = c.wait();
+        }
+    }
+}
+
+// ---------------------------------------------------------------- 界面
+
 struct App {
-    sess: Option<Session>,
+    link: Option<Link>,
+    frame: Option<Arc<WatchFrame>>,
     error: Option<String>,
-    blue: Doctrine,
-    red: Doctrine,
     size: i32,
-    paused: bool,
-    speed_ms: f64,
-    acc_ms: f64,
     cam: Camera,
     fit_pending: bool,
-    /// 用户还没手动平移 / 缩放时，窗口尺寸变化就自动重新适配全图。
+    /// 用户还没手动平移 / 缩放时，窗口尺寸变化或换地图就自动重新适配全图。
     auto_fit: bool,
     last_board_size: Vec2,
+    last_map: (i32, i32),
     selected: Option<Axial>,
-    round_ms: f64, // 最近一次推进回合的耗时（游戏本体，含收发队列）
     started_at: Instant,
     screenshot: Option<(String, f32)>,
 }
@@ -99,135 +212,102 @@ impl App {
     fn new(cc: &eframe::CreationContext<'_>, opts: &Opts) -> App {
         install_cjk_font(&cc.egui_ctx);
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
-        let mut app = App {
-            sess: None,
-            error: None,
-            blue: opts.blue,
-            red: opts.red,
+        let ctx = cc.egui_ctx.clone();
+        let link = match &opts.connect {
+            Some(addr) => Link::connect(addr, None, ctx),
+            None => spawn_host(opts).and_then(|(child, addr)| Link::connect(&addr, Some(child), ctx)),
+        };
+        let (link, error) = match link {
+            Ok(l) => (Some(l), None),
+            Err(e) => (None, Some(format!("无法连接游戏本体：{e}"))),
+        };
+        App {
+            link,
+            frame: None,
+            error,
             size: opts.size,
-            paused: true,
-            speed_ms: opts.speed_ms,
-            acc_ms: 0.0,
             cam: Camera { center: Vec2::ZERO, zoom: 1.0 },
             fit_pending: true,
             auto_fit: true,
             last_board_size: Vec2::ZERO,
+            last_map: (0, 0),
             selected: None,
-            round_ms: 0.0,
             started_at: Instant::now(),
             screenshot: opts.screenshot.clone().filter(|(p, _)| !p.is_empty()),
-        };
-        app.new_game();
-        app.paused = !opts.play;
-        app
-    }
-
-    /// 重开一局：新建游戏本体，为蓝红双方各启动一个 p571-bot 进程。
-    fn new_game(&mut self) {
-        self.sess = None; // 旧对局的指挥官进程随旧 Session 一起关闭
-        self.error = None;
-        let world = World::new_scaled(GameMode::Eve, self.blue, self.red, self.size);
-        let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
-            Ok(l) => l,
-            Err(e) => {
-                self.error = Some(format!("无法监听本地端口：{e}"));
-                return;
-            }
-        };
-        let mut sess = Session::new(world, listener, self.speed_ms as u64, i32::MAX);
-        for (side, d) in [(Faction::Blue, self.blue), (Faction::Red, self.red)] {
-            if let Err(e) = sess.launch_builtin(side, d) {
-                self.error = Some(format!("启动指挥官进程失败：{e}"));
-                return;
-            }
-        }
-        sess.start();
-        self.sess = Some(sess);
-        self.paused = true;
-        self.acc_ms = 0.0;
-        self.selected = None;
-        self.fit_pending = true;
-        self.auto_fit = true;
-    }
-
-    /// 对局中更换某一方流派：替换该方的指挥官进程。
-    fn change_doctrine(&mut self, side: Faction, d: Doctrine) {
-        if let Some(sess) = self.sess.as_mut() {
-            match sess.launch_builtin(side, d) {
-                Ok(_) => {
-                    let (b, r) = (if side == Faction::Blue { d } else { sess.world.blue_ai }, if side == Faction::Red { d } else { sess.world.red_ai });
-                    let _ = sess.world.set_doctrines(b.id(), r.id());
-                }
-                Err(e) => self.error = Some(format!("更换流派失败：{e}")),
-            }
         }
     }
 
-    fn step_rounds(&mut self, n: usize) {
-        if let Some(sess) = self.sess.as_mut() {
-            let t0 = Instant::now();
-            for _ in 0..n {
-                if sess.world.winner.is_some() {
-                    break;
-                }
-                sess.round();
-            }
-            self.round_ms = t0.elapsed().as_secs_f64() * 1000.0 / n.max(1) as f64;
+    fn send(&mut self, cmd: Control) {
+        if let Some(l) = self.link.as_mut() {
+            l.send(cmd);
         }
     }
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
+        let (paused, tick_ms) = self.frame.as_ref().map(|f| (f.paused, f.tick_ms)).unwrap_or((true, 0));
+        let mut cmds = Vec::new();
         ui.horizontal_wrapped(|ui| {
             ui.heading("PROJECT 571");
             ui.separator();
-            let pause_label = if self.paused { "▶ 继续" } else { "⏸ 暂停" };
-            if ui.button(pause_label).clicked() {
-                self.paused = !self.paused;
+            if ui.button(if paused { "▶ 继续" } else { "⏸ 暂停" }).clicked() {
+                cmds.push(if paused { Control::Resume } else { Control::Pause });
             }
-            for (label, ms) in [("0.5×", 2000.0), ("1×", 1000.0), ("2×", 500.0), ("4×", 250.0), ("10×", 100.0), ("30×", 33.0)] {
-                if ui.selectable_label(!self.paused && (self.speed_ms - ms).abs() < 0.5, label).clicked() {
-                    self.speed_ms = ms;
-                    self.paused = false;
+            for (label, ms) in [("0.5×", 2000), ("1×", 1000), ("2×", 500), ("4×", 250), ("10×", 100), ("30×", 33)] {
+                if ui.selectable_label(!paused && tick_ms == ms, label).clicked() {
+                    cmds.push(Control::Speed { tick_ms: ms });
+                    cmds.push(Control::Resume);
                 }
             }
             if ui.button("⏭ +1").clicked() {
-                self.paused = true;
-                self.step_rounds(1);
+                cmds.push(Control::Step { n: 1 });
             }
             ui.separator();
             ui.label("规模");
-            egui::ComboBox::from_id_salt("size")
-                .selected_text(format!("{0} vs {0}", self.size))
-                .show_ui(ui, |ui| {
-                    for n in [50, 100, 250, 500, 1000, 2500] {
-                        ui.selectable_value(&mut self.size, n, format!("{n} vs {n}"));
-                    }
-                });
+            egui::ComboBox::from_id_salt("size").selected_text(format!("{0} vs {0}", self.size)).show_ui(ui, |ui| {
+                for n in [50, 100, 250, 500, 1000, 2500] {
+                    ui.selectable_value(&mut self.size, n, format!("{n} vs {n}"));
+                }
+            });
             if ui.button("重开新局").clicked() {
-                self.new_game();
+                cmds.push(Control::Reset { size: Some(self.size), blue: None, red: None });
+                self.selected = None;
+                self.fit_pending = true;
+                self.auto_fit = true;
             }
             if ui.button("适配全图 (F)").clicked() {
                 self.fit_pending = true;
                 self.auto_fit = true;
             }
         });
+        for c in cmds {
+            self.send(c);
+        }
     }
 
     fn side_panel(&mut self, ui: &mut egui::Ui) {
         let mut change: Option<(Faction, Doctrine)> = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
             if let Some(err) = &self.error {
-                ui.colored_label(Color32::from_rgb(255, 120, 120), err);
+                ui.colored_label(ERROR, err);
+                ui.separator();
+            }
+            let Some(w) = self.frame.clone() else {
+                ui.weak("正在等待游戏本体……");
+                return;
+            };
+            if let Some(err) = &w.error {
+                ui.colored_label(ERROR, err);
                 ui.separator();
             }
             ui.heading("AI 流派");
-            for (side, label, color) in [(Faction::Blue, "蓝方", BLUE_EDGE), (Faction::Red, "红方", RED_EDGE)] {
-                let current = if side == Faction::Blue { self.blue } else { self.red };
+            for (side, label, color, id) in [(Faction::Blue, "蓝方", BLUE_EDGE, &w.blue_doctrine), (Faction::Red, "红方", RED_EDGE, &w.red_doctrine)] {
+                let current = if id.is_empty() { None } else { Some(Doctrine::normalize(id, Doctrine::Balanced)) };
                 ui.horizontal(|ui| {
                     ui.colored_label(color, label);
-                    egui::ComboBox::from_id_salt(label).selected_text(current.name()).width(200.0).show_ui(ui, |ui| {
+                    let text = current.map(|d| d.name().to_string()).unwrap_or_else(|| "自定义指挥官".into());
+                    egui::ComboBox::from_id_salt(label).selected_text(text).width(200.0).show_ui(ui, |ui| {
                         for d in Doctrine::ALL {
-                            if ui.selectable_label(d == current, d.name()).clicked() && d != current {
+                            if ui.selectable_label(Some(d) == current, d.name()).clicked() && Some(d) != current {
                                 change = Some((side, d));
                             }
                         }
@@ -236,8 +316,6 @@ impl App {
             }
             ui.separator();
 
-            let Some(sess) = self.sess.as_ref() else { return };
-            let w = &sess.world;
             let (mut bu, mut ru, mut bs, mut rs) = (0, 0, 0.0, 0.0);
             for u in &w.units {
                 if u.faction == Faction::Blue {
@@ -248,13 +326,18 @@ impl App {
                     rs += u.strength;
                 }
             }
-            ui.heading(format!("T+{}  ·  {}", w.tick, w.scenario_title.trim_start_matches("571号")));
+            ui.heading(format!("T+{}  ·  {}", w.tick, w.title.trim_start_matches("571号")));
             ui.colored_label(BLUE_EDGE, format!("蓝方 {bu} 连（兵力 {bs:.0}）· 战损 {}", w.blue_lost));
             ui.colored_label(RED_EDGE, format!("红方 {ru} 连（兵力 {rs:.0}）· 战损 {}", w.red_destroyed));
-            ui.label(format!("指挥官：{} / {}", sess.side_name(Faction::Blue), sess.side_name(Faction::Red)));
-            ui.label(format!("地图 {} × {}，每回合本体耗时 {:.2} ms", w.cols, w.rows, self.round_ms));
+            ui.label(format!("指挥官：{} / {}", w.blue_name, w.red_name));
+            ui.label(format!("地图 {} × {}，每回合本体耗时 {:.2} ms", w.cols, w.rows, w.engine_ms));
+            if let Some(l) = &self.link {
+                ui.weak(format!("游戏本体 {}{}", l.addr, if l.child.is_some() { "（由本程序启动）" } else { "" }));
+            }
             if let Some(f) = w.winner {
                 ui.colored_label(SELECT, format!("{} 胜：{}", if f == Faction::Blue { "蓝方" } else { "红方" }, w.win_reason));
+            } else if !w.win_reason.is_empty() {
+                ui.colored_label(SELECT, &w.win_reason);
             }
             ui.separator();
 
@@ -264,7 +347,7 @@ impl App {
                     ui.weak("点击地图上的格子查看驻军");
                 }
                 Some(a) => {
-                    let here: Vec<&Unit> = w.units.iter().filter(|u| u.pos == a).collect();
+                    let here: Vec<&WatchUnit> = w.units.iter().filter(|u| u.pos == a).collect();
                     let (c, r) = axial_to_offset(a);
                     ui.label(format!("格子 ({c}, {r})，驻军 {} 个连", here.len()));
                     for u in here {
@@ -273,9 +356,9 @@ impl App {
                         let doing = if let Some(b) = u.bombard_target {
                             let (bc, br) = axial_to_offset(b);
                             format!("炮击 ({bc},{br})")
-                        } else if let Some(n) = u.path.first() {
-                            let (nc, nr) = axial_to_offset(*n);
-                            format!("前往 ({nc},{nr})，剩余 {} 步", u.path.len())
+                        } else if let Some(n) = u.next {
+                            let (nc, nr) = axial_to_offset(n);
+                            format!("前往 ({nc},{nr})，剩余 {} 步", u.path_len)
                         } else {
                             "待命".to_string()
                         };
@@ -285,17 +368,12 @@ impl App {
             }
             ui.separator();
             ui.heading("战报");
-            for line in w.logs.iter().take(40) {
+            for line in &w.logs {
                 ui.label(egui::RichText::new(line).size(12.0));
             }
         });
         if let Some((side, d)) = change {
-            if side == Faction::Blue {
-                self.blue = d;
-            } else {
-                self.red = d;
-            }
-            self.change_doctrine(side, d);
+            self.send(Control::Doctrine { side, doctrine: d.id().to_string() });
         }
     }
 
@@ -303,15 +381,23 @@ impl App {
         let (resp, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
         let rect = resp.rect;
         painter.rect_filled(rect, 0.0, BG);
-        let Some(sess) = self.sess.as_ref() else {
-            painter.text(rect.center(), Align2::CENTER_CENTER, "没有进行中的对局", FontId::proportional(18.0), Color32::GRAY);
+        let Some(w) = self.frame.clone() else {
+            painter.text(rect.center(), Align2::CENTER_CENTER, "正在连接游戏本体……", FontId::proportional(18.0), Color32::GRAY);
             return;
         };
-        let w = &sess.world;
         let (cols, rows) = (w.cols, w.rows);
+        let ctrl = w.tile_ctrl.as_bytes();
+        if ctrl.len() != (cols * rows) as usize {
+            return;
+        }
+        let blue_at = |c: i32, r: i32| ctrl[(r * cols + c) as usize] == b'b';
         let world_size = Vec2::new(HEX * SQRT3 * (cols as f32 + 0.5), HEX * (1.5 * rows as f32 + 0.5));
 
         // ---- 相机：适配全图 / 拖动 / 缩放
+        if (cols, rows) != self.last_map {
+            self.last_map = (cols, rows);
+            self.fit_pending = true;
+        }
         if self.auto_fit && (rect.size() - self.last_board_size).length() > 0.5 {
             self.fit_pending = true;
         }
@@ -368,10 +454,9 @@ impl App {
         }
         for r in row_lo..=row_hi {
             for c in col_lo..=col_hi {
-                let t = &w.tiles[(r * cols + c) as usize];
-                let color = if t.controller == Faction::Blue { TILE_BLUE } else { TILE_RED };
+                let color = if blue_at(c, r) { TILE_BLUE } else { TILE_RED };
                 let base = mesh.vertices.len() as u32;
-                let center = hex_center(t.pos);
+                let center = hex_center(offset_to_axial(c, r));
                 for k in 0..6 {
                     mesh.colored_vertex(cam.to_screen(rect, center + corners[k]), color);
                 }
@@ -396,18 +481,18 @@ impl App {
         let front_w = (1.2 + px * 0.08).min(3.0);
         for r in row_lo..=row_hi {
             for c in col_lo..=col_hi {
-                let t = &w.tiles[(r * cols + c) as usize];
-                if t.controller != Faction::Blue {
+                if !blue_at(c, r) {
                     continue;
                 }
+                let pos = offset_to_axial(c, r);
                 for (k, (dq, dr)) in EDGE_DIRS.iter().enumerate() {
-                    let nb = Axial { q: t.pos.q + dq, r: t.pos.r + dr };
+                    let nb = Axial { q: pos.q + dq, r: pos.r + dr };
                     let (nc, nr) = axial_to_offset(nb);
                     if nc < 0 || nc >= cols || nr < 0 || nr >= rows {
                         continue;
                     }
-                    if w.tiles[(nr * cols + nc) as usize].controller == Faction::Red {
-                        let center = hex_center(t.pos);
+                    if !blue_at(nc, nr) {
+                        let center = hex_center(pos);
                         let a = cam.to_screen(rect, center + corner(k) * HEX);
                         let b = cam.to_screen(rect, center + corner((k + 1) % 6) * HEX);
                         painter.line_segment([a, b], Stroke::new(front_w, FRONT.gamma_multiply(0.8)));
@@ -423,8 +508,8 @@ impl App {
                 if let Some(b) = u.bombard_target {
                     let to = cam.to_screen(rect, hex_center(b));
                     painter.line_segment([from, to], Stroke::new(1.0, ORANGE.gamma_multiply(0.45)));
-                } else if let Some(n) = u.path.first() {
-                    let to = cam.to_screen(rect, hex_center(*n));
+                } else if let Some(n) = u.next {
+                    let to = cam.to_screen(rect, hex_center(n));
                     let col = if u.faction == Faction::Blue { BLUE_EDGE } else { RED_EDGE };
                     painter.line_segment([from, from + (to - from) * 0.8], Stroke::new(1.0, col.gamma_multiply(0.55)));
                 }
@@ -445,7 +530,7 @@ impl App {
         }
 
         // ---- 兵牌：按格合并成一摞，缩得很小时退化成色块
-        let mut stacks: HashMap<Axial, Vec<&Unit>> = HashMap::new();
+        let mut stacks: HashMap<Axial, Vec<&WatchUnit>> = HashMap::new();
         for u in w.units.iter().filter(|u| visible(u.pos)) {
             stacks.entry(u.pos).or_default().push(u);
         }
@@ -503,32 +588,27 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // 键盘
-        let (space, n_key, f_key, dt) = ui.input(|i| (i.key_pressed(egui::Key::Space), i.key_pressed(egui::Key::N), i.key_pressed(egui::Key::F), i.stable_dt));
+        if let Some(l) = self.link.as_ref() {
+            if let Some(f) = l.latest.lock().unwrap().take() {
+                self.frame = Some(f);
+            }
+            if let Some(msg) = l.lost.lock().unwrap().clone() {
+                self.error = Some(msg);
+            }
+        }
+        let (space, n_key, f_key) = ui.input(|i| (i.key_pressed(egui::Key::Space), i.key_pressed(egui::Key::N), i.key_pressed(egui::Key::F)));
         if space {
-            self.paused = !self.paused;
+            let paused = self.frame.as_ref().map(|f| f.paused).unwrap_or(true);
+            self.send(if paused { Control::Resume } else { Control::Pause });
         }
         if n_key {
-            self.paused = true;
-            self.step_rounds(1);
+            self.send(Control::Step { n: 1 });
         }
         if f_key {
             self.fit_pending = true;
             self.auto_fit = true;
         }
 
-        // 按倍速推进：保留余数，欠下的回合一次补推（最多 20）
-        let running = !self.paused && self.sess.as_ref().is_some_and(|s| s.world.winner.is_none());
-        if running {
-            self.acc_ms += (dt.min(0.25) as f64) * 1000.0;
-            let due = ((self.acc_ms / self.speed_ms).floor() as usize).min(20);
-            if due > 0 {
-                self.acc_ms -= due as f64 * self.speed_ms;
-                self.step_rounds(due);
-            }
-            ui.ctx().request_repaint();
-        } else {
-            self.acc_ms = 0.0;
-        }
         if let Some((path, after)) = self.screenshot.clone() {
             if self.started_at.elapsed().as_secs_f32() >= after {
                 self.screenshot = None;
@@ -639,12 +719,15 @@ struct Opts {
     red: Doctrine,
     speed_ms: f64,
     play: bool,
+    blue_cmd: Option<String>,
+    red_cmd: Option<String>,
+    connect: Option<String>,
     /// 调试用：运行若干秒后把窗口画面存成 PNG 并退出。
     screenshot: Option<(String, f32)>,
 }
 
 fn parse_opts() -> Opts {
-    let mut o = Opts { size: 100, blue: Doctrine::Spearhead, red: Doctrine::Counter, speed_ms: 1000.0, play: false, screenshot: None };
+    let mut o = Opts { size: 100, blue: Doctrine::Spearhead, red: Doctrine::Counter, speed_ms: 1000.0, play: false, blue_cmd: None, red_cmd: None, connect: None, screenshot: None };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -654,6 +737,9 @@ fn parse_opts() -> Opts {
             "--blue" => o.blue = Doctrine::normalize(&v, o.blue),
             "--red" => o.red = Doctrine::normalize(&v, o.red),
             "--speed" => o.speed_ms = v.parse().unwrap_or(1000.0),
+            "--blue-cmd" => o.blue_cmd = Some(v),
+            "--red-cmd" => o.red_cmd = Some(v),
+            "--connect" => o.connect = Some(v),
             "--screenshot" => o.screenshot = Some((v, o.screenshot.as_ref().map(|s| s.1).unwrap_or(5.0))),
             "--after" => {
                 let secs = v.parse().unwrap_or(5.0);

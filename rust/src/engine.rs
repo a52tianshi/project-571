@@ -993,12 +993,12 @@ impl World {
         let total = lay.per_side * 2;
         if mode == GameMode::Eve {
             w.logs = vec![format!(
-                "[T+00] {} vs {} {}推演就绪（共 {} 个连）：蓝方【{}】 vs 红方【{}】。可开启 4× 或 10× 超频观战！",
+                "[T+00] {} vs {} {}推演就绪（共 {} 个连）：蓝方【{}】 vs 红方【{}】。",
                 lay.per_side, lay.per_side, echelon_name(lay.per_side), total, blue_ai.name(), red_ai.name()
             )];
         } else {
             w.logs = vec![format!(
-                "[T+00] {} vs {} {}会战就绪：支持在空白处【按住鼠标左键拖拽框选】成片部队下令！对手红方为【{}】。",
+                "[T+00] {} vs {} {}会战就绪：对手红方为【{}】。",
                 lay.per_side, lay.per_side, echelon_name(lay.per_side), red_ai.name()
             )];
         }

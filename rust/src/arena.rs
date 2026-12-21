@@ -29,6 +29,33 @@ pub enum ClientMsg {
     },
     /// 对第 `tick` 回合局面的应答（可以是空列表）。
     Orders { tick: i32, orders: Vec<Order> },
+    /// 观众连上后的第一条（代替 hello）：只看不指挥。主机模式下每回合收到一份完整局面 `frame`。
+    Watch { name: String },
+    /// 观众发给主机模式游戏本体的控制命令（暂停、倍速、单步、重开、换流派）。
+    Control { cmd: Control },
+}
+
+/// 观众的控制命令（仅主机模式 `p571-match --host` 响应）。
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum Control {
+    Pause,
+    Resume,
+    /// 每回合间隔（毫秒）。
+    Speed { tick_ms: u64 },
+    /// 暂停并推进 n 回合。
+    Step { n: u32 },
+    /// 重开一局；省略的字段沿用当前设置。流派为自带 AI 的英文 ID。
+    Reset {
+        #[serde(default)]
+        size: Option<i32>,
+        #[serde(default)]
+        blue: Option<String>,
+        #[serde(default)]
+        red: Option<String>,
+    },
+    /// 对局中把某一方换成指定流派的自带 AI。
+    Doctrine { side: Faction, doctrine: String },
 }
 
 /// 游戏本体 → 指挥官。
@@ -50,6 +77,57 @@ pub enum ServerMsg {
         winner: Option<Faction>,
         reason: String,
     },
+    /// 发给观众的完整局面（双方意图都可见），观众读得慢时只保留最新一份。
+    Frame(WatchFrame),
+}
+
+/// 观众看到的完整局面。
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct WatchFrame {
+    pub tick: i32,
+    pub cols: i32,
+    pub rows: i32,
+    pub per_side: i32,
+    pub title: String,
+    pub blue_name: String,
+    pub red_name: String,
+    /// 双方自带 AI 的流派 ID（外部指挥官时为空）。
+    pub blue_doctrine: String,
+    pub red_doctrine: String,
+    pub paused: bool,
+    pub tick_ms: u64,
+    pub winner: Option<Faction>,
+    pub win_reason: String,
+    pub blue_lost: i32,
+    pub red_destroyed: i32,
+    pub units: Vec<WatchUnit>,
+    /// 每格归属，按行优先，`b` 蓝 / `r` 红。
+    pub tile_ctrl: String,
+    pub events: Vec<EventView>,
+    /// 最新的在前。
+    pub logs: Vec<String>,
+    /// 最近一回合游戏本体耗时（毫秒）。
+    pub engine_ms: f64,
+    /// 主机侧的错误提示（如启动指挥官失败）。
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct WatchUnit {
+    pub id: String,
+    pub name: String,
+    pub faction: Faction,
+    pub kind: UnitKind,
+    pub pos: Axial,
+    pub strength: f64,
+    /// 下一步要去的格子与剩余步数。
+    #[serde(default)]
+    pub next: Option<Axial>,
+    #[serde(default)]
+    pub path_len: usize,
+    #[serde(default)]
+    pub bombard_target: Option<Axial>,
 }
 
 /// 固定规则参数，开局发一次，方便指挥官自己估算。
@@ -145,13 +223,13 @@ pub fn observe(w: &World, you: Faction, rejected: Vec<String>) -> Observation {
 
 // ---------------------------------------------------------------- 按行读写（指挥官侧与握手用）
 
-struct Conn {
-    reader: BufReader<TcpStream>,
-    writer: TcpStream,
+pub(crate) struct Conn {
+    pub(crate) reader: BufReader<TcpStream>,
+    pub(crate) writer: TcpStream,
 }
 
 impl Conn {
-    fn new(stream: TcpStream) -> io::Result<Conn> {
+    pub(crate) fn new(stream: TcpStream) -> io::Result<Conn> {
         stream.set_nodelay(true)?;
         let writer = stream.try_clone()?;
         Ok(Conn { reader: BufReader::new(stream), writer })
@@ -195,7 +273,7 @@ impl Conn {
     }
 
     /// 读一行；超过 `deadline` 返回 Ok(None)。已读到一半的行保留在缓冲里，下次继续读。
-    fn recv_line(&mut self, buf: &mut Vec<u8>, deadline: Instant) -> io::Result<Option<String>> {
+    pub(crate) fn recv_line(&mut self, buf: &mut Vec<u8>, deadline: Instant) -> io::Result<Option<String>> {
         loop {
             if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
                 let line: Vec<u8> = buf.drain(..=pos).collect();
@@ -288,14 +366,21 @@ impl Frame {
 }
 
 /// 写线程的信箱：必达消息（welcome / end）按序发送；局面只保留最新一份，旧的未发出就被替换。
+enum Latest {
+    /// 指挥官的局面（按阵营遮掉敌方意图）+ 被拒绝的命令说明
+    Obs(Arc<Frame>, Vec<String>),
+    /// 观众的完整局面，在写线程里序列化
+    Watch(Arc<WatchFrame>),
+}
+
 struct Outbox {
     must: VecDeque<Vec<u8>>,
-    latest: Option<(Arc<Frame>, Vec<String>)>,
+    latest: Option<Latest>,
     closed: bool,
     skipped: usize,
 }
 
-struct Remote {
+pub(crate) struct Remote {
     inbox: mpsc::Receiver<ClientMsg>,
     out: Arc<(Mutex<Outbox>, Condvar)>,
     alive: Arc<AtomicBool>,
@@ -304,7 +389,7 @@ struct Remote {
 }
 
 impl Remote {
-    fn spawn(conn: Conn, leftover: Vec<u8>, side: Faction) -> io::Result<Remote> {
+    pub(crate) fn spawn(conn: Conn, leftover: Vec<u8>, side: Faction) -> io::Result<Remote> {
         let stream = conn.writer.try_clone()?;
         let alive = Arc::new(AtomicBool::new(true));
         let (tx, inbox) = mpsc::channel::<ClientMsg>();
@@ -361,10 +446,13 @@ impl Remote {
                     }
                     if let Some(bytes) = ob.must.pop_front() {
                         Some(bytes)
-                    } else if let Some((frame, rejected)) = ob.latest.take() {
+                    } else if let Some(latest) = ob.latest.take() {
                         drop(ob);
-                        let obs = frame.to_observation(side, rejected);
-                        let mut line = serde_json::to_vec(&ServerMsg::Observe(obs)).unwrap_or_default();
+                        let mut line = match latest {
+                            Latest::Obs(frame, rejected) => serde_json::to_vec(&ServerMsg::Observe(frame.to_observation(side, rejected))),
+                            Latest::Watch(wf) => serde_json::to_vec(&ServerMsg::Frame((*wf).clone())),
+                        }
+                        .unwrap_or_default();
                         line.push(b'\n');
                         Some(line)
                     } else {
@@ -385,7 +473,7 @@ impl Remote {
         Ok(Remote { inbox, out, alive, stream, threads: vec![reader_t, writer_t] })
     }
 
-    fn send_must<T: Serialize>(&self, msg: &T) {
+    pub(crate) fn send_must<T: Serialize>(&self, msg: &T) {
         if let Ok(mut line) = serde_json::to_vec(msg) {
             line.push(b'\n');
             let (lock, cv) = &*self.out;
@@ -398,16 +486,28 @@ impl Remote {
     fn post_observe(&self, frame: Arc<Frame>, mut rejected: Vec<String>) {
         let (lock, cv) = &*self.out;
         let mut ob = lock.lock().unwrap();
-        if let Some((_, mut old)) = ob.latest.take() {
+        if let Some(old) = ob.latest.take() {
             ob.skipped += 1;
-            old.append(&mut rejected);
-            rejected = old;
+            if let Latest::Obs(_, mut old) = old {
+                old.append(&mut rejected);
+                rejected = old;
+            }
         }
-        ob.latest = Some((frame, rejected));
+        ob.latest = Some(Latest::Obs(frame, rejected));
         cv.notify_one();
     }
 
-    fn drain(&self) -> Vec<ClientMsg> {
+    /// 投递给观众的完整局面（只保留最新一份）。
+    pub(crate) fn post_watch(&self, frame: Arc<WatchFrame>) {
+        let (lock, cv) = &*self.out;
+        let mut ob = lock.lock().unwrap();
+        if ob.latest.replace(Latest::Watch(frame)).is_some() {
+            ob.skipped += 1;
+        }
+        cv.notify_one();
+    }
+
+    pub(crate) fn drain(&self) -> Vec<ClientMsg> {
         self.inbox.try_iter().collect()
     }
 
@@ -415,12 +515,12 @@ impl Remote {
         self.out.0.lock().unwrap().skipped
     }
 
-    fn is_alive(&self) -> bool {
+    pub(crate) fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Relaxed)
     }
 
     /// 送完已排队的必达消息后关闭连接、回收线程。
-    fn close(mut self) {
+    pub(crate) fn close(mut self) {
         {
             let (lock, cv) = &*self.out;
             let mut ob = lock.lock().unwrap();
@@ -493,7 +593,7 @@ pub struct MatchSummary {
     pub timing: RoundTiming,
 }
 
-/// 一方的指挥者：外部进程（经 TCP 连入）或本地（网页玩家直接改世界，本体不向其收发消息）。
+/// 一方的指挥者：经 TCP 连入的指挥官进程。
 struct SideSlot {
     remote: Option<Remote>,
     stats: SideStats,
@@ -532,7 +632,7 @@ impl RoundTiming {
 
 /// 一场实时推进的对战：每次 `round()` = 取已送到的命令 → 执行 → 推进一回合 → 投递新局面。
 /// 不等任何一方：命令晚了就晚几回合生效，AI 慢是 AI 自己的问题。
-/// 命令行 `run_match` 按固定间隔调用 `round()`；网页观战由浏览器的倍速 / 单步决定何时调用。
+/// 命令行 `run_match` 按固定间隔调用 `round()`；主机模式（`host::run_host`）按观众设定的倍速 / 单步调用。
 pub struct Session {
     pub world: World,
     listener: TcpListener,
@@ -587,6 +687,7 @@ impl Session {
                     conn.reader.get_ref().set_read_timeout(None)?;
                     match line.and_then(|l| serde_json::from_str::<ClientMsg>(&l).ok()) {
                         Some(ClientMsg::Hello { name, side }) => return Ok((conn, buf, name, side)),
+                        Some(ClientMsg::Watch { .. }) => eprintln!("[arena] 观众请连接主机模式（p571-match --host）的端口，已忽略"),
                         _ => eprintln!("[arena] 一个连接没有按协议发送 hello，已忽略"),
                     }
                 }
@@ -652,16 +753,49 @@ impl Session {
         self.launch(side, &cmd, Duration::from_secs(10))
     }
 
+    /// 生成观众看到的完整局面。
+    pub fn watch_frame(&self) -> WatchFrame {
+        let w = &self.world;
+        WatchFrame {
+            tick: w.tick,
+            cols: w.cols,
+            rows: w.rows,
+            per_side: w.per_side,
+            title: w.scenario_title.clone(),
+            blue_name: self.side_name(Faction::Blue).to_string(),
+            red_name: self.side_name(Faction::Red).to_string(),
+            winner: w.winner,
+            win_reason: if w.winner.is_some() || self.is_over() { self.reason() } else { String::new() },
+            blue_lost: w.blue_lost,
+            red_destroyed: w.red_destroyed,
+            units: w
+                .units
+                .iter()
+                .filter(|u| u.strength > 0.0)
+                .map(|u| WatchUnit {
+                    id: u.id.clone(),
+                    name: u.name.clone(),
+                    faction: u.faction,
+                    kind: u.kind,
+                    pos: u.pos,
+                    strength: u.strength,
+                    next: u.path.first().copied(),
+                    path_len: u.path.len(),
+                    bombard_target: u.bombard_target,
+                })
+                .collect(),
+            tile_ctrl: w.tiles.iter().map(|t| if t.controller == Faction::Blue { 'b' } else { 'r' }).collect(),
+            events: w.events.iter().map(|e| EventView { kind: e.kind.to_string(), at: e.at, from: e.from.clone(), summary: e.summary.clone(), destroyed: e.destroyed }).collect(),
+            logs: w.logs.iter().take(40).cloned().collect(),
+            engine_ms: self.timing.engine_ns.last().map(|&n| n as f64 / 1e6).unwrap_or(0.0),
+            tick_ms: self.tick_ms,
+            ..Default::default()
+        }
+    }
+
     /// 当前指挥 `side` 的指挥官名字。
     pub fn side_name(&self, side: Faction) -> &str {
         &self.sides[side_idx(side)].stats.name
-    }
-
-    /// 该方改为本地指挥（网页玩家）：不收发消息，命令由调用方直接改世界。
-    pub fn set_local(&mut self, side: Faction, name: &str) {
-        let i = side_idx(side);
-        self.drop_side(i);
-        self.sides[i].stats.name = name.to_string();
     }
 
     pub fn is_over(&self) -> bool {

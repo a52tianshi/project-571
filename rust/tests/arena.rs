@@ -70,6 +70,7 @@ fn hand_written_client_gets_rejections_for_illegal_orders() {
                 ];
                 writeln!(w, "{}", serde_json::to_string(&ClientMsg::Orders { tick: obs.tick, orders }).unwrap()).unwrap();
             }
+            ServerMsg::Frame(_) => panic!("指挥官不应收到观众局面"),
             ServerMsg::End { tick, .. } => {
                 assert_eq!(tick, 8);
                 break;
