@@ -68,6 +68,8 @@ export interface GameState {
   doctrines: AIDoctrineSpec[];
   scenario_title: string;
   units_per_side: number;
+  /** 轻量快照（推进回合的响应）里每格控制方，一格一个字母：b 蓝 / r 红；此时不带 tiles。 */
+  tile_ctrl?: string;
   scenario_desc: string;
   morale_active: boolean;
   cols: number;

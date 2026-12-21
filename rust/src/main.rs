@@ -132,7 +132,8 @@ async fn post_tick(State(s): State<Shared>, body: Bytes) -> Response {
         }
         g.sess.round();
     }
-    let st = g.sess.world.snapshot();
+    // 推进回合的响应用轻量快照：格子只给控制方字符串，完整格子数据由 /api/state 与开局时提供
+    let st = g.sess.world.snapshot_lite();
     ok(&st)
 }
 

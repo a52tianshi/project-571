@@ -315,7 +315,12 @@ pub struct GameState<'a> {
     pub blue_lost: i32,
     pub red_destroyed: i32,
     pub started_at: String,
-    pub tiles: &'a [Tile],
+    /// 完整格子数据；轻量快照（推进回合的响应）里省略，只给 `tile_ctrl`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tiles: Option<&'a [Tile]>,
+    /// 每格控制方，一格一个字母（b 蓝 / r 红），顺序同 tiles。只在轻量快照里给出。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tile_ctrl: Option<String>,
     pub templates: BTreeMap<&'static str, UnitTemplate>,
     pub units: &'a [Unit],
     pub events: &'a [CombatEvent],
@@ -1137,6 +1142,15 @@ impl World {
     }
 
     pub fn snapshot(&mut self) -> GameState<'_> {
+        self.snapshot_with(false)
+    }
+
+    /// 轻量快照：不带完整格子数据，只带每格控制方字符串（网页推进回合时用，体积小很多）。
+    pub fn snapshot_lite(&mut self) -> GameState<'_> {
+        self.snapshot_with(true)
+    }
+
+    fn snapshot_with(&mut self, lite: bool) -> GameState<'_> {
         self.rebuild_occupancy();
         let mut blue_units = 0;
         let mut red_units = 0;
@@ -1180,7 +1194,12 @@ impl World {
             blue_lost: self.blue_lost,
             red_destroyed: self.red_destroyed,
             started_at: self.started_at.clone(),
-            tiles: &self.tiles,
+            tiles: if lite { None } else { Some(&self.tiles) },
+            tile_ctrl: if lite {
+                Some(self.tiles.iter().map(|t| if t.controller == Faction::Blue { 'b' } else { 'r' }).collect())
+            } else {
+                None
+            },
             templates,
             units: &self.units,
             events: &self.events,

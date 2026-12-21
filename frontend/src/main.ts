@@ -289,7 +289,24 @@ async function openHistoryModal() {
   }
 }
 
-async function advanceTick() {
+/** 推进回合的响应只带每格控制方（tile_ctrl），在本地已有的格子数据上原地更新，省去每回合重传全部格子。 */
+async function withTiles(next: GameState): Promise<GameState> {
+  if (next.tiles && next.tiles.length) return next;
+  const prev = state;
+  if (next.tile_ctrl && prev?.tiles?.length && prev.cols === next.cols && prev.rows === next.rows && prev.tiles.length === next.tile_ctrl.length) {
+    const tiles = prev.tiles;
+    const ctrl = next.tile_ctrl;
+    for (let i = 0; i < tiles.length; i++) {
+      tiles[i].controller = ctrl.charCodeAt(i) === 98 /* 'b' */ ? 'blue' : 'red';
+    }
+    next.tiles = tiles;
+    return next;
+  }
+  // 本地还没有格子数据（或地图变了）：取一次完整快照
+  return api<GameState>('/api/state');
+}
+
+async function advanceTick(steps = 1) {
   if (tickInFlight || !state) return;
   if (state.winner) {
     setPaused(true);
@@ -298,7 +315,7 @@ async function advanceTick() {
   tickInFlight = true;
   try {
     const wasFinished = !!state.winner;
-    state = await api<GameState>('/api/tick', { steps: 1 });
+    state = await withTiles(await api<GameState>('/api/tick', { steps }));
     const aliveSet = new Set(state.units.map((u) => u.id));
     selectedUnitIds = selectedUnitIds.filter((id) => aliveSet.has(id));
     if (state.winner) {
@@ -1265,9 +1282,13 @@ function loop(now: number) {
     const pct = Math.min(100, (pulseElapsedMs / tickIntervalMs) * 100);
     document.getElementById('pulse-bar')!.style.width = `${pct.toFixed(1)}%`;
 
+    // 按“应推进到第几回合”累计：保留余数，不因请求往返和帧对齐丢时间；
+    // 上一个请求没回来期间欠下的回合，下一次一并推进，保证平均速度准确（例如 10× 就是每秒 10 回合）。
+    if (pulseElapsedMs > tickIntervalMs * 20) pulseElapsedMs = tickIntervalMs * 20;
     if (pulseElapsedMs >= tickIntervalMs && !tickInFlight) {
-      pulseElapsedMs = 0;
-      void advanceTick();
+      const due = Math.min(20, Math.floor(pulseElapsedMs / tickIntervalMs));
+      pulseElapsedMs -= due * tickIntervalMs;
+      void advanceTick(due);
     }
   }
   requestAnimationFrame(loop);
