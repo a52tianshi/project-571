@@ -1,20 +1,20 @@
-//! 游戏本体：开一个 TCP 端口等两名指挥官连入，按回合推进一场对战。
+//! 游戏本体：开一个 TCP 端口等两名指挥官连入，按固定节奏实时推进一场对战。
 //!
 //! 用法：
-//!   p571-match [--port 5800] [--size 100] [--max-ticks 2000] [--timeout-ms 2000] [--tick-ms 100] [--seed A,B]
+//!   p571-match [--port 5800] [--size 100] [--max-ticks 2000] [--tick-ms 100] [--seed A,B]
 //!              [--blue "<启动蓝方指挥官的命令>"] [--red "<启动红方指挥官的命令>"]
 //!
-//! 不给 --tick-ms 为锁步模式（每回合等双方回令或超时，可复现）；给了则为实时模式：每回合固定间隔推进，
-//! 不等任何一方，迟到的命令下一回合生效（AI 慢是 AI 自己的问题）。
+//! 实时结算：每 --tick-ms 毫秒推进一回合，不等任何一方。每回合只执行已经送到的命令，
+//! 命令晚了就晚几回合生效（AI 慢是 AI 自己的问题）。
 //!
 //! 给了 --blue / --red 时，本程序会在开好端口后自动启动这两个进程，并通过环境变量
 //! P571_ADDR（如 127.0.0.1:5800）和 P571_SIDE（blue / red）告诉它们连哪里、打哪方。
 //! 不给就只等待：你可以在别的终端（或别的电脑）自己启动指挥官连进来。
 
-use project571_rs::arena::{run_match, MatchConfig};
+use project571_rs::arena::{run_match, MatchConfig, SideStats};
+use project571_rs::engine::Faction;
 use std::net::TcpListener;
-use std::process::{Child, Command};
-use std::time::Duration;
+use std::process::Command;
 
 fn main() {
     let mut cfg = MatchConfig::default();
@@ -28,8 +28,7 @@ fn main() {
             "--port" => port = v.parse().expect("--port"),
             "--size" => cfg.units_per_side = v.parse().expect("--size"),
             "--max-ticks" => cfg.max_ticks = v.parse().expect("--max-ticks"),
-            "--timeout-ms" => cfg.order_timeout = Duration::from_millis(v.parse().expect("--timeout-ms")),
-            "--tick-ms" => cfg.tick_ms = Some(v.parse().expect("--tick-ms")),
+            "--tick-ms" => cfg.tick_ms = v.parse().expect("--tick-ms"),
             "--seed" => {
                 let p: Vec<u64> = v.split(',').map(|x| x.trim().parse().expect("--seed A,B")).collect();
                 cfg.seed = Some((p[0], *p.get(1).unwrap_or(&571)));
@@ -47,9 +46,8 @@ fn main() {
 
     let listener = TcpListener::bind(("127.0.0.1", port)).expect("端口被占用？");
     let addr = listener.local_addr().unwrap();
-    println!("[p571-match] 每方 {} 连，等待两名指挥官连入 {addr} …", cfg.units_per_side);
+    println!("[p571-match] 每方 {} 连，每回合 {} ms，等待两名指挥官连入 {addr} …", cfg.units_per_side, cfg.tick_ms);
 
-    let mut children: Vec<Child> = Vec::new();
     for (side, cmd) in &cmds {
         let child = Command::new("sh")
             .arg("-c")
@@ -59,14 +57,15 @@ fn main() {
             .spawn()
             .unwrap_or_else(|e| panic!("启动 {side} 方指挥官失败：{e}"));
         println!("[p571-match] 已启动 {side} 方指挥官（pid {}）：{cmd}", child.id());
-        children.push(child);
+        // 子进程交给操作系统回收：游戏本体结束时会关闭连接，指挥官读到 end / EOF 后自行退出
+        std::mem::forget(child);
     }
 
     let started = std::time::Instant::now();
     let summary = run_match(listener, &cfg).expect("对战失败");
-    let who = |f: Option<project571_rs::engine::Faction>| match f {
-        Some(project571_rs::engine::Faction::Blue) => format!("蓝方（{}）", summary.blue.name),
-        Some(project571_rs::engine::Faction::Red) => format!("红方（{}）", summary.red.name),
+    let who = |f: Option<Faction>| match f {
+        Some(Faction::Blue) => format!("蓝方（{}）", summary.blue.name),
+        Some(Faction::Red) => format!("红方（{}）", summary.red.name),
         None => "无".to_string(),
     };
     println!("[p571-match] 结束：第 {} 回合，胜方 {}，{}", summary.tick, who(summary.winner), summary.reason);
@@ -75,19 +74,18 @@ fn main() {
     if tm.rounds > 0 {
         let per = |ns: u128| ns as f64 / tm.rounds as f64 / 1e6;
         println!(
-            "[p571-match] 每回合平均：发局面 {:.2} ms｜等命令（含对方思考）{:.2} ms｜执行命令 {:.2} ms｜纯结算 {:.2} ms",
-            per(tm.observe_ns), per(tm.wait_ns), per(tm.apply_ns), per(tm.advance_ns)
+            "[p571-match] 游戏本体每回合平均：取命令 {:.2} ms｜执行命令 {:.2} ms｜纯结算 {:.2} ms｜发布局面 {:.2} ms",
+            per(tm.collect_ns), per(tm.apply_ns), per(tm.advance_ns), per(tm.publish_ns)
         );
+        let (p50, p95, p99, mx) = tm.engine_percentiles_ms();
+        println!("[p571-match] 游戏本体每回合总耗时：中位数 {p50:.2} ms｜P95 {p95:.2} ms｜P99 {p99:.2} ms｜最大 {mx:.2} ms");
     }
-    for (tag, s) in [("蓝", &summary.blue), ("红", &summary.red)] {
-        if cfg.tick_ms.is_some() {
-            let avg = if s.batches > 0 { s.lag_sum as f64 / s.batches as f64 } else { 0.0 };
-            println!("[p571-match] {tag}方 {}：命令 {} 条，被拒 {} 条，{} 回合没有送到命令，命令平均晚 {:.2} 回合生效（最多 {} 回合），因读得慢跳过局面 {} 份", s.name, s.orders, s.rejected, s.timeouts, avg, s.lag_max, s.skipped_observations);
-        } else {
-            println!("[p571-match] {tag}方 {}：命令 {} 条，被拒 {} 条，超时 {} 回合", s.name, s.orders, s.rejected, s.timeouts);
-        }
-    }
-    for mut c in children {
-        let _ = c.wait();
-    }
+    let line = |tag: &str, s: &SideStats| {
+        println!(
+            "[p571-match] {tag}方 {}：命令 {} 条，被拒 {} 条，{} 回合没送到命令，命令平均晚 {:.2} 回合生效（最多 {}），读得慢被替换掉的局面 {} 份",
+            s.name, s.orders, s.rejected, s.idle_rounds, s.lag_avg(), s.lag_max, s.skipped_observations
+        )
+    };
+    line("蓝", &summary.blue);
+    line("红", &summary.red);
 }

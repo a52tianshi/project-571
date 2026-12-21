@@ -11,7 +11,7 @@ use axum::{
     routing::{get, post},
     Router,
 };
-use project571_rs::arena::{Pacing, Session};
+use project571_rs::arena::Session;
 use project571_rs::engine::*;
 use std::time::Duration;
 use serde::Deserialize;
@@ -98,9 +98,8 @@ fn doctrine_id(d: Doctrine) -> &'static str {
 fn new_game(mode: GameMode, blue: Doctrine, red: Doctrine, size: i32) -> Result<Game, String> {
     let world = World::new_scaled(mode, blue, red, size);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
-    let mut sess = Session::new(world, listener, Duration::from_millis(2000), i32::MAX);
     // 实时：网页按倍速推进回合，本体每回合只执行已送到的命令，不等指挥官；AI 慢了是 AI 自己的问题
-    sess.pacing = Pacing::Realtime;
+    let mut sess = Session::new(world, listener, 1000, i32::MAX);
     if mode == GameMode::Eve {
         launch_bot(&mut sess, Faction::Blue, blue)?;
     } else {
