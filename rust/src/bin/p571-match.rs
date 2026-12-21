@@ -1,8 +1,11 @@
 //! 游戏本体：开一个 TCP 端口等两名指挥官连入，按回合推进一场对战。
 //!
 //! 用法：
-//!   p571-match [--port 5800] [--size 100] [--max-ticks 2000] [--timeout-ms 2000] [--seed A,B]
+//!   p571-match [--port 5800] [--size 100] [--max-ticks 2000] [--timeout-ms 2000] [--tick-ms 100] [--seed A,B]
 //!              [--blue "<启动蓝方指挥官的命令>"] [--red "<启动红方指挥官的命令>"]
+//!
+//! 不给 --tick-ms 为锁步模式（每回合等双方回令或超时，可复现）；给了则为实时模式：每回合固定间隔推进，
+//! 不等任何一方，迟到的命令下一回合生效（AI 慢是 AI 自己的问题）。
 //!
 //! 给了 --blue / --red 时，本程序会在开好端口后自动启动这两个进程，并通过环境变量
 //! P571_ADDR（如 127.0.0.1:5800）和 P571_SIDE（blue / red）告诉它们连哪里、打哪方。
@@ -26,6 +29,7 @@ fn main() {
             "--size" => cfg.units_per_side = v.parse().expect("--size"),
             "--max-ticks" => cfg.max_ticks = v.parse().expect("--max-ticks"),
             "--timeout-ms" => cfg.order_timeout = Duration::from_millis(v.parse().expect("--timeout-ms")),
+            "--tick-ms" => cfg.tick_ms = Some(v.parse().expect("--tick-ms")),
             "--seed" => {
                 let p: Vec<u64> = v.split(',').map(|x| x.trim().parse().expect("--seed A,B")).collect();
                 cfg.seed = Some((p[0], *p.get(1).unwrap_or(&571)));
@@ -67,8 +71,21 @@ fn main() {
     };
     println!("[p571-match] 结束：第 {} 回合，胜方 {}，{}", summary.tick, who(summary.winner), summary.reason);
     println!("[p571-match] 剩余：蓝 {} 连 / 红 {} 连；耗时 {:.1}s", summary.blue_left, summary.red_left, started.elapsed().as_secs_f64());
+    let tm = &summary.timing;
+    if tm.rounds > 0 {
+        let per = |ns: u128| ns as f64 / tm.rounds as f64 / 1e6;
+        println!(
+            "[p571-match] 每回合平均：发局面 {:.2} ms｜等命令（含对方思考）{:.2} ms｜执行命令 {:.2} ms｜纯结算 {:.2} ms",
+            per(tm.observe_ns), per(tm.wait_ns), per(tm.apply_ns), per(tm.advance_ns)
+        );
+    }
     for (tag, s) in [("蓝", &summary.blue), ("红", &summary.red)] {
-        println!("[p571-match] {tag}方 {}：命令 {} 条，被拒 {} 条，超时 {} 回合", s.name, s.orders, s.rejected, s.timeouts);
+        if cfg.tick_ms.is_some() {
+            let avg = if s.batches > 0 { s.lag_sum as f64 / s.batches as f64 } else { 0.0 };
+            println!("[p571-match] {tag}方 {}：命令 {} 条，被拒 {} 条，{} 回合没有送到命令，命令平均晚 {:.2} 回合生效（最多 {} 回合），因读得慢跳过局面 {} 份", s.name, s.orders, s.rejected, s.timeouts, avg, s.lag_max, s.skipped_observations);
+        } else {
+            println!("[p571-match] {tag}方 {}：命令 {} 条，被拒 {} 条，超时 {} 回合", s.name, s.orders, s.rejected, s.timeouts);
+        }
     }
     for mut c in children {
         let _ = c.wait();

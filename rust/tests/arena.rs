@@ -10,7 +10,7 @@ use std::time::Duration;
 fn start_match(size: i32, max_ticks: i32) -> (String, thread::JoinHandle<MatchSummary>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
-    let cfg = MatchConfig { units_per_side: size, max_ticks, order_timeout: Duration::from_secs(5), connect_timeout: Duration::from_secs(10), seed: Some((5, 7)) };
+    let cfg = MatchConfig { units_per_side: size, max_ticks, order_timeout: Duration::from_secs(5), connect_timeout: Duration::from_secs(10), seed: Some((5, 7)), tick_ms: None };
     (addr, thread::spawn(move || run_match(listener, &cfg).unwrap()))
 }
 
@@ -80,4 +80,55 @@ fn hand_written_client_gets_rejections_for_illegal_orders() {
     assert_eq!(ticks, 6);
     assert!(saw_rejection, "非法命令应在下一回合的 rejected 里告知");
     assert_eq!(s.red.rejected, 12, "6 回合 × 2 条非法命令");
+}
+
+/// 实时模式：一方是每回合睡 150ms 的慢指挥官，游戏本体仍按每回合 20ms 推进，不被拖慢；慢的一方命令迟到、局面被跳过。
+#[test]
+fn realtime_engine_is_not_slowed_by_a_slow_controller() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let cfg = MatchConfig {
+        units_per_side: 30,
+        max_ticks: 60,
+        order_timeout: Duration::from_secs(5),
+        connect_timeout: Duration::from_secs(10),
+        seed: Some((9, 9)),
+        tick_ms: Some(20),
+    };
+    let host = thread::spawn(move || run_match(listener, &cfg).unwrap());
+    let a = addr.clone();
+    let fast = thread::spawn(move || run_bot(&a, "快", Some(Faction::Red), Doctrine::Balanced, 4).unwrap());
+    thread::sleep(Duration::from_millis(100));
+
+    let slow = thread::spawn(move || {
+        let stream = TcpStream::connect(&addr).unwrap();
+        let mut w = stream.try_clone().unwrap();
+        let mut r = BufReader::new(stream);
+        writeln!(w, r#"{{"type":"hello","name":"慢","side":"blue"}}"#).unwrap();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if r.read_line(&mut line).unwrap() == 0 {
+                break;
+            }
+            match serde_json::from_str::<ServerMsg>(&line).unwrap() {
+                ServerMsg::Observe(obs) => {
+                    thread::sleep(Duration::from_millis(150));
+                    let _ = writeln!(w, "{}", serde_json::to_string(&ClientMsg::Orders { tick: obs.tick, orders: vec![] }).unwrap());
+                }
+                ServerMsg::End { .. } => break,
+                _ => {}
+            }
+        }
+    });
+    let started = std::time::Instant::now();
+    let s = host.join().unwrap();
+    let elapsed = started.elapsed();
+    fast.join().unwrap();
+    slow.join().unwrap();
+    assert_eq!(s.tick, 60);
+    // 60 回合 × 20ms ≈ 1.2s；若被慢方（每回合 150ms）拖住会是约 9s
+    assert!(elapsed < Duration::from_secs(4), "游戏本体被慢指挥官拖慢了：{elapsed:?}");
+    assert!(s.blue.lag_max >= 3, "慢方的命令应明显迟到，lag_max={}", s.blue.lag_max);
+    assert!(s.red.lag_max <= 2, "快方的命令应基本准时，lag_max={}", s.red.lag_max);
 }

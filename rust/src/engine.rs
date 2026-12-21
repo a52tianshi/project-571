@@ -1491,6 +1491,11 @@ impl World {
                 }
             } else if let Some(p) = &o.path {
                 let mut cur = self.units[i].pos;
+                // 命令迟到时部队可能已沿这条路线走了几步：若路线里含当前位置，跳过已走过的那一段
+                let p: &[Axial] = match p.iter().position(|&x| x == cur) {
+                    Some(k) => &p[k + 1..],
+                    None => p,
+                };
                 let mut ok: Vec<Axial> = Vec::with_capacity(p.len());
                 for &step in p {
                     if hex_distance(cur, step) != 1 || self.grid_index(step) < 0 {
