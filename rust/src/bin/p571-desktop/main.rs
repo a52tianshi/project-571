@@ -767,6 +767,12 @@ impl App {
             let ratio = (top.strength / tpl(top.kind).max_strength).clamp(0.0, 1.0) as f32;
             let bar = Rect::from_min_size(Pos2::new(body.left() + px * 0.12, body.bottom() - px * 0.22), Vec2::new((size.x - px * 0.24) * ratio, px * 0.1));
             painter.rect_filled(bar, 0.0, BAR);
+            // 战壕：棋子上沿一级一个沙袋块
+            for k in 0..top.entrench.clamp(0, 3) {
+                let x = body.left() + px * (0.12 + 0.24 * k as f32);
+                let sb = Rect::from_min_size(Pos2::new(x, body.top() - px * 0.08), Vec2::new(px * 0.2, px * 0.14));
+                painter.rect_filled(sb, px * 0.04, Color32::from_rgb(214, 186, 120).gamma_multiply(fade));
+            }
             if stack.len() > 1 && px > 10.0 {
                 painter.text(Pos2::new(body.right(), body.top()), Align2::RIGHT_BOTTOM, format!("×{}", stack.len()), FontId::proportional((px * 0.55).clamp(8.0, 14.0)), YELLOW);
             }

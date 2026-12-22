@@ -16,6 +16,8 @@ fn unit(id: &str, f: Faction, kind: UnitKind, pos: Axial) -> Unit {
         move_progress: 0,
         move_required: 0,
         attack_penalty: 1.0,
+        entrench: 0,
+        dug_ticks: 0,
     }
 }
 

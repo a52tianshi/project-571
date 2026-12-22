@@ -86,10 +86,12 @@ P571_ADDR=127.0.0.1:5800 P571_SIDE=blue python3 ../bots/python/charge_bot.py
           "infantry":{"max_strength":100.0,"attack":18.0,"defense":24.0,"range":2,"speed":3},
           "artillery":{"max_strength":20.0,"attack":16.0,"defense":10.0,"range":10,"speed":2},
           "max_ticks":2000,"tick_ms":100,
-          "vision_range":10,"hq_blue":{"q":-10,"r":32},"hq_red":{"q":69,"r":31}}}
+          "vision_range":10,"hq_blue":{"q":-10,"r":32},"hq_red":{"q":69,"r":31},
+          "entrench_ticks":6,"entrench_max":3,"entrench_reduction":0.15}}
 ```
 
 - `vision_range`：战争迷雾的视野半径（格）；`hq_blue` / `hq_red`：双方大本营位置（公开）。
+- `entrench_*`：战壕规则——原地不动每 `entrench_ticks` 回合升一级，最高 `entrench_max` 级，每级减免 `entrench_reduction` 的伤害（见 combat-and-stacking.md 第 8 节）。
 
 ### observe（本体 → 指挥官，每回合一条）
 
@@ -97,14 +99,14 @@ P571_ADDR=127.0.0.1:5800 P571_SIDE=blue python3 ../bots/python/charge_bot.py
 {"type":"observe","tick":12,"you":"blue",
  "units":[
    {"id":"b-inf-001","faction":"blue","kind":"infantry","pos":{"q":5,"r":22},"strength":97.2,
-    "path":[{"q":6,"r":22},{"q":7,"r":22}],"move_progress":3},
-   {"id":"r-art-03","faction":"red","kind":"artillery","pos":{"q":70,"r":24},"strength":20,"path":[],"move_progress":0}
+    "path":[{"q":6,"r":22},{"q":7,"r":22}],"move_progress":3,"entrench":0},
+   {"id":"r-art-03","faction":"red","kind":"artillery","pos":{"q":70,"r":24},"strength":20,"path":[],"move_progress":0,"entrench":3}
  ],
  "events":[{"kind":"ranged","at":{"q":40,"r":30},"from":[{"q":48,"r":30}],"summary":"【红方炮击】1 门炮轰击 (55,30)，杀伤 3","destroyed":0}],
  "rejected":["b-art-02：目标距离 12 不在 2..=10 内"]}
 ```
 
-- `units` 只含存活部队。**战争迷雾**：己方部队全部可见；敌方部队只有在己方任一单位 **10 格（5 km）内** 才出现，且不带 `path`、`bombard_target`、`move_progress`（意图不可见）。看不见的敌军不会出现在 `units` 里。
+- `units` 只含存活部队。**战争迷雾**：己方部队全部可见；敌方部队只有在己方任一单位 **10 格（5 km）内** 才出现，且不带 `path`、`bombard_target`、`move_progress`（意图不可见）。看不见的敌军不会出现在 `units` 里。`entrench` 是战壕等级（0～3），看得见的敌军也带这个字段。
 - `events`：上一回合发生的战斗（`ranged` 炮击 / 步兵火力，`melee` 近战），`destroyed` 为该事件歼灭的连数。只保留发生在视野内的事件；`from`（射击来源）只保留视野内的位置——被视野外的炮击中时，你知道挨打了，但看不到炮位。
 - `rejected`：上一回合你的命令里被拒绝或被截断的说明。
 

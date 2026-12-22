@@ -57,6 +57,14 @@ const HQ_ALERT: i32 = 8;
 const HQ_BONUS: f64 = 160.0;
 /// 敌方大本营空着且在这么近时，派最近的连去抢。
 const HQ_GRAB: i32 = 18;
+/// 偷袭小队：开局抽步兵连数的 1/30（2～5 个连），沿地图边缘绕过敌军视野，直扑敌方大本营。
+const RAID_SHARE: usize = 30;
+const RAID_MIN: usize = 2;
+const RAID_MAX: usize = 5;
+/// 绕行航道离地图边缘几格。
+const RAID_LANE: i32 = 2;
+/// 沿航道走到离敌方大本营这么多列处，再折向大本营。
+const RAID_FLANK: i32 = 12;
 /// 大规模会战每回合分给各连的 A* 扩展预算。
 const LARGE_BATTLE_PATH_BUDGET: usize = 160_000;
 const MAX_PATH_EXPANSIONS: usize = 20_000;
@@ -78,13 +86,18 @@ fn ratio(u: &Unit) -> f64 {
 #[derive(Default)]
 pub struct Encircle {
     assault: bool,
-    /// 大本营守军（连 ID）：一个站在大本营上，其余守在相邻格，只守不攻。
+    /// 大本营守军（连 ID）：全部叠在大本营格上据壕固守，只守不攻。
     garrison: Vec<String>,
     /// 迷雾下的记忆：最近见过的敌军位置与回合（视野里确认不在了就忘掉）。
     memory: HashMap<String, (Axial, i32)>,
     /// 每个连上次下达的目的地与回合，避免每回合重复寻路。
     last_dest: HashMap<String, (Axial, i32)>,
     astar: AStar,
+    /// 偷袭小队（连 ID）与是否已经编组；`raid_leg` 是当前要去的航点序号。
+    raiders: Vec<String>,
+    raid_formed: bool,
+    raid_leg: u8,
+    raid_lane: i32,
 }
 
 struct Grid {
@@ -157,24 +170,23 @@ impl Encircle {
         let mut orders: Vec<Order> = Vec::new();
         let mut decided = vec![false; w.units.len()];
 
-        // ---- 大本营守军：步兵连数的 1/40（至少 1、至多 4），一个站在大本营上，其余守相邻格；只守不攻
+        // ---- 大本营守军：步兵连数的 1/25（至少 2、至多 6，比对方可能派来的偷袭小队多一个），全部叠在大本营格上；只守不攻
         {
             let all_inf: Vec<usize> = (0..w.units.len()).filter(|&i| w.units[i].faction == me && w.units[i].strength > 0.0 && w.units[i].kind == UnitKind::Infantry).collect();
             self.garrison.retain(|id| all_inf.iter().any(|&i| &w.units[i].id == id));
-            let want = (all_inf.len() / 40).clamp(1, 4).min(all_inf.len());
+            let want = (all_inf.len() / 25).clamp(2, 6).min(all_inf.len());
             while self.garrison.len() < want {
-                let pick = all_inf.iter().copied().filter(|&i| !self.garrison.contains(&w.units[i].id)).min_by_key(|&i| (hex_distance(w.units[i].pos, my_hq), i));
+                let pick = all_inf.iter().copied().filter(|&i| !self.garrison.contains(&w.units[i].id) && !self.raiders.contains(&w.units[i].id)).min_by_key(|&i| (hex_distance(w.units[i].pos, my_hq), i));
                 match pick {
                     Some(i) => self.garrison.push(w.units[i].id.clone()),
                     None => break,
                 }
             }
-            let mut posts: Vec<Axial> = vec![my_hq];
-            posts.extend(neighbors_for(my_hq, me).into_iter().filter(|&b| g.cell(b).is_some()));
-            for (k, id) in self.garrison.clone().iter().enumerate() {
+            // 守军全部叠在大本营格上据壕固守：敌人得把整摞打光才能开进来
+            for id in self.garrison.clone().iter() {
                 let Some(i) = (0..w.units.len()).find(|&i| &w.units[i].id == id) else { continue };
                 decided[i] = true;
-                let post = posts[k.min(posts.len() - 1)];
+                let post = my_hq;
                 let u = &w.units[i];
                 if u.pos == post {
                     hold(&mut orders, u);
@@ -182,6 +194,27 @@ impl Encircle {
                     self.go(w, &g, &foe_cnt, i, post, None, &mut orders);
                 } else {
                     hold(&mut orders, u);
+                }
+            }
+        }
+
+        self.raid(w, me, &g, &foe_cnt, foe_hq, &mut decided, &mut orders);
+
+        // ---- 偷家警报：看见敌军摸到大本营附近，就近抽步兵回援（每个来犯的敌连派 2 个，外加 1 个）
+        {
+            let threats: Vec<Axial> = w.units.iter().filter(|u| u.faction != me && u.strength > 0.0 && hex_distance(u.pos, my_hq) <= HQ_ALERT).map(|u| u.pos).collect();
+            if !threats.is_empty() {
+                let mut cand: Vec<usize> = (0..w.units.len()).filter(|&i| w.units[i].faction == me && w.units[i].strength > 0.0 && w.units[i].kind == UnitKind::Infantry && !decided[i]).collect();
+                cand.sort_by_key(|&i| (hex_distance(w.units[i].pos, my_hq), i));
+                for &i in cand.iter().take(threats.len() * 2 + 1) {
+                    let u = &w.units[i];
+                    let t = *threats.iter().min_by_key(|&&t| (hex_distance(u.pos, t), t.q, t.r)).unwrap();
+                    // 已经贴上了就交给下面的近战逻辑去打
+                    if hex_distance(u.pos, t) <= 1 {
+                        continue;
+                    }
+                    decided[i] = true;
+                    self.go(w, &g, &foe_cnt, i, t, Some(1), &mut orders);
                 }
             }
         }
@@ -316,7 +349,7 @@ impl Encircle {
                     let eff_def = tpl(w.units[lead].kind).defense * ratio(&w.units[lead]);
                     let def_pen = stack_attack_efficiency(defs.len() as i32);
                     let def_fire: f64 = defs.iter().map(|&d| tpl(w.units[d].kind).attack * ratio(&w.units[d]) * def_pen).sum();
-                    let dmg = casualties(power, eff_def);
+                    let dmg = casualties(power, eff_def) * entrench_factor(w.units[lead].entrench);
                     let back = casualties(def_fire, att_def);
                     let kill = if dmg >= w.units[lead].strength { 30.0 } else { 0.0 };
                     let art = if w.units[lead].kind == UnitKind::Artillery { 1.5 } else { 1.0 };
@@ -539,7 +572,7 @@ impl Encircle {
                         if rem <= 0.0 {
                             continue;
                         }
-                        let shot = casualties(my_atk, tpl(t.kind).defense * ratio(t));
+                        let shot = casualties(my_atk, tpl(t.kind).defense * ratio(t)) * entrench_factor(t.entrench);
                         dmg += shot.min(rem);
                         if shot >= rem {
                             kills += 1;
@@ -569,7 +602,7 @@ impl Encircle {
                 for &k in &foe_units[&g.cell(e).unwrap()] {
                     let t = &w.units[k];
                     let rem = remaining.entry(k).or_insert(t.strength);
-                    *rem -= casualties(atk, tpl(t.kind).defense * ratio(t));
+                    *rem -= casualties(atk, tpl(t.kind).defense * ratio(t)) * entrench_factor(t.entrench);
                 }
                 if u.bombard_target != Some(e) {
                     orders.push(Order { unit: u.id.clone(), bombard: Some(e), ..Default::default() });
@@ -676,6 +709,84 @@ impl Encircle {
 
     /// 让第 `i` 个连前往 `goal`；`stop_at` 给出时，在离 goal 还剩这么多格时停（走不到敌占格上）。
     #[allow(clippy::too_many_arguments)]
+    /// 偷袭：开局从离地图某侧边缘最近的步兵里抽一支小队，先走到该侧边缘航道的中线位置
+    /// （敌军主力在中路，边缘在其视野外），再从侧后直扑敌方大本营。小队只管赶路，不参与会战。
+    fn raid(&mut self, w: &World, me: Faction, g: &Grid, foe_cnt: &[i32], foe_hq: Axial, decided: &mut [bool], orders: &mut Vec<Order>) {
+        let inf: Vec<usize> = (0..w.units.len()).filter(|&i| w.units[i].faction == me && w.units[i].strength > 0.0 && w.units[i].kind == UnitKind::Infantry).collect();
+        if !self.raid_formed {
+            self.raid_formed = true;
+            // 绕行哪一侧：离己方开局阵型更远的那条边（双方阵型同排，那边也离敌军更远，更不容易被看见）
+            let rows_of = inf.iter().map(|&i| axial_to_offset(w.units[i].pos).1);
+            let (top, bottom) = (rows_of.clone().min().unwrap_or(0), rows_of.max().unwrap_or(0));
+            let north_gap = top - RAID_LANE;
+            let south_gap = (w.rows - 1 - RAID_LANE) - bottom;
+            self.raid_lane = if north_gap > south_gap { RAID_LANE } else { w.rows - 1 - RAID_LANE };
+            let lane_row = self.raid_lane;
+            let want = (inf.len() / RAID_SHARE).clamp(RAID_MIN, RAID_MAX);
+            if inf.len() >= want * 8 {
+                let mut cand: Vec<usize> = inf.iter().copied().filter(|&i| !self.garrison.contains(&w.units[i].id)).collect();
+                cand.sort_by_key(|&i| ((axial_to_offset(w.units[i].pos).1 - lane_row).abs(), i));
+                self.raiders = cand.into_iter().take(want).map(|i| w.units[i].id.clone()).collect();
+            }
+        }
+        self.raiders.retain(|id| inf.iter().any(|&i| &w.units[i].id == id));
+        if self.raiders.is_empty() {
+            return;
+        }
+        let lane_row = self.raid_lane;
+        // 航点：边缘航道中线 → 边缘航道上敌方大本营一侧 → 大本营（沿边缘走到敌后再折向大本营，不从中路穿过去）
+        let (hq_col, _) = axial_to_offset(foe_hq);
+        let flank_col = if hq_col > w.cols / 2 { hq_col - RAID_FLANK } else { hq_col + RAID_FLANK };
+        let legs = [offset_to_axial(w.cols / 2, lane_row), offset_to_axial(flank_col, lane_row), foe_hq];
+        let members: Vec<usize> = inf.iter().copied().filter(|&i| self.raiders.contains(&w.units[i].id)).collect();
+        while (self.raid_leg as usize) < legs.len() - 1 && members.iter().any(|&i| hex_distance(w.units[i].pos, legs[self.raid_leg as usize]) <= 3) {
+            self.raid_leg += 1;
+        }
+        let last_leg = self.raid_leg as usize == legs.len() - 1;
+        let goal = legs[self.raid_leg as usize];
+        // 小队不拉开：跑在前面的等落后的
+        let lag = members.iter().map(|&i| hex_distance(w.units[i].pos, goal)).max().unwrap_or(0);
+        // 冲大本营：到了跟前各占一个相邻空格，从不同方向同时夹击（一格挤两个连只算一个方向，还吃堆叠惩罚）
+        let mut slot_taken: Vec<Axial> = Vec::new();
+        for &i in &members {
+            decided[i] = true;
+            let u = &w.units[i];
+            let d = hex_distance(u.pos, goal);
+            if last_leg && d <= 3 {
+                let free = |b: &Axial| g.cell(*b).is_some_and(|c| foe_cnt[c] == 0);
+                let mut slots: Vec<Axial> = foe_hq.neighbors().into_iter().filter(|b| free(b) && !slot_taken.contains(b)).collect();
+                slots.sort_by_key(|b| (hex_distance(u.pos, *b), b.q, b.r));
+                match slots.first() {
+                    Some(&slot) if slot != u.pos => {
+                        slot_taken.push(slot);
+                        self.go(w, g, foe_cnt, i, slot, None, orders);
+                    }
+                    _ => {
+                        // 已在攻击位（或没有空位）：直接冲大本营
+                        slot_taken.push(u.pos);
+                        if d == 1 && u.path.first() != Some(&foe_hq) {
+                            orders.push(Order { unit: u.id.clone(), path: Some(vec![foe_hq]), ..Default::default() });
+                        } else if d > 1 {
+                            self.go(w, g, foe_cnt, i, foe_hq, None, orders);
+                        }
+                    }
+                }
+                continue;
+            }
+            if d > 6 && d + 4 < lag {
+                hold(orders, u);
+                self.last_dest.remove(&u.id);
+                continue;
+            }
+            self.go(w, g, foe_cnt, i, goal, None, orders);
+        }
+    }
+
+    /// 偷袭小队成员（诊断用）。
+    pub fn raiders(&self) -> &[String] {
+        &self.raiders
+    }
+
     fn go(&mut self, w: &World, g: &Grid, foe_cnt: &[i32], i: usize, goal: Axial, stop_at: Option<i32>, orders: &mut Vec<Order>) {
         let u = &w.units[i];
         if u.pos == goal {

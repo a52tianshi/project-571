@@ -289,6 +289,24 @@ pub struct Unit {
     pub move_progress: i32,
     pub move_required: i32,
     pub attack_penalty: f64,
+    /// 战壕等级 0..=ENTRENCH_MAX：原地不动每 ENTRENCH_TICKS 回合升一级，一动就清零。
+    #[serde(default)]
+    pub entrench: i32,
+    /// 已连续原地不动的回合数。
+    #[serde(default)]
+    pub dug_ticks: i32,
+}
+
+/// 战壕：原地不动每这么多回合升一级（一回合约 5 分钟）。
+pub const ENTRENCH_TICKS: i32 = 6;
+/// 战壕最高等级。
+pub const ENTRENCH_MAX: i32 = 3;
+/// 每级战壕减免的伤害比例（近战与炮击都算）。
+pub const ENTRENCH_REDUCTION: f64 = 0.15;
+
+/// 该战壕等级下实际承受的伤害倍率。
+pub fn entrench_factor(level: i32) -> f64 {
+    1.0 - ENTRENCH_REDUCTION * level.clamp(0, ENTRENCH_MAX) as f64
 }
 
 #[derive(Clone, Serialize)]
@@ -1032,6 +1050,8 @@ impl World {
             move_progress: 0,
             move_required: 0,
             attack_penalty: 1.0,
+            entrench: 0,
+            dug_ticks: 0,
         });
     }
 
@@ -1640,6 +1660,7 @@ impl World {
         }
 
         self.check_ranged_standoff();
+        self.update_entrenchment();
         self.rebuild_occupancy();
 
         let mut engaged = vec![false; self.units.len()];
@@ -1651,6 +1672,22 @@ impl World {
         self.resolve_movement(&engaged, &suppressed);
         self.rebuild_occupancy();
         self.check_victory();
+    }
+
+    /// 战壕：本回合没有行军路线的单位继续挖壕，有路线的（要动了）立即离开战壕。
+    fn update_entrenchment(&mut self) {
+        for u in self.units.iter_mut() {
+            if u.strength <= 0.0 {
+                continue;
+            }
+            if u.path.is_empty() {
+                u.dug_ticks += 1;
+                u.entrench = (u.dug_ticks / ENTRENCH_TICKS).min(ENTRENCH_MAX);
+            } else {
+                u.dug_ticks = 0;
+                u.entrench = 0;
+            }
+        }
     }
 
     fn check_ranged_standoff(&mut self) {
@@ -1824,7 +1861,7 @@ impl World {
                 for &a in &shot_atk {
                     sum += compute_casualties(a, eff_def);
                 }
-                let d = sum * self.roll_damage_factor();
+                let d = sum * self.roll_damage_factor() * entrench_factor(self.units[lead].entrench);
                 hits.push((lead, d));
                 dmg = d;
             } else {
@@ -1838,7 +1875,7 @@ impl World {
                     for &a in &shot_atk {
                         sum += compute_casualties(a, eff);
                     }
-                    let d = sum * factor;
+                    let d = sum * factor * entrench_factor(du.entrench);
                     hits.push((d_idx, d));
                     dmg += d;
                 }
@@ -1993,7 +2030,9 @@ impl World {
             let lead_def_ratio = f64::max(0.25, self.units[lead].strength / f64::max(1.0, lead_tpl.max_strength));
             let eff_def = lead_tpl.defense * lead_def_ratio;
 
-            let dmg_to_def = compute_casualties(total_atk_power, eff_def) * self.roll_damage_factor();
+            let dmg_to_def = compute_casualties(total_atk_power, eff_def)
+                * self.roll_damage_factor()
+                * entrench_factor(self.units[lead].entrench);
             let dmg_to_att = compute_casualties(total_def_fire, total_att_def) * self.roll_damage_factor();
             results.push(ClashResult {
                 target_pos: c.target_pos,
@@ -2017,7 +2056,7 @@ impl World {
             let per_att_hit = r.dmg_to_att / r.valid_att.len() as f64;
             for &a_idx in &r.valid_att {
                 let att = &mut self.units[a_idx];
-                att.strength = f64::max(0.0, att.strength - per_att_hit);
+                att.strength = f64::max(0.0, att.strength - per_att_hit * entrench_factor(att.entrench));
             }
         }
 
@@ -2058,12 +2097,14 @@ impl World {
                     destroyed: r.destroyed_def,
                 });
             } else {
+                let lvl = self.units[r.lead].entrench;
+                let trench = if lvl > 0 { format!("，守军据壕 {} 级固守", lvl) } else { String::new() };
                 self.events.push(CombatEvent {
                     tick: self.tick,
                     kind: "melee",
                     at: r.target_pos,
                     from: r.from_positions,
-                    summary: format!("近战 ({},{})：杀伤 {:.0} / 反击 {:.0}", dcol, drow, r.dmg_to_def, r.dmg_to_att),
+                    summary: format!("近战 ({},{})：杀伤 {:.0} / 反击 {:.0}{}", dcol, drow, r.dmg_to_def, r.dmg_to_att, trench),
                     destroyed: r.destroyed_def,
                 });
             }

@@ -138,6 +138,9 @@ pub struct WatchUnit {
     /// 向 `next` 行军的进度（满 HEX_MOVE_COST 进入下一格），观战程序用来平滑显示移动。
     #[serde(default)]
     pub move_progress: i32,
+    /// 战壕等级（0..=3）。
+    #[serde(default)]
+    pub entrench: i32,
 }
 
 /// 固定规则参数，开局发一次，方便指挥官自己估算。
@@ -157,6 +160,13 @@ pub struct Rules {
     pub hq_blue: Axial,
     #[serde(default)]
     pub hq_red: Axial,
+    /// 战壕：原地不动每 entrench_ticks 回合升一级，最高 entrench_max 级，每级减免 entrench_reduction 的伤害。
+    #[serde(default)]
+    pub entrench_ticks: i32,
+    #[serde(default)]
+    pub entrench_max: i32,
+    #[serde(default)]
+    pub entrench_reduction: f64,
 }
 
 fn default_vision() -> i32 {
@@ -230,6 +240,9 @@ pub struct UnitView {
     pub bombard_target: Option<Axial>,
     #[serde(default)]
     pub move_progress: i32,
+    /// 战壕等级（0..=3）。
+    #[serde(default)]
+    pub entrench: i32,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -268,6 +281,8 @@ pub fn world_from_observation(obs: &Observation, cols: i32, rows: i32, per_side:
             move_progress: v.move_progress,
             move_required: if v.path.is_empty() { 0 } else { HEX_MOVE_COST },
             attack_penalty: 1.0,
+            entrench: v.entrench,
+            dug_ticks: v.entrench * ENTRENCH_TICKS,
         })
         .collect();
     World::from_units(GameMode::Ext, cols, rows, obs.tick, per_side, units, seed ^ obs.tick as u64, seed.rotate_left(13))
@@ -419,6 +434,7 @@ impl Frame {
                     path: u.path.clone(),
                     bombard_target: u.bombard_target,
                     move_progress: u.move_progress,
+                    entrench: u.entrench,
                 })
                 .collect(),
             events: w
@@ -768,6 +784,9 @@ impl Session {
             vision_range: VISION_RANGE,
             hq_blue: headquarters(self.world.cols, self.world.rows, Faction::Blue),
             hq_red: headquarters(self.world.cols, self.world.rows, Faction::Red),
+            entrench_ticks: ENTRENCH_TICKS,
+            entrench_max: ENTRENCH_MAX,
+            entrench_reduction: ENTRENCH_REDUCTION,
         }
     }
 
@@ -885,6 +904,7 @@ impl Session {
                     path_len: u.path.len(),
                     bombard_target: u.bombard_target,
                     move_progress: u.move_progress,
+                    entrench: u.entrench,
                 })
                 .collect(),
             tile_ctrl: w.tiles.iter().map(|t| if t.controller == Faction::Blue { 'b' } else { 'r' }).collect(),

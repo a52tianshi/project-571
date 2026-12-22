@@ -269,6 +269,8 @@ struct Label {
 
 /// 画一个立体兵牌；`labels` 收集需要的文字（按画的顺序稍后统一绘制在这块兵牌之上）。
 #[allow(clippy::too_many_arguments)]
+const SANDBAG: Color32 = Color32::from_rgb(214, 186, 120);
+
 fn counter(m: &mut Mesh, pr: &Proj, ax: &CounterAxes, base: V3, u: &WatchUnit, fog: f32, selected: bool, top: bool, labels: &mut Vec<Label>) {
     // 正面（顶面）以格心为中心
     let base = base + v3(0.0, 0.0, ax.lift) - ax.wv * (CH * 0.5);
@@ -363,6 +365,13 @@ fn counter(m: &mut Mesh, pr: &Proj, ax: &CounterAxes, base: V3, u: &WatchUnit, f
     let top = by0 + (by1 - by0) * ratio;
     if let (Some(a), Some(b), Some(c), Some(d)) = (s(bx0, by0), s(bx1, by0), s(bx1, top), s(bx0, top)) {
         quad(m, [a, b, c, d], mix(strength_color(ratio), HAZE, fog));
+    }
+    // 战壕：正面底边一级一个沙袋块
+    for k in 0..u.entrench.clamp(0, 3) {
+        let (sx0, sx1) = (1.1 + k as f32 * 2.0, 2.7 + k as f32 * 2.0);
+        if let (Some(a), Some(b), Some(c), Some(d)) = (s(sx0, 0.3), s(sx1, 0.3), s(sx1, 1.35), s(sx0, 1.35)) {
+            quad(m, [a, b, c, d], mix(SANDBAG, HAZE, fog));
+        }
     }
     // 兵力数字
     if hpx >= 22.0 {
