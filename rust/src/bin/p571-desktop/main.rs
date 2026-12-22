@@ -25,7 +25,7 @@
 //!   --cam-hq：镜头站在（--view 那一方）己方大本营身后往敌方看；--cam-yaw <度>：自定镜头朝向
 //!   --connect 127.0.0.1:5800：不启动本体，连接一个已在运行的 `p571-match --host`
 //!   --server 地址:端口：大厅默认连的对战服务器（默认 571 官方服务器）
-//!   --watch 房间名：启动后直接进对战服务器的这个房间观战
+//!   --watch 房间名：启动后直接进对战服务器的这个房间观战（配合 --view red 以红方视角）
 //!   --local：跳过大厅，直接本机对战（给了 --play / --demo / --record / --connect / --blue-cmd 等本机参数时也是）
 
 use eframe::egui::{self, epaint::Mesh, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2};
@@ -515,7 +515,7 @@ impl App {
             ctrl_tick: 0,
         };
         if let (false, Some(room)) = (local, opts.watch.clone()) {
-            app.enter_room(&room, &ctx);
+            app.enter_room_as(&room, opts.view.unwrap_or(Faction::Blue), &ctx);
         }
         app
     }
@@ -714,8 +714,11 @@ impl App {
                 }
             }
             ui.heading(format!("T+{}  ·  {}", w.tick, w.title.trim_start_matches("571号")));
-            ui.colored_label(BLUE_EDGE, format!("蓝方 {bu} 连（兵力 {bs:.0}）· 战损 {}", w.blue_lost));
-            ui.colored_label(RED_EDGE, format!("红方 {ru} 连（兵力 {rs:.0}）· 战损 {}", w.red_destroyed));
+            // 对战服务器比赛中只收到一方视野内的敌军：敌方数字只是“看得见的”
+            let fog_side = if self.room.is_some() && self.lobby.room(self.room.as_deref().unwrap_or("")).is_some_and(|r| r.state == "playing") { self.link.as_ref().map(|l| l.side) } else { None };
+            let tag = |f: Faction| if fog_side.is_some_and(|s| s != f) { "看得见 " } else { "" };
+            ui.colored_label(BLUE_EDGE, format!("蓝方 {}{bu} 连（兵力 {bs:.0}）· 战损 {}", tag(Faction::Blue), w.blue_lost));
+            ui.colored_label(RED_EDGE, format!("红方 {}{ru} 连（兵力 {rs:.0}）· 战损 {}", tag(Faction::Red), w.red_destroyed));
             ui.label(format!("指挥官：{} / {}", w.blue_name, w.red_name));
             ui.label(format!("地图 {} × {}，每回合本体耗时 {:.2} ms", w.cols, w.rows, w.engine_ms));
             ui.weak(format!("画面 {:.0} 帧/秒（{:.1} ms/帧）", 1000.0 / self.frame_ms.max(0.1), self.frame_ms));

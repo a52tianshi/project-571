@@ -407,6 +407,18 @@ impl App {
                 ui.label(if name.is_empty() { if seat.is_empty() { "空位，等人连入".to_string() } else { "AI 启动中".to_string() } } else { format!("{name} 已就位") });
             });
             if !owner {
+                // 不是房主也能把自己的程序带进空着的“等人连入”座位
+                if seat.is_empty() && name.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut self.lobby.local_cmd[k]).hint_text("你的指挥官程序启动命令").desired_width(200.0));
+                        if ui.button("用本机程序加入").clicked() {
+                            let cmd = self.lobby.local_cmd[k].clone();
+                            if let Err(e) = self.lobby.launch_local(room, side, &cmd) {
+                                self.error = Some(e);
+                            }
+                        }
+                    });
+                }
                 continue;
             }
             ui.horizontal(|ui| {
@@ -459,7 +471,7 @@ impl App {
                 }
             });
         } else {
-            ui.weak(format!("让你的指挥官程序连 {}，hello 里带 room = \"{room}\" 就能坐进空位。", self.lobby.server));
+            ui.weak(format!("也可以在别处启动你的程序：连 {}，hello 里带 room = \"{room}\"。人齐后由房主开局。", self.lobby.server));
         }
     }
 }
