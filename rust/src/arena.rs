@@ -135,6 +135,9 @@ pub struct WatchUnit {
     pub path_len: usize,
     #[serde(default)]
     pub bombard_target: Option<Axial>,
+    /// 向 `next` 行军的进度（满 HEX_MOVE_COST 进入下一格），观战程序用来平滑显示移动。
+    #[serde(default)]
+    pub move_progress: i32,
 }
 
 /// 固定规则参数，开局发一次，方便指挥官自己估算。
@@ -881,6 +884,7 @@ impl Session {
                     next: u.path.first().copied(),
                     path_len: u.path.len(),
                     bombard_target: u.bombard_target,
+                    move_progress: u.move_progress,
                 })
                 .collect(),
             tile_ctrl: w.tiles.iter().map(|t| if t.controller == Faction::Blue { 'b' } else { 'r' }).collect(),

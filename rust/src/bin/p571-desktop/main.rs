@@ -53,6 +53,114 @@ const YELLOW: Color32 = Color32::from_rgb(250, 204, 21);
 const SELECT: Color32 = Color32::from_rgb(253, 224, 71);
 const ERROR: Color32 = Color32::from_rgb(255, 120, 120);
 
+// ---------------------------------------------------------------- 补间动画
+
+/// 一个连的显示状态：插值后的位置（世界坐标）与兵力、透明度（阵亡淡出）。
+pub(crate) struct Disp {
+    pub u: WatchUnit,
+    pub at: Vec2,
+    pub alpha: f32,
+    /// 正在两格之间（不在格心），单独画，不与同格部队叠在一起
+    pub moving: bool,
+}
+
+/// 局面每回合才来一份；两份之间按“上次显示的状态 → 新目标状态”插值，让移动、掉血、阵亡都连续。
+#[derive(Default)]
+struct Anim {
+    prev: HashMap<String, (Vec2, f64)>,
+    dying: Vec<(WatchUnit, Vec2)>,
+    start: Option<Instant>,
+    len: f32,
+    last_arrival: Option<Instant>,
+    interval: f32,
+}
+
+/// 按行军进度把兵牌放在当前格与下一格之间。
+fn target_pos(u: &WatchUnit) -> Vec2 {
+    let c = hex_center(u.pos);
+    match u.next {
+        Some(n) if u.bombard_target.is_none() && hex_distance(u.pos, n) == 1 => {
+            c + (hex_center(n) - c) * (u.move_progress as f32 / HEX_MOVE_COST as f32).clamp(0.0, 0.92)
+        }
+        _ => c,
+    }
+}
+
+impl Anim {
+    /// 本次过渡的进度 0..1。
+    fn t(&self) -> f32 {
+        match self.start {
+            Some(s) => (s.elapsed().as_secs_f32() / self.len.max(0.01)).clamp(0.0, 1.0),
+            None => 1.0,
+        }
+    }
+
+    fn visual(&self, u: &WatchUnit, t: f32) -> (Vec2, f64) {
+        let (tp, ts) = (target_pos(u), u.strength);
+        match self.prev.get(&u.id) {
+            Some(&(p, s)) => (p + (tp - p) * t, s + (ts - s) * t as f64),
+            None => (tp, ts),
+        }
+    }
+
+    /// 新局面到达：以当前显示状态为起点开始下一段过渡。
+    fn on_frame(&mut self, old: Option<&WatchFrame>, new: &WatchFrame) {
+        let now = Instant::now();
+        if let Some(last) = self.last_arrival {
+            let dt = (now - last).as_secs_f32();
+            self.interval = if self.interval == 0.0 { dt } else { self.interval * 0.7 + dt * 0.3 };
+        }
+        self.last_arrival = Some(now);
+        let t = self.t();
+        let mut prev = HashMap::new();
+        let mut dying = Vec::new();
+        if let Some(old) = old.filter(|o| o.cols == new.cols && o.rows == new.rows && new.tick >= o.tick) {
+            let alive: std::collections::HashSet<&str> = new.units.iter().map(|u| u.id.as_str()).collect();
+            for u in &old.units {
+                let (p, st) = self.visual(u, t);
+                if alive.contains(u.id.as_str()) {
+                    prev.insert(u.id.clone(), (p, st));
+                } else {
+                    dying.push((u.clone(), p));
+                }
+            }
+        }
+        self.prev = prev;
+        self.dying = dying;
+        let tick_s = (new.tick_ms as f32 / 1000.0).max(0.03);
+        let measured = if self.interval > 0.0 { self.interval } else { tick_s };
+        self.len = measured.min(tick_s).clamp(0.03, 1.0);
+        self.start = Some(now);
+    }
+
+    fn animating(&self) -> bool {
+        self.t() < 1.0
+    }
+}
+
+impl App {
+    /// 本帧要画的全部部队（插值后），含正在淡出的阵亡部队。
+    pub(crate) fn display_units(&self) -> Vec<Disp> {
+        let Some(w) = &self.frame else { return Vec::new() };
+        let t = self.anim.t();
+        let mut v: Vec<Disp> = w
+            .units
+            .iter()
+            .map(|u| {
+                let (at, st) = self.anim.visual(u, t);
+                let moving = (at - hex_center(u.pos)).length() > 0.8;
+                Disp { u: WatchUnit { strength: st, ..u.clone() }, at, alpha: 1.0, moving }
+            })
+            .collect();
+        if t < 1.0 {
+            for (u, p) in &self.anim.dying {
+                v.push(Disp { u: WatchUnit { strength: 0.0, ..u.clone() }, at: *p, alpha: 1.0 - t, moving: true });
+            }
+        }
+        v
+    }
+}
+
 /// 当前视角下的视野掩码（全知视角返回 None）。
 fn sight_mask(w: &WatchFrame, persp: Option<Faction>) -> Option<Vec<bool>> {
     let f = persp?;
@@ -231,6 +339,7 @@ impl Drop for Link {
 struct App {
     link: Option<Link>,
     frame: Option<Arc<WatchFrame>>,
+    anim: Anim,
     error: Option<String>,
     size: i32,
     cam: Camera,
@@ -274,6 +383,7 @@ impl App {
         App {
             link,
             frame: None,
+            anim: Anim::default(),
             error,
             size: opts.size,
             cam: Camera { center: Vec2::ZERO, zoom: 1.0 },
@@ -468,6 +578,8 @@ impl App {
         let blue_at = |c: i32, r: i32| ctrl[(r * cols + c) as usize] == b'b';
         let persp = self.perspective;
         let mask = sight_mask(&w, persp);
+        let disp = self.display_units();
+        let anim_t = self.anim.t();
         let world_size = Vec2::new(HEX * SQRT3 * (cols as f32 + 0.5), HEX * (1.5 * rows as f32 + 0.5));
 
         // ---- 相机：适配全图 / 拖动 / 缩放
@@ -581,8 +693,9 @@ impl App {
 
         // ---- 行军箭头与炮击瞄准线（放大到一定程度才画，避免一片乱线）
         if px > 5.0 {
-            for u in w.units.iter().filter(|u| visible(u.pos) && unit_shown(&mask, persp, cols, rows, u)) {
-                let from = cam.to_screen(rect, hex_center(u.pos));
+            for d in disp.iter().filter(|d| d.alpha >= 1.0 && visible(d.u.pos) && unit_shown(&mask, persp, cols, rows, &d.u)) {
+                let u = &d.u;
+                let from = cam.to_screen(rect, d.at);
                 if let Some(b) = u.bombard_target {
                     let to = cam.to_screen(rect, hex_center(b));
                     painter.line_segment([from, to], Stroke::new(1.0, ORANGE.gamma_multiply(0.45)));
@@ -598,36 +711,50 @@ impl App {
         for e in w.events.iter().filter(|e| seen_at(&mask, cols, rows, e.at)) {
             let at = cam.to_screen(rect, hex_center(e.at));
             if e.kind == "ranged" {
-                for f in &e.from {
-                    painter.line_segment([cam.to_screen(rect, hex_center(*f)), at], Stroke::new(1.2, ORANGE.gamma_multiply(0.75)));
+                // 炮弹在这一段过渡时间里从射手飞向目标
+                for f in e.from.iter().filter(|&&f| seen_at(&mask, cols, rows, f)) {
+                    let a = cam.to_screen(rect, hex_center(*f));
+                    let tip = a + (at - a) * (anim_t / 0.85).min(1.0);
+                    painter.line_segment([a + (tip - a) * 0.6, tip], Stroke::new(1.2, ORANGE.gamma_multiply(0.7)));
+                    painter.circle_filled(tip, 2.0, Color32::from_rgb(255, 220, 150));
                 }
-                painter.circle_stroke(at, (px * 0.7).max(2.0), Stroke::new(1.2, ORANGE));
+                if anim_t > 0.8 {
+                    let k = (anim_t - 0.8) / 0.2;
+                    painter.circle_stroke(at, (px * (0.3 + 0.5 * k)).max(2.0), Stroke::new(1.4, ORANGE.gamma_multiply(1.0 - 0.5 * k)));
+                }
             } else {
                 painter.circle_stroke(at, (px * 0.6).max(2.0), Stroke::new(1.2, YELLOW));
             }
         }
 
         // ---- 兵牌：按格合并成一摞，缩得很小时退化成色块
-        let mut stacks: HashMap<Axial, Vec<&WatchUnit>> = HashMap::new();
-        for u in w.units.iter().filter(|u| visible(u.pos) && unit_shown(&mask, persp, cols, rows, u)) {
-            stacks.entry(u.pos).or_default().push(u);
+        // 停在格心的同格部队叠成一摞；正在两格之间行军的单独画
+        let mut stacks: HashMap<(i32, i32, usize), Vec<&Disp>> = HashMap::new();
+        for (k, d) in disp.iter().enumerate().filter(|(_, d)| visible(d.u.pos) && unit_shown(&mask, persp, cols, rows, &d.u)) {
+            let key = if d.moving { (0, 0, k + 1) } else { (d.u.pos.q, d.u.pos.r, 0) };
+            stacks.entry(key).or_default().push(d);
         }
-        for (pos, stack) in &stacks {
-            let top = stack[0];
+        for stack in stacks.values_mut() {
+            stack.sort_by(|a, b| b.u.strength.total_cmp(&a.u.strength).then(a.u.id.cmp(&b.u.id)));
+        }
+        for stack in stacks.values() {
+            let top = &stack[0].u;
+            let fade = stack[0].alpha;
             let blue = top.faction == Faction::Blue;
-            let c = cam.to_screen(rect, hex_center(*pos));
+            let c = cam.to_screen(rect, stack[0].at);
+            let (blue_edge, red_edge, blue_body, red_body) = (BLUE_EDGE.gamma_multiply(fade), RED_EDGE.gamma_multiply(fade), BLUE_BODY.gamma_multiply(fade), RED_BODY.gamma_multiply(fade));
             if px < 4.0 {
                 let s = (px * 1.4).max(1.5);
-                painter.rect_filled(Rect::from_center_size(c, Vec2::splat(s)), 0.0, if blue { BLUE_EDGE } else { RED_EDGE });
+                painter.rect_filled(Rect::from_center_size(c, Vec2::splat(s)), 0.0, if blue { blue_edge } else { red_edge });
                 continue;
             }
             let size = Vec2::new(px * 1.25, px * 0.92);
             let body = Rect::from_center_size(c, size);
             if stack.len() > 1 {
-                painter.rect_filled(body.translate(Vec2::new(px * 0.1, -px * 0.12)), px * 0.12, if blue { BLUE_EDGE.gamma_multiply(0.5) } else { RED_EDGE.gamma_multiply(0.5) });
+                painter.rect_filled(body.translate(Vec2::new(px * 0.1, -px * 0.12)), px * 0.12, if blue { blue_edge.gamma_multiply(0.5) } else { red_edge.gamma_multiply(0.5) });
             }
-            painter.rect_filled(body, px * 0.12, if blue { BLUE_BODY } else { RED_BODY });
-            painter.rect_stroke(body, px * 0.12, Stroke::new(1.0, if blue { BLUE_EDGE } else { RED_EDGE }), egui::StrokeKind::Inside);
+            painter.rect_filled(body, px * 0.12, if blue { blue_body } else { red_body });
+            painter.rect_stroke(body, px * 0.12, Stroke::new(1.0, if blue { blue_edge } else { red_edge }), egui::StrokeKind::Inside);
             if top.kind == UnitKind::Artillery {
                 painter.circle_filled(c + Vec2::new(0.0, -px * 0.15), px * 0.14, ART);
             } else {
@@ -676,11 +803,15 @@ impl eframe::App for App {
         // 键盘
         if let Some(l) = self.link.as_ref() {
             if let Some(f) = l.latest.lock().unwrap().take() {
+                self.anim.on_frame(self.frame.as_deref(), &f);
                 self.frame = Some(f);
             }
             if let Some(msg) = l.lost.lock().unwrap().clone() {
                 self.error = Some(msg);
             }
+        }
+        if self.anim.animating() || self.frame.as_ref().is_some_and(|f| !f.paused && f.winner.is_none()) {
+            ui.ctx().request_repaint();
         }
         let udt = ui.input(|i| i.unstable_dt) * 1000.0;
         self.frame_ms = if self.frame_ms == 0.0 { udt } else { self.frame_ms * 0.95 + udt * 0.05 };

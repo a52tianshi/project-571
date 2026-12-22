@@ -418,9 +418,11 @@ fn demo_camera(app: &mut App, w: &WatchFrame, rect: Rect, world_w: f32, world_h:
 // ---------------------------------------------------------------- 绘制
 
 enum Obj<'a> {
-    Stack(Axial, Vec<&'a WatchUnit>),
+    /// 一摞兵牌：显示位置、所在格（判断选中）、按兵力从强到弱的部队
+    Stack(V3, Axial, Vec<&'a Disp>),
     Hq(Axial, Faction),
-    Arc { from: V3, to: V3, color: Color32, width: f32 },
+    /// 弹道；`shell` 给出时为本回合交火：炮弹沿弹道飞行的进度 0..1
+    Arc { from: V3, to: V3, color: Color32, width: f32, shell: Option<f32> },
     Clash(Axial),
 }
 
@@ -457,6 +459,9 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
     let mask = sight_mask(&w, persp);
     let seen = |a: Axial| seen_at(&mask, cols, rows, a);
     let shown = |u: &WatchUnit| unit_shown(&mask, persp, cols, rows, u);
+    let disp = app.display_units();
+    let anim_t = app.anim.t();
+    let at3 = |d: &Disp| v3(d.at.x, d.at.y, 0.0);
     let inside = |c: i32, r: i32| c >= 0 && r >= 0 && c < cols && r < rows;
     let world_w = HEX * SQRT3 * (cols as f32 + 0.5);
     let world_h = HEX * (1.5 * rows as f32 + 0.5);
@@ -659,9 +664,13 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
     // ---- 行军箭头（贴地）
     {
         let mut m = Mesh::default();
-        for u in w.units.iter().filter(|u| visible(u.pos) && u.bombard_target.is_none() && shown(u)) {
+        for d in disp.iter().filter(|d| d.alpha >= 1.0 && visible(d.u.pos) && d.u.bombard_target.is_none() && shown(&d.u)) {
+            let u = &d.u;
             let Some(n) = u.next else { continue };
-            let (a, b) = (ground(u.pos), ground(n));
+            let (a, b) = (at3(d), ground(n));
+            if (b - a).len() < 5.0 {
+                continue;
+            }
             let Some((_, depth)) = pr.p(a) else { continue };
             if pr.px(HEX, depth) < 5.0 {
                 continue;
@@ -707,23 +716,27 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
             objs.push((depth + 0.5, Obj::Hq(hq, f)));
         }
     }
-    let mut stacks: HashMap<Axial, Vec<&WatchUnit>> = HashMap::new();
-    for u in w.units.iter().filter(|u| visible(u.pos) && shown(u)) {
-        stacks.entry(u.pos).or_default().push(u);
+    // 停在格心的同格部队叠成一摞；正在两格之间行军的、正在淡出的单独画
+    let mut stacks: HashMap<(i32, i32, usize), Vec<&Disp>> = HashMap::new();
+    for (k, d) in disp.iter().enumerate().filter(|(_, d)| visible(d.u.pos) && shown(&d.u)) {
+        let key = if d.moving { (0, 0, k + 1) } else { (d.u.pos.q, d.u.pos.r, 0) };
+        stacks.entry(key).or_default().push(d);
     }
-    for (pos, mut v) in stacks {
-        let Some((sc, depth)) = pr.p(ground(pos)) else { continue };
+    for (_, mut v) in stacks {
+        let base = at3(v[0]);
+        let Some((sc, depth)) = pr.p(base) else { continue };
         if !screen.contains(sc) {
             continue;
         }
-        v.sort_by(|a, b| b.strength.total_cmp(&a.strength).then(a.id.cmp(&b.id)));
-        objs.push((depth, Obj::Stack(pos, v)));
+        v.sort_by(|a, b| b.u.strength.total_cmp(&a.u.strength).then(a.u.id.cmp(&b.u.id)));
+        let hex = v[0].u.pos;
+        objs.push((depth, Obj::Stack(base, hex, v)));
     }
-    // 炮兵持续炮击：细弹道；本回合交火：亮弹道
-    for u in w.units.iter().filter(|u| visible(u.pos) && shown(u)) {
-        if let Some(t) = u.bombard_target {
-            if let Some((_, depth)) = pr.p(ground(u.pos)) {
-                objs.push((depth, Obj::Arc { from: ground(u.pos), to: ground(t), color: Color32::from_rgba_unmultiplied(255, 150, 60, 38), width: 0.8 }));
+    // 炮兵持续炮击：细弹道；本回合交火：炮弹沿弹道飞行
+    for d in disp.iter().filter(|d| d.alpha >= 1.0 && visible(d.u.pos) && shown(&d.u)) {
+        if let Some(t) = d.u.bombard_target {
+            if let Some((_, depth)) = pr.p(at3(d)) {
+                objs.push((depth, Obj::Arc { from: at3(d), to: ground(t), color: Color32::from_rgba_unmultiplied(255, 150, 60, 34), width: 0.8, shell: None }));
             }
         }
     }
@@ -731,7 +744,7 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
         let Some((_, depth)) = pr.p(ground(e.at)) else { continue };
         if e.kind == "ranged" {
             for f in e.from.iter().filter(|&&f| seen(f)) {
-                objs.push((depth - 0.5, Obj::Arc { from: ground(*f), to: ground(e.at), color: Color32::from_rgba_unmultiplied(255, 170, 70, 140), width: 1.6 }));
+                objs.push((depth - 0.5, Obj::Arc { from: ground(*f), to: ground(e.at), color: Color32::from_rgba_unmultiplied(255, 170, 70, 150), width: 1.6, shell: Some(anim_t) }));
             }
         } else {
             objs.push((depth - 1.0, Obj::Clash(e.at)));
@@ -743,12 +756,14 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
     let blink = (ui.input(|i| i.time) * 4.0).sin() as f32 * 0.5 + 0.5;
     for (depth, obj) in &objs {
         match obj {
-            Obj::Stack(pos, v) => {
-                let base = ground(*pos);
+            Obj::Stack(base, hex, v) => {
+                let base = *base;
                 let hpx = pr.px(CH, *depth) * app.cam3.pitch.sin();
-                let blue = v[0].faction == Faction::Blue;
+                let fade = v[0].alpha;
+                let blue = v[0].u.faction == Faction::Blue;
                 let body = if blue { CNT_BLUE } else { CNT_RED };
-                let selected = app.selected == Some(*pos);
+                let body = mix(body, HAZE, 1.0 - fade);
+                let selected = app.selected == Some(*hex);
                 if hpx < 3.0 {
                     let p = pr.s(base).unwrap();
                     painter.rect_filled(Rect::from_center_size(p, Vec2::splat(2.4)), 0.0, if blue { BLUE_EDGE } else { RED_EDGE });
@@ -761,11 +776,12 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
                     let rr = Rect::from_center_size(p, sz);
                     painter.rect_filled(rr, 1.0, body);
                     painter.rect_stroke(rr, 1.0, Stroke::new(1.0, if selected { SELECT } else if blue { BLUE_EDGE } else { RED_EDGE }), egui::StrokeKind::Outside);
-                    let ratio = (v[0].strength / tpl(v[0].kind).max_strength).clamp(0.0, 1.0) as f32;
+                    let ratio = (v[0].u.strength / tpl(v[0].u.kind).max_strength).clamp(0.0, 1.0) as f32;
                     painter.rect_filled(Rect::from_min_size(rr.left_bottom() - Vec2::new(0.0, 2.0), Vec2::new(sz.x * ratio, 2.0)), 0.0, strength_color(ratio));
                     continue;
                 }
-                let fog = ((depth - dist * 0.9) / (dist * 2.5)).clamp(0.0, 0.5);
+                // 阵亡的连在这一段过渡里淡出
+                let fog = ((depth - dist * 0.9) / (dist * 2.5)).clamp(0.0, 0.5).max(1.0 - fade);
                 let mut m = Mesh::default();
                 let mut labels = Vec::new();
                 // 像筹码一样往上叠：兵力最强的连在最上面，每层略微错开露出下面的边
@@ -773,7 +789,7 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
                 for level in 0..shown {
                     let k = shown - 1 - level;
                     let off = ax.n * (level as f32 * LAYER) + ax.a * (level as f32 * 0.7) + ax.wv * (level as f32 * 0.9);
-                    counter(&mut m, &pr, &ax, base + off, v[k], fog, selected && k == 0, k == 0, &mut labels);
+                    counter(&mut m, &pr, &ax, base + off, &v[k].u, fog, selected && k == 0, k == 0 && fade >= 1.0, &mut labels);
                 }
                 painter.add(Shape::mesh(m));
                 for l in labels {
@@ -789,21 +805,37 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
                     }
                 }
             }
-            Obj::Arc { from, to, color, width } => {
+            Obj::Arc { from, to, color, width, shell } => {
                 let span = (*to - *from).len();
                 let h = span * 0.22 + 4.0;
-                let pts: Vec<Pos2> = (0..=16).filter_map(|k| {
-                    let t = k as f32 / 16.0;
-                    let p = *from + (*to - *from) * t + v3(0.0, 0.0, 6.0 * (1.0 - t) + 4.0 * h * t * (1.0 - t));
-                    pr.s(p)
-                }).collect();
-                if pts.len() >= 2 {
-                    painter.add(Shape::line(pts, Stroke::new(*width, *color)));
-                }
-                if *width > 1.2 {
-                    if let Some((p, d)) = pr.p(*to + v3(0.0, 0.0, 0.3)) {
-                        let rad = pr.px(HEX * (0.45 + 0.25 * blink), d);
-                        painter.circle_stroke(p, rad, Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 140, 40, 200)));
+                let at = |t: f32| *from + (*to - *from) * t + v3(0.0, 0.0, 6.0 * (1.0 - t) + 4.0 * h * t * (1.0 - t));
+                match shell {
+                    None => {
+                        let pts: Vec<Pos2> = (0..=16).filter_map(|k| pr.s(at(k as f32 / 16.0))).collect();
+                        if pts.len() >= 2 {
+                            painter.add(Shape::line(pts, Stroke::new(*width, *color)));
+                        }
+                    }
+                    Some(t) => {
+                        // 炮弹在过渡时间的前 85% 飞完全程，拖一段渐隐的尾迹；落地后冲击圈扩散
+                        let s = (t / 0.85).min(1.0);
+                        if s < 1.0 {
+                            let tail = (s - 0.28).max(0.0);
+                            let pts: Vec<Pos2> = (0..=10).filter_map(|k| pr.s(at(tail + (s - tail) * k as f32 / 10.0))).collect();
+                            if pts.len() >= 2 {
+                                painter.add(Shape::line(pts, Stroke::new(*width, *color)));
+                            }
+                            if let Some((p, d)) = pr.p(at(s)) {
+                                let r = pr.px(0.9, d).clamp(1.5, 4.0);
+                                painter.circle_filled(p, r * 1.8, Color32::from_rgba_unmultiplied(255, 170, 70, 60));
+                                painter.circle_filled(p, r, Color32::from_rgb(255, 236, 190));
+                            }
+                        } else if let Some((p, d)) = pr.p(*to + v3(0.0, 0.0, 0.3)) {
+                            let k = ((t - 0.85) / 0.15).clamp(0.0, 1.0);
+                            let rad = pr.px(HEX * (0.25 + 0.6 * k), d);
+                            painter.circle_filled(p, rad * 0.6, Color32::from_rgba_unmultiplied(255, 200, 120, (140.0 * (1.0 - k)) as u8));
+                            painter.circle_stroke(p, rad, Stroke::new(1.6, Color32::from_rgba_unmultiplied(255, 140, 40, (220.0 * (1.0 - k * 0.7)) as u8)));
+                        }
                     }
                 }
             }
