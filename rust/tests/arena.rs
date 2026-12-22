@@ -78,6 +78,7 @@ fn hand_written_client_gets_rejections_for_illegal_orders() {
                 assert_eq!(tick, 8);
                 break;
             }
+            other => panic!("指挥官不应收到大厅消息：{other:?}"),
         }
     }
     let s = host.join().unwrap();
