@@ -394,7 +394,8 @@ fn demo_camera(app: &mut App, w: &WatchFrame, rect: Rect, world_w: f32, world_h:
     let t = (app.started_at.elapsed().as_secs_f32() - 1.0).max(0.0) % 40.0;
     let half = (FOV.to_radians() * 0.5).tan();
     let aspect = rect.width() / rect.height().max(1.0);
-    let fit = (world_w / (2.0 * half * aspect)).max(world_h * 0.92 / (2.0 * half)) * 1.12;
+    let (across, depth) = view_extent(app.cam_yaw, world_w, world_h);
+    let fit = (across / (2.0 * half * aspect)).max(depth * 0.92 / (2.0 * half)) * 1.12;
     // 关注点：本回合交战位置的中心；没有交战就看双方部队的中心
     // 某方视角下只跟随这一方看得见的交战（不把镜头带进迷雾）
     let mask = sight_mask(w, app.perspective);
@@ -408,11 +409,18 @@ fn demo_camera(app: &mut App, w: &WatchFrame, rect: Rect, world_w: f32, world_h:
     let focus = if pts.is_empty() { map_center } else { pts.iter().fold(V3::default(), |a, &b| a + b) * (1.0 / pts.len() as f32) };
     let near = (fit * 0.2).max(90.0);
     let (p_def, p_low, p_top) = (DEFAULT_PITCH.to_radians(), 34f32.to_radians(), 82f32.to_radians());
+    // 总览机位：默认俯瞰全图；镜头转过朝向（--cam-hq）时改成站在己方大本营身后、压低视角往敌方看
+    let (ov_center, ov_dist, ov_pitch) = if app.cam_yaw != 0.0 {
+        let hq = ground(if app.cam_yaw > 0.0 { w.hq_red } else { w.hq_blue });
+        (hq + (map_center - hq) * 0.5, fit * 0.62, 32f32.to_radians())
+    } else {
+        (map_center, fit, p_def)
+    };
     let (dist, pitch, yaw, tgt_k) = if t < 6.0 {
-        (fit, p_def, 0.0, 0.0)
+        (ov_dist, ov_pitch, 0.0, 0.0)
     } else if t < 13.0 {
         let k = smooth((t - 6.0) / 7.0);
-        (fit + (near - fit) * k, p_def, 0.0, k)
+        (ov_dist + (near - ov_dist) * k, ov_pitch + (p_def - ov_pitch) * k, 0.0, k)
     } else if t < 25.0 {
         let k = smooth((t - 13.0) / 12.0);
         (near, p_def + (p_low - p_def) * k, 0.9 * k, 1.0)
@@ -421,15 +429,20 @@ fn demo_camera(app: &mut App, w: &WatchFrame, rect: Rect, world_w: f32, world_h:
         (near * (1.0 + 0.6 * k), p_low + (p_top - p_low) * k, 0.9 * (1.0 - k), 1.0)
     } else {
         let k = smooth((t - 32.0) / 8.0);
-        (near * 1.6 + (fit - near * 1.6) * k, p_top + (p_def - p_top) * k, 0.0, 1.0 - k)
+        (near * 1.6 + (ov_dist - near * 1.6) * k, p_top + (ov_pitch - p_top) * k, 0.0, 1.0 - k)
     };
-    let want = map_center + (focus - map_center) * tgt_k;
+    let want = ov_center + (focus - ov_center) * tgt_k;
     // 关注点平滑跟随，避免随交战位置跳动
     let a = (dt * 1.5).min(1.0);
     app.cam3.target = app.cam3.target + (want - app.cam3.target) * a;
     app.cam3.dist = dist;
     app.cam3.pitch = pitch;
-    app.cam3.yaw = yaw;
+    app.cam3.yaw = app.cam_yaw + yaw;
+}
+
+/// 地图在屏幕上横向与纵深方向的世界尺寸（镜头转 90° 时两者互换）。
+fn view_extent(yaw: f32, world_w: f32, world_h: f32) -> (f32, f32) {
+    if yaw.sin().abs() > 0.7 { (world_h, world_w) } else { (world_w, world_h) }
 }
 
 // ---------------------------------------------------------------- 绘制
@@ -496,11 +509,12 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
     if app.fit3 {
         let half = (FOV.to_radians() * 0.5).tan();
         let aspect = rect.width() / rect.height().max(1.0);
+        let (across, depth) = view_extent(app.cam_yaw, world_w, world_h);
         app.cam3 = Cam3 {
             target: map_center,
-            yaw: 0.0,
+            yaw: app.cam_yaw,
             pitch: DEFAULT_PITCH.to_radians(),
-            dist: (world_w / (2.0 * half * aspect)).max(world_h * 0.92 / (2.0 * half)) * 1.12 * app.cam_zoom,
+            dist: (across / (2.0 * half * aspect)).max(depth * 0.92 / (2.0 * half)) * 1.12 * app.cam_zoom,
         };
         app.cam_zoom = 1.0;
         app.fit3 = false;

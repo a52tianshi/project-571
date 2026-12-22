@@ -20,6 +20,7 @@
 //!   --view blue|red：以某一方视角（战争迷雾）启动，默认全知
 //!   --record 演示.mp4 [--record-secs 45] [--record-size 1920x1080] [--record-until-end] [--window 1512x850]：把窗口画面录成视频（需要 ffmpeg），录完自动退出
 //!   --demo：自动演示（启动即开打，镜头自动巡游；动鼠标即交还手动控制）
+//!   --cam-hq：镜头站在（--view 那一方）己方大本营身后往敌方看；--cam-yaw <度>：自定镜头朝向
 //!   --connect 127.0.0.1:5800：不启动本体，连接一个已在运行的 `p571-match --host`
 
 use eframe::egui::{self, epaint::Mesh, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2};
@@ -358,6 +359,8 @@ struct App {
     last_map3: (i32, i32),
     /// 调试：首次适配时镜头距离的倍数（<1 拉近）
     cam_zoom: f32,
+    /// 3D 镜头的基准朝向（弧度，0 = 从南往北看）；--cam-hq / --cam-yaw 设置
+    cam_yaw: f32,
     /// 最近若干帧的平均帧间隔（毫秒）
     frame_ms: f32,
     /// 自动演示镜头（--demo），用户一动鼠标即关闭
@@ -398,6 +401,15 @@ impl App {
             fit3: true,
             last_map3: (0, 0),
             cam_zoom: opts.cam_zoom,
+            cam_yaw: if opts.cam_hq {
+                // 站在己方大本营身后往敌方看：红方大本营在东，镜头放东边朝西看；蓝方反之
+                match opts.view.unwrap_or(Faction::Red) {
+                    Faction::Red => std::f32::consts::FRAC_PI_2,
+                    Faction::Blue => -std::f32::consts::FRAC_PI_2,
+                }
+            } else {
+                opts.cam_yaw
+            },
             frame_ms: 0.0,
             demo: opts.demo,
             recorder: opts.record.clone().map(|(path, secs)| Recorder::new(path, secs, opts.record_size, opts.record_until_end)),
@@ -1109,12 +1121,14 @@ struct Opts {
     record_until_end: bool,
     window: Option<(f32, f32)>,
     cam_zoom: f32,
+    cam_yaw: f32,
+    cam_hq: bool,
     /// 调试用：运行若干秒后把窗口画面存成 PNG 并退出。
     screenshot: Option<(String, f32)>,
 }
 
 fn parse_opts() -> Opts {
-    let mut o = Opts { size: 100, blue: "encircle".into(), red: "spearhead".into(), speed_ms: 1000.0, play: false, blue_cmd: None, red_cmd: None, connect: None, flat: false, view: None, demo: false, record: None, record_size: None, record_until_end: false, window: None, cam_zoom: 1.0, screenshot: None };
+    let mut o = Opts { size: 100, blue: "encircle".into(), red: "spearhead".into(), speed_ms: 1000.0, play: false, blue_cmd: None, red_cmd: None, connect: None, flat: false, view: None, demo: false, record: None, record_size: None, record_until_end: false, window: None, cam_zoom: 1.0, cam_yaw: 0.0, cam_hq: false, screenshot: None };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -1151,6 +1165,12 @@ fn parse_opts() -> Opts {
             }
             "--view" => o.view = project571_rs::arena::parse_side(&v),
             "--cam-zoom" => o.cam_zoom = v.parse().unwrap_or(1.0),
+            "--cam-yaw" => o.cam_yaw = v.parse::<f32>().unwrap_or(0.0).to_radians(),
+            "--cam-hq" => {
+                o.cam_hq = true;
+                i += 1;
+                continue;
+            }
             "--screenshot" => o.screenshot = Some((v, o.screenshot.as_ref().map(|s| s.1).unwrap_or(5.0))),
             "--after" => {
                 let secs = v.parse().unwrap_or(5.0);
