@@ -54,5 +54,7 @@ echo 'net.ipv4.ip_unprivileged_port_start=571' | sudo tee /etc/sysctl.d/60-p571.
 ```
 
 部署脚本是 `deploy/bd.sh`，做以下几件事：
-1. 把源码同步到服务器的 `~/apps/project-571`，在服务器上编译；
-2. 用 cron 保活：开机启动，每分钟检查一次进程。
+1. 在本机交叉编译出静态 Linux 程序（`x86_64-unknown-linux-musl`，用 Rust 自带的 `rust-lld` 链接）。服务器上不需要编译器。
+2. 上传到服务器的 `~/apps/project-571/bin`。
+3. 首次部署时生成后台密码 `~/.config/p571/admin-password`。
+4. 用 cron 保活：开机启动，每分钟检查一次进程（`deploy/run.sh`）。

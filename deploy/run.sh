@@ -3,7 +3,7 @@
 # 后台端口：系统允许普通用户绑定 571 时用 571，否则先用 5711（见 docs/server.md 放开低端口的命令）。
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BIN="$ROOT/rust/target/release/p571-server"
+BIN="$ROOT/bin/p571-server"
 PW="$HOME/.config/p571/admin-password"
 LOG="$HOME/p571-server.log"
 pgrep -u "$(id -u)" -x p571-server >/dev/null && exit 0
