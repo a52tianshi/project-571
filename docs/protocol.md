@@ -182,7 +182,7 @@ for line in f:
 `p571-match --host` 以主机模式运行：本体自己启动双方指挥官，常驻运行，并在 `--port` 上接受**观众**。
 
 ```bash
-./target/release/p571-match --host --port 5800 --size 100 --blue-ai spearhead --red-ai counter --tick-ms 100 --play
+./target/release/p571-match --host --port 5800 --size 100 --blue-ai hard --red-ai medium --tick-ms 100 --play
 # 换成自己的程序：--blue "python3 ../bots/python/charge_bot.py"
 ```
 

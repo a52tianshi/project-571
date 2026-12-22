@@ -12,7 +12,7 @@
 //! 不给就只等待：你可以在别的终端（或别的电脑）自己启动指挥官连进来。
 //!
 //! 主机模式（给观众看，桌面观战程序就是这样启动本体的）：
-//!   p571-match --host [--port 5800] [--size 100] [--blue-ai spearhead] [--red-ai counter]
+//!   p571-match --host [--port 5800] [--size 100] [--blue-ai hard] [--red-ai medium]
 //!              [--blue "<自定义蓝方指挥官命令>"] [--red "<自定义红方指挥官命令>"]
 //!              [--tick-ms 1000] [--play] [--exit-when-alone]
 //!   本体自己启动双方指挥官（默认自带 AI，--blue / --red 可换成你写的程序），
@@ -44,8 +44,8 @@ fn main() {
                 i += 1;
                 continue;
             }
-            "--blue-ai" => hcfg.blue = Commander::Builtin(ai_id(&v, "encircle")),
-            "--red-ai" => hcfg.red = Commander::Builtin(ai_id(&v, "spearhead")),
+            "--blue-ai" => hcfg.blue = Commander::Builtin(ai_id(&v, "hard")),
+            "--red-ai" => hcfg.red = Commander::Builtin(ai_id(&v, "medium")),
             "--port" => port = v.parse().expect("--port"),
             "--size" => cfg.units_per_side = v.parse().expect("--size"),
             "--max-ticks" => cfg.max_ticks = v.parse().expect("--max-ticks"),

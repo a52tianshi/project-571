@@ -14,7 +14,7 @@
 //! 空格暂停 / 继续，N 单步，F 适配全图，Q / E 旋转、R 复位视角（3D）。
 //!
 //! 启动参数（都可省略）：
-//!   --size 100 --blue encircle --red spearhead --speed 100（每回合毫秒）--play（启动即开始）
+//!   --size 100 --blue hard --red medium（easy / medium / hard 三档难度） --speed 100（每回合毫秒）--play（启动即开始）
 //!   --blue-cmd "<命令>" / --red-cmd "<命令>"：该方改由你自己的指挥官程序指挥
 //!   --2d：启动时用 2D 视图
 //!   --view blue|red：以某一方视角（战争迷雾）启动，默认全知
@@ -490,7 +490,7 @@ impl App {
                 ui.colored_label(ERROR, err);
                 ui.separator();
             }
-            ui.heading("AI 流派");
+            ui.heading("AI 难度");
             for (side, label, color, id) in [(Faction::Blue, "蓝方", BLUE_EDGE, &w.blue_doctrine), (Faction::Red, "红方", RED_EDGE, &w.red_doctrine)] {
                 ui.horizontal(|ui| {
                     ui.colored_label(color, label);
@@ -1137,7 +1137,7 @@ struct Opts {
 }
 
 fn parse_opts() -> Opts {
-    let mut o = Opts { size: 100, blue: "encircle".into(), red: "spearhead".into(), speed_ms: 1000.0, play: false, blue_cmd: None, red_cmd: None, connect: None, flat: false, view: None, demo: false, record: None, record_size: None, record_until_end: false, window: None, cam_zoom: 1.0, cam_yaw: 0.0, cam_hq: false, screenshot: None };
+    let mut o = Opts { size: 100, blue: "hard".into(), red: "medium".into(), speed_ms: 1000.0, play: false, blue_cmd: None, red_cmd: None, connect: None, flat: false, view: None, demo: false, record: None, record_size: None, record_until_end: false, window: None, cam_zoom: 1.0, cam_yaw: 0.0, cam_hq: false, screenshot: None };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {

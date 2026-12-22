@@ -1136,21 +1136,54 @@ pub enum Brain {
     Recon(Box<crate::recon::Recon>),
 }
 
+impl Brain {
+    /// 按 `local`（指挥官在迷雾下还原的局面）为 `me` 出招。
+    pub fn plan(&mut self, local: &mut World, me: Faction) -> Vec<Order> {
+        match self {
+            Brain::Doctrine(d) => plan_doctrine(local, me, *d),
+            Brain::Encircle(e) => e.plan(local, me),
+            Brain::Recon(r) => r.plan(local, me),
+        }
+    }
+}
+
 impl From<Doctrine> for Brain {
     fn from(d: Doctrine) -> Brain {
         Brain::Doctrine(d)
     }
 }
 
-/// 全部自带 AI：(ID, 名称)。界面下拉框与命令行 `--doctrine` 都用它。
+/// 界面与默认配置里可选的自带 AI：三档难度（ID, 名称）。
+/// 难度按 `examples/ai_matrix` 实测的两两胜率分档（100 档、迷雾下，平局记半胜）：
+/// 初级 = 消耗（对其余 AI 总胜率 8%），中级 = 机动防御（44%），高级 = 合围歼灭（92%）。
+pub const DIFFICULTY_TIERS: [(&str, &str, &str); 3] = [
+    ("easy", "初级 AI", "attrition"),
+    ("medium", "中级 AI", "counter"),
+    ("hard", "高级 AI", crate::encircle::ID),
+];
+
+/// 界面下拉框列出的自带 AI：只有三档难度。
 pub fn builtin_ais() -> Vec<(&'static str, &'static str)> {
-    let mut v: Vec<(&'static str, &'static str)> = vec![(crate::encircle::ID, crate::encircle::NAME), (crate::recon::ID, crate::recon::NAME)];
+    DIFFICULTY_TIERS.iter().map(|&(id, name, _)| (id, name)).collect()
+}
+
+/// 全部自带 AI（三档难度 + 具体实现：合围歼灭、侦察集中、内置五个流派）。命令行 `--doctrine` 都认。
+pub fn all_builtin_ais() -> Vec<(&'static str, &'static str)> {
+    let mut v = builtin_ais();
+    v.push((crate::encircle::ID, crate::encircle::NAME));
+    v.push((crate::recon::ID, crate::recon::NAME));
     v.extend(Doctrine::ALL.iter().map(|d| (d.id(), d.name())));
     v
 }
 
+/// 难度档 ID 换成它背后的具体 AI ID；其它 ID 原样返回。
+pub fn resolve_ai(id: &str) -> &str {
+    DIFFICULTY_TIERS.iter().find(|t| t.0 == id).map(|t| t.2).unwrap_or(id)
+}
+
 /// 按 ID 取自带 AI 的大脑；未知 ID 返回 None。
 pub fn brain_by_id(id: &str) -> Option<Brain> {
+    let id = resolve_ai(id);
     if id == crate::encircle::ID {
         return Some(Brain::Encircle(crate::encircle::Encircle::new()));
     }
@@ -1160,9 +1193,9 @@ pub fn brain_by_id(id: &str) -> Option<Brain> {
     Doctrine::parse(id).map(Brain::Doctrine)
 }
 
-/// 自带 AI 的显示名称。
+/// 自带 AI 的显示名称（含具体实现的 ID）。
 pub fn builtin_ai_name(id: &str) -> Option<&'static str> {
-    builtin_ais().into_iter().find(|(i, _)| *i == id).map(|(_, n)| n)
+    all_builtin_ais().into_iter().find(|(i, _)| *i == id).map(|(_, n)| n)
 }
 
 /// 自带 AI 指挥官：连上游戏本体后，每回合在自己进程里还原局面、运行指定的 AI，把结果作为命令发回。
@@ -1199,11 +1232,7 @@ pub fn run_bot(addr: &str, name: &str, side: Option<Faction>, brain: impl Into<B
         match msg {
             Ok(ServerMsg::Observe(obs)) => {
                 let mut local = world_from_observation(&obs, cols, rows, per_side, seed);
-                let orders = match &mut brain {
-                    Brain::Doctrine(d) => plan_doctrine(&mut local, me, *d),
-                    Brain::Encircle(e) => e.plan(&local, me),
-                    Brain::Recon(r) => r.plan(&local, me),
-                };
+                let orders = brain.plan(&mut local, me);
                 sent += orders.len();
                 conn.send(&ClientMsg::Orders { tick: obs.tick, orders })?;
             }

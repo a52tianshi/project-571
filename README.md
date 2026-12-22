@@ -18,7 +18,7 @@
 
 ```bash
 cd rust && cargo build --release
-./target/release/p571-desktop                       # 可选：--size 1000 --blue encircle --red spearhead --speed 100 --play
+./target/release/p571-desktop                       # 可选：--size 1000 --blue hard --red medium --speed 100 --play
 ./target/release/p571-desktop --red-cmd "python3 ../bots/python/charge_bot.py"   # 红方换成你写的程序
 ./target/release/p571-desktop --connect 127.0.0.1:5800                         # 观看已在运行的 p571-match --host
 ```
@@ -31,7 +31,7 @@ cd rust && cargo build --release
 cd rust && cargo build --release
 ./target/release/p571-match --port 0 \
   --blue "python3 ../bots/python/charge_bot.py" \
-  --red  "./target/release/p571-bot --doctrine counter"
+  --red  "./target/release/p571-bot --doctrine medium"
 ```
 
 ## 测试
