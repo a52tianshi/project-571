@@ -1,15 +1,18 @@
 //! 对战服务器（`p571-server`）：部署在公网服务器上的“匹配器 + 后台”。
 //!
-//! - 对战端口（默认 5710）：指挥官按 `docs/protocol.md` 的协议连入，hello 里可带 `room`（进指定房间）、
-//!   `vs`（新开房间并请服务器派自带 AI 当对手）、`size`（每方连数）。不带 room 就自动配对：
-//!   进一个正在等人的公开房间，没有就新开一个等别人来。每个房间一条线程，凑齐两方就开打，实时推进。
-//! - 后台端口（默认 571）：HTTP。`/` 是监控页面（TypeScript 写的单页，编译产物嵌在程序里），
-//!   `/api/status` 返回 JSON：本机 CPU / 内存 / 网络、对战服务器每帧耗时与可靠性统计、各房间概况（谁打谁、第几回合）。
-//!   设置了密码时用 HTTP Basic 认证（用户名 admin）。
+//! 对战端口（默认 5710），同一个端口接三种连接（按第一条消息区分）：
+//! - 指挥官 `hello`：可带 `room`（进指定房间）、`vs`（新开房间并请服务器派自带 AI 当对手）、`size`。
+//!   不带 room 就自动配对：进一个正在等人的公开房间，没有就新开一个。这类房间凑齐两方自动开打。
+//! - 大厅 `lobby`（桌面客户端）：每秒收到房间列表；可以建房（自己当房主）、改座位（等人 / 自带 AI）、开局、关房。
+//!   房主建的房间要房主点“开始”才开打，开局时定速度。
+//! - 观众 `watch`（带 `room`）：每回合收到完整局面；带房主密钥的观众可以调速、暂停。
+//!
+//! 后台端口（默认 571）：HTTP。`/` 是监控页面（TypeScript 写的单页，编译产物嵌在程序里），
+//! `/api/status` 返回 JSON：本机 CPU / 内存 / 网络、对战服务器每帧耗时与可靠性统计、各房间概况。
 //!
 //! 只用标准库实现网络与 HTTP，不引入额外依赖；本机指标读 Linux 的 /proc，其他系统上显示为 0。
 
-use crate::arena::{brain_by_id, bot_path, builtin_ai_name, ClientMsg, Conn, ServerMsg, Session};
+use crate::arena::{brain_by_id, bot_path, builtin_ai_name, ClientMsg, Conn, Control, Remote, RoomInfo, ServerMsg, Session, WatchFrame};
 use crate::engine::*;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -30,6 +33,17 @@ const FINISHED_KEEP: usize = 100;
 const FRAME_WINDOW_SECS: u64 = 60;
 /// 对局中一方断线超过这么多秒判负。
 const DISCONNECT_GRACE: Duration = Duration::from_secs(30);
+/// 房主建的房间最多等多久开局（秒）。
+const MANUAL_WAIT_SECS: u64 = 1800;
+/// 每回合间隔的允许范围（毫秒）。
+pub const TICK_MS_MIN: u64 = 33;
+pub const TICK_MS_MAX: u64 = 2000;
+/// 对局结束后，房间还给观众留着看结果的时间。
+const LINGER: Duration = Duration::from_secs(60);
+const MAX_WATCHERS_PER_ROOM: usize = 16;
+const MAX_LOBBIES: usize = 64;
+/// 服务器派出的自带 AI 的名字前缀（玩家的名字不能用这个前缀）。
+const BOT_PREFIX: &str = "服务器AI·";
 
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
@@ -40,7 +54,7 @@ pub struct ServerConfig {
     pub default_size: i32,
     pub max_size: i32,
     pub max_rooms: usize,
-    /// 房间等对手的时限（秒）。
+    /// 自动配对的房间等对手的时限（秒）。
     pub wait_secs: u64,
     /// 后台密码（HTTP Basic，用户名 admin）；None 表示不设密码。
     pub admin_password: Option<String>,
@@ -63,37 +77,6 @@ impl Default for ServerConfig {
 }
 
 // ---------------------------------------------------------------- 后台数据
-
-/// 一个房间的概况（不含局面细节）。
-#[derive(Clone, Debug, Serialize, Default)]
-pub struct RoomInfo {
-    pub name: String,
-    /// waiting / playing / finished
-    pub state: &'static str,
-    pub blue: String,
-    pub red: String,
-    pub blue_online: bool,
-    pub red_online: bool,
-    /// 服务器派出的自带 AI（ID），没有为 None。
-    pub vs_ai: Option<String>,
-    pub size: i32,
-    pub tick: i32,
-    pub max_ticks: i32,
-    pub blue_left: usize,
-    pub red_left: usize,
-    pub winner: Option<String>,
-    pub reason: String,
-    pub created: u64,
-    pub started: u64,
-    pub finished: u64,
-    /// 本房间每帧（游戏本体一回合）耗时：最近一帧 / 最近 60 秒 P95 / 整局最大（毫秒）。
-    pub frame_last_ms: f64,
-    pub frame_p95_ms: f64,
-    pub frame_max_ms: f64,
-    /// 超过 10 ms 预算的帧数、比预定时刻晚了半个回合以上才开始的帧数。
-    pub over_budget: u64,
-    pub late: u64,
-}
 
 /// 每秒一个的本机与服务器采样点。
 #[derive(Clone, Debug, Serialize, Default)]
@@ -139,6 +122,8 @@ struct MatcherStats {
     rooms_playing: usize,
     rooms_waiting: usize,
     players_online: usize,
+    watchers: usize,
+    lobbies: usize,
     matches_total: u64,
     connections_total: u64,
     rejected_total: u64,
@@ -154,10 +139,13 @@ struct MatcherStats {
 
 struct RoomEntry {
     info: Arc<Mutex<RoomInfo>>,
-    tx: mpsc::Sender<Joiner>,
+    tx: mpsc::Sender<RoomEvent>,
+    /// 自动配对的公开房间里已经占了几个座位（只有公开房间用它判断能否再进人）。
     seats: usize,
     /// 自动配对开的房间（别人不带房间名也能进来）。
     public: bool,
+    /// 房主密钥；自动开的房间为空。
+    key: String,
 }
 
 #[derive(Default)]
@@ -182,6 +170,7 @@ struct Shared {
     over_budget_total: AtomicU64,
     late_total: AtomicU64,
     http_active: AtomicUsize,
+    lobbies: AtomicUsize,
 }
 
 /// 等着进房间的指挥官。
@@ -190,6 +179,15 @@ struct Joiner {
     leftover: Vec<u8>,
     name: String,
     side: Option<Faction>,
+}
+
+/// 发给房间线程的事件。
+enum RoomEvent {
+    Join(Joiner),
+    Watch { conn: Conn, leftover: Vec<u8>, owner: bool },
+    Seat { side: Faction, ai: Option<String> },
+    Start { tick_ms: Option<u64> },
+    Close,
 }
 
 fn unix_now() -> u64 {
@@ -202,6 +200,19 @@ fn percentile(v: &mut [f64], q: f64) -> f64 {
     }
     v.sort_unstable_by(|a, b| a.total_cmp(b));
     v[((v.len() - 1) as f64 * q).round() as usize]
+}
+
+fn random_key() -> String {
+    let mut b = [0u8; 12];
+    if std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).is_err() {
+        let t = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        b[..12].copy_from_slice(&t.to_le_bytes()[..12]);
+    }
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn clamp_tick(ms: u64) -> u64 {
+    ms.clamp(TICK_MS_MIN, TICK_MS_MAX)
 }
 
 // ---------------------------------------------------------------- 入口
@@ -226,6 +237,7 @@ pub fn run_server(cfg: ServerConfig) -> io::Result<()> {
         over_budget_total: AtomicU64::new(0),
         late_total: AtomicU64::new(0),
         http_active: AtomicUsize::new(0),
+        lobbies: AtomicUsize::new(0),
     });
     {
         let s = shared.clone();
@@ -239,7 +251,7 @@ pub fn run_server(cfg: ServerConfig) -> io::Result<()> {
         let Ok(stream) = stream else { continue };
         shared.connections_total.fetch_add(1, Ordering::Relaxed);
         let s = shared.clone();
-        let _ = std::thread::Builder::new().name("handshake".into()).spawn(move || {
+        let _ = std::thread::Builder::new().name("conn".into()).spawn(move || {
             if let Err(e) = handshake(&s, stream) {
                 eprintln!("[p571-server] 连接握手失败：{e}");
             }
@@ -248,40 +260,16 @@ pub fn run_server(cfg: ServerConfig) -> io::Result<()> {
     Ok(())
 }
 
-// ---------------------------------------------------------------- 匹配
+// ---------------------------------------------------------------- 握手与匹配
 
 fn reject(mut conn: Conn, reason: &str) {
     let _ = conn.send(&ServerMsg::End { tick: 0, winner: None, reason: reason.to_string() });
 }
 
-fn handshake(s: &Arc<Shared>, stream: TcpStream) -> io::Result<()> {
-    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
-    let mut conn = Conn::new(stream)?;
-    let mut buf = Vec::new();
-    let line = conn.recv_line(&mut buf, Instant::now() + Duration::from_secs(10))?;
-    conn.reader.get_ref().set_read_timeout(None)?;
-    let Some(msg) = line.and_then(|l| serde_json::from_str::<ClientMsg>(&l).ok()) else {
-        s.rejected_total.fetch_add(1, Ordering::Relaxed);
-        reject(conn, "第一条消息必须是 hello（见 docs/protocol.md）");
-        return Ok(());
-    };
-    let ClientMsg::Hello { name, side, room, vs, size } = msg else {
-        s.rejected_total.fetch_add(1, Ordering::Relaxed);
-        reject(conn, "对战服务器暂不支持观战；后台请看 HTTP 监控页");
-        return Ok(());
-    };
-    let name: String = name.chars().filter(|c| !c.is_control()).take(32).collect();
-    let name = if name.trim().is_empty() { "无名指挥官".to_string() } else { name };
-    match route(s, room, vs, size, side) {
-        Ok(tx) => {
-            let _ = tx.send(Joiner { conn, leftover: buf, name, side });
-        }
-        Err(reason) => {
-            s.rejected_total.fetch_add(1, Ordering::Relaxed);
-            reject(conn, &reason);
-        }
-    }
-    Ok(())
+fn clean_name(name: &str, fallback: &str) -> String {
+    let n: String = name.chars().filter(|c| !c.is_control()).take(32).collect();
+    let n = n.trim().trim_start_matches(BOT_PREFIX).to_string();
+    if n.is_empty() { fallback.to_string() } else { n }
 }
 
 fn clean_room_name(r: &str) -> Option<String> {
@@ -289,78 +277,159 @@ fn clean_room_name(r: &str) -> Option<String> {
     (!n.is_empty()).then_some(n)
 }
 
-/// 决定进哪个房间（必要时新开）；返回该房间的信箱。
-fn route(s: &Arc<Shared>, room: Option<String>, vs: Option<String>, size: Option<i32>, side: Option<Faction>) -> Result<mpsc::Sender<Joiner>, String> {
-    let mut lobby = s.lobby.lock().unwrap();
+fn handshake(s: &Arc<Shared>, stream: TcpStream) -> io::Result<()> {
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+    let local_bot = stream.peer_addr().map(|a| a.ip().is_loopback()).unwrap_or(false);
+    let mut conn = Conn::new(stream)?;
+    let mut buf = Vec::new();
+    let line = conn.recv_line(&mut buf, Instant::now() + Duration::from_secs(10))?;
+    conn.reader.get_ref().set_read_timeout(None)?;
+    let Some(msg) = line.and_then(|l| serde_json::from_str::<ClientMsg>(&l).ok()) else {
+        s.rejected_total.fetch_add(1, Ordering::Relaxed);
+        reject(conn, "第一条消息必须是 hello / lobby / watch（见 docs/protocol.md）");
+        return Ok(());
+    };
+    match msg {
+        ClientMsg::Hello { name, side, room, vs, size } => {
+            // 只有服务器自己在本机启动的 AI 可以用“服务器AI·”开头的名字
+            let name = if local_bot && name.starts_with(BOT_PREFIX) { name } else { clean_name(&name, "无名指挥官") };
+            match route(s, room, vs, size, side, &name) {
+                Ok(tx) => {
+                    let _ = tx.send(RoomEvent::Join(Joiner { conn, leftover: buf, name, side }));
+                }
+                Err(reason) => {
+                    s.rejected_total.fetch_add(1, Ordering::Relaxed);
+                    reject(conn, &reason);
+                }
+            }
+        }
+        ClientMsg::Lobby { name } => {
+            if s.lobbies.load(Ordering::Relaxed) >= MAX_LOBBIES {
+                reject(conn, "大厅人数已满，请稍后再试");
+                return Ok(());
+            }
+            s.lobbies.fetch_add(1, Ordering::Relaxed);
+            let r = lobby_session(s, conn, buf, clean_name(&name, "无名玩家"));
+            s.lobbies.fetch_sub(1, Ordering::Relaxed);
+            return r;
+        }
+        ClientMsg::Watch { room, key, .. } => {
+            let Some(room) = room.and_then(|r| clean_room_name(&r)) else {
+                reject(conn, "观战请指定房间（room）");
+                return Ok(());
+            };
+            let lobby = s.lobby.lock().unwrap();
+            match lobby.rooms.get(&room) {
+                Some(e) => {
+                    let owner = !e.key.is_empty() && key.as_deref() == Some(e.key.as_str());
+                    let _ = e.tx.send(RoomEvent::Watch { conn, leftover: buf, owner });
+                }
+                None => {
+                    drop(lobby);
+                    reject(conn, &format!("没有房间 {room}"));
+                }
+            }
+        }
+        _ => {
+            s.rejected_total.fetch_add(1, Ordering::Relaxed);
+            reject(conn, "第一条消息必须是 hello / lobby / watch");
+        }
+    }
+    Ok(())
+}
+
+/// 指挥官 hello：决定进哪个房间（必要时新开一个自动开打的房间）；返回该房间的信箱。
+fn route(s: &Arc<Shared>, room: Option<String>, vs: Option<String>, size: Option<i32>, side: Option<Faction>, name: &str) -> Result<mpsc::Sender<RoomEvent>, String> {
     let wanted = match room {
         Some(r) => Some(clean_room_name(&r).ok_or("房间名只能用字母、数字、汉字和 - _ .")?),
         None => None,
     };
-    if let Some(name) = &wanted {
-        if let Some(e) = lobby.rooms.get_mut(name) {
-            if e.seats >= 2 {
-                return Err(format!("房间 {name} 已满"));
+    {
+        let mut lobby = s.lobby.lock().unwrap();
+        if let Some(n) = &wanted {
+            if let Some(e) = lobby.rooms.get_mut(n) {
+                // 房主建的房间由房间线程判断有没有空位；公开房间在这里数座位
+                if e.public {
+                    if e.seats >= 2 {
+                        return Err(format!("房间 {n} 已满"));
+                    }
+                    e.seats += 1;
+                }
+                return Ok(e.tx.clone());
             }
-            e.seats += 1;
-            return Ok(e.tx.clone());
-        }
-    } else if vs.is_none() {
-        // 自动配对：进一个正在等人的公开房间
-        if let Some(e) = lobby.rooms.values_mut().find(|e| e.public && e.seats == 1) {
-            e.seats += 1;
-            return Ok(e.tx.clone());
+        } else if vs.is_none() {
+            if let Some(e) = lobby.rooms.values_mut().find(|e| e.public && e.seats == 1) {
+                e.seats += 1;
+                return Ok(e.tx.clone());
+            }
         }
     }
-    // 新开房间
+    if let Some(id) = &vs {
+        if brain_by_id(id).is_none() {
+            return Err(format!("未知 AI {id}，可选 easy / medium / hard"));
+        }
+    }
+    // 新开自动开打的房间：请了 AI 就把 AI 放在另一边
+    let mut seats: [Option<String>; 2] = [None, None];
+    if let Some(id) = vs.clone() {
+        let ai_side = side.map(|f| f.enemy()).unwrap_or(Faction::Red);
+        seats[side_idx(ai_side)] = Some(id);
+    }
+    let public = wanted.is_none() && vs.is_none();
+    let (_, _, tx) = open_room(s, wanted, size, None, seats, String::new(), false, public)?;
+    let _ = name;
+    Ok(tx)
+}
+
+fn side_idx(f: Faction) -> usize {
+    if f == Faction::Blue { 0 } else { 1 }
+}
+
+/// 新开房间并启动房间线程；返回（房间名，房主密钥，信箱）。
+#[allow(clippy::too_many_arguments)]
+fn open_room(s: &Arc<Shared>, wanted: Option<String>, size: Option<i32>, tick_ms: Option<u64>, seats: [Option<String>; 2], owner: String, manual: bool, public: bool) -> Result<(String, String, mpsc::Sender<RoomEvent>), String> {
+    for id in seats.iter().flatten() {
+        if brain_by_id(id).is_none() {
+            return Err(format!("未知 AI {id}，可选 easy / medium / hard"));
+        }
+    }
+    let mut lobby = s.lobby.lock().unwrap();
     if lobby.rooms.len() >= s.cfg.max_rooms {
         return Err(format!("服务器房间数已达上限 {}，请稍后再试", s.cfg.max_rooms));
     }
-    let vs_ai = match vs {
-        Some(id) => {
-            if brain_by_id(&id).is_none() {
-                return Err(format!("未知 AI {id}，可选 easy / medium / hard"));
-            }
-            Some(id)
-        }
-        None => None,
-    };
-    let public = wanted.is_none() && vs_ai.is_none();
     lobby.next_id += 1;
     let name = wanted.unwrap_or_else(|| format!("room-{}", lobby.next_id));
+    if lobby.rooms.contains_key(&name) {
+        return Err(format!("房间 {name} 已存在"));
+    }
     let size = size.unwrap_or(s.cfg.default_size).clamp(50, s.cfg.max_size.max(50));
+    let tick_ms = clamp_tick(tick_ms.unwrap_or(s.cfg.tick_ms));
+    let key = if manual { random_key() } else { String::new() };
     let info = Arc::new(Mutex::new(RoomInfo {
         name: name.clone(),
-        state: "waiting",
-        vs_ai: vs_ai.clone(),
+        state: "waiting".into(),
+        owner,
         size,
         max_ticks: s.cfg.max_ticks,
+        tick_ms,
         created: unix_now(),
         ..Default::default()
     }));
     let (tx, rx) = mpsc::channel();
-    lobby.rooms.insert(name.clone(), RoomEntry { info: info.clone(), tx: tx.clone(), seats: 1, public }); // 自带 AI 连进来时再占第二个座位
+    lobby.rooms.insert(name.clone(), RoomEntry { info: info.clone(), tx: tx.clone(), seats: public as usize, public, key: key.clone() });
     drop(lobby);
-    // 请服务器派的 AI：本机启动一个 p571-bot，连回本服务器、指定进这个房间
-    let bot = match &vs_ai {
-        Some(id) => match spawn_bot(s, &name, id, side.map(|f| f.enemy()).unwrap_or(Faction::Red)) {
-            Ok(c) => Some(c),
-            Err(e) => {
-                s.lobby.lock().unwrap().rooms.remove(&name);
-                return Err(format!("启动自带 AI 失败：{e}"));
-            }
-        },
-        None => None,
-    };
     let s2 = s.clone();
+    let n2 = name.clone();
     std::thread::Builder::new()
         .name(format!("room {name}"))
-        .spawn(move || run_room(s2, name, info, rx, size, bot))
+        .spawn(move || run_room(s2, n2, info, rx, size, tick_ms, seats, manual))
         .map_err(|e| e.to_string())?;
-    Ok(tx)
+    // 公开房间：开房的这个人先占了一个座位（seats 已记 1）
+    Ok((name, key, tx))
 }
 
 fn spawn_bot(s: &Shared, room: &str, ai: &str, side: Faction) -> io::Result<Child> {
-    let name = format!("服务器AI·{}", builtin_ai_name(ai).unwrap_or(ai));
+    let name = format!("{BOT_PREFIX}{}", builtin_ai_name(ai).unwrap_or(ai));
     Command::new(bot_path()?)
         .args(["--doctrine", ai, "--name", &name])
         .env("P571_ADDR", format!("127.0.0.1:{}", s.game_port))
@@ -369,7 +438,7 @@ fn spawn_bot(s: &Shared, room: &str, ai: &str, side: Faction) -> io::Result<Chil
         .spawn()
 }
 
-/// 等房间里的连接是否已经断开（不消耗数据）。
+/// 房间里的连接是否已经断开（不消耗数据）。
 fn hung_up(conn: &Conn) -> bool {
     let sock = conn.reader.get_ref();
     if sock.set_nonblocking(true).is_err() {
@@ -385,122 +454,363 @@ fn hung_up(conn: &Conn) -> bool {
     gone
 }
 
-fn run_room(s: Arc<Shared>, name: String, info: Arc<Mutex<RoomInfo>>, rx: mpsc::Receiver<Joiner>, size: i32, mut bot: Option<Child>) {
-    let finish_room = |s: &Shared, info: &Arc<Mutex<RoomInfo>>| {
-        let mut lobby = s.lobby.lock().unwrap();
-        lobby.rooms.remove(&name);
-        let snapshot = info.lock().unwrap().clone();
-        lobby.finished.push_front(snapshot);
-        lobby.finished.truncate(FINISHED_KEEP);
-    };
+// ---------------------------------------------------------------- 大厅
 
-    // ---- 等对手
-    let deadline = Instant::now() + Duration::from_secs(s.cfg.wait_secs);
-    let mut joined: Vec<Joiner> = Vec::new();
-    while joined.len() < 2 {
-        match rx.recv_timeout(Duration::from_millis(500)) {
-            Ok(j) => {
-                let mut i = info.lock().unwrap();
-                if i.blue.is_empty() { i.blue = j.name.clone() } else { i.red = j.name.clone() }
-                drop(i);
-                joined.push(j);
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+fn lobby_session(s: &Arc<Shared>, mut conn: Conn, mut buf: Vec<u8>, name: String) -> io::Result<()> {
+    let mut next_push = Instant::now();
+    loop {
+        if Instant::now() >= next_push {
+            let (rooms, finished) = {
+                let lobby = s.lobby.lock().unwrap();
+                (lobby.rooms.values().map(|e| e.info.lock().unwrap().clone()).collect::<Vec<_>>(), lobby.finished.iter().take(10).cloned().collect::<Vec<_>>())
+            };
+            conn.send(&ServerMsg::Rooms { rooms, finished })?;
+            next_push = Instant::now() + Duration::from_secs(1);
         }
-        // 等人时有人走了：空出座位
-        let before = joined.len();
-        joined.retain(|j| !hung_up(&j.conn));
-        if joined.len() < before {
-            let mut lobby = s.lobby.lock().unwrap();
-            if let Some(e) = lobby.rooms.get_mut(&name) {
-                e.seats -= before - joined.len();
+        let Some(line) = conn.recv_line(&mut buf, next_push)? else { continue };
+        let Ok(msg) = serde_json::from_str::<ClientMsg>(&line) else {
+            conn.send(&ServerMsg::LobbyError { reason: "看不懂的大厅命令".into() })?;
+            continue;
+        };
+        let reply = match msg {
+            ClientMsg::CreateRoom { room, size, tick_ms, blue, red } => {
+                let wanted = match room.filter(|r| !r.trim().is_empty()) {
+                    Some(r) => match clean_room_name(&r) {
+                        Some(n) => Some(n),
+                        None => {
+                            conn.send(&ServerMsg::LobbyError { reason: "房间名只能用字母、数字、汉字和 - _ .".into() })?;
+                            continue;
+                        }
+                    },
+                    None => None,
+                };
+                match open_room(s, wanted, size, tick_ms, [blue, red], name.clone(), true, false) {
+                    Ok((room, key, _)) => ServerMsg::RoomCreated { room, key },
+                    Err(reason) => ServerMsg::LobbyError { reason },
+                }
             }
-            let mut i = info.lock().unwrap();
-            i.blue = joined.first().map(|j| j.name.clone()).unwrap_or_default();
-            i.red.clear();
+            ClientMsg::SetSeat { room, key, side, ai } => owner_cmd(s, &room, &key, RoomEvent::Seat { side, ai }),
+            ClientMsg::StartRoom { room, key, tick_ms } => owner_cmd(s, &room, &key, RoomEvent::Start { tick_ms }),
+            ClientMsg::CloseRoom { room, key } => owner_cmd(s, &room, &key, RoomEvent::Close),
+            _ => ServerMsg::LobbyError { reason: "大厅里不能发这条消息".into() },
+        };
+        if !matches!(reply, ServerMsg::Rooms { .. }) {
+            conn.send(&reply)?;
         }
-        // 请了自带 AI 的房间，开房的人走了就直接关掉
-        let creator_left = bot.is_some() && joined.len() < before;
-        let empty = creator_left || joined.is_empty() && s.lobby.lock().unwrap().rooms.get(&name).is_none_or(|e| e.seats == 0);
-        if Instant::now() >= deadline || empty {
-            for j in joined.drain(..) {
-                reject(j.conn, "等待对手超时，房间已关闭");
+        next_push = Instant::now(); // 命令之后马上推一次最新列表
+    }
+}
+
+fn owner_cmd(s: &Shared, room: &str, key: &str, ev: RoomEvent) -> ServerMsg {
+    let lobby = s.lobby.lock().unwrap();
+    match lobby.rooms.get(room) {
+        None => ServerMsg::LobbyError { reason: format!("没有房间 {room}") },
+        Some(e) if e.key.is_empty() || e.key != key => ServerMsg::LobbyError { reason: "只有房主可以这样做".into() },
+        Some(e) => {
+            if let RoomEvent::Seat { ai: Some(id), .. } = &ev {
+                if brain_by_id(id).is_none() {
+                    return ServerMsg::LobbyError { reason: format!("未知 AI {id}") };
+                }
             }
-            if let Some(mut b) = bot.take() {
-                let _ = b.kill();
-                let _ = b.wait();
-            }
-            info.lock().unwrap().reason = if empty { "等人时都离开了".into() } else { "等待对手超时".into() };
-            info.lock().unwrap().state = "finished";
-            info.lock().unwrap().finished = unix_now();
-            finish_room(&s, &info);
-            return;
+            let _ = e.tx.send(ev);
+            ServerMsg::Rooms { rooms: Vec::new(), finished: Vec::new() } // 占位：不回消息
         }
     }
-    drop(rx);
+}
 
-    // ---- 分阵营：尊重各自要求，冲突时先到的优先
-    let second = joined.pop().unwrap();
-    let first = joined.pop().unwrap();
-    let first_blue = match (first.side, second.side) {
-        (Some(Faction::Red), _) => false,
-        (f, Some(Faction::Blue)) if f != Some(Faction::Blue) => false,
-        _ => true,
-    };
-    let (b, r) = if first_blue { (first, second) } else { (second, first) };
+// ---------------------------------------------------------------- 房间
+
+/// 一边的座位：想要什么（None = 等人连入，Some = 自带 AI），以及已经坐进来的指挥官。
+#[derive(Default)]
+struct Seat {
+    want: Option<String>,
+    joiner: Option<Joiner>,
+    bot: Option<Child>,
+}
+
+impl Seat {
+    fn kill_bot(&mut self) {
+        if let Some(mut b) = self.bot.take() {
+            let _ = b.kill();
+            let _ = b.wait();
+        }
+    }
+}
+
+struct Watcher {
+    remote: Remote,
+    owner: bool,
+}
+
+fn seat_label(seat: &Seat) -> String {
+    match (&seat.joiner, &seat.want) {
+        (Some(j), _) => j.name.clone(),
+        (None, Some(ai)) => format!("{}（启动中）", builtin_ai_name(ai).unwrap_or(ai)),
+        (None, None) => String::new(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_room(s: Arc<Shared>, name: String, info: Arc<Mutex<RoomInfo>>, rx: mpsc::Receiver<RoomEvent>, size: i32, tick_ms: u64, wants: [Option<String>; 2], manual: bool) {
+    let sides = [Faction::Blue, Faction::Red];
     let t = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(571);
     let world = World::new_scaled_seeded(GameMode::Ext, Doctrine::Balanced, Doctrine::Balanced, size, t, t.rotate_left(17) ^ 0x571);
-    let mut sess = Session::detached(world, s.cfg.tick_ms, s.cfg.max_ticks);
+    let mut sess = Session::detached(world, tick_ms, s.cfg.max_ticks);
+    let mut seats: [Seat; 2] = [Seat::default(), Seat::default()];
+    let mut watchers: Vec<Watcher> = Vec::new();
+    let mut paused = false;
     let mut end_note: Option<String> = None;
+    let set_seat = |seat: &mut Seat, k: usize, want: Option<String>, info: &Mutex<RoomInfo>| {
+        seat.kill_bot();
+        if let Some(j) = seat.joiner.take() {
+            reject(j.conn, "房主换了这个座位");
+        }
+        seat.want = want.clone();
+        if let Some(ai) = want {
+            match spawn_bot(&s, &name, &ai, sides[k]) {
+                Ok(c) => seat.bot = Some(c),
+                Err(e) => info.lock().unwrap().error = Some(format!("启动自带 AI 失败：{e}")),
+            }
+        }
+    };
+    for (k, w) in wants.into_iter().enumerate() {
+        set_seat(&mut seats[k], k, w, &info);
+    }
+
+    // 观众帧：等人时座位写在名字栏里
+    let frame_of = |sess: &Session, seats: &[Seat; 2], paused: bool, err: Option<String>| -> Arc<WatchFrame> {
+        let mut f = sess.watch_frame();
+        if !sess_started(sess) {
+            f.blue_name = seat_label(&seats[0]);
+            f.red_name = seat_label(&seats[1]);
+            f.paused = true;
+        } else {
+            f.paused = paused;
+        }
+        f.blue_doctrine = seats[0].want.clone().unwrap_or_default();
+        f.red_doctrine = seats[1].want.clone().unwrap_or_default();
+        f.error = err;
+        Arc::new(f)
+    };
+    let add_watcher = |watchers: &mut Vec<Watcher>, conn: Conn, leftover: Vec<u8>, owner: bool| {
+        if watchers.len() >= MAX_WATCHERS_PER_ROOM {
+            reject(conn, "这个房间的观众已满");
+            return;
+        }
+        if let Ok(r) = Remote::spawn(conn, leftover, Faction::Blue) {
+            r.send_must(&ServerMsg::WatchRole { room: name.clone(), owner });
+            watchers.push(Watcher { remote: r, owner });
+        }
+    };
+
+    // ---------------- 等人 / 等房主开局
+    let opened = Instant::now();
+    let deadline = Instant::now() + Duration::from_secs(if manual { MANUAL_WAIT_SECS } else { s.cfg.wait_secs });
+    let mut start_req = false;
+    let mut last_push = Instant::now() - Duration::from_secs(1);
+    let closed = loop {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(RoomEvent::Join(j)) => {
+                let is_bot = j.name.starts_with(BOT_PREFIX);
+                // 能坐的位置：AI 座位只给服务器派的 AI，等人座位只给别人
+                let open: Vec<usize> = (0..2).filter(|&k| seats[k].joiner.is_none() && seats[k].want.is_some() == is_bot).collect();
+                let pick = j.side.map(side_idx).filter(|k| open.contains(k)).or(open.first().copied());
+                match pick {
+                    Some(k) => seats[k].joiner = Some(j),
+                    None => reject(j.conn, "房间没有空位"),
+                }
+            }
+            Ok(RoomEvent::Watch { conn, leftover, owner }) => add_watcher(&mut watchers, conn, leftover, owner),
+            Ok(RoomEvent::Seat { side, ai }) => {
+                let k = side_idx(side);
+                set_seat(&mut seats[k], k, ai, &info);
+                info.lock().unwrap().error = None;
+            }
+            Ok(RoomEvent::Start { tick_ms }) => {
+                if let Some(ms) = tick_ms {
+                    sess.tick_ms = clamp_tick(ms);
+                }
+                start_req = true;
+            }
+            Ok(RoomEvent::Close) => break Some("房主关闭了房间".to_string()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break Some("房间已关闭".to_string()),
+        }
+        // 等人时有人走了：空出座位
+        for seat in seats.iter_mut() {
+            if seat.joiner.as_ref().is_some_and(|j| hung_up(&j.conn)) {
+                seat.joiner = None;
+                if let Some(e) = s.lobby.lock().unwrap().rooms.get_mut(&name) {
+                    e.seats = e.seats.saturating_sub(1);
+                }
+            }
+        }
+        watchers.retain(|w| w.remote.is_alive());
+        let ready = seats.iter().all(|x| x.joiner.is_some());
+        if ready && (!manual || start_req) {
+            break None;
+        }
+        if start_req && !ready {
+            start_req = false;
+            info.lock().unwrap().error = Some("还有座位空着：等人连入，或把它设成自带 AI".into());
+        }
+        // 自动开的房间：等人座位上一个人都没有了就关（请了 AI 的房间，开房的人走了也就关了）
+        if !manual && opened.elapsed() > Duration::from_secs(3) {
+            let human_here = seats.iter().any(|x| x.want.is_none() && x.joiner.is_some());
+            let lobby_seats = s.lobby.lock().unwrap().rooms.get(&name).map(|e| e.seats).unwrap_or(0);
+            if !human_here && lobby_seats == 0 && watchers.is_empty() {
+                break Some("等人时都离开了".to_string());
+            }
+        }
+        if Instant::now() >= deadline {
+            break Some(if manual { "房主一直没有开局，房间已关闭".into() } else { "等待对手超时，房间已关闭".into() });
+        }
+        // 刷新概况，给观众推等人画面（每 0.5 秒）
+        {
+            let mut i = info.lock().unwrap();
+            i.blue = seats[0].joiner.as_ref().map(|j| j.name.clone()).unwrap_or_default();
+            i.red = seats[1].joiner.as_ref().map(|j| j.name.clone()).unwrap_or_default();
+            i.blue_seat = seats[0].want.clone().unwrap_or_default();
+            i.red_seat = seats[1].want.clone().unwrap_or_default();
+            i.tick_ms = sess.tick_ms;
+            i.watchers = watchers.len();
+        }
+        if !watchers.is_empty() && last_push.elapsed() >= Duration::from_millis(500) {
+            last_push = Instant::now();
+            let f = frame_of(&sess, &seats, true, info.lock().unwrap().error.clone());
+            for w in &watchers {
+                w.remote.post_watch(f.clone());
+            }
+        }
+    };
+    if let Some(reason) = closed {
+        for seat in seats.iter_mut() {
+            if let Some(j) = seat.joiner.take() {
+                reject(j.conn, &reason);
+            }
+            seat.kill_bot();
+        }
+        let mut f = (*frame_of(&sess, &seats, true, None)).clone();
+        f.win_reason = reason.clone();
+        let f = Arc::new(f);
+        for w in watchers.drain(..) {
+            w.remote.post_watch(f.clone());
+            w.remote.send_must(&ServerMsg::End { tick: 0, winner: None, reason: reason.clone() });
+            w.remote.close();
+        }
+        {
+            let mut i = info.lock().unwrap();
+            i.state = "finished".into();
+            i.reason = reason;
+            i.finished = unix_now();
+        }
+        finish_room(&s, &name, &info);
+        return;
+    }
+
+    // ---------------- 开局
+    let [b_seat, r_seat] = &mut seats;
+    let (b, r) = (b_seat.joiner.take().unwrap(), r_seat.joiner.take().unwrap());
     let (bn, rn) = (b.name.clone(), r.name.clone());
     let ok = sess.seat(Faction::Blue, b.conn, b.leftover, bn.clone(), rn.clone()).is_ok() && sess.seat(Faction::Red, r.conn, r.leftover, rn.clone(), bn.clone()).is_ok();
     {
         let mut i = info.lock().unwrap();
         i.blue = bn;
         i.red = rn;
-        i.state = "playing";
+        i.state = "playing".into();
         i.started = unix_now();
+        i.error = None;
     }
     if !ok {
         end_note = Some("开局时有一方连接失败".into());
         sess.max_ticks = 0;
     }
-
-    // ---- 实时推进
     sess.start();
-    let interval = Duration::from_millis(s.cfg.tick_ms);
+    let mut interval = Duration::from_millis(sess.tick_ms);
     let mut next = Instant::now() + interval;
     let mut gone_since: [Option<Instant>; 2] = [None, None];
     let mut room_frames: VecDeque<(Instant, f64)> = VecDeque::new();
     let (mut over, mut late, mut fmax) = (0u64, 0u64, 0.0f64);
+    let mut last_paused_push = Instant::now();
     while !sess.is_over() {
-        let now = Instant::now();
-        if next > now {
-            std::thread::sleep(next - now);
+        // 等到下一回合的同时处理房间事件（观众进来、房主关房）
+        loop {
+            let now = Instant::now();
+            if now >= next {
+                break;
+            }
+            match rx.recv_timeout(next - now) {
+                Ok(RoomEvent::Join(j)) => reject(j.conn, "对局已经开始"),
+                Ok(RoomEvent::Watch { conn, leftover, owner }) => add_watcher(&mut watchers, conn, leftover, owner),
+                Ok(RoomEvent::Close) => {
+                    end_note = Some("房主关闭了房间，对局作废".into());
+                    sess.max_ticks = sess.world.tick;
+                    break;
+                }
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    std::thread::sleep(next.saturating_duration_since(Instant::now()));
+                    break;
+                }
+            }
         }
+        if sess.is_over() {
+            break;
+        }
+        // 房主的控制命令：调速、暂停 / 继续
+        for w in watchers.iter().filter(|w| w.owner) {
+            for m in w.remote.drain() {
+                if let ClientMsg::Control { cmd } = m {
+                    match cmd {
+                        Control::Speed { tick_ms } => {
+                            sess.tick_ms = clamp_tick(tick_ms);
+                            interval = Duration::from_millis(sess.tick_ms);
+                        }
+                        Control::Pause => paused = true,
+                        Control::Resume => paused = false,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        for w in watchers.iter().filter(|w| !w.owner) {
+            let _ = w.remote.drain();
+        }
+        watchers.retain(|w| w.remote.is_alive());
         let begin = Instant::now();
         let lateness = begin.saturating_duration_since(next);
         next += interval;
+        if paused {
+            next = begin + interval;
+            if last_paused_push.elapsed() >= Duration::from_millis(500) {
+                last_paused_push = Instant::now();
+                let f = frame_of(&sess, &seats, true, None);
+                for w in &watchers {
+                    w.remote.post_watch(f.clone());
+                }
+            }
+            info.lock().unwrap().paused = true;
+            info.lock().unwrap().watchers = watchers.len();
+            continue;
+        }
         if lateness > interval / 2 {
             late += 1;
             s.late_total.fetch_add(1, Ordering::Relaxed);
-            // 落后太多就不追了（避免连推多帧），从现在重新排
             if lateness > interval * 4 {
                 next = begin + interval;
             }
         }
-        // 断线：一方断线超过 DISCONNECT_GRACE 判负；双方都断线超过 5 秒判平
+        // 断线：一方断线超过 DISCONNECT_GRACE 判负；双方都断线超过 5 秒作废
         let online = [sess.side_connected(Faction::Blue), sess.side_connected(Faction::Red)];
         for k in 0..2 {
             gone_since[k] = if online[k] { None } else { gone_since[k].or(Some(begin)) };
         }
-        let both = gone_since.iter().all(|g| g.is_some_and(|t| begin - t > Duration::from_secs(5)));
-        if both {
+        if gone_since.iter().all(|g| g.is_some_and(|t| begin - t > Duration::from_secs(5))) {
             end_note = Some("双方都断线，对局作废".into());
             sess.max_ticks = sess.world.tick;
         } else {
-            for (k, f) in [Faction::Blue, Faction::Red].into_iter().enumerate() {
+            for (k, f) in sides.into_iter().enumerate() {
                 if gone_since[k].is_some_and(|t| begin - t > DISCONNECT_GRACE) && sess.world.winner.is_none() {
                     sess.world.winner = Some(f.enemy());
                     sess.world.win_reason = format!("{}方（{}）断线超过 {} 秒，判负", if k == 0 { "蓝" } else { "红" }, sess.side_name(f), DISCONNECT_GRACE.as_secs());
@@ -509,7 +819,6 @@ fn run_room(s: Arc<Shared>, name: String, info: Arc<Mutex<RoomInfo>>, rx: mpsc::
         }
         sess.round();
         let ms = sess.timing.engine_ns.last().map(|&n| n as f64 / 1e6).unwrap_or(0.0);
-        // 每帧记录只留最近 1 万帧，避免长局占内存
         if sess.timing.engine_ns.len() > 10_000 {
             sess.timing.engine_ns.drain(..5_000);
         }
@@ -524,11 +833,20 @@ fn run_room(s: Arc<Shared>, name: String, info: Arc<Mutex<RoomInfo>>, rx: mpsc::
         while room_frames.front().is_some_and(|f| begin - f.0 > Duration::from_secs(FRAME_WINDOW_SECS)) {
             room_frames.pop_front();
         }
+        if !watchers.is_empty() {
+            let f = frame_of(&sess, &seats, false, None);
+            for w in &watchers {
+                w.remote.post_watch(f.clone());
+            }
+        }
         let mut v: Vec<f64> = room_frames.iter().map(|f| f.1).collect();
         let p95 = percentile(&mut v, 0.95);
         let w = &sess.world;
         let mut i = info.lock().unwrap();
         i.tick = w.tick;
+        i.tick_ms = sess.tick_ms;
+        i.paused = false;
+        i.watchers = watchers.len();
         i.blue_left = w.units.iter().filter(|u| u.faction == Faction::Blue && u.strength > 0.0).count();
         i.red_left = w.units.iter().filter(|u| u.faction == Faction::Red && u.strength > 0.0).count();
         i.blue_online = online[0];
@@ -541,33 +859,71 @@ fn run_room(s: Arc<Shared>, name: String, info: Arc<Mutex<RoomInfo>>, rx: mpsc::
     }
     sess.finish();
     let sum = sess.summary();
+    let reason = end_note.unwrap_or(sum.reason.clone());
     {
         let mut i = info.lock().unwrap();
-        i.state = "finished";
+        i.state = "finished".into();
         i.finished = unix_now();
         i.tick = sum.tick;
         i.blue_left = sum.blue_left;
         i.red_left = sum.red_left;
         i.winner = sum.winner.map(|f| if f == Faction::Blue { format!("蓝方 {}", sum.blue.name) } else { format!("红方 {}", sum.red.name) });
-        i.reason = end_note.unwrap_or(sum.reason.clone());
+        i.reason = reason.clone();
         i.blue_online = false;
         i.red_online = false;
     }
-    drop(sess); // 关掉两边连接（先把结束消息送完）
-    if let Some(mut b) = bot.take() {
-        // 自带 AI 收到结束消息会自己退出；稍等一下再收尸
-        for _ in 0..20 {
-            if matches!(b.try_wait(), Ok(Some(_))) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        let _ = b.kill();
-        let _ = b.wait();
-    }
     s.matches_total.fetch_add(1, Ordering::Relaxed);
-    finish_room(&s, &info);
+    // 结束画面：给观众留着看结果
+    let mut f = (*frame_of(&sess, &seats, true, None)).clone();
+    if f.win_reason.is_empty() {
+        f.win_reason = reason.clone();
+    }
+    let f = Arc::new(f);
+    drop(sess); // 关掉两边指挥官的连接（先把结束消息送完）
+    for seat in seats.iter_mut() {
+        // 自带 AI 收到结束消息会自己退出；稍等一下再收尸
+        if let Some(b) = seat.bot.as_mut() {
+            for _ in 0..20 {
+                if matches!(b.try_wait(), Ok(Some(_))) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        seat.kill_bot();
+    }
+    let until = Instant::now() + LINGER;
+    while Instant::now() < until && !watchers.is_empty() {
+        for w in &watchers {
+            w.remote.post_watch(f.clone());
+        }
+        match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(RoomEvent::Watch { conn, leftover, owner }) => add_watcher(&mut watchers, conn, leftover, owner),
+            Ok(RoomEvent::Join(j)) => reject(j.conn, "对局已经结束"),
+            Ok(RoomEvent::Close) => break,
+            _ => {}
+        }
+        watchers.retain(|w| w.remote.is_alive());
+    }
+    for w in watchers.drain(..) {
+        w.remote.send_must(&ServerMsg::End { tick: f.tick, winner: f.winner, reason: reason.clone() });
+        w.remote.close();
+    }
+    finish_room(&s, &name, &info);
 }
+
+fn sess_started(sess: &Session) -> bool {
+    sess.started()
+}
+
+fn finish_room(s: &Shared, name: &str, info: &Arc<Mutex<RoomInfo>>) {
+    let mut lobby = s.lobby.lock().unwrap();
+    lobby.rooms.remove(name);
+    let snapshot = info.lock().unwrap().clone();
+    lobby.finished.push_front(snapshot);
+    lobby.finished.truncate(FINISHED_KEEP);
+}
+
 
 // ---------------------------------------------------------------- 本机监控（Linux /proc）
 
@@ -681,24 +1037,27 @@ fn monitor_loop(s: Arc<Shared>) {
 }
 
 fn players_in(i: &RoomInfo) -> usize {
-    match i.state {
+    match i.state.as_str() {
         "playing" => i.blue_online as usize + i.red_online as usize,
         "waiting" => (!i.blue.is_empty()) as usize + (!i.red.is_empty()) as usize,
         _ => 0,
     }
 }
 
-fn status_json(s: &Shared) -> Vec<u8> {
+/// `since` 给出时，曲线只返回这个时刻之后的采样点（监控页增量刷新，省流量）。
+fn status_json(s: &Shared, since: Option<u64>) -> Vec<u8> {
     let (rooms, finished) = {
         let lobby = s.lobby.lock().unwrap();
         (lobby.rooms.values().map(|e| e.info.lock().unwrap().clone()).collect::<Vec<_>>(), lobby.finished.iter().take(30).cloned().collect::<Vec<_>>())
     };
     let mut window: Vec<f64> = s.frames.lock().unwrap().iter().map(|f| f.1).collect();
-    let history: Vec<Sample> = s.history.lock().unwrap().iter().cloned().collect();
+    let history: Vec<Sample> = s.history.lock().unwrap().iter().filter(|x| since.is_none_or(|t| x.t > t)).cloned().collect();
     let mut m = MatcherStats {
         rooms_playing: rooms.iter().filter(|r| r.state == "playing").count(),
         rooms_waiting: rooms.iter().filter(|r| r.state == "waiting").count(),
         players_online: rooms.iter().map(players_in).sum(),
+        watchers: rooms.iter().map(|r| r.watchers).sum(),
+        lobbies: s.lobbies.load(Ordering::Relaxed),
         matches_total: s.matches_total.load(Ordering::Relaxed),
         connections_total: s.connections_total.load(Ordering::Relaxed),
         rejected_total: s.rejected_total.load(Ordering::Relaxed),
@@ -719,7 +1078,7 @@ fn status_json(s: &Shared) -> Vec<u8> {
         max_rooms: s.cfg.max_rooms,
         frame_budget_ms: FRAME_BUDGET_MS,
         cores: std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1),
-        now: history.last().cloned().unwrap_or_default(),
+        now: s.history.lock().unwrap().back().cloned().unwrap_or_default(),
         history,
         matcher: m,
         rooms,
@@ -798,11 +1157,12 @@ fn serve_http(s: &Shared, mut stream: TcpStream, expected_auth: Option<&str>) ->
     if method != "GET" && method != "HEAD" {
         return respond(&mut stream, "405 Method Not Allowed", "text/plain; charset=utf-8", "", b"GET only");
     }
-    let path = path.split('?').next().unwrap_or("/");
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    let since = query.split('&').find_map(|kv| kv.strip_prefix("since=")).and_then(|v| v.parse::<u64>().ok());
     match path {
         "/" | "/index.html" => respond(&mut stream, "200 OK", "text/html; charset=utf-8", "", INDEX_HTML.as_bytes()),
         "/app.js" => respond(&mut stream, "200 OK", "application/javascript; charset=utf-8", "", APP_JS.as_bytes()),
-        "/api/status" => respond(&mut stream, "200 OK", "application/json; charset=utf-8", "", &status_json(s)),
+        "/api/status" => respond(&mut stream, "200 OK", "application/json; charset=utf-8", "", &status_json(s, since)),
         "/healthz" => respond(&mut stream, "200 OK", "text/plain", "", b"ok"),
         _ => respond(&mut stream, "404 Not Found", "text/plain; charset=utf-8", "", b"not found"),
     }

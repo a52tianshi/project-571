@@ -87,7 +87,7 @@ function renderKpis(st) {
         card("网络", `↓${fmt(s.rx_kbs)} ↑${fmt(s.tx_kbs)}`, "KB/s（整机，不含回环）"),
         card("每帧耗时 P95", `${fmt(m.frame_p95_ms, 2)} ms`, `P50 ${fmt(m.frame_p50_ms, 2)} · P99 ${fmt(m.frame_p99_ms, 2)} · 最大 ${fmt(m.frame_max_ms, 2)}（近 60 秒，预算 ${st.frame_budget_ms} ms）`, frameCls),
         card("可靠性", `${fmt(reliability, 2)}%`, `共 ${m.frames_total} 帧 · 超预算 ${m.over_budget_total} · 晚开始 ${m.late_total}`, relCls),
-        card("对战", `${m.rooms_playing} 局进行中`, `等人 ${m.rooms_waiting} · 在线 ${m.players_online} 人 · 累计 ${m.matches_total} 局 · 上限 ${st.max_rooms} 间`),
+        card("对战", `${m.rooms_playing} 局进行中`, `等人 ${m.rooms_waiting} · 指挥官 ${m.players_online} · 观众 ${m.watchers} · 大厅 ${m.lobbies} 人 · 累计 ${m.matches_total} 局`),
     ].join("");
 }
 function side(name, online, cls) {
@@ -113,10 +113,13 @@ function renderRooms(st) {
       <td>${r.state === "playing" ? `<span class="b">${r.blue_left}</span> : <span class="r">${r.red_left}</span>` : `每方 ${r.size} 连`}</td>
       <td>${frame}</td>
       <td>${issues}</td>
+      <td>${r.tick_ms ? `${r.tick_ms} ms${r.paused ? " · 暂停" : ""}` : "-"}</td>
+      <td>${r.watchers ?? 0}</td>
+      <td>${r.owner ? esc(r.owner) : `<span class="meta">自动配对</span>`}</td>
       <td class="meta">${clock(r.started || r.created)}</td>
     </tr>`;
     });
-    $("rooms").innerHTML = `<table><thead><tr><th>房间</th><th>状态</th><th>蓝方 vs 红方</th><th>进度</th><th>剩余连数</th><th>帧 P95 / 最大 (ms)</th><th>超预算 / 晚开始</th><th>开始</th></tr></thead><tbody>${rows.join("")}</tbody></table>`;
+    $("rooms").innerHTML = `<table><thead><tr><th>房间</th><th>状态</th><th>蓝方 vs 红方</th><th>进度</th><th>剩余连数</th><th>帧 P95 / 最大 (ms)</th><th>超预算 / 晚开始</th><th>每回合</th><th>观众</th><th>房主</th><th>开始</th></tr></thead><tbody>${rows.join("")}</tbody></table>`;
 }
 function renderFinished(st) {
     if (st.finished.length === 0) {
@@ -147,12 +150,17 @@ function renderCharts(st) {
     lines(c("c-frame"), [{ data: h.map((s) => s.frame_p95_ms), color: s1 }, { data: h.map((s) => s.frame_max_ms), color: s2 }], st.frame_budget_ms, 1);
 }
 let last = null;
+/** 曲线数据留在本地，之后每次只取新增的采样点（整段历史有 100 多 KB，每 2 秒全拉一遍太费流量）。 */
+let samples = [];
 async function tick() {
     try {
-        const res = await fetch("/api/status", { cache: "no-store" });
+        const since = samples.length > 0 ? `?since=${samples[samples.length - 1].t}` : "";
+        const res = await fetch(`/api/status${since}`, { cache: "no-store" });
         if (!res.ok)
             throw new Error(`HTTP ${res.status}`);
         const st = (await res.json());
+        samples = samples.concat(st.history).slice(-600);
+        st.history = samples;
         last = st;
         $("dot").className = "dot ok";
         $("meta").textContent = `v${st.version} · 已运行 ${duration(st.uptime_s)} · 对战端口 ${st.game_addr.replace("0.0.0.0", location.hostname)} · 每回合 ${st.tick_ms} ms · ${new Date().toLocaleTimeString()}`;

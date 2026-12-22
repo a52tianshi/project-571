@@ -39,7 +39,46 @@ pub enum ClientMsg {
     /// 对第 `tick` 回合局面的应答（可以是空列表）。
     Orders { tick: i32, orders: Vec<Order> },
     /// 观众连上后的第一条（代替 hello）：只看不指挥。主机模式下每回合收到一份完整局面 `frame`。
-    Watch { name: String },
+    /// 连对战服务器时用 `room` 指定看哪个房间；带上建房时拿到的 `key` 就是房主，可以调速 / 暂停。
+    Watch {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+    },
+    /// 对战服务器大厅：连上后的第一条。之后服务器每秒推一次房间列表 `rooms`，客户端可发下面几条大厅命令。
+    Lobby { name: String },
+    /// 大厅：新建房间，自己当房主。`blue` / `red` 是两边的座位：省略 = 等人连入，或自带 AI 的 ID（easy / medium / hard）。
+    CreateRoom {
+        #[serde(default)]
+        room: Option<String>,
+        #[serde(default)]
+        size: Option<i32>,
+        #[serde(default)]
+        tick_ms: Option<u64>,
+        #[serde(default)]
+        blue: Option<String>,
+        #[serde(default)]
+        red: Option<String>,
+    },
+    /// 大厅（房主）：开局前改某一边的座位。
+    SetSeat {
+        room: String,
+        key: String,
+        side: Faction,
+        #[serde(default)]
+        ai: Option<String>,
+    },
+    /// 大厅（房主）：开始对战，可同时设定每回合毫秒数。
+    StartRoom {
+        room: String,
+        key: String,
+        #[serde(default)]
+        tick_ms: Option<u64>,
+    },
+    /// 大厅（房主）：关闭房间（对局中关闭则对局作废）。
+    CloseRoom { room: String, key: String },
     /// 观众发给主机模式游戏本体的控制命令（暂停、倍速、单步、重开、换流派）。
     Control { cmd: Control },
 }
@@ -88,6 +127,64 @@ pub enum ServerMsg {
     },
     /// 发给观众的完整局面（双方意图都可见），观众读得慢时只保留最新一份。
     Frame(WatchFrame),
+    /// 对战服务器大厅：房间列表（每秒一次）。
+    Rooms {
+        rooms: Vec<RoomInfo>,
+        #[serde(default)]
+        finished: Vec<RoomInfo>,
+    },
+    /// 大厅：房间建好了，`key` 是房主密钥（观战、改座位、开局、调速时带上）。
+    RoomCreated { room: String, key: String },
+    /// 大厅：命令失败的原因。
+    LobbyError { reason: String },
+    /// 对战服务器：观战连接的身份（是否房主）。
+    WatchRole { room: String, owner: bool },
+}
+
+/// 对战服务器上一个房间的概况（大厅列表与后台共用，不含局面细节）。
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct RoomInfo {
+    pub name: String,
+    /// waiting / playing / finished
+    pub state: String,
+    /// 房主昵称；指挥官程序自动配对开的房间为空（凑齐两方自动开打）。
+    pub owner: String,
+    /// 坐在两边的指挥官名字（空 = 空位）。
+    pub blue: String,
+    pub red: String,
+    /// 两边的座位设置：空 = 等人连入，否则为自带 AI 的 ID。
+    #[serde(default)]
+    pub blue_seat: String,
+    #[serde(default)]
+    pub red_seat: String,
+    pub blue_online: bool,
+    pub red_online: bool,
+    pub size: i32,
+    pub tick: i32,
+    pub max_ticks: i32,
+    #[serde(default)]
+    pub tick_ms: u64,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default)]
+    pub watchers: usize,
+    pub blue_left: usize,
+    pub red_left: usize,
+    pub winner: Option<String>,
+    pub reason: String,
+    /// 给房主看的提示（如“还有空位”）。
+    #[serde(default)]
+    pub error: Option<String>,
+    pub created: u64,
+    pub started: u64,
+    pub finished: u64,
+    /// 本房间每帧（游戏本体一回合）耗时：最近一帧 / 最近 60 秒 P95 / 整局最大（毫秒）。
+    pub frame_last_ms: f64,
+    pub frame_p95_ms: f64,
+    pub frame_max_ms: f64,
+    /// 超过 10 ms 预算的帧数、比预定时刻晚了半个回合以上才开始的帧数。
+    pub over_budget: u64,
+    pub late: u64,
 }
 
 /// 观众看到的完整局面。
@@ -503,7 +600,7 @@ struct Outbox {
     skipped: usize,
 }
 
-pub(crate) struct Remote {
+pub struct Remote {
     inbox: mpsc::Receiver<ClientMsg>,
     out: Arc<(Mutex<Outbox>, Condvar)>,
     alive: Arc<AtomicBool>,
@@ -940,6 +1037,11 @@ impl Session {
     /// 当前指挥 `side` 的指挥官名字。
     pub fn side_name(&self, side: Faction) -> &str {
         &self.sides[side_idx(side)].stats.name
+    }
+
+    /// 是否已经发出第一份局面（开局）。
+    pub fn started(&self) -> bool {
+        self.started
     }
 
     pub fn is_over(&self) -> bool {

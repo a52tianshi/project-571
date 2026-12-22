@@ -120,7 +120,7 @@ fn spawn_acceptor(listener: TcpListener, tx: mpsc::Sender<(Remote, String)>) {
                 let line = conn.recv_line(&mut buf, Instant::now() + Duration::from_secs(10)).ok().flatten();
                 let _ = conn.reader.get_ref().set_read_timeout(None);
                 match line.and_then(|l| serde_json::from_str::<ClientMsg>(&l).ok()) {
-                    Some(ClientMsg::Watch { name }) => {
+                    Some(ClientMsg::Watch { name, .. }) => {
                         if let Ok(r) = Remote::spawn(conn, buf, Faction::Blue) {
                             let _ = tx.send((r, name));
                         }

@@ -1,7 +1,9 @@
 //! Project 571 桌面观战程序（egui / eframe，跨平台：macOS / Windows / Linux）。
 //!
-//! 本程序只负责显示与操作，不运行游戏规则：
-//!   - 游戏本体是独立进程 `p571-match --host`（默认由本程序启动，也可用 --connect 连接已在运行的本体）；
+//! 本程序只负责显示与操作，不运行游戏规则。启动后默认进入联网大厅（连 571 官方对战服务器，可换服务器）：
+//! 看房间列表、新建房间（房主设座位：等人 / 服务器 AI / 本机程序，定速度后开局）、进房观战（房主可调速 / 暂停）。
+//! 大厅里也可以选“本机对战”，即下面的本机模式：
+//!   - 游戏本体是独立进程 `p571-match --host`（由本程序启动，也可用 --connect 连接已在运行的本体）；
 //!   - 蓝红双方各由一个独立的指挥官进程指挥（由本体启动）；
 //!   - 本程序以“观众”身份连入本体：每回合收到完整局面，暂停 / 倍速 / 单步 / 重开 / 换流派作为控制命令发给本体。
 //!
@@ -22,6 +24,9 @@
 //!   --demo：自动演示（启动即开打，镜头自动巡游；动鼠标即交还手动控制）
 //!   --cam-hq：镜头站在（--view 那一方）己方大本营身后往敌方看；--cam-yaw <度>：自定镜头朝向
 //!   --connect 127.0.0.1:5800：不启动本体，连接一个已在运行的 `p571-match --host`
+//!   --server 地址:端口：大厅默认连的对战服务器（默认 571 官方服务器）
+//!   --watch 房间名：启动后直接进对战服务器的这个房间观战
+//!   --local：跳过大厅，直接本机对战（给了 --play / --demo / --record / --connect / --blue-cmd 等本机参数时也是）
 
 use eframe::egui::{self, epaint::Mesh, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2};
 use project571_rs::arena::{builtin_ai_name, builtin_ais, ClientMsg, Control, ServerMsg, WatchFrame, WatchUnit};
@@ -33,7 +38,10 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+mod lobby;
 mod view3d;
+use lobby::{speed_label, LobbyUi, SPEEDS};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const HEX: f32 = 10.0; // 世界坐标里一格的“半径”（尖顶六角格中心到顶点）
 const SQRT3: f32 = 1.732_050_8;
@@ -285,18 +293,38 @@ struct Link {
     latest: Arc<Mutex<Option<Arc<WatchFrame>>>>,
     lost: Arc<Mutex<Option<String>>>,
     child: Option<Child>,
+    /// 对战服务器的房间里，本连接是不是房主（本机模式下恒为真：随便控制）。
+    owner: Arc<AtomicBool>,
 }
 
 impl Link {
     fn connect(addr: &str, child: Option<Child>, ctx: egui::Context) -> io::Result<Link> {
-        let stream = TcpStream::connect(addr)?;
+        let link = Link::open(addr, &ClientMsg::Watch { name: "桌面观战".into(), room: None, key: None }, child, ctx)?;
+        link.owner.store(true, Ordering::Relaxed);
+        Ok(link)
+    }
+
+    /// 观战对战服务器上的一个房间；带房主密钥就能调速 / 暂停。
+    fn connect_room(addr: &str, name: &str, room: &str, key: Option<String>, ctx: egui::Context) -> io::Result<Link> {
+        Link::open(addr, &ClientMsg::Watch { name: name.to_string(), room: Some(room.to_string()), key }, None, ctx)
+    }
+
+    fn is_owner(&self) -> bool {
+        self.owner.load(Ordering::Relaxed)
+    }
+
+    fn open(addr: &str, hello: &ClientMsg, child: Option<Child>, ctx: egui::Context) -> io::Result<Link> {
+        use std::net::ToSocketAddrs;
+        let sock = addr.to_socket_addrs()?.next().ok_or_else(|| io::Error::other(format!("解析不了地址 {addr}")))?;
+        let stream = TcpStream::connect_timeout(&sock, std::time::Duration::from_secs(5))?;
         stream.set_nodelay(true)?;
         let mut writer = stream.try_clone()?;
-        let hello = serde_json::to_string(&ClientMsg::Watch { name: "桌面观战".into() }).unwrap();
+        let hello = serde_json::to_string(hello).unwrap();
         writer.write_all(format!("{hello}\n").as_bytes())?;
         let latest = Arc::new(Mutex::new(None));
         let lost = Arc::new(Mutex::new(None));
-        let (latest_r, lost_r) = (latest.clone(), lost.clone());
+        let owner = Arc::new(AtomicBool::new(false));
+        let (latest_r, lost_r, owner_r) = (latest.clone(), lost.clone(), owner.clone());
         std::thread::spawn(move || {
             let mut reader = BufReader::with_capacity(1 << 20, stream);
             let mut line = String::new();
@@ -304,18 +332,25 @@ impl Link {
                 line.clear();
                 match reader.read_line(&mut line) {
                     Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        if let Ok(ServerMsg::Frame(f)) = serde_json::from_str::<ServerMsg>(&line) {
+                    Ok(_) => match serde_json::from_str::<ServerMsg>(&line) {
+                        Ok(ServerMsg::Frame(f)) => {
                             *latest_r.lock().unwrap() = Some(Arc::new(f));
                             ctx.request_repaint();
                         }
-                    }
+                        Ok(ServerMsg::WatchRole { owner, .. }) => owner_r.store(owner, Ordering::Relaxed),
+                        Ok(ServerMsg::End { reason, .. }) => *lost_r.lock().unwrap() = Some(reason),
+                        _ => {}
+                    },
                 }
             }
-            *lost_r.lock().unwrap() = Some("与游戏本体的连接已断开".into());
+            let mut l = lost_r.lock().unwrap();
+            if l.is_none() {
+                *l = Some("与游戏本体的连接已断开".into());
+            }
+            drop(l);
             ctx.request_repaint();
         });
-        Ok(Link { addr: addr.to_string(), writer, latest, lost, child })
+        Ok(Link { addr: addr.to_string(), writer, latest, lost, child, owner })
     }
 
     fn send(&mut self, cmd: Control) {
@@ -337,7 +372,18 @@ impl Drop for Link {
 
 // ---------------------------------------------------------------- 界面
 
+#[derive(PartialEq, Clone, Copy)]
+enum Screen {
+    Lobby,
+    Game,
+}
+
 struct App {
+    screen: Screen,
+    lobby: LobbyUi,
+    /// 正在看的对战服务器房间；None = 本机对战
+    room: Option<String>,
+    opts: Opts,
     link: Option<Link>,
     frame: Option<Arc<WatchFrame>>,
     anim: Anim,
@@ -375,15 +421,28 @@ impl App {
         install_cjk_font(&cc.egui_ctx);
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         let ctx = cc.egui_ctx.clone();
-        let link = match &opts.connect {
-            Some(addr) => Link::connect(addr, None, ctx),
-            None => spawn_host(opts).and_then(|(child, addr)| Link::connect(&addr, Some(child), ctx)),
+        let local = opts.local_mode();
+        let (link, error) = if local {
+            let link = match &opts.connect {
+                Some(addr) => Link::connect(addr, None, ctx.clone()),
+                None => spawn_host(opts).and_then(|(child, addr)| Link::connect(&addr, Some(child), ctx.clone())),
+            };
+            match link {
+                Ok(l) => (Some(l), None),
+                Err(e) => (None, Some(format!("无法连接游戏本体：{e}"))),
+            }
+        } else {
+            (None, None)
         };
-        let (link, error) = match link {
-            Ok(l) => (Some(l), None),
-            Err(e) => (None, Some(format!("无法连接游戏本体：{e}"))),
-        };
-        App {
+        let mut lobby = LobbyUi::new(opts.server.clone());
+        if !local {
+            lobby.connect(&ctx);
+        }
+        let mut app = App {
+            screen: if local { Screen::Game } else { Screen::Lobby },
+            lobby,
+            room: None,
+            opts: opts.clone(),
             link,
             frame: None,
             anim: Anim::default(),
@@ -415,7 +474,11 @@ impl App {
             recorder: opts.record.clone().map(|(path, secs)| Recorder::new(path, secs, opts.record_size, opts.record_until_end)),
             started_at: Instant::now(),
             screenshot: opts.screenshot.clone().filter(|(p, _)| !p.is_empty()),
+        };
+        if let (false, Some(room)) = (local, opts.watch.clone()) {
+            app.enter_room(&room, &ctx);
         }
+        app
     }
 
     fn send(&mut self, cmd: Control) {
@@ -424,25 +487,83 @@ impl App {
         }
     }
 
+    /// 能不能控制对局（本机对战，或对战服务器上自己当房主的房间）。
+    fn can_control(&self) -> bool {
+        self.link.as_ref().is_some_and(|l| l.is_owner())
+    }
+
+    fn reset_view(&mut self) {
+        self.frame = None;
+        self.anim = Anim::default();
+        self.selected = None;
+        self.fit_pending = true;
+        self.auto_fit = true;
+        self.fit3 = true;
+        self.error = None;
+    }
+
+    /// 大厅里点“本机对战”：在本机启动游戏本体。
+    fn start_local(&mut self, ctx: &egui::Context) {
+        self.reset_view();
+        match spawn_host(&self.opts).and_then(|(child, addr)| Link::connect(&addr, Some(child), ctx.clone())) {
+            Ok(l) => {
+                self.link = Some(l);
+                self.room = None;
+                self.screen = Screen::Game;
+            }
+            Err(e) => self.error = Some(format!("无法启动本机游戏本体：{e}")),
+        }
+    }
+
+    fn back_to_lobby(&mut self, ctx: &egui::Context) {
+        self.link = None;
+        self.room = None;
+        self.reset_view();
+        self.screen = Screen::Lobby;
+        if self.lobby.conn.as_ref().is_none_or(|c| !c.state.lock().unwrap().connected) {
+            self.lobby.connect(ctx);
+        }
+    }
+
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         let (paused, tick_ms) = self.frame.as_ref().map(|f| (f.paused, f.tick_ms)).unwrap_or((true, 0));
         let mut cmds = Vec::new();
+        let online = self.room.is_some();
+        let control = self.can_control();
+        // 对战服务器的房间：开局前不能调速（开局速度在房间面板里选）
+        let playing = !online || self.room.as_deref().and_then(|r| self.lobby.room(r)).is_some_and(|r| r.state == "playing");
+        let mut back = false;
         ui.horizontal_wrapped(|ui| {
-            ui.heading("PROJECT 571");
-            ui.separator();
-            if ui.button(if paused { "▶ 继续" } else { "⏸ 暂停" }).clicked() {
-                cmds.push(if paused { Control::Resume } else { Control::Pause });
+            if ui.button("← 大厅").clicked() {
+                back = true;
             }
-            for (label, ms) in [("0.5×", 2000), ("1×", 1000), ("2×", 500), ("4×", 250), ("10×", 100), ("30×", 33)] {
-                if ui.selectable_label(!paused && tick_ms == ms, label).clicked() {
-                    cmds.push(Control::Speed { tick_ms: ms });
-                    cmds.push(Control::Resume);
+            ui.heading("PROJECT 571");
+            if let Some(r) = &self.room {
+                ui.label(format!("房间 {r}"));
+                if !control {
+                    ui.weak("（观战中，只有房主能调速）");
                 }
             }
-            if ui.button("⏭ +1").clicked() {
+            ui.separator();
+            ui.add_enabled_ui(control && playing, |ui| {
+                if ui.button(if paused { "▶ 继续" } else { "⏸ 暂停" }).clicked() {
+                    cmds.push(if paused { Control::Resume } else { Control::Pause });
+                }
+                for (label, ms) in SPEEDS {
+                    if ui.selectable_label(!paused && tick_ms == ms, label).clicked() {
+                        cmds.push(Control::Speed { tick_ms: ms });
+                        cmds.push(Control::Resume);
+                    }
+                }
+            });
+            if online {
+                ui.weak(speed_label(tick_ms));
+            }
+            if !online && ui.button("⏭ +1").clicked() {
                 cmds.push(Control::Step { n: 1 });
             }
             ui.separator();
+            if !online {
             ui.label("规模");
             egui::ComboBox::from_id_salt("size").selected_text(format!("{0} vs {0}", self.size)).show_ui(ui, |ui| {
                 for n in [50, 100, 250, 500, 1000, 2500] {
@@ -455,6 +576,7 @@ impl App {
                 self.fit3 = true;
                 self.fit_pending = true;
                 self.auto_fit = true;
+            }
             }
             if ui.button("适配全图 (F)").clicked() {
                 self.fit_pending = true;
@@ -473,6 +595,10 @@ impl App {
         for c in cmds {
             self.send(c);
         }
+        if back {
+            let ctx = ui.ctx().clone();
+            self.back_to_lobby(&ctx);
+        }
     }
 
     fn side_panel(&mut self, ui: &mut egui::Ui) {
@@ -480,6 +606,10 @@ impl App {
         egui::ScrollArea::vertical().show(ui, |ui| {
             if let Some(err) = &self.error {
                 ui.colored_label(ERROR, err);
+                ui.separator();
+            }
+            if let Some(room) = self.room.clone() {
+                self.room_panel(ui, &room);
                 ui.separator();
             }
             let Some(w) = self.frame.clone() else {
@@ -490,6 +620,7 @@ impl App {
                 ui.colored_label(ERROR, err);
                 ui.separator();
             }
+            if self.room.is_none() {
             ui.heading("AI 难度");
             for (side, label, color, id) in [(Faction::Blue, "蓝方", BLUE_EDGE, &w.blue_doctrine), (Faction::Red, "红方", RED_EDGE, &w.red_doctrine)] {
                 ui.horizontal(|ui| {
@@ -505,6 +636,7 @@ impl App {
                 });
             }
             ui.separator();
+            }
 
             let (mut bu, mut ru, mut bs, mut rs) = (0, 0, 0.0, 0.0);
             for u in &w.units {
@@ -827,6 +959,31 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if let Some((path, after)) = self.screenshot.clone() {
+            if self.started_at.elapsed().as_secs_f32() >= after {
+                self.screenshot = None;
+                ui.ctx().request_screenshot(move |img| {
+                    let [w, h] = img.resolution();
+                    let mut rgba = Vec::with_capacity(w * h * 4);
+                    for p in img.pixels() {
+                        rgba.extend_from_slice(&p.to_array());
+                    }
+                    match std::fs::write(&path, encode_png(w as u32, h as u32, &rgba)) {
+                        Ok(_) => eprintln!("[p571-desktop] 已保存截图 {path}（{w}×{h}）"),
+                        Err(e) => eprintln!("[p571-desktop] 保存截图失败：{e}"),
+                    }
+                    std::process::exit(0);
+                });
+            }
+            ui.ctx().request_repaint();
+        }
+
+        if self.screen == Screen::Lobby {
+            egui::CentralPanel::default().show(ui, |ui| self.lobby_screen(ui));
+            // 房间列表每秒更新一次
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
+            return;
+        }
         // 键盘
         if let Some(l) = self.link.as_ref() {
             if let Some(f) = l.latest.lock().unwrap().take() {
@@ -843,6 +1000,7 @@ impl eframe::App for App {
         let udt = ui.input(|i| i.unstable_dt) * 1000.0;
         self.frame_ms = if self.frame_ms == 0.0 { udt } else { self.frame_ms * 0.95 + udt * 0.05 };
         let (space, n_key, f_key) = ui.input(|i| (i.key_pressed(egui::Key::Space), i.key_pressed(egui::Key::N), i.key_pressed(egui::Key::F)));
+        let (space, n_key) = (space && self.can_control(), n_key && self.can_control() && self.room.is_none());
         if space {
             let paused = self.frame.as_ref().map(|f| f.paused).unwrap_or(true);
             self.send(if paused { Control::Resume } else { Control::Pause });
@@ -863,25 +1021,6 @@ impl eframe::App for App {
             }
             ui.ctx().request_repaint();
         }
-        if let Some((path, after)) = self.screenshot.clone() {
-            if self.started_at.elapsed().as_secs_f32() >= after {
-                self.screenshot = None;
-                ui.ctx().request_screenshot(move |img| {
-                    let [w, h] = img.resolution();
-                    let mut rgba = Vec::with_capacity(w * h * 4);
-                    for p in img.pixels() {
-                        rgba.extend_from_slice(&p.to_array());
-                    }
-                    match std::fs::write(&path, encode_png(w as u32, h as u32, &rgba)) {
-                        Ok(_) => eprintln!("[p571-desktop] 已保存截图 {path}（{w}×{h}）"),
-                        Err(e) => eprintln!("[p571-desktop] 保存截图失败：{e}"),
-                    }
-                    std::process::exit(0);
-                });
-            }
-            ui.ctx().request_repaint();
-        }
-
         egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
         egui::Panel::right("side").resizable(true).default_size(360.0).show(ui, |ui| self.side_panel(ui));
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
@@ -1134,10 +1273,23 @@ struct Opts {
     cam_hq: bool,
     /// 调试用：运行若干秒后把窗口画面存成 PNG 并退出。
     screenshot: Option<(String, f32)>,
+    /// 大厅默认连的对战服务器
+    server: Option<String>,
+    /// 跳过大厅，直接本机对战
+    local: bool,
+    /// 启动后直接进这个房间观战
+    watch: Option<String>,
+}
+
+impl Opts {
+    /// 给了本机对战相关的参数时跳过大厅。
+    fn local_mode(&self) -> bool {
+        self.local || self.connect.is_some() || self.demo || self.record.is_some() || self.blue_cmd.is_some() || self.red_cmd.is_some() || self.play
+    }
 }
 
 fn parse_opts() -> Opts {
-    let mut o = Opts { size: 100, blue: "hard".into(), red: "medium".into(), speed_ms: 1000.0, play: false, blue_cmd: None, red_cmd: None, connect: None, flat: false, view: None, demo: false, record: None, record_size: None, record_until_end: false, window: None, cam_zoom: 1.0, cam_yaw: 0.0, cam_hq: false, screenshot: None };
+    let mut o = Opts { size: 100, blue: "hard".into(), red: "medium".into(), speed_ms: 1000.0, play: false, blue_cmd: None, red_cmd: None, connect: None, flat: false, view: None, demo: false, record: None, record_size: None, record_until_end: false, window: None, cam_zoom: 1.0, cam_yaw: 0.0, cam_hq: false, screenshot: None, server: None, local: false, watch: None };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -1150,6 +1302,13 @@ fn parse_opts() -> Opts {
             "--blue-cmd" => o.blue_cmd = Some(v),
             "--red-cmd" => o.red_cmd = Some(v),
             "--connect" => o.connect = Some(v),
+            "--server" => o.server = Some(v),
+            "--watch" => o.watch = Some(v),
+            "--local" => {
+                o.local = true;
+                i += 1;
+                continue;
+            }
             "--record" => o.record = Some((v, o.record.as_ref().map(|r| r.1).unwrap_or(45.0))),
             "--record-size" => {
                 let p: Vec<usize> = v.split('x').filter_map(|x| x.parse().ok()).collect();
