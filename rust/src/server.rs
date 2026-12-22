@@ -1003,6 +1003,14 @@ fn run_room(s: Arc<Shared>, name: String, info: Arc<Mutex<RoomInfo>>, rx: mpsc::
         for w in &watchers {
             w.remote.post_watch(f.clone());
         }
+        // 这一局记进“最近结束”（房间本身不关）
+        {
+            let mut snap = info.lock().unwrap().clone();
+            snap.state = "finished".into();
+            let mut lobby = s.lobby.lock().unwrap();
+            lobby.finished.push_front(snap);
+            lobby.finished.truncate(FINISHED_KEEP);
+        }
         let mut i = info.lock().unwrap();
         i.state = "waiting".into();
         i.reason = format!("上一局：{}", i.reason);
