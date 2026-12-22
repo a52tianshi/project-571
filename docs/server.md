@@ -18,13 +18,13 @@
 
 ## 后台（HTTP，默认 571 端口）
 
-用 HTTP Basic 认证，用户名 `admin`，密码来自环境变量 `P571_ADMIN_PASSWORD` 或 `--password-file`。
+后台公开、不需要登录（内容只是运行状态和对局概况，没有需要保密的东西）。如果以后要加密码：设环境变量 `P571_ADMIN_PASSWORD`，或用 `--password-file` 指定文件，就会启用 HTTP Basic 认证，用户名 `admin`。
 
 | 路径 | 内容 |
 |---|---|
 | `/` | 监控页（TypeScript 写的单页，源码 `web/admin/src/app.ts`，编译产物嵌在程序里），每 2 秒刷新。 |
 | `/api/status` | 同样数据的 JSON。 |
-| `/healthz` | 健康检查，返回 `ok`，同样需要登录。 |
+| `/healthz` | 健康检查，返回 `ok`。 |
 
 监控页显示：
 
@@ -44,7 +44,7 @@ cd web/admin && npm install && npm run build
 
 # 服务器（无图形界面，不编译桌面程序）
 cd rust && cargo build --release --no-default-features --bin p571-server --bin p571-bot
-P571_ADMIN_PASSWORD=xxx ./target/release/p571-server --game 0.0.0.0:5710 --admin 0.0.0.0:571
+./target/release/p571-server --game 0.0.0.0:5710 --admin 0.0.0.0:571
 ```
 
 更多参数见 `p571-server --help`。普通用户绑定 1024 以下的端口（571）需要先放开一次：
@@ -56,5 +56,4 @@ echo 'net.ipv4.ip_unprivileged_port_start=571' | sudo tee /etc/sysctl.d/60-p571.
 部署脚本是 `deploy/bd.sh`，做以下几件事：
 1. 在本机交叉编译出静态 Linux 程序（`x86_64-unknown-linux-musl`，用 Rust 自带的 `rust-lld` 链接）。服务器上不需要编译器。
 2. 上传到服务器的 `~/apps/project-571/bin`。
-3. 首次部署时生成后台密码 `~/.config/p571/admin-password`。
-4. 用 cron 保活：开机启动，每分钟检查一次进程（`deploy/run.sh`）。
+3. 用 cron 保活：开机启动，每分钟检查一次进程（`deploy/run.sh`）。

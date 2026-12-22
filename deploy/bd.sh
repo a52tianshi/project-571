@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 把对战服务器部署到 VPS（ssh 别名 bd）：本机交叉编译 → 上传程序 → 装 cron 保活 → 重启。
+# 把对战服务器部署到 VPS（ssh 别名 bd）：本机交叉编译 → 上传程序 → 装 cron 保活 → 重启。后台公开，不设密码。
 # 用法：deploy/bd.sh [ssh 主机别名=bd]
 set -euo pipefail
 HOST="${1:-bd}"
@@ -14,15 +14,9 @@ echo "== 上传到 $HOST:~/$DEST"
 ssh "$HOST" "mkdir -p $DEST/bin $DEST/deploy"
 rsync -az "$OUT/p571-server" "$OUT/p571-bot" "$HOST:$DEST/bin.new/"
 rsync -az "$ROOT/deploy/run.sh" "$HOST:$DEST/deploy/"
-echo "== 后台密码与 cron 保活"
+echo "== cron 保活"
 ssh "$HOST" bash -s <<'REMOTE'
 set -e
-mkdir -p ~/.config/p571 && chmod 700 ~/.config/p571
-if [ ! -s ~/.config/p571/admin-password ]; then
-  head -c 18 /dev/urandom | base64 | tr -d '/+=' > ~/.config/p571/admin-password
-  chmod 600 ~/.config/p571/admin-password
-  echo "已生成后台密码：~/.config/p571/admin-password"
-fi
 chmod +x ~/apps/project-571/deploy/run.sh
 ( crontab -l 2>/dev/null | grep -v 'project-571/deploy/run.sh'
   echo '@reboot sleep 30 && $HOME/apps/project-571/deploy/run.sh'
