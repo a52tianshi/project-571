@@ -33,8 +33,6 @@ const FINISHED_KEEP: usize = 100;
 const FRAME_WINDOW_SECS: u64 = 60;
 /// 对局中一方断线超过这么多秒判负。
 const DISCONNECT_GRACE: Duration = Duration::from_secs(30);
-/// 房主建的房间最多等多久开局（秒）。
-const MANUAL_WAIT_SECS: u64 = 1800;
 /// 每回合间隔的允许范围（毫秒）。
 pub const TICK_MS_MIN: u64 = 33;
 pub const TICK_MS_MAX: u64 = 2000;
@@ -54,7 +52,8 @@ pub struct ServerConfig {
     pub default_size: i32,
     pub max_size: i32,
     pub max_rooms: usize,
-    /// 自动配对的房间等对手的时限（秒）。
+    /// 房间多久没动静就自动关闭（秒，默认 300）：等人 / 等开局时没人操作（入座、离座、改设置、开局），
+    /// 或对局中双方都没下任何命令（含暂停着没人管）。
     pub wait_secs: u64,
     /// 后台密码（HTTP Basic，用户名 admin）；None 表示不设密码。
     pub admin_password: Option<String>,
@@ -70,7 +69,7 @@ impl Default for ServerConfig {
             default_size: 100,
             max_size: 250,
             max_rooms: 6,
-            wait_secs: 600,
+            wait_secs: 300,
             admin_password: None,
         }
     }
@@ -633,6 +632,7 @@ fn seat_label(seat: &Seat) -> String {
 #[allow(clippy::too_many_arguments)]
 fn run_room(s: Arc<Shared>, name: String, info: Arc<Mutex<RoomInfo>>, rx: mpsc::Receiver<RoomEvent>, mut size: i32, tick_ms: u64, wants: [Option<String>; 2], manual: bool) {
     let sides = [Faction::Blue, Faction::Red];
+    let idle = Duration::from_secs(s.cfg.wait_secs.max(1));
     let new_world = |size: i32| {
         let t = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(571);
         World::new_scaled_seeded(GameMode::Ext, Doctrine::Balanced, Doctrine::Balanced, size, t, t.rotate_left(17) ^ 0x571)
@@ -688,11 +688,16 @@ fn run_room(s: Arc<Shared>, name: String, info: Arc<Mutex<RoomInfo>>, rx: mpsc::
     loop {
     // ---------------- 等人 / 等房主开局
     let opened = Instant::now();
-    let deadline = Instant::now() + Duration::from_secs(if manual { MANUAL_WAIT_SECS } else { s.cfg.wait_secs });
+    let mut last_activity = Instant::now();
     let mut start_req = false;
     let mut last_push = Instant::now() - Duration::from_secs(1);
     let closed = loop {
-        match rx.recv_timeout(Duration::from_millis(200)) {
+        let ev = rx.recv_timeout(Duration::from_millis(200));
+        // 有人操作（观众进出不算）
+        if matches!(ev, Ok(RoomEvent::Join(_) | RoomEvent::Seat { .. } | RoomEvent::Start { .. } | RoomEvent::Config { .. })) {
+            last_activity = Instant::now();
+        }
+        match ev {
             Ok(RoomEvent::Join(j)) => {
                 let is_bot = j.name.starts_with(BOT_PREFIX);
                 // 能坐的位置：AI 座位只给服务器派的 AI，等人座位只给别人
@@ -733,6 +738,7 @@ fn run_room(s: Arc<Shared>, name: String, info: Arc<Mutex<RoomInfo>>, rx: mpsc::
         for seat in seats.iter_mut() {
             if seat.joiner.as_ref().is_some_and(|j| hung_up(&j.conn)) {
                 seat.joiner = None;
+                last_activity = Instant::now();
                 if let Some(e) = s.lobby.lock().unwrap().rooms.get_mut(&name) {
                     e.seats = e.seats.saturating_sub(1);
                 }
@@ -755,8 +761,8 @@ fn run_room(s: Arc<Shared>, name: String, info: Arc<Mutex<RoomInfo>>, rx: mpsc::
                 break Some("等人时都离开了".to_string());
             }
         }
-        if Instant::now() >= deadline {
-            break Some(if manual { "房主一直没有开局，房间已关闭".into() } else { "等待对手超时，房间已关闭".into() });
+        if last_activity.elapsed() >= idle {
+            break Some(format!("{} 分钟没有动静（没人开局），房间已自动关闭", (idle.as_secs() as f64 / 60.0).ceil()));
         }
         // 刷新概况，给观众推等人画面（每 0.5 秒）
         {
@@ -821,6 +827,7 @@ fn run_room(s: Arc<Shared>, name: String, info: Arc<Mutex<RoomInfo>>, rx: mpsc::
     }
     if !ok {
         end_note = Some("开局时有一方连接失败".into());
+        sess.note = end_note.clone();
         sess.max_ticks = 0;
     }
     sess.start();
@@ -830,6 +837,8 @@ fn run_room(s: Arc<Shared>, name: String, info: Arc<Mutex<RoomInfo>>, rx: mpsc::
     let mut room_frames: VecDeque<(Instant, f64)> = VecDeque::new();
     let (mut over, mut late, mut fmax) = (0u64, 0u64, 0.0f64);
     let mut last_paused_push = Instant::now();
+    let (mut last_batches, mut last_order_at) = (0usize, Instant::now());
+    let mut abandoned = false;
     while !sess.is_over() {
         // 等到下一回合的同时处理房间事件（观众进来、房主关房）
         loop {
@@ -842,6 +851,7 @@ fn run_room(s: Arc<Shared>, name: String, info: Arc<Mutex<RoomInfo>>, rx: mpsc::
                 Ok(RoomEvent::Watch { conn, leftover, owner, side }) => add_watcher(&mut watchers, conn, leftover, owner, side),
                 Ok(RoomEvent::Close) => {
                     end_note = Some("房主关闭了房间，对局作废".into());
+                    sess.note = end_note.clone();
                     sess.max_ticks = sess.world.tick;
                     break;
                 }
@@ -879,6 +889,18 @@ fn run_room(s: Arc<Shared>, name: String, info: Arc<Mutex<RoomInfo>>, rx: mpsc::
         let begin = Instant::now();
         let lateness = begin.saturating_duration_since(next);
         next += interval;
+        // 双方 5 分钟都没下任何命令：没人在玩，对局作废并关房
+        let batches = sess.batches_total();
+        if batches != last_batches {
+            last_batches = batches;
+            last_order_at = begin;
+        } else if begin - last_order_at >= idle {
+            end_note = Some(format!("双方 {} 分钟没有下任何命令，对局作废，房间已自动关闭", (idle.as_secs() as f64 / 60.0).ceil()));
+            sess.note = end_note.clone();
+            abandoned = true;
+            sess.max_ticks = sess.world.tick;
+            break;
+        }
         if paused {
             next = begin + interval;
             if last_paused_push.elapsed() >= Duration::from_millis(500) {
@@ -907,6 +929,7 @@ fn run_room(s: Arc<Shared>, name: String, info: Arc<Mutex<RoomInfo>>, rx: mpsc::
         }
         if gone_since.iter().all(|g| g.is_some_and(|t| begin - t > Duration::from_secs(5))) {
             end_note = Some("双方都断线，对局作废".into());
+            sess.note = end_note.clone();
             sess.max_ticks = sess.world.tick;
         } else {
             for (k, f) in sides.into_iter().enumerate() {
@@ -994,7 +1017,7 @@ fn run_room(s: Arc<Shared>, name: String, info: Arc<Mutex<RoomInfo>>, rx: mpsc::
         }
         seat.kill_bot();
     }
-    if manual {
+    if manual && !abandoned {
         // 回到房间：保留座位设置，自带 AI 重新就位；画面停在这一局的结果上，等房主开下一局
         for k in 0..2 {
             let want = seats[k].want.clone();

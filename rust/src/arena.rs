@@ -870,6 +870,8 @@ pub struct Session {
     ended: bool,
     started: bool,
     pub timing: RoundTiming,
+    /// 非正常结束的原因（房主关房、断线、长时间没动静等）；结束消息里用它代替“达到回合上限”。
+    pub(crate) note: Option<String>,
 }
 
 fn side_idx(f: Faction) -> usize {
@@ -881,14 +883,14 @@ impl Session {
     pub fn new(mut world: World, listener: TcpListener, tick_ms: u64, max_ticks: i32) -> Session {
         world.ai_external = true;
         let empty = || SideSlot { remote: None, stats: SideStats::default(), child: None, rejected: Vec::new() };
-        Session { world, listener: Some(listener), sides: [empty(), empty()], tick_ms, max_ticks, ended: false, started: false, timing: RoundTiming::default() }
+        Session { world, listener: Some(listener), sides: [empty(), empty()], tick_ms, max_ticks, ended: false, started: false, timing: RoundTiming::default(), note: None }
     }
 
     /// 不自带监听端口的对局（对战服务器用）：指挥官由调用方接入后通过 `seat` 放进来。
     pub(crate) fn detached(mut world: World, tick_ms: u64, max_ticks: i32) -> Session {
         world.ai_external = true;
         let empty = || SideSlot { remote: None, stats: SideStats::default(), child: None, rejected: Vec::new() };
-        Session { world, listener: None, sides: [empty(), empty()], tick_ms, max_ticks, ended: false, started: false, timing: RoundTiming::default() }
+        Session { world, listener: None, sides: [empty(), empty()], tick_ms, max_ticks, ended: false, started: false, timing: RoundTiming::default(), note: None }
     }
 
     pub fn addr(&self) -> String {
@@ -1046,6 +1048,11 @@ impl Session {
         &self.sides[side_idx(side)].stats.name
     }
 
+    /// 双方累计送到的命令批次数（判断有没有人在下命令）。
+    pub(crate) fn batches_total(&self) -> usize {
+        self.sides.iter().map(|s| s.stats.batches).sum()
+    }
+
     /// 断开两边指挥官（先送完已排队的消息，如结束消息）。
     pub(crate) fn release_sides(&mut self) {
         for i in 0..2 {
@@ -1134,6 +1141,9 @@ impl Session {
     }
 
     fn reason(&self) -> String {
+        if let Some(n) = &self.note {
+            return n.clone();
+        }
         if self.world.winner.is_some() {
             self.world.win_reason.clone()
         } else {

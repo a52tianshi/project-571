@@ -2,8 +2,9 @@
 //!
 //! 用法：
 //!   p571-server [--game 0.0.0.0:5710] [--admin 0.0.0.0:571] [--tick-ms 200] [--max-ticks 3000]
-//!               [--size 100] [--max-size 250] [--max-rooms 6] [--wait 600] [--password-file 路径]
+//!               [--size 100] [--max-size 250] [--max-rooms 6] [--wait 300] [--password-file 路径]
 //!
+//! --wait：房间多久没动静自动关闭（秒）：没人开局 / 没人操作，或对局中双方都没下命令。
 //! 后台密码：环境变量 P571_ADMIN_PASSWORD 或 --password-file 指定的文件（第一行）；都没有就不设密码。
 //! 自带 AI 对手由同目录的 p571-bot 进程提供（hello 里带 "vs": "easy" / "medium" / "hard"）。
 use project571_rs::server::{run_server, ServerConfig};
