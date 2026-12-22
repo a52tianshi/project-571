@@ -1,54 +1,48 @@
 #!/usr/bin/env python3
-"""最简单的外部指挥官示例（只用 Python 标准库）：每 5 回合让每个连冲向离自己最近的敌军。
+"""最简单的外部指挥官示例：每 5 回合让每个连冲向离自己最近的敌军；一个敌人都看不见时向敌方大本营推进。
+
+依赖：pip install protobuf（协议是 protobuf，收发与增量合并见同目录的 p571.py）。
 
 用法（游戏本体会通过环境变量告诉它连哪里、打哪方）：
-    p571-match --blue "python3 bots/python/charge_bot.py" --red "p571-bot --doctrine counter"
+    p571-match --blue "python3 bots/python/charge_bot.py" --red "p571-bot --doctrine medium"
 也可以单独启动：
     P571_ADDR=127.0.0.1:5800 P571_SIDE=red python3 bots/python/charge_bot.py
+连 571 对战服务器，跟服务器的高级 AI 打：
+    P571_ADDR=157.10.162.210:5710 python3 bots/python/charge_bot.py --vs hard
 
 协议说明见 docs/protocol.md。
 """
-import json
 import os
-import socket
 import sys
 
-addr = os.environ.get("P571_ADDR", "127.0.0.1:5800")
-host, port = addr.rsplit(":", 1)
-side = os.environ.get("P571_SIDE")  # "blue" / "red" / None（不指定）
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from p571 import Connection, Hex, SIDES  # noqa: E402
 
-sock = socket.create_connection((host, int(port)))
-stream = sock.makefile("rwb")
+vs = sys.argv[sys.argv.index("--vs") + 1] if "--vs" in sys.argv else None
+conn = Connection()
+conn.hello("Python·冲锋", vs=vs)
+enemy_hq = None
 
-
-def send(msg):
-    stream.write((json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8"))
-    stream.flush()
-
-
-def hex_distance(a, b):
-    dq, dr = a["q"] - b["q"], a["r"] - b["r"]
-    return (abs(dq) + abs(dr) + abs(dq + dr)) // 2
-
-
-send({"type": "hello", "name": "Python·冲锋", "side": side})
-
-for raw in stream:
-    msg = json.loads(raw)
-    if msg["type"] == "welcome":
-        print(f"[charge_bot] 我是 {msg['side']}，对手：{msg['opponent']}，地图 {msg['cols']}×{msg['rows']}", file=sys.stderr)
-    elif msg["type"] == "observe":
-        me = msg["you"]
-        mine = [u for u in msg["units"] if u["faction"] == me]
-        enemies = [u for u in msg["units"] if u["faction"] != me]
+for msg in conn.messages():
+    kind = msg.WhichOneof("msg")
+    if kind == "welcome":
+        w = msg.welcome
+        me = SIDES[w.side]
+        hq = w.rules.hq_red if me == "blue" else w.rules.hq_blue
+        enemy_hq = Hex(hq.q, hq.r)
+        print(f"[charge_bot] 我是 {me}，对手：{w.opponent}，地图 {w.cols}×{w.rows}", file=sys.stderr)
+    elif kind == "observe":
+        obs, st = msg.observe, conn.state
+        mine, enemies = st.mine(), st.enemies()
         orders = []
-        if enemies and msg["tick"] % 5 == 1:
+        if obs.tick % 5 == 1:
             for u in mine:
-                target = min(enemies, key=lambda e: hex_distance(u["pos"], e["pos"]))
-                orders.append({"unit": u["id"], "move": target["pos"]})
-        for r in msg["rejected"]:
+                target = min(enemies, key=lambda e: u.pos.distance(e.pos)).pos if enemies else enemy_hq
+                orders.append(conn.move(u.id, target))
+        for r in obs.rejected:
             print(f"[charge_bot] 被拒：{r}", file=sys.stderr)
-        send({"type": "orders", "tick": msg["tick"], "orders": orders})
-    elif msg["type"] == "end":
-        print(f"[charge_bot] 结束：第 {msg['tick']} 回合，胜方 {msg['winner']}，{msg['reason']}", file=sys.stderr)
+        conn.orders(obs.tick, orders)
+    elif kind == "end":
+        e = msg.end
+        print(f"[charge_bot] 结束：第 {e.tick} 回合，胜方 {SIDES.get(e.winner, '无')}，{e.reason}", file=sys.stderr)
         break

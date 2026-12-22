@@ -75,36 +75,28 @@ impl LobbyConn {
         let stream = TcpStream::connect_timeout(&sock, std::time::Duration::from_secs(5))?;
         stream.set_nodelay(true)?;
         let mut writer = stream.try_clone()?;
-        let hello = serde_json::to_string(&ClientMsg::Lobby { name: name.to_string() }).unwrap();
-        writer.write_all(format!("{hello}\n").as_bytes())?;
+        writer.write_all(&project571_rs::wire::encode_client(&ClientMsg::Lobby { name: name.to_string() }))?;
         let state = Arc::new(Mutex::new(LobbyState { connected: true, ..Default::default() }));
         let st = state.clone();
         std::thread::spawn(move || {
-            let mut reader = BufReader::new(stream);
-            let mut line = String::new();
-            loop {
-                line.clear();
-                match reader.read_line(&mut line) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        let mut s = st.lock().unwrap();
-                        match serde_json::from_str::<ServerMsg>(&line) {
-                            Ok(ServerMsg::Rooms { rooms, finished }) => {
-                                s.rooms = rooms;
-                                s.finished = finished;
-                            }
-                            Ok(ServerMsg::RoomCreated { room, key }) => {
-                                s.created = Some((room, key));
-                                s.error = None;
-                            }
-                            Ok(ServerMsg::LobbyError { reason }) => s.error = Some(reason),
-                            Ok(ServerMsg::End { reason, .. }) => s.lost = Some(reason),
-                            _ => {}
-                        }
-                        drop(s);
-                        ctx.request_repaint();
+            let mut reader = project571_rs::wire::ServerReader::new(BufReader::new(stream));
+            while let Ok(Some(msg)) = reader.next() {
+                let mut s = st.lock().unwrap();
+                match msg {
+                    ServerMsg::Rooms { rooms, finished } => {
+                        s.rooms = rooms;
+                        s.finished = finished;
                     }
+                    ServerMsg::RoomCreated { room, key } => {
+                        s.created = Some((room, key));
+                        s.error = None;
+                    }
+                    ServerMsg::LobbyError { reason } => s.error = Some(reason),
+                    ServerMsg::End { reason, .. } => s.lost = Some(reason),
+                    _ => {}
                 }
+                drop(s);
+                ctx.request_repaint();
             }
             let mut s = st.lock().unwrap();
             s.connected = false;
@@ -117,9 +109,7 @@ impl LobbyConn {
     }
 
     pub fn send(&mut self, msg: &ClientMsg) {
-        if let Ok(s) = serde_json::to_string(msg) {
-            let _ = self.writer.write_all(format!("{s}\n").as_bytes());
-        }
+        let _ = self.writer.write_all(&project571_rs::wire::encode_client(msg));
     }
 }
 

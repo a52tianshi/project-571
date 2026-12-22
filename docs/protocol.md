@@ -1,14 +1,18 @@
 # 对战协议：游戏本体 + 两个独立指挥官进程
 
-游戏本体（`p571-match`）只负责规则与推进回合；开战后，蓝红双方各由一个**独立进程**指挥。指挥官可以用任何语言写，只要会开 TCP 连接、按行收发 JSON。这样就能：
+游戏本体（`p571-match`，或公网上的对战服务器 `p571-server`）只负责规则与推进回合；开战后，蓝红双方各由一个**独立进程**指挥。指挥官可以用任何语言写，只要会开 TCP 连接、收发 **protobuf** 消息。这样就能：
 
-- **人机**：你写的程序 vs 自带 AI（`p571-bot --doctrine ...`）；
+- **人机**：你写的程序 vs 自带 AI（`p571-bot --doctrine easy|medium|hard`）；
 - **PvP**：两个人各写一个程序互打；
-- **机机**：自带 AI 的不同流派互打。
+- **机机**：自带 AI 互打。
 
 游戏本体对两边一视同仁，不知道也不关心对面是谁。
 
-对应源码：`rust/src/arena.rs`（协议与对战循环）、`rust/src/bin/p571-match.rs`、`rust/src/bin/p571-bot.rs`、示例 `bots/python/charge_bot.py`。
+- **协议定义**：[`proto/p571.proto`](../proto/p571.proto)，是唯一的权威定义，本文只做说明。
+- **对应源码**：`rust/src/wire.rs`（编码、分帧、增量）、`rust/src/arena.rs`（对战循环）、`rust/src/bin/p571-match.rs`、`rust/src/bin/p571-bot.rs`。
+- **Python 示例**：`bots/python/p571.py` 是收发与增量合并的小工具，`bots/python/charge_bot.py` 是一个示例 AI。
+
+> 协议版本 2（2026-12-22 起）：由每行一条 JSON 改为 protobuf，并且局面只发变化。按 100 对 100、每回合 200 ms 实测，每个指挥官每秒从约 210 KB 降到约 11 KB，每个观众从约 190 KB 降到约 14 KB（`cargo run --release --example wire_size`）。
 
 ---
 
@@ -16,68 +20,74 @@
 
 ```bash
 cd rust && cargo build --release
+pip install protobuf          # Python 示例需要
 
 # 自带 AI 互打（游戏本体会自动启动两个指挥官进程）
 ./target/release/p571-match --port 0 \
-  --blue "./target/release/p571-bot --doctrine counter" \
-  --red  "./target/release/p571-bot --doctrine spearhead"
+  --blue "./target/release/p571-bot --doctrine hard" \
+  --red  "./target/release/p571-bot --doctrine medium"
 
 # 你的 Python 程序 vs 自带 AI
 ./target/release/p571-match --port 0 \
   --blue "python3 ../bots/python/charge_bot.py" \
-  --red  "./target/release/p571-bot --doctrine counter"
+  --red  "./target/release/p571-bot --doctrine medium"
 
-# 只开游戏本体，两个指挥官自己在别的终端（或别的机器，需改监听地址）启动
-./target/release/p571-match --port 5800
-P571_ADDR=127.0.0.1:5800 P571_SIDE=blue python3 ../bots/python/charge_bot.py
-./target/release/p571-bot --addr 127.0.0.1:5800 --side red --doctrine spearhead
+# 连 571 对战服务器，跟服务器的高级 AI 打
+P571_ADDR=157.10.162.210:5710 python3 ../bots/python/charge_bot.py --vs hard
 ```
 
-`p571-match` 参数：`--port`（`0` 表示随机端口）、`--size` 每方连数（默认 100）、`--max-ticks`（默认 2000）、`--tick-ms` 每回合间隔（默认 100）、`--seed A,B` 固定开局随机种子、`--blue` / `--red` 自动启动的指挥官命令。
+`p571-match` 参数：
+- `--port`：`0` 表示随机端口；
+- `--size`：每方连数（默认 100）；
+- `--max-ticks`：默认 2000；
+- `--tick-ms`：每回合间隔（默认 100）；
+- `--seed A,B`：固定开局随机种子；
+- `--blue` / `--red`：自动启动的指挥官命令。
 
-用 `--blue` / `--red` 启动的进程会拿到两个环境变量：`P571_ADDR`（要连的地址，如 `127.0.0.1:58425`）和 `P571_SIDE`（`blue` / `red`）。
+用 `--blue` / `--red` 启动的进程会拿到环境变量：
+- `P571_ADDR`：要连的地址，如 `127.0.0.1:58425`；
+- `P571_SIDE`：`blue` / `red`；
+- `P571_ROOM`：仅对战服务器，要进的房间。
 
-自带流派（`p571-bot --doctrine`）：`balanced` 均衡、`spearhead` 弱点突破、`dispersed` 分散、`attrition` 消耗、`counter` 机动防御。
+自带 AI（`p571-bot --doctrine`）：三档难度 `easy` / `medium` / `hard`。也可以直接写具体 AI 的 ID：`encircle`、`recon`、`balanced`、`spearhead`、`dispersed`、`attrition`、`counter`。
 
 ---
 
-## 2. 一局的流程
+## 2. 传输与一局的流程
+
+**分帧**：TCP 上每条消息 = varint 编码的长度（字节数）+ protobuf 消息本体，与官方的 `writeDelimitedTo` / `parseDelimitedFrom` 相同，不压缩。客户端只发 `ClientMsg`，服务器只发 `ServerMsg`，两者都是 `oneof`。
 
 ```
-指挥官 → 本体   {"type":"hello", ...}            连上后第一条
-本体 → 指挥官   {"type":"welcome", ...}          两人都连上后各发一条
+指挥官 → 本体   ClientMsg.hello                 连上后第一条
+本体 → 指挥官   ServerMsg.welcome               两人都连上后各发一条（含规则参数）
 本体每隔 tick_ms 推进一回合：
   执行双方已经送到的全部 orders（按到达顺序，后到的覆盖先到的）
   推进一回合
-  本体 → 双方   {"type":"observe", "tick":N, ...}   立即发出新局面
-指挥官随时   {"type":"orders", "tick":N, ...}      看完局面 N 后回复，下一回合推进前送到就在下一回合生效
-本体 → 双方     {"type":"end", ...}              分出胜负或达到回合上限
+  本体 → 双方   ServerMsg.observe（增量）       立即发出新局面
+指挥官随时   ClientMsg.orders（tick = 依据的局面回合号）
+本体 → 双方     ServerMsg.end                   分出胜负或达到回合上限
 ```
 
 **一律实时结算，不等任何一方**：
 - 命令晚了就晚几回合生效，**AI 慢是 AI 自己的问题**。`orders.tick` 写你依据的那份局面的回合号，本体据此统计你慢了几回合。
-- 对方还没读完上一份局面时，本体会把待发的那份换成最新的（旧的不再发），保证你拿到的总是最新局面；被拒说明会合并到下一份局面里，不会丢。
+- 对方还没读完上一份局面时，本体只发最新的那份；增量是相对"上次实际发给你的"计算的，跳过的回合不影响正确性。被拒说明会合并到下一份局面里，不会丢。
 - `path` 命令迟到时，若部队已沿这条路线走了几步，会自动跳过已走过的那一段。
 - 命令是持续的：部队会一直沿已下达的路线走、一直炮击已指定的目标，直到你改变它。每回合只给需要调整的部队下令即可，也可以不回。
-- 建议：每次读到局面时，先把缓冲里积压的局面都读掉、只处理最新一份（自带的 `p571-bot` 就是这样做的）。
-- 游戏本体的 JSON 解析、序列化和网络收发都在每个连接自己的线程里，本体每回合只做结算；实测 2500 对 2500 时每回合中位数约 1.5 ms、最慢约 9.4 ms，不受指挥官快慢影响。
-- 结束时 `p571-match` 会打印每一方的命令数、被拒数、没送到命令的回合数、命令平均 / 最多晚几回合生效，以及因读得慢被替换掉的局面数。
-
-- 每条消息是**一行** JSON（UTF-8），以 `\n` 结尾。
+- 建议：每次读到局面时，先把缓冲里积压的消息都读掉（每一条都要合并），只按最新的局面出招。自带的 `p571-bot` 就是这样做的。
+- 编码、解码和网络收发都在每个连接自己的线程里，本体每回合只做结算。实测 2500 对 2500 时每回合中位数约 1.5 ms、最慢约 9.4 ms，不受指挥官快慢影响。
+- 结束时 `p571-match` 会打印每一方的统计：命令数、被拒数、没送到命令的回合数、命令平均 / 最多晚几回合生效、因读得慢被替换掉的局面数。
 
 ---
 
-## 3. 消息格式
+## 3. 消息
 
-### hello（指挥官 → 本体）
+字段的完整定义见 `proto/p571.proto`。下面是要点。
 
-```json
-{"type":"hello","name":"我的AI","side":"blue"}
-```
+### Hello（指挥官 → 本体）
 
-`side` 可省略或为 `null`，表示不挑阵营。两人都要求同一方时先到先得，另一人补位。
+`name` 名字；`side` 要求的阵营（`SIDE_NONE` = 不挑）。两人都要求同一方时先到先得，另一人补位。
 
-连**对战服务器**（`p571-server`，见 [server.md](./server.md)）时，hello 还可以带三个可选字段，连本机的 `p571-match` 时会被忽略：
+连**对战服务器**（`p571-server`，见 [server.md](./server.md)）时还可以带三个可选字段。连本机的 `p571-match` 时它们会被忽略：
 
 | 字段 | 含义 |
 |---|---|
@@ -85,70 +95,50 @@ P571_ADDR=127.0.0.1:5800 P571_SIDE=blue python3 ../bots/python/charge_bot.py
 | `vs` | 新开房间，请服务器派自带 AI 当对手：`easy` / `medium` / `hard`。 |
 | `size` | 新开房间时的每方连数，服务器会限制在 50～250。 |
 
-三个都不带时自动配对：进一个正在等人的公开房间，没有就新开一个等人。房间满了、或服务器房间数到了上限时，服务器直接回一条 `end`，`reason` 写明原因，然后断开。
+三个都不带时自动配对：进一个正在等人的公开房间，没有就新开一个等人。房间满了、或服务器房间数到了上限时，服务器直接回一条 `End`，`reason` 写明原因，然后断开。
 
-### welcome（本体 → 指挥官）
+### Welcome（本体 → 指挥官）
 
-```json
-{"type":"welcome","protocol":1,"side":"blue","opponent":"自带AI·机动防御·集火反击",
- "cols":92,"rows":64,"units_per_side":100,
- "rules":{"hex_move_cost":6,
-          "infantry":{"max_strength":100.0,"attack":18.0,"defense":24.0,"range":2,"speed":3},
-          "artillery":{"max_strength":20.0,"attack":16.0,"defense":10.0,"range":10,"speed":2},
-          "max_ticks":2000,"tick_ms":100,
-          "vision_range":10,"hq_blue":{"q":-10,"r":32},"hq_red":{"q":69,"r":31},
-          "entrench_levels":[6,24,72],"entrench_max":3,"entrench_reduction":0.15}}
-```
+内容：`protocol`（当前为 2）、`side`、`opponent`、`cols`、`rows`、`units_per_side`，以及规则参数 `rules`：
+- `hex_move_cost`：走一格的行军点数；
+- `infantry` / `artillery`：兵种模板，包括兵力上限、攻、防、射程、速度；
+- `max_ticks`、`tick_ms`；
+- `vision_range`：战争迷雾的视野半径（格）；
+- `hq_blue` / `hq_red`：双方大本营位置（公开）；
+- `entrench_levels` / `entrench_max` / `entrench_reduction`：战壕规则。连续原地不动 `entrench_levels[k]` 回合达到 k+1 级，默认 6 / 24 / 72 回合，即 30 分钟 / 2 小时 / 6 小时。最高 `entrench_max` 级，每级减免 `entrench_reduction` 的伤害，见 combat-and-stacking.md 第 8 节。
 
-- `vision_range`：战争迷雾的视野半径（格）；`hq_blue` / `hq_red`：双方大本营位置（公开）。
-- `entrench_*`：战壕规则——连续原地不动 `entrench_levels[k]` 回合达到 k+1 级（6 / 24 / 72 回合 = 30 分钟 / 2 小时 / 6 小时），最高 `entrench_max` 级，每级减免 `entrench_reduction` 的伤害（见 combat-and-stacking.md 第 8 节）。
+### Observe（本体 → 指挥官，每回合一条，增量）
 
-### observe（本体 → 指挥官，每回合一条）
+**完整局面**：己方全部存活部队，加上视野内的敌军（**战争迷雾**：己方任一单位 10 格，即 5 km 内）。敌军不带路线、炮击目标、行军进度，意图不可见。
 
-```json
-{"type":"observe","tick":12,"you":"blue",
- "units":[
-   {"id":"b-inf-001","faction":"blue","kind":"infantry","pos":{"q":5,"r":22},"strength":97.2,
-    "path":[{"q":6,"r":22},{"q":7,"r":22}],"move_progress":3,"entrench":0},
-   {"id":"r-art-03","faction":"red","kind":"artillery","pos":{"q":70,"r":24},"strength":20,"path":[],"move_progress":0,"entrench":3}
- ],
- "events":[{"kind":"ranged","at":{"q":40,"r":30},"from":[{"q":48,"r":30}],"summary":"【红方炮击】1 门炮轰击 (55,30)，杀伤 3","destroyed":0}],
- "rejected":["b-art-02：目标距离 12 不在 2..=10 内"]}
-```
+**只发变化**：
+- 每个单位在本连接里有一个 `handle`（编号）。
+- 第一次出现，或离开视野后再出现时，`UnitDelta` 带上 `id`（如 `b-inf-001`）和全部字段；之后只带变了的字段，没带的沿用上一次的值。
+- 路线有两种更新方式：`path` 给出新路线；`path_pop = k` 表示沿原路线走掉了开头 k 格。
+- `clear_bombard` 表示炮击目标被清除。
+- `removed` 列出离开视野或被消灭的单位。
+- 接收方维护一张 `handle → 单位` 表，每条都合并进去，就得到完整局面。Python 见 `p571.py` 的 `State.apply`，Rust 见 `wire::ServerDecoder`。
 
-- `units` 只含存活部队。**战争迷雾**：己方部队全部可见；敌方部队只有在己方任一单位 **10 格（5 km）内** 才出现，且不带 `path`、`bombard_target`、`move_progress`（意图不可见）。看不见的敌军不会出现在 `units` 里。`entrench` 是战壕等级（0～3），看得见的敌军也带这个字段。
-- `events`：上一回合发生的战斗（`ranged` 炮击 / 步兵火力，`melee` 近战），`destroyed` 为该事件歼灭的连数。只保留发生在视野内的事件；`from`（射击来源）只保留视野内的位置——被视野外的炮击中时，你知道挨打了，但看不到炮位。
+**其他字段**：
+- `events`：本回合视野内的交战，`ranged` 是炮击或步兵火力，`melee` 是近战；`destroyed` 为该事件歼灭的连数。`from`（射击来源）只保留视野内的位置：被视野外的炮击中时，你知道挨打了，但看不到炮位。这一项不是增量。
 - `rejected`：上一回合你的命令里被拒绝或被截断的说明。
 
-### orders（指挥官 → 本体）
+### Orders（指挥官 → 本体）
 
-```json
-{"type":"orders","tick":12,"orders":[
-  {"unit":"b-inf-001","move":{"q":30,"r":25}},
-  {"unit":"b-inf-002","path":[{"q":6,"r":23},{"q":7,"r":23}]},
-  {"unit":"b-art-01","bombard":{"q":20,"r":24}},
-  {"unit":"b-inf-003","hold":true}
-]}
-```
-
-`tick` 必须等于刚收到的 `observe.tick`。每条命令只取一种（优先级 `hold` > `bombard` > `path` > `move`）：
+`tick` 写你依据的局面回合号。每条 `Order` 用 `unit`（部队 ID 字符串）指定部队，只取一种命令（优先级 `hold` > `bombard` > `path` > `move_to`）：
 
 | 命令 | 含义 | 何时被拒 |
 |---|---|---|
-| `move` | 前往某格，由引擎寻路。目标有敌军时：炮兵若在射程内直接炮击，步兵走到相邻格后发起近战 | 目标越界 |
-| `path` | 按指定路线走；每步必须与上一步相邻。最后一步可以是敌占格（到相邻格后发起近战） | 第一个不相邻 / 越界的步及之后被截断 |
+| `move_to` | 前往某格，由引擎寻路。目标有敌军时：炮兵若在射程内直接炮击，步兵走到相邻格后发起近战 | 目标越界 |
+| `path` | 按指定路线走（`HexList`，依次 q0 r0 q1 r1 …）；每步必须与上一步相邻。最后一步可以是敌占格，走到相邻格后发起近战 | 第一个不相邻 / 越界的步及之后被截断 |
 | `bombard` | 炮击某格 | 不是炮兵；距离不在 `2..=射程` 内；目标格没有敌军 |
 | `hold` | 原地固守：清空路线与炮击目标 | — |
 
 只能指挥己方存活部队，否则被拒。被拒不影响同一批里的其他命令。
 
-### end（本体 → 指挥官）
+### End（本体 → 指挥官）
 
-```json
-{"type":"end","tick":236,"winner":"blue","reason":"蓝方全歼红方全部 100 个连，赢得会战胜利！"}
-```
-
-`winner` 为 `null` 表示打满回合上限未分胜负。
+`tick`、`winner`（`SIDE_NONE` 表示打满回合上限未分胜负）、`reason`。
 
 ---
 
@@ -165,17 +155,23 @@ P571_ADDR=127.0.0.1:5800 P571_SIDE=blue python3 ../bots/python/charge_bot.py
 
 ## 5. 写自己的指挥官
 
-最小骨架（Python，完整示例见 `bots/python/charge_bot.py`）：
+1. **生成代码**：用 `protoc` 由 `proto/p571.proto` 生成你所用语言的代码。Python 的已经生成好：`bots/python/p571_pb2.py`。
+2. **收发**：按"varint 长度 + 消息"读写。
+3. **维护局面**：把每条 `Observe` 的增量合并进自己的单位表。
+
+最小骨架（Python，用仓库里的 `p571.py`；完整示例见 `bots/python/charge_bot.py`）：
 
 ```python
-sock = socket.create_connection((host, port)); f = sock.makefile("rwb")
-send({"type": "hello", "name": "我的AI", "side": os.environ.get("P571_SIDE")})
-for line in f:
-    msg = json.loads(line)
-    if msg["type"] == "observe":
-        orders = decide(msg)                      # 你的策略
-        send({"type": "orders", "tick": msg["tick"], "orders": orders})
-    elif msg["type"] == "end":
+from p571 import Connection
+conn = Connection()                     # 读 P571_ADDR
+conn.hello("我的AI")                    # 读 P571_SIDE / P571_ROOM
+for msg in conn.messages():
+    kind = msg.WhichOneof("msg")
+    if kind == "observe":
+        st = conn.state                 # 已合并好的完整局面
+        orders = [conn.move(u.id, target) for u in st.mine()]   # 你的策略
+        conn.orders(msg.observe.tick, orders)
+    elif kind == "end":
         break
 ```
 
@@ -185,29 +181,35 @@ for line in f:
 - 盯着 `rejected` 调试。
 - 想复现某一局，用 `--seed A,B` 固定随机种子。
 
-自带 AI 指挥官（`p571-bot`）本身也是按这个协议写的：每回合在自己进程里还原局面、运行内置流派，把结果翻译成 `path` / `bombard` / `hold` 命令发回，可以当作参考实现。
+自带 AI 指挥官（`p571-bot`）本身也是按这个协议写的，可以当作参考实现：每回合在自己进程里还原局面、运行内置 AI，把结果翻译成 `path` / `bombard` / `hold` 命令发回。
 
 ## 6. 观众与主机模式（桌面观战程序就是一个观众）
 
-`p571-match --host` 以主机模式运行：本体自己启动双方指挥官，常驻运行，并在 `--port` 上接受**观众**。
+`p571-match --host` 以主机模式运行：本体自己启动双方指挥官，常驻运行，并在 `--port` 上接受**观众**。对战服务器上的房间也接受观众，见 [server.md](./server.md)。
 
 ```bash
 ./target/release/p571-match --host --port 5800 --size 100 --blue-ai hard --red-ai medium --tick-ms 100 --play
 # 换成自己的程序：--blue "python3 ../bots/python/charge_bot.py"
 ```
 
-启动后标准输出第一行是 `P571_HOST <地址>`。观众的消息（同样每行一条 JSON）：
+启动后标准输出第一行是 `P571_HOST <地址>`。观众的消息：
 
 | 方向 | 消息 | 说明 |
 |---|---|---|
-| 观众 → 本体 | `{"type":"watch","name":"..."}` | 连上后第一条（代替 hello） |
-| 观众 → 本体 | `{"type":"control","cmd":{"action":"pause"}}` | 暂停；另有 `resume` |
-| 观众 → 本体 | `{"type":"control","cmd":{"action":"speed","tick_ms":100}}` | 每回合间隔（10..60000 毫秒） |
-| 观众 → 本体 | `{"type":"control","cmd":{"action":"step","n":1}}` | 暂停并推进 n 回合 |
-| 观众 → 本体 | `{"type":"control","cmd":{"action":"reset","size":1000,"blue":"counter","red":"spearhead"}}` | 重开（字段都可省略，省略则沿用） |
-| 观众 → 本体 | `{"type":"control","cmd":{"action":"doctrine","side":"red","doctrine":"dispersed"}}` | 对局中把一方换成某流派的自带 AI |
-| 本体 → 观众 | `{"type":"frame", ...}` | 完整局面：双方部队（含下一步与炮击目标）、`tile_ctrl`（每格 `b` / `r`）、交战、战报、双方指挥官名字与流派、`paused`、`tick_ms`、`engine_ms` 等，见 `arena::WatchFrame` |
+| 观众 → 本体 | `ClientMsg.watch` | 连上后第一条（代替 hello）。连对战服务器时带 `room`，房主再带 `key` |
+| 观众 → 本体 | `ClientMsg.control`：`pause` / `resume` | 暂停 / 继续 |
+| 观众 → 本体 | `ClientMsg.control`：`speed_tick_ms` | 每回合间隔（毫秒） |
+| 观众 → 本体 | `ClientMsg.control`：`step` | 暂停并推进 n 回合（仅本机主机模式） |
+| 观众 → 本体 | `ClientMsg.control`：`reset` | 重开，字段都可省略，省略则沿用（仅本机主机模式） |
+| 观众 → 本体 | `ClientMsg.control`：`doctrine` | 对局中把一方换成某个自带 AI（仅本机主机模式） |
+| 本体 → 观众 | `ServerMsg.frame`（增量） | 完整局面，见下 |
 
-- 局面有变化（推进、控制命令）才发；观众读得慢时只保留最新一份。
-- 加 `--exit-when-alone` 时，观众全部离开后本体退出（桌面程序启动的本体就是这样，关掉窗口不会留下进程）。
-- 多个观众可同时连入，控制命令对所有观众生效。
+`Frame` 的内容：
+- 双方全部部队，含下一步与炮击目标；单位增量方式同 `Observe`；
+- 交战、战报（只发新增的 `new_logs`）；
+- 地图归属：第一帧发位图 `tile_ctrl`，之后只发翻转的格子 `tile_flips`；
+- 指挥官名字与 AI、`paused`、`tick_ms`、`engine_ms` 等，其中很少变的文字字段只在变化时发。
+
+- 局面有变化（推进、控制命令）才发；观众读得慢时只发最新一份（增量相对上次实际发出的内容）。
+- 加 `--exit-when-alone` 时，观众全部离开后本体退出。桌面程序启动的本体就是这样，关掉窗口不会留下进程。
+- 多个观众可同时连入。本机主机模式下控制命令对所有观众生效；对战服务器上只有房主能调速 / 暂停。

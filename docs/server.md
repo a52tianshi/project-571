@@ -19,18 +19,18 @@
 - **开局**：两边都就位后，房主点"开始对战"，开局速度在房间面板里选。对局中只有房主能调速、暂停 / 继续，其他人只能看。
 - **启动参数**：`--server 地址:端口` 换默认服务器；`--watch 房间名` 启动后直接进这个房间观战；`--local` 跳过大厅、直接本机对战。
 
-### 大厅协议（同一个 5710 端口）
+### 大厅协议（同一个 5710 端口，protobuf，见 `proto/p571.proto`）
 
 | 方向 | 消息 | 说明 |
 |---|---|---|
-| 客户端 → 服务器 | `{"type":"lobby","name":"昵称"}` | 第一条。之后服务器每秒推一次 `{"type":"rooms","rooms":[…],"finished":[…]}` |
-| 客户端 → 服务器 | `{"type":"create_room","room":"可省略","size":100,"tick_ms":200,"blue":null,"red":"hard"}` | 建房。座位写 `null` 表示等人，写 AI ID 表示服务器 AI |
-| 服务器 → 客户端 | `{"type":"room_created","room":"…","key":"房主密钥"}` | |
-| 客户端 → 服务器 | `{"type":"set_seat","room":"…","key":"…","side":"blue","ai":"easy"}` | 房主改座位（`ai` 为 `null` = 等人） |
-| 客户端 → 服务器 | `{"type":"start_room","room":"…","key":"…","tick_ms":100}` | 房主开局 |
-| 客户端 → 服务器 | `{"type":"close_room","room":"…","key":"…"}` | 房主关房；对局中关房，对局作废 |
-| 服务器 → 客户端 | `{"type":"lobby_error","reason":"…"}` | 命令失败 |
-| 客户端 → 服务器 | `{"type":"watch","name":"…","room":"…","key":"可省略"}` | 观战连接的第一条。服务器先回 `{"type":"watch_role","owner":true/false}`，之后每回合推 `frame`。房主可发 `control`：`speed` / `pause` / `resume` |
+| 客户端 → 服务器 | `ClientMsg.lobby { name }` | 第一条。之后服务器每秒推一次 `ServerMsg.rooms { rooms, finished }` |
+| 客户端 → 服务器 | `ClientMsg.create_room { room?, size?, tick_ms?, blue?, red? }` | 建房。座位不填表示等人，填 AI ID 表示服务器 AI |
+| 服务器 → 客户端 | `ServerMsg.room_created { room, key }` | `key` 是房主密钥 |
+| 客户端 → 服务器 | `ClientMsg.set_seat { room, key, side, ai? }` | 房主改座位（`ai` 不填 = 等人） |
+| 客户端 → 服务器 | `ClientMsg.start_room { room, key, tick_ms? }` | 房主开局 |
+| 客户端 → 服务器 | `ClientMsg.close_room { room, key }` | 房主关房；对局中关房，对局作废 |
+| 服务器 → 客户端 | `ServerMsg.lobby_error { reason }` | 命令失败 |
+| 客户端 → 服务器 | `ClientMsg.watch { name, room, key? }` | 观战连接的第一条。服务器先回 `watch_role { owner }`，之后每回合推 `frame`（增量）。房主可发 `control`：`speed_tick_ms` / `pause` / `resume` |
 
 ## 房间
 

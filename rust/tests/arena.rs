@@ -2,7 +2,8 @@
 
 use project571_rs::arena::*;
 use project571_rs::engine::*;
-use std::io::{BufRead, BufReader, Write};
+use project571_rs::wire::{encode_client, ServerReader};
+use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -41,17 +42,12 @@ fn hand_written_client_gets_rejections_for_illegal_orders() {
 
     let stream = TcpStream::connect(&addr).unwrap();
     let mut w = stream.try_clone().unwrap();
-    let mut r = BufReader::new(stream);
-    writeln!(w, r#"{{"type":"hello","name":"手写","side":"red"}}"#).unwrap();
-    let mut line = String::new();
+    let mut r = ServerReader::new(stream);
+    w.write_all(&encode_client(&ClientMsg::Hello { name: "手写".into(), side: Some(Faction::Red), room: None, vs: None, size: None })).unwrap();
     let (mut saw_not_mine, mut saw_not_art) = (false, false);
     let mut observed = 0;
-    loop {
-        line.clear();
-        if r.read_line(&mut line).unwrap() == 0 {
-            break;
-        }
-        match serde_json::from_str::<ServerMsg>(&line).unwrap() {
+    while let Some(msg) = r.next().unwrap() {
+        match msg {
             ServerMsg::Welcome { side, rules, .. } => {
                 assert_eq!(side, Faction::Red, "要求红方应被满足");
                 assert_eq!(rules.tick_ms, 100);
@@ -71,7 +67,7 @@ fn hand_written_client_gets_rejections_for_illegal_orders() {
                     Order { unit: enemy_id.into(), hold: true, ..Default::default() },
                     Order { unit: my_inf.id.clone(), bombard: Some(my_inf.pos.neighbors()[0]), ..Default::default() },
                 ];
-                writeln!(w, "{}", serde_json::to_string(&ClientMsg::Orders { tick: obs.tick, orders }).unwrap()).unwrap();
+                w.write_all(&encode_client(&ClientMsg::Orders { tick: obs.tick, orders })).unwrap();
             }
             ServerMsg::Frame(_) => panic!("指挥官不应收到观众局面"),
             ServerMsg::End { tick, .. } => {
@@ -98,18 +94,13 @@ fn realtime_engine_is_not_slowed_by_a_slow_controller() {
     let slow = thread::spawn(move || {
         let stream = TcpStream::connect(&addr).unwrap();
         let mut w = stream.try_clone().unwrap();
-        let mut r = BufReader::new(stream);
-        writeln!(w, r#"{{"type":"hello","name":"慢","side":"blue"}}"#).unwrap();
-        let mut line = String::new();
-        loop {
-            line.clear();
-            if r.read_line(&mut line).unwrap_or(0) == 0 {
-                break;
-            }
-            match serde_json::from_str::<ServerMsg>(&line).unwrap() {
+        let mut r = ServerReader::new(stream);
+        w.write_all(&encode_client(&ClientMsg::Hello { name: "慢".into(), side: Some(Faction::Blue), room: None, vs: None, size: None })).unwrap();
+        while let Ok(Some(msg)) = r.next() {
+            match msg {
                 ServerMsg::Observe(obs) => {
                     thread::sleep(Duration::from_millis(150));
-                    let _ = writeln!(w, "{}", serde_json::to_string(&ClientMsg::Orders { tick: obs.tick, orders: vec![] }).unwrap());
+                    let _ = w.write_all(&encode_client(&ClientMsg::Orders { tick: obs.tick, orders: vec![] }));
                 }
                 ServerMsg::End { .. } => break,
                 _ => {}

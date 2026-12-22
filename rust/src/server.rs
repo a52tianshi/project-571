@@ -263,7 +263,7 @@ pub fn run_server(cfg: ServerConfig) -> io::Result<()> {
 // ---------------------------------------------------------------- 握手与匹配
 
 fn reject(mut conn: Conn, reason: &str) {
-    let _ = conn.send(&ServerMsg::End { tick: 0, winner: None, reason: reason.to_string() });
+    let _ = conn.send_server(&ServerMsg::End { tick: 0, winner: None, reason: reason.to_string() });
 }
 
 fn clean_name(name: &str, fallback: &str) -> String {
@@ -282,11 +282,11 @@ fn handshake(s: &Arc<Shared>, stream: TcpStream) -> io::Result<()> {
     let local_bot = stream.peer_addr().map(|a| a.ip().is_loopback()).unwrap_or(false);
     let mut conn = Conn::new(stream)?;
     let mut buf = Vec::new();
-    let line = conn.recv_line(&mut buf, Instant::now() + Duration::from_secs(10))?;
+    let msg = conn.recv_client(&mut buf, Instant::now() + Duration::from_secs(10)).ok().flatten();
     conn.reader.get_ref().set_read_timeout(None)?;
-    let Some(msg) = line.and_then(|l| serde_json::from_str::<ClientMsg>(&l).ok()) else {
+    let Some(msg) = msg else {
         s.rejected_total.fetch_add(1, Ordering::Relaxed);
-        reject(conn, "第一条消息必须是 hello / lobby / watch（见 docs/protocol.md）");
+        reject(conn, "第一条消息必须是 hello / lobby / watch（protobuf，见 docs/protocol.md）");
         return Ok(());
     };
     match msg {
@@ -394,6 +394,13 @@ fn open_room(s: &Arc<Shared>, wanted: Option<String>, size: Option<i32>, tick_ms
         }
     }
     let mut lobby = s.lobby.lock().unwrap();
+    // 自动配对：在同一把锁里再找一次正在等人的公开房间（两个人同时连进来时，避免各开一间）
+    if public {
+        if let Some((n, e)) = lobby.rooms.iter_mut().find(|(_, e)| e.public && e.seats == 1) {
+            e.seats += 1;
+            return Ok((n.clone(), String::new(), e.tx.clone()));
+        }
+    }
     if lobby.rooms.len() >= s.cfg.max_rooms {
         return Err(format!("服务器房间数已达上限 {}，请稍后再试", s.cfg.max_rooms));
     }
@@ -464,12 +471,12 @@ fn lobby_session(s: &Arc<Shared>, mut conn: Conn, mut buf: Vec<u8>, name: String
                 let lobby = s.lobby.lock().unwrap();
                 (lobby.rooms.values().map(|e| e.info.lock().unwrap().clone()).collect::<Vec<_>>(), lobby.finished.iter().take(10).cloned().collect::<Vec<_>>())
             };
-            conn.send(&ServerMsg::Rooms { rooms, finished })?;
+            conn.send_server(&ServerMsg::Rooms { rooms, finished })?;
             next_push = Instant::now() + Duration::from_secs(1);
         }
-        let Some(line) = conn.recv_line(&mut buf, next_push)? else { continue };
-        let Ok(msg) = serde_json::from_str::<ClientMsg>(&line) else {
-            conn.send(&ServerMsg::LobbyError { reason: "看不懂的大厅命令".into() })?;
+        let Some(frame) = conn.recv_frame(&mut buf, next_push)? else { continue };
+        let Ok(msg) = crate::wire::decode_client(&frame) else {
+            conn.send_server(&ServerMsg::LobbyError { reason: "看不懂的大厅命令".into() })?;
             continue;
         };
         let reply = match msg {
@@ -478,7 +485,7 @@ fn lobby_session(s: &Arc<Shared>, mut conn: Conn, mut buf: Vec<u8>, name: String
                     Some(r) => match clean_room_name(&r) {
                         Some(n) => Some(n),
                         None => {
-                            conn.send(&ServerMsg::LobbyError { reason: "房间名只能用字母、数字、汉字和 - _ .".into() })?;
+                            conn.send_server(&ServerMsg::LobbyError { reason: "房间名只能用字母、数字、汉字和 - _ .".into() })?;
                             continue;
                         }
                     },
@@ -495,7 +502,7 @@ fn lobby_session(s: &Arc<Shared>, mut conn: Conn, mut buf: Vec<u8>, name: String
             _ => ServerMsg::LobbyError { reason: "大厅里不能发这条消息".into() },
         };
         if !matches!(reply, ServerMsg::Rooms { .. }) {
-            conn.send(&reply)?;
+            conn.send_server(&reply)?;
         }
         next_push = Instant::now(); // 命令之后马上推一次最新列表
     }

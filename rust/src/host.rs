@@ -117,9 +117,9 @@ fn spawn_acceptor(listener: TcpListener, tx: mpsc::Sender<(Remote, String)>) {
                 let _ = stream.set_nodelay(true);
                 let Ok(mut conn) = Conn::new(stream) else { return };
                 let mut buf = Vec::new();
-                let line = conn.recv_line(&mut buf, Instant::now() + Duration::from_secs(10)).ok().flatten();
+                let msg = conn.recv_client(&mut buf, Instant::now() + Duration::from_secs(10)).ok().flatten();
                 let _ = conn.reader.get_ref().set_read_timeout(None);
-                match line.and_then(|l| serde_json::from_str::<ClientMsg>(&l).ok()) {
+                match msg {
                     Some(ClientMsg::Watch { name, .. }) => {
                         if let Ok(r) = Remote::spawn(conn, buf, Faction::Blue) {
                             let _ = tx.send((r, name));

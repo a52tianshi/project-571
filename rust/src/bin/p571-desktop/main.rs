@@ -319,28 +319,27 @@ impl Link {
         let stream = TcpStream::connect_timeout(&sock, std::time::Duration::from_secs(5))?;
         stream.set_nodelay(true)?;
         let mut writer = stream.try_clone()?;
-        let hello = serde_json::to_string(hello).unwrap();
-        writer.write_all(format!("{hello}\n").as_bytes())?;
+        writer.write_all(&project571_rs::wire::encode_client(hello))?;
         let latest = Arc::new(Mutex::new(None));
         let lost = Arc::new(Mutex::new(None));
         let owner = Arc::new(AtomicBool::new(false));
         let (latest_r, lost_r, owner_r) = (latest.clone(), lost.clone(), owner.clone());
         std::thread::spawn(move || {
-            let mut reader = BufReader::with_capacity(1 << 20, stream);
-            let mut line = String::new();
+            let mut reader = project571_rs::wire::ServerReader::new(BufReader::with_capacity(1 << 20, stream));
             loop {
-                line.clear();
-                match reader.read_line(&mut line) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => match serde_json::from_str::<ServerMsg>(&line) {
-                        Ok(ServerMsg::Frame(f)) => {
-                            *latest_r.lock().unwrap() = Some(Arc::new(f));
-                            ctx.request_repaint();
-                        }
-                        Ok(ServerMsg::WatchRole { owner, .. }) => owner_r.store(owner, Ordering::Relaxed),
-                        Ok(ServerMsg::End { reason, .. }) => *lost_r.lock().unwrap() = Some(reason),
-                        _ => {}
-                    },
+                match reader.next() {
+                    Ok(Some(ServerMsg::Frame(f))) => {
+                        *latest_r.lock().unwrap() = Some(Arc::new(f));
+                        ctx.request_repaint();
+                    }
+                    Ok(Some(ServerMsg::WatchRole { owner, .. })) => owner_r.store(owner, Ordering::Relaxed),
+                    Ok(Some(ServerMsg::End { reason, .. })) => *lost_r.lock().unwrap() = Some(reason),
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(e) => {
+                        *lost_r.lock().unwrap() = Some(format!("连接出错：{e}"));
+                        break;
+                    }
                 }
             }
             let mut l = lost_r.lock().unwrap();
@@ -354,9 +353,7 @@ impl Link {
     }
 
     fn send(&mut self, cmd: Control) {
-        if let Ok(s) = serde_json::to_string(&ClientMsg::Control { cmd }) {
-            let _ = self.writer.write_all(format!("{s}\n").as_bytes());
-        }
+        let _ = self.writer.write_all(&project571_rs::wire::encode_client(&ClientMsg::Control { cmd }));
     }
 }
 

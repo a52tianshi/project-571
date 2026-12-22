@@ -1,0 +1,330 @@
+// Project 571 对战协议（protobuf，proto3）。
+//
+// 传输：TCP。每条消息 = varint 编码的长度（字节数）+ 消息本体，
+// 与 protobuf 官方的 writeDelimitedTo / parseDelimitedFrom（Python 里是 _VarintBytes + SerializeToString）相同。
+// 客户端（指挥官 / 观众 / 大厅）只发 ClientMsg，游戏本体 / 对战服务器只发 ServerMsg。不压缩。
+//
+// 增量：局面（Observe）与观战画面（Frame）只发变化。
+// - 每条连接里，单位用 handle（本连接内的编号）标识。单位第一次出现（或离开视野后再出现）时带上 id 与全部字段；
+//   之后只带变化了的字段，没带的字段沿用上一次的值。
+// - removed 列出离开视野或被消灭的单位 handle。
+// - 接收方维护一份“当前局面”，每收到一条就把变化合并进去，得到完整局面（见 docs/protocol.md 的示例代码）。
+// 规则参数、命令、大厅消息都是普通消息，没有增量。
+
+syntax = "proto3";
+
+package p571;
+
+enum Side {
+  SIDE_NONE = 0;
+  BLUE = 1;
+  RED = 2;
+}
+
+enum UnitKind {
+  INFANTRY = 0;
+  ARTILLERY = 1;
+}
+
+// 六角格轴坐标。
+message Hex {
+  sint32 q = 1;
+  sint32 r = 2;
+}
+
+// 一串格子：依次 q0 r0 q1 r1 …
+message HexList {
+  repeated sint32 qr = 1;
+}
+
+message Empty {}
+
+// ======================================================== 客户端 → 服务器
+
+message ClientMsg {
+  oneof msg {
+    Hello hello = 1;
+    Orders orders = 2;
+    Watch watch = 3;
+    Control control = 4;
+    Lobby lobby = 5;
+    CreateRoom create_room = 6;
+    SetSeat set_seat = 7;
+    StartRoom start_room = 8;
+    CloseRoom close_room = 9;
+  }
+}
+
+// 指挥官连上后的第一条。side 不填 = 不挑阵营。
+// room / vs / size 只对对战服务器有效：进指定房间 / 新开房间请服务器派自带 AI 当对手 / 新开房间的每方连数。
+message Hello {
+  string name = 1;
+  Side side = 2;
+  optional string room = 3;
+  optional string vs = 4;
+  optional int32 size = 5;
+}
+
+// 一条命令。只取其一，优先级 hold > bombard > path > move_to。
+message Order {
+  string unit = 1;           // 部队 ID，如 b-inf-001（见 UnitDelta.id）
+  bool hold = 2;             // 原地固守：清空路线与炮击目标
+  optional Hex bombard = 3;  // 炮击某格（仅炮兵）
+  HexList path = 4;          // 按指定路线走（有这个字段即生效）
+  optional Hex move_to = 5;  // 前往某格，由引擎寻路
+}
+
+// 对第 tick 回合局面的应答（可以是空列表）。
+message Orders {
+  int32 tick = 1;
+  repeated Order orders = 2;
+}
+
+// 观众连上后的第一条。连对战服务器时 room 指定房间，带上建房得到的 key 就是房主（可调速 / 暂停）。
+message Watch {
+  string name = 1;
+  optional string room = 2;
+  optional string key = 3;
+}
+
+// 观众的控制命令（本机主机模式全部有效；对战服务器上只有房主的 pause / resume / speed 有效）。
+message Control {
+  oneof cmd {
+    Empty pause = 1;
+    Empty resume = 2;
+    uint64 speed_tick_ms = 3;  // 每回合间隔（毫秒）
+    uint32 step = 4;           // 暂停并推进 n 回合
+    Reset reset = 5;
+    SetDoctrine doctrine = 6;
+  }
+}
+
+message Reset {
+  optional int32 size = 1;
+  optional string blue = 2;
+  optional string red = 3;
+}
+
+message SetDoctrine {
+  Side side = 1;
+  string doctrine = 2;
+}
+
+// 大厅：连上后的第一条。之后服务器每秒推一次 Rooms。
+message Lobby {
+  string name = 1;
+}
+
+// 大厅：新建房间（自己当房主）。blue / red 是座位：不填 = 等人连入，否则为自带 AI 的 ID（easy / medium / hard）。
+message CreateRoom {
+  optional string room = 1;
+  optional int32 size = 2;
+  optional uint64 tick_ms = 3;
+  optional string blue = 4;
+  optional string red = 5;
+}
+
+message SetSeat {
+  string room = 1;
+  string key = 2;
+  Side side = 3;
+  optional string ai = 4;
+}
+
+message StartRoom {
+  string room = 1;
+  string key = 2;
+  optional uint64 tick_ms = 3;
+}
+
+message CloseRoom {
+  string room = 1;
+  string key = 2;
+}
+
+// ======================================================== 服务器 → 客户端
+
+message ServerMsg {
+  oneof msg {
+    Welcome welcome = 1;
+    Observe observe = 2;
+    End end = 3;
+    Frame frame = 4;
+    Rooms rooms = 5;
+    RoomCreated room_created = 6;
+    LobbyError lobby_error = 7;
+    WatchRole watch_role = 8;
+  }
+}
+
+message Template {
+  double max_strength = 1;
+  double attack = 2;
+  double defense = 3;
+  int32 range = 4;
+  int32 speed = 5;
+}
+
+// 固定规则参数，开局发一次。
+message Rules {
+  int32 hex_move_cost = 1;
+  Template infantry = 2;
+  Template artillery = 3;
+  int32 max_ticks = 4;
+  uint64 tick_ms = 5;
+  int32 vision_range = 6;
+  Hex hq_blue = 7;
+  Hex hq_red = 8;
+  repeated int32 entrench_levels = 9;
+  int32 entrench_max = 10;
+  double entrench_reduction = 11;
+}
+
+message Welcome {
+  uint32 protocol = 1;
+  Side side = 2;
+  string opponent = 3;
+  int32 cols = 4;
+  int32 rows = 5;
+  int32 units_per_side = 6;
+  Rules rules = 7;
+}
+
+// 指挥官看到的一个单位的变化。
+message UnitDelta {
+  uint32 handle = 1;
+  optional string id = 2;
+  optional Side faction = 3;
+  optional UnitKind kind = 4;
+  optional Hex pos = 5;
+  optional float strength = 6;
+  HexList path = 7;                // 有这个字段 = 路线变了（空 = 没有路线）；敌军永远没有路线
+  optional Hex bombard_target = 8;
+  bool clear_bombard = 9;          // 炮击目标被清除
+  optional int32 move_progress = 10;
+  optional int32 entrench = 11;
+  uint32 path_pop = 12;            // 路线从头去掉这么多格（走完了几步；有 path 字段时不用）
+}
+
+message Event {
+  string kind = 1;
+  Hex at = 2;
+  HexList from = 3;
+  string summary = 4;
+  int32 destroyed = 5;
+}
+
+// 每回合发给一方的局面（增量）：视野内的敌军 + 己方全部单位。
+message Observe {
+  int32 tick = 1;
+  Side you = 2;
+  repeated UnitDelta units = 3;
+  repeated uint32 removed = 4;
+  repeated Event events = 5;       // 本回合视野内发生的交战（不是增量）
+  repeated string rejected = 6;    // 上一回合被拒绝或被截断的命令说明
+}
+
+message End {
+  int32 tick = 1;
+  Side winner = 2;
+  string reason = 3;
+}
+
+// 观众看到的一个单位的变化。
+message WatchUnitDelta {
+  uint32 handle = 1;
+  optional string id = 2;
+  optional string name = 3;
+  optional Side faction = 4;
+  optional UnitKind kind = 5;
+  optional Hex pos = 6;
+  optional float strength = 7;
+  optional Hex next = 8;            // 下一步要去的格子
+  bool clear_next = 9;
+  optional uint32 path_len = 10;
+  optional Hex bombard_target = 11;
+  bool clear_bombard = 12;
+  optional int32 move_progress = 13;
+  optional int32 entrench = 14;
+}
+
+// 观众看到的完整局面（增量）。optional 的文字字段只在变化时发。
+message Frame {
+  int32 tick = 1;
+  int32 cols = 2;
+  int32 rows = 3;
+  int32 per_side = 4;
+  optional string title = 5;
+  optional string blue_name = 6;
+  optional string red_name = 7;
+  optional string blue_doctrine = 8;
+  optional string red_doctrine = 9;
+  bool paused = 10;
+  uint64 tick_ms = 11;
+  Side winner = 12;
+  optional string win_reason = 13;
+  int32 blue_lost = 14;
+  int32 red_destroyed = 15;
+  repeated WatchUnitDelta units = 16;
+  repeated uint32 removed = 17;
+  bytes tile_ctrl = 18;              // 全量归属位图（按行优先，1 = 红方）；只在第一帧发
+  repeated uint32 tile_flips = 19;   // 归属翻转的格子序号
+  repeated Event events = 20;        // 本回合的交战（不是增量）
+  repeated string new_logs = 21;     // 新增战报（最新的在前）
+  double engine_ms = 22;
+  optional string error = 23;        // 变化时发，空字符串 = 清除
+  Hex hq_blue = 24;
+  Hex hq_red = 25;
+  int32 vision_range = 26;
+}
+
+// 对战服务器上一个房间的概况。
+message RoomInfo {
+  string name = 1;
+  string state = 2;  // waiting / playing / finished
+  string owner = 3;
+  string blue = 4;
+  string red = 5;
+  string blue_seat = 6;
+  string red_seat = 7;
+  bool blue_online = 8;
+  bool red_online = 9;
+  int32 size = 10;
+  int32 tick = 11;
+  int32 max_ticks = 12;
+  uint64 tick_ms = 13;
+  bool paused = 14;
+  uint32 watchers = 15;
+  uint32 blue_left = 16;
+  uint32 red_left = 17;
+  optional string winner = 18;
+  string reason = 19;
+  optional string error = 20;
+  uint64 created = 21;
+  uint64 started = 22;
+  uint64 finished = 23;
+  double frame_last_ms = 24;
+  double frame_p95_ms = 25;
+  double frame_max_ms = 26;
+  uint64 over_budget = 27;
+  uint64 late = 28;
+}
+
+message Rooms {
+  repeated RoomInfo rooms = 1;
+  repeated RoomInfo finished = 2;
+}
+
+message RoomCreated {
+  string room = 1;
+  string key = 2;
+}
+
+message LobbyError {
+  string reason = 1;
+}
+
+message WatchRole {
+  string room = 1;
+  bool owner = 2;
+}

@@ -25,7 +25,7 @@ cd rust && cargo build --release
 
 ## 程序对战（游戏本体 + 两个独立指挥官进程）
 
-游戏本体只管规则和推进回合，蓝红双方各由一个独立进程下令，指挥官可以用任何语言写（TCP + 每行一条 JSON）。人机、PvP、机机都走同一套流程，详见 [`docs/protocol.md`](./docs/protocol.md)。
+游戏本体只管规则和推进回合，蓝红双方各由一个独立进程下令，指挥官可以用任何语言写（TCP + protobuf，定义在 `proto/p571.proto`，局面只发变化）。人机、PvP、机机都走同一套流程，详见 [`docs/protocol.md`](./docs/protocol.md)。
 
 ```bash
 cd rust && cargo build --release

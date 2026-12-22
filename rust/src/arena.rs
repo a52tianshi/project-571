@@ -4,7 +4,7 @@
 use crate::engine::*;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,7 +13,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 // ---------------------------------------------------------------- 消息
 
@@ -424,7 +424,7 @@ pub fn plan_doctrine(local: &mut World, me: Faction, d: Doctrine) -> Vec<Order> 
     orders
 }
 
-// ---------------------------------------------------------------- 按行读写（指挥官侧与握手用）
+// ---------------------------------------------------------------- 收发（指挥官侧与握手用）：protobuf，varint 长度前缀，见 wire.rs
 
 pub(crate) struct Conn {
     pub(crate) reader: BufReader<TcpStream>,
@@ -438,14 +438,17 @@ impl Conn {
         Ok(Conn { reader: BufReader::new(stream), writer })
     }
 
-    pub(crate) fn send<T: Serialize>(&mut self, msg: &T) -> io::Result<()> {
-        let mut line = serde_json::to_vec(msg).map_err(io::Error::other)?;
-        line.push(b'\n');
-        self.writer.write_all(&line)
+    pub(crate) fn send_client(&mut self, msg: &ClientMsg) -> io::Result<()> {
+        self.writer.write_all(&crate::wire::encode_client(msg))
     }
 
-    /// 不阻塞：把套接字里已经到达的数据全部读进缓冲，返回其中所有完整的行。
-    fn drain_lines(&mut self, buf: &mut Vec<u8>) -> io::Result<Vec<String>> {
+    /// 发一条不需要增量的服务器消息（welcome / end / 大厅消息）。
+    pub(crate) fn send_server(&mut self, msg: &ServerMsg) -> io::Result<()> {
+        self.writer.write_all(&crate::wire::ServerEncoder::new().encode(msg))
+    }
+
+    /// 不阻塞：把套接字里已经到达的数据全部读进缓冲，返回其中所有完整的消息。
+    fn drain_frames(&mut self, buf: &mut Vec<u8>) -> io::Result<Vec<Vec<u8>>> {
         self.reader.get_ref().set_nonblocking(true)?;
         let mut eof = false;
         let mut failure = None;
@@ -468,19 +471,21 @@ impl Conn {
         if let Some(e) = failure {
             return Err(e);
         }
-        let lines = split_lines(buf);
-        if eof && lines.is_empty() {
+        let mut frames = Vec::new();
+        while let Some(f) = crate::wire::take_frame(buf)? {
+            frames.push(f);
+        }
+        if eof && frames.is_empty() {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "对方断开连接"));
         }
-        Ok(lines)
+        Ok(frames)
     }
 
-    /// 读一行；超过 `deadline` 返回 Ok(None)。已读到一半的行保留在缓冲里，下次继续读。
-    pub(crate) fn recv_line(&mut self, buf: &mut Vec<u8>, deadline: Instant) -> io::Result<Option<String>> {
+    /// 读一条消息（原始字节）；超过 `deadline` 返回 Ok(None)。读到一半的消息保留在缓冲里，下次继续读。
+    pub(crate) fn recv_frame(&mut self, buf: &mut Vec<u8>, deadline: Instant) -> io::Result<Option<Vec<u8>>> {
         loop {
-            if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-                let line: Vec<u8> = buf.drain(..=pos).collect();
-                return Ok(Some(String::from_utf8_lossy(&line[..line.len() - 1]).into_owned()));
+            if let Some(f) = crate::wire::take_frame(buf)? {
+                return Ok(Some(f));
             }
             let now = Instant::now();
             if now >= deadline {
@@ -496,15 +501,14 @@ impl Conn {
             }
         }
     }
-}
 
-fn split_lines(buf: &mut Vec<u8>) -> Vec<String> {
-    let mut lines = Vec::new();
-    while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-        let line: Vec<u8> = buf.drain(..=pos).collect();
-        lines.push(String::from_utf8_lossy(&line[..line.len() - 1]).into_owned());
+    /// 读一条客户端消息；超时返回 Ok(None)，解析失败返回错误。
+    pub(crate) fn recv_client(&mut self, buf: &mut Vec<u8>, deadline: Instant) -> io::Result<Option<ClientMsg>> {
+        match self.recv_frame(buf, deadline)? {
+            Some(f) => crate::wire::decode_client(&f).map(Some),
+            None => Ok(None),
+        }
     }
-    lines
 }
 
 // ---------------------------------------------------------------- 游戏本体侧：每个连接一个读线程 + 一个写线程
@@ -594,7 +598,7 @@ enum Latest {
 }
 
 struct Outbox {
-    must: VecDeque<Vec<u8>>,
+    must: VecDeque<ServerMsg>,
     latest: Option<Latest>,
     closed: bool,
     skipped: usize,
@@ -615,38 +619,33 @@ impl Remote {
         let (tx, inbox) = mpsc::channel::<ClientMsg>();
         let out = Arc::new((Mutex::new(Outbox { must: VecDeque::new(), latest: None, closed: false, skipped: 0 }), Condvar::new()));
 
-        // 读线程：逐行解析命令，放进队列
+        // 读线程：逐条解析命令，放进队列
         let mut reader = conn.reader;
         let alive_r = alive.clone();
         let reader_t = std::thread::spawn(move || {
             let mut pending = leftover;
-            for line in split_lines(&mut pending) {
-                if let Ok(m) = serde_json::from_str::<ClientMsg>(&line) {
-                    let _ = tx.send(m);
-                }
-            }
-            let mut line = String::new();
-            loop {
-                line.clear();
-                match reader.read_line(&mut line) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        let text = line.trim_end_matches(['\n', '\r']);
-                        if text.is_empty() {
-                            continue;
-                        }
-                        match serde_json::from_str::<ClientMsg>(text) {
+            let mut chunk = vec![0u8; 65536];
+            'outer: loop {
+                loop {
+                    match crate::wire::take_frame(&mut pending) {
+                        Ok(Some(f)) => match crate::wire::decode_client(&f) {
                             Ok(m) => {
                                 if tx.send(m).is_err() {
-                                    break;
+                                    break 'outer;
                                 }
                             }
-                            Err(e) => {
-                                // 解析失败也要告诉指挥官：用一条空命令批次携带不了文字，这里直接记到 stderr
-                                eprintln!("[arena] 无法解析的消息：{e}");
-                            }
+                            Err(e) => eprintln!("[arena] {e}"),
+                        },
+                        Ok(None) => break,
+                        Err(e) => {
+                            eprintln!("[arena] {e}，断开连接");
+                            break 'outer;
                         }
                     }
+                }
+                match reader.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => pending.extend_from_slice(&chunk[..n]),
                 }
             }
             alive_r.store(false, Ordering::Relaxed);
@@ -657,6 +656,8 @@ impl Remote {
         let out_w = out.clone();
         let alive_w = alive.clone();
         let writer_t = std::thread::spawn(move || {
+            // 每条连接一个编码器：局面与画面相对上次实际发出去的内容做增量
+            let mut enc = crate::wire::ServerEncoder::new();
             loop {
                 let job = {
                     let (lock, cv) = &*out_w;
@@ -664,17 +665,15 @@ impl Remote {
                     while ob.must.is_empty() && ob.latest.is_none() && !ob.closed {
                         ob = cv.wait(ob).unwrap();
                     }
-                    if let Some(bytes) = ob.must.pop_front() {
-                        Some(bytes)
+                    if let Some(msg) = ob.must.pop_front() {
+                        drop(ob);
+                        Some(enc.encode(&msg))
                     } else if let Some(latest) = ob.latest.take() {
                         drop(ob);
-                        let mut line = match latest {
-                            Latest::Obs(frame, rejected) => serde_json::to_vec(&ServerMsg::Observe(frame.to_observation(side, rejected))),
-                            Latest::Watch(wf) => serde_json::to_vec(&ServerMsg::Frame((*wf).clone())),
-                        }
-                        .unwrap_or_default();
-                        line.push(b'\n');
-                        Some(line)
+                        Some(match latest {
+                            Latest::Obs(frame, rejected) => enc.encode_observe(&frame.to_observation(side, rejected)),
+                            Latest::Watch(wf) => enc.encode_frame(&wf),
+                        })
                     } else {
                         None // closed 且已发完
                     }
@@ -693,13 +692,11 @@ impl Remote {
         Ok(Remote { inbox, out, alive, stream, threads: vec![reader_t, writer_t] })
     }
 
-    pub(crate) fn send_must<T: Serialize>(&self, msg: &T) {
-        if let Ok(mut line) = serde_json::to_vec(msg) {
-            line.push(b'\n');
-            let (lock, cv) = &*self.out;
-            lock.lock().unwrap().must.push_back(line);
-            cv.notify_one();
-        }
+    /// 必达消息（welcome / end 等），按顺序发送。
+    pub(crate) fn send_must(&self, msg: &ServerMsg) {
+        let (lock, cv) = &*self.out;
+        lock.lock().unwrap().must.push_back(msg.clone());
+        cv.notify_one();
     }
 
     /// 投递本回合局面。上一份还没发出就被替换（计为跳过），其中的 rejected 合并到新的一份里，不会丢。
@@ -918,9 +915,9 @@ impl Session {
                     stream.set_nonblocking(false)?;
                     let mut conn = Conn::new(stream)?;
                     let mut buf = Vec::new();
-                    let line = conn.recv_line(&mut buf, Instant::now() + Duration::from_secs(10))?;
+                    let msg = conn.recv_client(&mut buf, Instant::now() + Duration::from_secs(10)).ok().flatten();
                     conn.reader.get_ref().set_read_timeout(None)?;
-                    match line.and_then(|l| serde_json::from_str::<ClientMsg>(&l).ok()) {
+                    match msg {
                         Some(ClientMsg::Hello { name, side, .. }) => return Ok((conn, buf, name, side)),
                         Some(ClientMsg::Watch { .. }) => eprintln!("[arena] 观众请连接主机模式（p571-match --host）的端口，已忽略"),
                         _ => eprintln!("[arena] 一个连接没有按协议发送 hello，已忽略"),
@@ -1325,29 +1322,31 @@ pub fn run_bot(addr: &str, name: &str, side: Option<Faction>, brain: impl Into<B
     let mut conn = Conn::new(stream)?;
     // 连对战服务器时由服务器通过环境变量 P571_ROOM 指定房间
     let room = std::env::var("P571_ROOM").ok().filter(|r| !r.is_empty());
-    conn.send(&ClientMsg::Hello { name: name.to_string(), side, room, vs: None, size: None })?;
+    conn.send_client(&ClientMsg::Hello { name: name.to_string(), side, room, vs: None, size: None })?;
     let mut buf = Vec::new();
+    let mut dec = crate::wire::ServerDecoder::new();
     let far = || Instant::now() + Duration::from_secs(3600);
     let welcome = loop {
-        let Some(line) = conn.recv_line(&mut buf, far())? else { continue };
-        if let Ok(ServerMsg::Welcome { side, cols, rows, units_per_side, .. }) = serde_json::from_str::<ServerMsg>(&line) {
-            break (side, cols, rows, units_per_side);
+        let Some(f) = conn.recv_frame(&mut buf, far())? else { continue };
+        match dec.decode(&f)? {
+            ServerMsg::Welcome { side, cols, rows, units_per_side, .. } => break (side, cols, rows, units_per_side),
+            ServerMsg::End { tick, winner, reason } => return Ok(BotSummary { side: side.unwrap_or(Faction::Blue), ticks: tick, winner, reason, orders_sent: 0 }),
+            _ => {}
         }
     };
     let (me, cols, rows, per_side) = welcome;
     let mut sent = 0usize;
     loop {
-        let Some(line) = conn.recv_line(&mut buf, far())? else { continue };
-        let mut msg = serde_json::from_str::<ServerMsg>(&line);
-        // 实时模式下若积压了多份局面，直接跳到最新的一份（过时的局面没必要再算）
+        let Some(f) = conn.recv_frame(&mut buf, far())? else { continue };
+        // 局面是增量：每一条都要按顺序解码；积压了多份时只按最新的一份出招
+        let mut msg = dec.decode(&f);
         if matches!(msg, Ok(ServerMsg::Observe(_))) {
-            for newer in conn.drain_lines(&mut buf)? {
-                if let Ok(m) = serde_json::from_str::<ServerMsg>(&newer) {
-                    let is_end = matches!(m, ServerMsg::End { .. });
-                    msg = Ok(m);
-                    if is_end {
-                        break;
-                    }
+            for newer in conn.drain_frames(&mut buf)? {
+                let m = dec.decode(&newer)?;
+                let is_end = matches!(m, ServerMsg::End { .. });
+                msg = Ok(m);
+                if is_end {
+                    break;
                 }
             }
         }
@@ -1356,7 +1355,7 @@ pub fn run_bot(addr: &str, name: &str, side: Option<Faction>, brain: impl Into<B
                 let mut local = world_from_observation(&obs, cols, rows, per_side, seed);
                 let orders = brain.plan(&mut local, me);
                 sent += orders.len();
-                conn.send(&ClientMsg::Orders { tick: obs.tick, orders })?;
+                conn.send_client(&ClientMsg::Orders { tick: obs.tick, orders })?;
             }
             Ok(ServerMsg::End { tick, winner, reason }) => {
                 return Ok(BotSummary { side: me, ticks: tick, winner, reason, orders_sent: sent });
