@@ -1,0 +1,7 @@
+{
+  "name": "p571-admin",
+  "private": true,
+  "description": "571 对战服务器监控页（编译产物 dist/app.js 嵌入 p571-server）",
+  "scripts": { "build": "tsc -p ." },
+  "devDependencies": { "typescript": "5.6.3" }
+}

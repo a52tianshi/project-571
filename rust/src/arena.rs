@@ -26,6 +26,15 @@ pub enum ClientMsg {
         name: String,
         #[serde(default)]
         side: Option<Faction>,
+        /// 仅对战服务器（`p571-server`）使用：要进的房间名。不给就自动配对（进一个正在等人的房间，没有就新开一个）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room: Option<String>,
+        /// 仅对战服务器使用：新开房间时请服务器派自带 AI 当对手（`easy` / `medium` / `hard` 或具体 AI ID）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vs: Option<String>,
+        /// 仅对战服务器使用：新开房间时的每方连数（服务器会限制在允许范围内）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<i32>,
     },
     /// 对第 `tick` 回合局面的应答（可以是空列表）。
     Orders { tick: i32, orders: Vec<Order> },
@@ -332,7 +341,7 @@ impl Conn {
         Ok(Conn { reader: BufReader::new(stream), writer })
     }
 
-    fn send<T: Serialize>(&mut self, msg: &T) -> io::Result<()> {
+    pub(crate) fn send<T: Serialize>(&mut self, msg: &T) -> io::Result<()> {
         let mut line = serde_json::to_vec(msg).map_err(io::Error::other)?;
         line.push(b'\n');
         self.writer.write_all(&line)
@@ -749,7 +758,8 @@ impl RoundTiming {
 /// 命令行 `run_match` 按固定间隔调用 `round()`；主机模式（`host::run_host`）按观众设定的倍速 / 单步调用。
 pub struct Session {
     pub world: World,
-    listener: TcpListener,
+    /// 命令行与主机模式自己监听端口、接指挥官；对战服务器统一接入后用 `seat` 放进来，这里为 None。
+    listener: Option<TcpListener>,
     sides: [SideSlot; 2],
     pub tick_ms: u64,
     pub max_ticks: i32,
@@ -767,11 +777,18 @@ impl Session {
     pub fn new(mut world: World, listener: TcpListener, tick_ms: u64, max_ticks: i32) -> Session {
         world.ai_external = true;
         let empty = || SideSlot { remote: None, stats: SideStats::default(), child: None, rejected: Vec::new() };
-        Session { world, listener, sides: [empty(), empty()], tick_ms, max_ticks, ended: false, started: false, timing: RoundTiming::default() }
+        Session { world, listener: Some(listener), sides: [empty(), empty()], tick_ms, max_ticks, ended: false, started: false, timing: RoundTiming::default() }
+    }
+
+    /// 不自带监听端口的对局（对战服务器用）：指挥官由调用方接入后通过 `seat` 放进来。
+    pub(crate) fn detached(mut world: World, tick_ms: u64, max_ticks: i32) -> Session {
+        world.ai_external = true;
+        let empty = || SideSlot { remote: None, stats: SideStats::default(), child: None, rejected: Vec::new() };
+        Session { world, listener: None, sides: [empty(), empty()], tick_ms, max_ticks, ended: false, started: false, timing: RoundTiming::default() }
     }
 
     pub fn addr(&self) -> String {
-        self.listener.local_addr().map(|a| a.to_string()).unwrap_or_default()
+        self.listener.as_ref().and_then(|l| l.local_addr().ok()).map(|a| a.to_string()).unwrap_or_default()
     }
 
     fn rules(&self) -> Rules {
@@ -793,12 +810,13 @@ impl Session {
     /// 等一个指挥官连入并发来 hello；返回连接、hello 之后已读到的数据、名字与它要求的阵营。
     fn accept_one(&self, timeout: Duration) -> io::Result<(Conn, Vec<u8>, String, Option<Faction>)> {
         let deadline = Instant::now() + timeout;
-        self.listener.set_nonblocking(true)?;
+        let listener = self.listener.as_ref().ok_or_else(|| io::Error::other("这个对局没有自己的监听端口"))?;
+        listener.set_nonblocking(true)?;
         loop {
             if Instant::now() >= deadline {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "等待指挥官连入超时"));
             }
-            match self.listener.accept() {
+            match listener.accept() {
                 Ok((stream, _)) => {
                     stream.set_nonblocking(false)?;
                     let mut conn = Conn::new(stream)?;
@@ -806,7 +824,7 @@ impl Session {
                     let line = conn.recv_line(&mut buf, Instant::now() + Duration::from_secs(10))?;
                     conn.reader.get_ref().set_read_timeout(None)?;
                     match line.and_then(|l| serde_json::from_str::<ClientMsg>(&l).ok()) {
-                        Some(ClientMsg::Hello { name, side }) => return Ok((conn, buf, name, side)),
+                        Some(ClientMsg::Hello { name, side, .. }) => return Ok((conn, buf, name, side)),
                         Some(ClientMsg::Watch { .. }) => eprintln!("[arena] 观众请连接主机模式（p571-match --host）的端口，已忽略"),
                         _ => eprintln!("[arena] 一个连接没有按协议发送 hello，已忽略"),
                     }
@@ -818,7 +836,7 @@ impl Session {
     }
 
     /// 把一个已连入的指挥官放到 `side`：起读写线程、发 welcome；对局已开始则立刻补发当前局面。
-    fn seat(&mut self, side: Faction, conn: Conn, leftover: Vec<u8>, name: String, opponent: String) -> io::Result<()> {
+    pub(crate) fn seat(&mut self, side: Faction, conn: Conn, leftover: Vec<u8>, name: String, opponent: String) -> io::Result<()> {
         let remote = Remote::spawn(conn, leftover, side)?;
         remote.send_must(&ServerMsg::Welcome {
             protocol: PROTOCOL_VERSION,
@@ -1007,7 +1025,7 @@ impl Session {
         }
     }
 
-    fn finish(&mut self) {
+    pub(crate) fn finish(&mut self) {
         if self.ended {
             return;
         }
@@ -1203,7 +1221,9 @@ pub fn run_bot(addr: &str, name: &str, side: Option<Faction>, brain: impl Into<B
     let mut brain = brain.into();
     let stream = TcpStream::connect(addr)?;
     let mut conn = Conn::new(stream)?;
-    conn.send(&ClientMsg::Hello { name: name.to_string(), side })?;
+    // 连对战服务器时由服务器通过环境变量 P571_ROOM 指定房间
+    let room = std::env::var("P571_ROOM").ok().filter(|r| !r.is_empty());
+    conn.send(&ClientMsg::Hello { name: name.to_string(), side, room, vs: None, size: None })?;
     let mut buf = Vec::new();
     let far = || Instant::now() + Duration::from_secs(3600);
     let welcome = loop {
