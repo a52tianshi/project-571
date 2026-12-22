@@ -62,11 +62,14 @@ fn hand_written_client_gets_rejections_for_illegal_orders() {
                 saw_not_art |= obs.rejected.iter().any(|x| x.contains("只有炮兵"));
                 // 敌方部队的意图应被遮掉
                 assert!(obs.units.iter().filter(|u| u.faction != obs.you).all(|u| u.path.is_empty() && u.bombard_target.is_none()));
-                let enemy = obs.units.iter().find(|u| u.faction != obs.you).unwrap();
+                // 战争迷雾：开局双方相距很远，看不见任何敌军
+                assert!(obs.units.iter().all(|u| u.faction == obs.you), "开局不应看见敌军");
+                // 敌方部队 ID 按固定规则命名，看不见也能猜到
+                let enemy_id = if obs.you == Faction::Red { "b-inf-001" } else { "r-inf-001" };
                 let my_inf = obs.units.iter().find(|u| u.faction == obs.you && u.kind == UnitKind::Infantry).unwrap();
                 let orders = vec![
-                    Order { unit: enemy.id.clone(), hold: true, ..Default::default() },
-                    Order { unit: my_inf.id.clone(), bombard: Some(enemy.pos), ..Default::default() },
+                    Order { unit: enemy_id.into(), hold: true, ..Default::default() },
+                    Order { unit: my_inf.id.clone(), bombard: Some(my_inf.pos.neighbors()[0]), ..Default::default() },
                 ];
                 writeln!(w, "{}", serde_json::to_string(&ClientMsg::Orders { tick: obs.tick, orders }).unwrap()).unwrap();
             }

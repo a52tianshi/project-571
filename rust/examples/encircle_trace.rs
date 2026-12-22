@@ -1,4 +1,5 @@
 //! 诊断：合围歼灭 vs 某流派一局的兵力曲线。用法：-- <流派> <种子> [蓝/红=blue]
+use project571_rs::arena::{fogged_world, plan_doctrine};
 use project571_rs::encircle::Encircle;
 use project571_rs::engine::*;
 thread_local! { static DIRS: std::cell::RefCell<[(usize, usize); 2]> = const { std::cell::RefCell::new([(0, 0); 2]) }; }
@@ -12,9 +13,9 @@ fn main() {
     w.ai_external = true;
     let mut ai = Encircle::new();
     while w.winner.is_none() && w.tick < 1500 {
-        let o = ai.plan(&w, side);
+        let o = ai.plan(&fogged_world(&w, side, 11), side);
         w.apply_orders(side, &o);
-        w.plan_ai_orders(side.enemy(), d);
+        { let mut fw = fogged_world(&w, side.enemy(), 29); let o = plan_doctrine(&mut fw, side.enemy(), d); w.apply_orders(side.enemy(), &o); }
         let before: Vec<(String, Axial, i32, i32, i32)> = w.units.iter().filter(|u| u.faction == side && u.kind == UnitKind::Artillery).map(|u| {
             let ei = w.units.iter().filter(|e| e.faction != side && e.kind == UnitKind::Infantry).map(|e| hex_distance(e.pos, u.pos)).min().unwrap_or(99);
             let ea = w.units.iter().filter(|e| e.faction != side && e.kind == UnitKind::Artillery).map(|e| hex_distance(e.pos, u.pos)).min().unwrap_or(99);

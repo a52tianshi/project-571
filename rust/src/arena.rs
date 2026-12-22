@@ -111,6 +111,13 @@ pub struct WatchFrame {
     /// 主机侧的错误提示（如启动指挥官失败）。
     #[serde(default)]
     pub error: Option<String>,
+    /// 双方大本营与视野半径（观战程序画迷雾用）。
+    #[serde(default)]
+    pub hq_blue: Axial,
+    #[serde(default)]
+    pub hq_red: Axial,
+    #[serde(default)]
+    pub vision_range: i32,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -139,6 +146,52 @@ pub struct Rules {
     pub max_ticks: i32,
     /// 每回合间隔（毫秒）。游戏本体按此节奏实时推进，不等任何一方。
     pub tick_ms: u64,
+    /// 战争迷雾：每个单位的视野（格）。局面里只包含己方任一单位视野内的敌军。
+    #[serde(default = "default_vision")]
+    pub vision_range: i32,
+    /// 双方大本营（位置公开）。任何一个连开进敌方大本营即获胜。
+    #[serde(default)]
+    pub hq_blue: Axial,
+    #[serde(default)]
+    pub hq_red: Axial,
+}
+
+fn default_vision() -> i32 {
+    VISION_RANGE
+}
+
+/// 视野掩码：`sources` 周围 `range` 格内的格子为 true（多源 BFS，网格内 BFS 距离即六角距离）。
+pub fn vision_mask(cols: i32, rows: i32, sources: impl Iterator<Item = Axial>, range: i32) -> Vec<bool> {
+    let n = (cols * rows).max(0) as usize;
+    let cell = |a: Axial| {
+        let (c, r) = axial_to_offset(a);
+        if c < 0 || r < 0 || c >= cols || r >= rows { None } else { Some((r * cols + c) as usize) }
+    };
+    let mut dist = vec![i32::MAX; n];
+    let mut queue = VecDeque::new();
+    for a in sources {
+        if let Some(c) = cell(a) {
+            if dist[c] != 0 {
+                dist[c] = 0;
+                queue.push_back(a);
+            }
+        }
+    }
+    while let Some(a) = queue.pop_front() {
+        let d = dist[cell(a).unwrap()];
+        if d >= range {
+            continue;
+        }
+        for b in a.neighbors() {
+            if let Some(c) = cell(b) {
+                if dist[c] == i32::MAX {
+                    dist[c] = d + 1;
+                    queue.push_back(b);
+                }
+            }
+        }
+    }
+    dist.into_iter().map(|d| d <= range).collect()
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -189,36 +242,62 @@ fn tpl_view(t: &UnitTemplate) -> TemplateView {
     TemplateView { max_strength: t.max_strength, attack: t.attack, defense: t.defense, range: t.range, speed: t.speed }
 }
 
-/// 生成发给 `you` 的局面：敌方部队隐藏路线与炮击目标（意图）。
+/// 生成发给 `you` 的局面（战争迷雾 + 隐藏敌方意图），与游戏本体发给指挥官的完全一致。
 pub fn observe(w: &World, you: Faction, rejected: Vec<String>) -> Observation {
-    Observation {
-        tick: w.tick,
-        you,
-        units: w
-            .units
-            .iter()
-            .filter(|u| u.strength > 0.0)
-            .map(|u| {
-                let mine = u.faction == you;
-                UnitView {
-                    id: u.id.clone(),
-                    faction: u.faction,
-                    kind: u.kind,
-                    pos: u.pos,
-                    strength: u.strength,
-                    path: if mine { u.path.clone() } else { Vec::new() },
-                    bombard_target: if mine { u.bombard_target } else { None },
-                    move_progress: if mine { u.move_progress } else { 0 },
-                }
-            })
-            .collect(),
-        events: w
-            .events
-            .iter()
-            .map(|e| EventView { kind: e.kind.to_string(), at: e.at, from: e.from.clone(), summary: e.summary.clone(), destroyed: e.destroyed })
-            .collect(),
-        rejected,
+    Frame::from_world(w).to_observation(you, rejected)
+}
+
+/// 指挥官按局面在自己进程里还原的世界（只含看得见的部队）。
+pub fn world_from_observation(obs: &Observation, cols: i32, rows: i32, per_side: i32, seed: u64) -> World {
+    let units: Vec<Unit> = obs
+        .units
+        .iter()
+        .map(|v| Unit {
+            id: v.id.clone(),
+            name: v.id.clone(),
+            faction: v.faction,
+            kind: v.kind,
+            pos: v.pos,
+            strength: v.strength,
+            morale: 100.0,
+            path: v.path.clone(),
+            bombard_target: v.bombard_target,
+            move_progress: v.move_progress,
+            move_required: if v.path.is_empty() { 0 } else { HEX_MOVE_COST },
+            attack_penalty: 1.0,
+        })
+        .collect();
+    World::from_units(GameMode::Ext, cols, rows, obs.tick, per_side, units, seed ^ obs.tick as u64, seed.rotate_left(13))
+}
+
+/// `me` 一方在迷雾下看到的世界（评估工具用；与真实对局中指挥官看到的一致）。
+pub fn fogged_world(w: &World, me: Faction, seed: u64) -> World {
+    world_from_observation(&observe(w, me, Vec::new()), w.cols, w.rows, w.per_side, seed)
+}
+
+/// 内置流派在迷雾下的出招：看得见敌军就按流派打；一个都看不见时，全军保持横向队形向敌方大本营推进，
+/// 到达大本营所在列后再向大本营靠拢。（只是外面加的一层，流派本身的代码不变。）
+pub fn plan_doctrine(local: &mut World, me: Faction, d: Doctrine) -> Vec<Order> {
+    if local.units.iter().any(|u| u.faction != me && u.strength > 0.0) {
+        return local.plan_ai_orders(me, d);
     }
+    let hq = headquarters(local.cols, local.rows, me.enemy());
+    let (hq_col, _) = axial_to_offset(hq);
+    let mut orders = Vec::new();
+    let mine: Vec<usize> = (0..local.units.len()).filter(|&i| local.units[i].faction == me && local.units[i].strength > 0.0).collect();
+    for i in mine {
+        let (pos, path_end) = (local.units[i].pos, local.units[i].path.last().copied());
+        let (c, r) = axial_to_offset(pos);
+        let goal = if (c - hq_col).abs() <= 1 { hq } else { offset_to_axial(hq_col, r) };
+        if path_end == Some(goal) || pos == goal {
+            continue;
+        }
+        let path = local.find_route(pos, me, goal);
+        if !path.is_empty() {
+            orders.push(Order { unit: local.units[i].id.clone(), path: Some(path), ..Default::default() });
+        }
+    }
+    orders
 }
 
 // ---------------------------------------------------------------- 按行读写（指挥官侧与握手用）
@@ -312,6 +391,8 @@ fn split_lines(buf: &mut Vec<u8>) -> Vec<String> {
 /// 一回合的局面数据（不区分阵营）。写线程按各自阵营遮掉敌方意图后再序列化。
 struct Frame {
     tick: i32,
+    cols: i32,
+    rows: i32,
     units: Vec<UnitView>,
     events: Vec<EventView>,
 }
@@ -320,6 +401,8 @@ impl Frame {
     fn from_world(w: &World) -> Frame {
         Frame {
             tick: w.tick,
+            cols: w.cols,
+            rows: w.rows,
             units: w
                 .units
                 .iter()
@@ -343,14 +426,21 @@ impl Frame {
         }
     }
 
-    /// 发给 `you` 的局面：敌方部队隐藏路线、炮击目标与行军进度（意图不可见）。
+    /// 发给 `you` 的局面（战争迷雾）：只含己方任一单位视野内的敌军，且隐藏其路线、炮击目标与行军进度；
+    /// 交战事件只保留发生在视野内的，射击来源只保留视野内的位置（被视野外的炮击中时，知道挨打但看不到炮位）。
     fn to_observation(&self, you: Faction, rejected: Vec<String>) -> Observation {
+        let seen = vision_mask(self.cols, self.rows, self.units.iter().filter(|u| u.faction == you).map(|u| u.pos), VISION_RANGE);
+        let visible = |a: Axial| {
+            let (c, r) = axial_to_offset(a);
+            c >= 0 && r >= 0 && c < self.cols && r < self.rows && seen[(r * self.cols + c) as usize]
+        };
         Observation {
             tick: self.tick,
             you,
             units: self
                 .units
                 .iter()
+                .filter(|u| u.faction == you || visible(u.pos))
                 .map(|u| {
                     if u.faction == you {
                         u.clone()
@@ -359,7 +449,12 @@ impl Frame {
                     }
                 })
                 .collect(),
-            events: self.events.clone(),
+            events: self
+                .events
+                .iter()
+                .filter(|e| visible(e.at))
+                .map(|e| EventView { from: e.from.iter().copied().filter(|&f| visible(f)).collect(), ..e.clone() })
+                .collect(),
             rejected,
         }
     }
@@ -667,6 +762,9 @@ impl Session {
             artillery: tpl_view(&ARTILLERY),
             max_ticks: self.max_ticks,
             tick_ms: self.tick_ms,
+            vision_range: VISION_RANGE,
+            hq_blue: headquarters(self.world.cols, self.world.rows, Faction::Blue),
+            hq_red: headquarters(self.world.cols, self.world.rows, Faction::Red),
         }
     }
 
@@ -790,6 +888,9 @@ impl Session {
             logs: w.logs.iter().take(40).cloned().collect(),
             engine_ms: self.timing.engine_ns.last().map(|&n| n as f64 / 1e6).unwrap_or(0.0),
             tick_ms: self.tick_ms,
+            hq_blue: headquarters(w.cols, w.rows, Faction::Blue),
+            hq_red: headquarters(w.cols, w.rows, Faction::Red),
+            vision_range: VISION_RANGE,
             ..Default::default()
         }
     }
@@ -1069,27 +1170,9 @@ pub fn run_bot(addr: &str, name: &str, side: Option<Faction>, brain: impl Into<B
         }
         match msg {
             Ok(ServerMsg::Observe(obs)) => {
-                let units: Vec<Unit> = obs
-                    .units
-                    .iter()
-                    .map(|v| Unit {
-                        id: v.id.clone(),
-                        name: v.id.clone(),
-                        faction: v.faction,
-                        kind: v.kind,
-                        pos: v.pos,
-                        strength: v.strength,
-                        morale: 100.0,
-                        path: v.path.clone(),
-                        bombard_target: v.bombard_target,
-                        move_progress: v.move_progress,
-                        move_required: if v.path.is_empty() { 0 } else { HEX_MOVE_COST },
-                        attack_penalty: 1.0,
-                    })
-                    .collect();
-                let mut local = World::from_units(GameMode::Ext, cols, rows, obs.tick, per_side, units, seed ^ obs.tick as u64, seed.rotate_left(13));
+                let mut local = world_from_observation(&obs, cols, rows, per_side, seed);
                 let orders = match &mut brain {
-                    Brain::Doctrine(d) => local.plan_ai_orders(me, *d),
+                    Brain::Doctrine(d) => plan_doctrine(&mut local, me, *d),
                     Brain::Encircle(e) => e.plan(&local, me),
                 };
                 sent += orders.len();

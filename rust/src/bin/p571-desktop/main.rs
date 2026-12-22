@@ -17,6 +17,7 @@
 //!   --size 100 --blue encircle --red spearhead --speed 100（每回合毫秒）--play（启动即开始）
 //!   --blue-cmd "<命令>" / --red-cmd "<命令>"：该方改由你自己的指挥官程序指挥
 //!   --2d：启动时用 2D 视图
+//!   --view blue|red：以某一方视角（战争迷雾）启动，默认全知
 //!   --record 演示.mp4 [--record-secs 45]：把窗口画面录成视频（需要 ffmpeg），录完自动退出
 //!   --demo：自动演示（启动即开打，镜头自动巡游；动鼠标即交还手动控制）
 //!   --connect 127.0.0.1:5800：不启动本体，连接一个已在运行的 `p571-match --host`
@@ -51,6 +52,34 @@ const ORANGE: Color32 = Color32::from_rgb(249, 115, 22);
 const YELLOW: Color32 = Color32::from_rgb(250, 204, 21);
 const SELECT: Color32 = Color32::from_rgb(253, 224, 71);
 const ERROR: Color32 = Color32::from_rgb(255, 120, 120);
+
+/// 当前视角下的视野掩码（全知视角返回 None）。
+fn sight_mask(w: &WatchFrame, persp: Option<Faction>) -> Option<Vec<bool>> {
+    let f = persp?;
+    let range = if w.vision_range > 0 { w.vision_range } else { VISION_RANGE };
+    Some(project571_rs::arena::vision_mask(w.cols, w.rows, w.units.iter().filter(|u| u.faction == f).map(|u| u.pos), range))
+}
+
+/// 某格在当前视角下是否看得见。
+fn seen_at(mask: &Option<Vec<bool>>, cols: i32, rows: i32, a: Axial) -> bool {
+    match mask {
+        None => true,
+        Some(m) => {
+            let (c, r) = axial_to_offset(a);
+            c >= 0 && r >= 0 && c < cols && r < rows && m[(r * cols + c) as usize]
+        }
+    }
+}
+
+/// 某个连在当前视角下是否显示：己方总显示，敌方只在视野内显示。
+fn unit_shown(mask: &Option<Vec<bool>>, persp: Option<Faction>, cols: i32, rows: i32, u: &WatchUnit) -> bool {
+    persp.is_none_or(|f| u.faction == f) || seen_at(mask, cols, rows, u.pos)
+}
+
+/// 迷雾里的格子压暗。
+fn fogged(c: Color32) -> Color32 {
+    Color32::from_rgb((c.r() as f32 * 0.42) as u8, (c.g() as f32 * 0.42) as u8, (c.b() as f32 * 0.46) as u8)
+}
 
 /// 6 个邻格方向，与 `corner(k)`、`corner(k+1)` 构成的边一一对应。
 const EDGE_DIRS: [(i32, i32); 6] = [(1, 0), (0, 1), (-1, 1), (-1, 0), (0, -1), (1, -1)];
@@ -213,6 +242,8 @@ struct App {
     selected: Option<Axial>,
     /// 3D 视图（默认）或 2D 俯视
     view3d: bool,
+    /// 观战视角：None = 全知；Some(阵营) = 只看该方视野内的敌军（战争迷雾）
+    perspective: Option<Faction>,
     cam3: view3d::Cam3,
     fit3: bool,
     last_map3: (i32, i32),
@@ -252,6 +283,7 @@ impl App {
             last_map: (0, 0),
             selected: None,
             view3d: !opts.flat,
+            perspective: opts.view,
             cam3: view3d::Cam3::default(),
             fit3: true,
             last_map3: (0, 0),
@@ -310,6 +342,11 @@ impl App {
             ui.separator();
             ui.selectable_value(&mut self.view3d, true, "3D");
             ui.selectable_value(&mut self.view3d, false, "2D");
+            ui.separator();
+            ui.label("视角");
+            ui.selectable_value(&mut self.perspective, None, "全知");
+            ui.selectable_value(&mut self.perspective, Some(Faction::Blue), "蓝方");
+            ui.selectable_value(&mut self.perspective, Some(Faction::Red), "红方");
         });
         for c in cmds {
             self.send(c);
@@ -363,6 +400,11 @@ impl App {
             ui.label(format!("指挥官：{} / {}", w.blue_name, w.red_name));
             ui.label(format!("地图 {} × {}，每回合本体耗时 {:.2} ms", w.cols, w.rows, w.engine_ms));
             ui.weak(format!("画面 {:.0} 帧/秒（{:.1} ms/帧）", 1000.0 / self.frame_ms.max(0.1), self.frame_ms));
+            {
+                let (bc, br) = axial_to_offset(w.hq_blue);
+                let (rc, rr) = axial_to_offset(w.hq_red);
+                ui.label(format!("大本营：蓝 ({bc},{br}) / 红 ({rc},{rr})；视野 {} 格（{} km）", w.vision_range, w.vision_range as f32 * 0.5));
+            }
             if let Some(l) = &self.link {
                 ui.weak(format!("游戏本体 {}{}", l.addr, if l.child.is_some() { "（由本程序启动）" } else { "" }));
             }
@@ -379,7 +421,8 @@ impl App {
                     ui.weak("点击地图上的格子查看驻军");
                 }
                 Some(a) => {
-                    let here: Vec<&WatchUnit> = w.units.iter().filter(|u| u.pos == a).collect();
+                    let mask = sight_mask(&w, self.perspective);
+                    let here: Vec<&WatchUnit> = w.units.iter().filter(|u| u.pos == a && unit_shown(&mask, self.perspective, w.cols, w.rows, u)).collect();
                     let (c, r) = axial_to_offset(a);
                     ui.label(format!("格子 ({c}, {r})，驻军 {} 个连", here.len()));
                     for u in here {
@@ -423,6 +466,8 @@ impl App {
             return;
         }
         let blue_at = |c: i32, r: i32| ctrl[(r * cols + c) as usize] == b'b';
+        let persp = self.perspective;
+        let mask = sight_mask(&w, persp);
         let world_size = Vec2::new(HEX * SQRT3 * (cols as f32 + 0.5), HEX * (1.5 * rows as f32 + 0.5));
 
         // ---- 相机：适配全图 / 拖动 / 缩放
@@ -487,6 +532,7 @@ impl App {
         for r in row_lo..=row_hi {
             for c in col_lo..=col_hi {
                 let color = if blue_at(c, r) { TILE_BLUE } else { TILE_RED };
+                let color = if seen_at(&mask, cols, rows, offset_to_axial(c, r)) { color } else { fogged(color) };
                 let base = mesh.vertices.len() as u32;
                 let center = hex_center(offset_to_axial(c, r));
                 for k in 0..6 {
@@ -535,7 +581,7 @@ impl App {
 
         // ---- 行军箭头与炮击瞄准线（放大到一定程度才画，避免一片乱线）
         if px > 5.0 {
-            for u in w.units.iter().filter(|u| visible(u.pos)) {
+            for u in w.units.iter().filter(|u| visible(u.pos) && unit_shown(&mask, persp, cols, rows, u)) {
                 let from = cam.to_screen(rect, hex_center(u.pos));
                 if let Some(b) = u.bombard_target {
                     let to = cam.to_screen(rect, hex_center(b));
@@ -549,7 +595,7 @@ impl App {
         }
 
         // ---- 本回合战斗
-        for e in &w.events {
+        for e in w.events.iter().filter(|e| seen_at(&mask, cols, rows, e.at)) {
             let at = cam.to_screen(rect, hex_center(e.at));
             if e.kind == "ranged" {
                 for f in &e.from {
@@ -563,7 +609,7 @@ impl App {
 
         // ---- 兵牌：按格合并成一摞，缩得很小时退化成色块
         let mut stacks: HashMap<Axial, Vec<&WatchUnit>> = HashMap::new();
-        for u in w.units.iter().filter(|u| visible(u.pos)) {
+        for u in w.units.iter().filter(|u| visible(u.pos) && unit_shown(&mask, persp, cols, rows, u)) {
             stacks.entry(u.pos).or_default().push(u);
         }
         for (pos, stack) in &stacks {
@@ -597,6 +643,14 @@ impl App {
             if stack.len() > 1 && px > 10.0 {
                 painter.text(Pos2::new(body.right(), body.top()), Align2::RIGHT_BOTTOM, format!("×{}", stack.len()), FontId::proportional((px * 0.55).clamp(8.0, 14.0)), YELLOW);
             }
+        }
+
+        // ---- 大本营
+        for (hq, col) in [(w.hq_blue, BLUE_EDGE), (w.hq_red, RED_EDGE)] {
+            let c = cam.to_screen(rect, hex_center(hq));
+            let pts: Vec<Pos2> = (0..6).map(|k| cam.to_screen(rect, hex_center(hq) + corner(k) * HEX * 0.95)).collect();
+            painter.add(Shape::closed_line(pts, Stroke::new(2.0, col)));
+            painter.text(c, Align2::CENTER_CENTER, "★", FontId::proportional((px * 1.2).clamp(10.0, 28.0)), col);
         }
 
         // ---- 选中格
@@ -889,6 +943,7 @@ struct Opts {
     red_cmd: Option<String>,
     connect: Option<String>,
     flat: bool,
+    view: Option<Faction>,
     demo: bool,
     /// 录像：输出路径与时长（秒）
     record: Option<(String, f32)>,
@@ -898,7 +953,7 @@ struct Opts {
 }
 
 fn parse_opts() -> Opts {
-    let mut o = Opts { size: 100, blue: "encircle".into(), red: "spearhead".into(), speed_ms: 1000.0, play: false, blue_cmd: None, red_cmd: None, connect: None, flat: false, demo: false, record: None, cam_zoom: 1.0, screenshot: None };
+    let mut o = Opts { size: 100, blue: "encircle".into(), red: "spearhead".into(), speed_ms: 1000.0, play: false, blue_cmd: None, red_cmd: None, connect: None, flat: false, view: None, demo: false, record: None, cam_zoom: 1.0, screenshot: None };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -916,6 +971,7 @@ fn parse_opts() -> Opts {
                 let secs = v.parse().unwrap_or(45.0);
                 o.record = o.record.take().map(|(p, _)| (p, secs));
             }
+            "--view" => o.view = project571_rs::arena::parse_side(&v),
             "--cam-zoom" => o.cam_zoom = v.parse().unwrap_or(1.0),
             "--screenshot" => o.screenshot = Some((v, o.screenshot.as_ref().map(|s| s.1).unwrap_or(5.0))),
             "--after" => {

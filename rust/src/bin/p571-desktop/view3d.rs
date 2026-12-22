@@ -419,6 +419,7 @@ fn demo_camera(app: &mut App, w: &WatchFrame, rect: Rect, world_w: f32, world_h:
 
 enum Obj<'a> {
     Stack(Axial, Vec<&'a WatchUnit>),
+    Hq(Axial, Faction),
     Arc { from: V3, to: V3, color: Color32, width: f32 },
     Clash(Axial),
 }
@@ -452,6 +453,10 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
     let blue_at = |c: i32, r: i32| ctrl[(r * cols + c) as usize] == b'b';
+    let persp = app.perspective;
+    let mask = sight_mask(&w, persp);
+    let seen = |a: Axial| seen_at(&mask, cols, rows, a);
+    let shown = |u: &WatchUnit| unit_shown(&mask, persp, cols, rows, u);
     let inside = |c: i32, r: i32| c >= 0 && r >= 0 && c < cols && r < rows;
     let world_w = HEX * SQRT3 * (cols as f32 + 0.5);
     let world_h = HEX * (1.5 * rows as f32 + 0.5);
@@ -596,6 +601,7 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
             let tint = if blue_at(c, r) { TINT_BLUE } else { TINT_RED };
             let nz = noise(c, r);
             let base = scale(mix(TERRAIN, tint, 0.42), 0.9 + 0.16 * nz);
+            let base = if seen(offset_to_axial(c, r)) { base } else { fogged(base) };
             fan(&mut tiles, &pts, pr.fog(base, depth, dist));
             if tpx > 7.0 {
                 let gc = Color32::from_rgba_unmultiplied(10, 14, 18, ((tpx - 7.0) * 9.0).clamp(0.0, 90.0) as u8);
@@ -653,7 +659,7 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
     // ---- 行军箭头（贴地）
     {
         let mut m = Mesh::default();
-        for u in w.units.iter().filter(|u| visible(u.pos) && u.bombard_target.is_none()) {
+        for u in w.units.iter().filter(|u| visible(u.pos) && u.bombard_target.is_none() && shown(u)) {
             let Some(n) = u.next else { continue };
             let (a, b) = (ground(u.pos), ground(n));
             let Some((_, depth)) = pr.p(a) else { continue };
@@ -696,8 +702,13 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
 
     // ---- 立体物体：按深度从远到近
     let mut objs: Vec<(f32, Obj)> = Vec::new();
+    for (hq, f) in [(w.hq_blue, Faction::Blue), (w.hq_red, Faction::Red)] {
+        if let Some((_, depth)) = pr.p(ground(hq)) {
+            objs.push((depth + 0.5, Obj::Hq(hq, f)));
+        }
+    }
     let mut stacks: HashMap<Axial, Vec<&WatchUnit>> = HashMap::new();
-    for u in w.units.iter().filter(|u| visible(u.pos)) {
+    for u in w.units.iter().filter(|u| visible(u.pos) && shown(u)) {
         stacks.entry(u.pos).or_default().push(u);
     }
     for (pos, mut v) in stacks {
@@ -709,17 +720,17 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
         objs.push((depth, Obj::Stack(pos, v)));
     }
     // 炮兵持续炮击：细弹道；本回合交火：亮弹道
-    for u in w.units.iter().filter(|u| visible(u.pos)) {
+    for u in w.units.iter().filter(|u| visible(u.pos) && shown(u)) {
         if let Some(t) = u.bombard_target {
             if let Some((_, depth)) = pr.p(ground(u.pos)) {
                 objs.push((depth, Obj::Arc { from: ground(u.pos), to: ground(t), color: Color32::from_rgba_unmultiplied(255, 150, 60, 38), width: 0.8 }));
             }
         }
     }
-    for e in &w.events {
+    for e in w.events.iter().filter(|e| seen(e.at)) {
         let Some((_, depth)) = pr.p(ground(e.at)) else { continue };
         if e.kind == "ranged" {
-            for f in &e.from {
+            for f in e.from.iter().filter(|&&f| seen(f)) {
                 objs.push((depth - 0.5, Obj::Arc { from: ground(*f), to: ground(e.at), color: Color32::from_rgba_unmultiplied(255, 170, 70, 140), width: 1.6 }));
             }
         } else {
@@ -793,6 +804,45 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
                     if let Some((p, d)) = pr.p(*to + v3(0.0, 0.0, 0.3)) {
                         let rad = pr.px(HEX * (0.45 + 0.25 * blink), d);
                         painter.circle_stroke(p, rad, Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 140, 40, 200)));
+                    }
+                }
+            }
+            Obj::Hq(at, f) => {
+                let base = ground(*at);
+                let col = if *f == Faction::Blue { BLUE_EDGE } else { RED_EDGE };
+                let cloth = if *f == Faction::Blue { CNT_BLUE } else { CNT_RED };
+                // 地面双圈
+                for (k, wd) in [(0.95f32, 2.4f32), (0.75, 1.2)] {
+                    let pts: Vec<Pos2> = corners.iter().filter_map(|&c| pr.s(base + c * k + v3(0.0, 0.0, 0.25))).collect();
+                    if pts.len() == 6 {
+                        painter.add(Shape::closed_line(pts, Stroke::new(wd, col)));
+                    }
+                }
+                // 旗杆与旗（旗面朝向镜头的右方）
+                let top = base + v3(0.0, 0.0, 22.0);
+                let side = v3(pr.r.x, pr.r.y, 0.0).norm();
+                if let (Some(p0), Some(p1)) = (pr.s(base), pr.s(top)) {
+                    let mut m = Mesh::default();
+                    let d = pr.p(base).map(|x| x.1).unwrap_or(dist);
+                    seg(&mut m, p0, p1, pr.px(0.6, d).clamp(1.2, 4.0), Color32::from_rgb(210, 200, 170));
+                    let f0 = top;
+                    let f1 = top + side * 11.0 + v3(0.0, 0.0, -1.5);
+                    let f2 = top + side * 11.0 + v3(0.0, 0.0, -7.5);
+                    let f3 = top + v3(0.0, 0.0, -7.0);
+                    quad3(&mut m, &pr, [f0, f1, f2, f3], shade(cloth, -pr.f));
+                    if let (Some(a), Some(b), Some(c), Some(e)) = (pr.s(f0), pr.s(f1), pr.s(f2), pr.s(f3)) {
+                        for (x, y) in [(a, b), (b, c), (c, e), (e, a)] {
+                            seg(&mut m, x, y, 1.2, col);
+                        }
+                        let star = Pos2::new((a.x + b.x + c.x + e.x) / 4.0, (a.y + b.y + c.y + e.y) / 4.0);
+                        painter.add(Shape::mesh(m));
+                        let size = (b - a).length().clamp(8.0, 30.0) * 0.55;
+                        painter.text(star, Align2::CENTER_CENTER, "★", FontId::proportional(size), Color32::from_rgb(250, 226, 120));
+                        if size > 9.0 {
+                            painter.text(p1 + Vec2::new(0.0, -6.0), Align2::CENTER_BOTTOM, "大本营", FontId::proportional((size * 0.7).clamp(10.0, 16.0)), col);
+                        }
+                    } else {
+                        painter.add(Shape::mesh(m));
                     }
                 }
             }

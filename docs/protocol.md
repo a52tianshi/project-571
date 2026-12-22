@@ -85,8 +85,11 @@ P571_ADDR=127.0.0.1:5800 P571_SIDE=blue python3 ../bots/python/charge_bot.py
  "rules":{"hex_move_cost":6,
           "infantry":{"max_strength":100.0,"attack":18.0,"defense":24.0,"range":2,"speed":3},
           "artillery":{"max_strength":20.0,"attack":16.0,"defense":10.0,"range":10,"speed":2},
-          "max_ticks":2000,"tick_ms":100}}
+          "max_ticks":2000,"tick_ms":100,
+          "vision_range":10,"hq_blue":{"q":-10,"r":32},"hq_red":{"q":69,"r":31}}}
 ```
+
+- `vision_range`：战争迷雾的视野半径（格）；`hq_blue` / `hq_red`：双方大本营位置（公开）。
 
 ### observe（本体 → 指挥官，每回合一条）
 
@@ -101,8 +104,8 @@ P571_ADDR=127.0.0.1:5800 P571_SIDE=blue python3 ../bots/python/charge_bot.py
  "rejected":["b-art-02：目标距离 12 不在 2..=10 内"]}
 ```
 
-- `units` 只含存活部队。**双方都能看到全部部队的位置与兵力**（暂无战争迷雾）；只有**己方**部队带 `path`、`bombard_target`、`move_progress`，敌方部队的这几项为空（意图不可见）。
-- `events`：上一回合发生的战斗（`ranged` 炮击 / 步兵火力，`melee` 近战），`destroyed` 为该事件歼灭的连数。
+- `units` 只含存活部队。**战争迷雾**：己方部队全部可见；敌方部队只有在己方任一单位 **10 格（5 km）内** 才出现，且不带 `path`、`bombard_target`、`move_progress`（意图不可见）。看不见的敌军不会出现在 `units` 里。
+- `events`：上一回合发生的战斗（`ranged` 炮击 / 步兵火力，`melee` 近战），`destroyed` 为该事件歼灭的连数。只保留发生在视野内的事件；`from`（射击来源）只保留视野内的位置——被视野外的炮击中时，你知道挨打了，但看不到炮位。
 - `rejected`：上一回合你的命令里被拒绝或被截断的说明。
 
 ### orders（指挥官 → 本体）

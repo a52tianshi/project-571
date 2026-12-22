@@ -1,4 +1,5 @@
 //! 独立种子段和规划耗时诊断。参数同 encircle_eval，随后可传起始种子和对手 ID。
+use project571_rs::arena::{fogged_world, plan_doctrine};
 use project571_rs::encircle::Encircle;
 use project571_rs::engine::*;
 
@@ -22,13 +23,13 @@ fn play(
     let mut times = Vec::new();
     while w.winner.is_none() && w.tick < max_ticks {
         let start = std::time::Instant::now();
-        let orders = ai.plan(&w, enc_side);
+        let orders = ai.plan(&fogged_world(&w, enc_side, 11), enc_side);
         times.push(start.elapsed());
         let rej = w.apply_orders(enc_side, &orders);
         if !rej.is_empty() && w.tick < 3 {
             eprintln!("rejected: {:?}", &rej[..rej.len().min(3)]);
         }
-        w.plan_ai_orders(enc_side.enemy(), other);
+        { let mut fw = fogged_world(&w, enc_side.enemy(), 29); let o = plan_doctrine(&mut fw, enc_side.enemy(), other); w.apply_orders(enc_side.enemy(), &o); }
         w.advance();
     }
     let left = |f: Faction| w.units.iter().filter(|u| u.faction == f).count();

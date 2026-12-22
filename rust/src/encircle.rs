@@ -50,6 +50,13 @@ const GUARD_RADIUS: i32 = 5;
 const GUARD_BONUS: f64 = 90.0;
 /// 多少比例的炮兵能打到敌军，才算炮兵到位。
 const ART_READY: f64 = 0.5;
+/// 记住看见过的敌军多少回合。
+const MEMORY_TICKS: i32 = 40;
+/// 敌军进入己方大本营这么近，全军优先回援。
+const HQ_ALERT: i32 = 8;
+const HQ_BONUS: f64 = 160.0;
+/// 敌方大本营空着且在这么近时，派最近的连去抢。
+const HQ_GRAB: i32 = 18;
 /// 大规模会战每回合分给各连的 A* 扩展预算。
 const LARGE_BATTLE_PATH_BUDGET: usize = 160_000;
 const MAX_PATH_EXPANSIONS: usize = 20_000;
@@ -71,6 +78,10 @@ fn ratio(u: &Unit) -> f64 {
 #[derive(Default)]
 pub struct Encircle {
     assault: bool,
+    /// 大本营守军（连 ID）：一个站在大本营上，其余守在相邻格，只守不攻。
+    garrison: Vec<String>,
+    /// 迷雾下的记忆：最近见过的敌军位置与回合（视野里确认不在了就忘掉）。
+    memory: HashMap<String, (Axial, i32)>,
     /// 每个连上次下达的目的地与回合，避免每回合重复寻路。
     last_dest: HashMap<String, (Axial, i32)>,
     astar: AStar,
@@ -119,23 +130,74 @@ impl Encircle {
                 foe_units.entry(c).or_default().push(i);
             }
         }
+        // ---- 寻路预算（本回合所有寻路共用）
+        let own_total = w.units.iter().filter(|u| u.faction == me && u.strength > 0.0).count();
+        let path_limit = if w.per_side_count() > 250 {
+            (LARGE_BATTLE_PATH_BUDGET / own_total.max(1)).min(MAX_PATH_EXPANSIONS)
+        } else {
+            MAX_PATH_EXPANSIONS
+        };
+        self.astar.begin_turn(&g, &own_cnt, &foe_cnt, path_limit);
+
+        // ---- 大本营与视野
+        let my_hq = headquarters(w.cols, w.rows, me);
+        let foe_hq = headquarters(w.cols, w.rows, me.enemy());
+        let seen = crate::arena::vision_mask(w.cols, w.rows, w.units.iter().filter(|u| u.faction == me).map(|u| u.pos), VISION_RANGE);
+        let in_sight = |a: Axial| g.cell(a).is_some_and(|c| seen[c]);
+        // 记忆：记下看见的；视野里确认不在了、或太久没见的忘掉
+        for u in w.units.iter().filter(|u| u.faction != me && u.strength > 0.0) {
+            self.memory.insert(u.id.clone(), (u.pos, w.tick));
+        }
+        let visible_ids: std::collections::HashSet<&str> = w.units.iter().filter(|u| u.faction != me).map(|u| u.id.as_str()).collect();
+        self.memory.retain(|id, (pos, t)| visible_ids.contains(id.as_str()) || (!in_sight(*pos) && w.tick - *t <= MEMORY_TICKS));
+        let mut ghosts: Vec<Axial> = self.memory.iter().filter(|(id, _)| !visible_ids.contains(id.as_str())).map(|(_, (p, _))| *p).collect();
+        ghosts.sort_by_key(|a| (a.q, a.r));
+        ghosts.dedup();
+
+        let mut orders: Vec<Order> = Vec::new();
+        let mut decided = vec![false; w.units.len()];
+
+        // ---- 大本营守军：步兵连数的 1/40（至少 1、至多 4），一个站在大本营上，其余守相邻格；只守不攻
+        {
+            let all_inf: Vec<usize> = (0..w.units.len()).filter(|&i| w.units[i].faction == me && w.units[i].strength > 0.0 && w.units[i].kind == UnitKind::Infantry).collect();
+            self.garrison.retain(|id| all_inf.iter().any(|&i| &w.units[i].id == id));
+            let want = (all_inf.len() / 40).clamp(1, 4).min(all_inf.len());
+            while self.garrison.len() < want {
+                let pick = all_inf.iter().copied().filter(|&i| !self.garrison.contains(&w.units[i].id)).min_by_key(|&i| (hex_distance(w.units[i].pos, my_hq), i));
+                match pick {
+                    Some(i) => self.garrison.push(w.units[i].id.clone()),
+                    None => break,
+                }
+            }
+            let mut posts: Vec<Axial> = vec![my_hq];
+            posts.extend(neighbors_for(my_hq, me).into_iter().filter(|&b| g.cell(b).is_some()));
+            for (k, id) in self.garrison.clone().iter().enumerate() {
+                let Some(i) = (0..w.units.len()).find(|&i| &w.units[i].id == id) else { continue };
+                decided[i] = true;
+                let post = posts[k.min(posts.len() - 1)];
+                let u = &w.units[i];
+                if u.pos == post {
+                    hold(&mut orders, u);
+                } else if g.cell(post).is_some_and(|c| foe_cnt[c] == 0) {
+                    self.go(w, &g, &foe_cnt, i, post, None, &mut orders);
+                } else {
+                    hold(&mut orders, u);
+                }
+            }
+        }
+
         if foe_units.is_empty() {
-            return Vec::new();
+            self.march(w, me, &g, &foe_cnt, &ghosts, foe_hq, &decided, &mut orders);
+            return orders;
         }
         // 敌格列表（按格去重）
         let mut foe_hexes: Vec<Axial> = foe_units.values().map(|v| w.units[v[0]].pos).collect();
         foe_hexes.sort_by_key(|a| (a.q, a.r));
         let foe_adj = |a: Axial| a.neighbors().iter().filter(|&&b| g.cell(b).is_some_and(|c| foe_cnt[c] > 0)).count() as i32;
 
-        let own_inf: Vec<usize> = (0..w.units.len()).filter(|&i| w.units[i].faction == me && w.units[i].strength > 0.0 && w.units[i].kind == UnitKind::Infantry).collect();
+        let own_inf: Vec<usize> = (0..w.units.len()).filter(|&i| w.units[i].faction == me && w.units[i].strength > 0.0 && w.units[i].kind == UnitKind::Infantry && !decided[i]).collect();
         let own_art: Vec<usize> = (0..w.units.len()).filter(|&i| w.units[i].faction == me && w.units[i].strength > 0.0 && w.units[i].kind == UnitKind::Artillery).collect();
 
-        let path_limit = if w.per_side_count() > 250 {
-            (LARGE_BATTLE_PATH_BUDGET / (own_inf.len() + own_art.len()).max(1)).min(MAX_PATH_EXPANSIONS)
-        } else {
-            MAX_PATH_EXPANSIONS
-        };
-        self.astar.begin_turn(&g, &own_cnt, &foe_cnt, path_limit);
 
         // ---- 距离场（多源 BFS，网格内的 BFS 距离即六角距离）：到最近敌军 / 己方炮兵 / 己方步兵
         let edist = bfs(&g, foe_hexes.iter().copied());
@@ -160,8 +222,13 @@ impl Encircle {
             }
         }
 
-        let mut orders: Vec<Order> = Vec::new();
-        let mut decided = vec![false; w.units.len()];
+        // ---- 敌方大本营空着且看得见：派最近的连直接去抢
+        if in_sight(foe_hq) && g.cell(foe_hq).is_some_and(|c| foe_cnt[c] == 0) {
+            if let Some(&i) = own_inf.iter().filter(|&&i| !decided[i] && hex_distance(w.units[i].pos, foe_hq) <= HQ_GRAB).min_by_key(|&&i| (hex_distance(w.units[i].pos, foe_hq), i)) {
+                decided[i] = true;
+                self.go(w, &g, &foe_cnt, i, foe_hq, None, &mut orders);
+            }
+        }
 
         // ================= A. 贴敌步兵：集中攻击 =================
         let atk_of = |i: usize| {
@@ -169,7 +236,7 @@ impl Encircle {
             let pen = stack_attack_efficiency(g.cell(u.pos).map(|c| own_cnt[c]).unwrap_or(1));
             tpl(u.kind).attack * ratio(u) * pen
         };
-        let contact: Vec<usize> = own_inf.iter().copied().filter(|&i| dist_of(w.units[i].pos) == 1).collect();
+        let contact: Vec<usize> = own_inf.iter().copied().filter(|&i| !decided[i] && dist_of(w.units[i].pos) == 1).collect();
 
         // 散开：清格推进后进攻者会挤进同一格（只剩一个方向、还吃堆叠惩罚）。
         // 每个贴敌堆叠格只留最强的一个连原地打，其余侧移到相邻空格，从新方向夹击同一目标。
@@ -354,7 +421,9 @@ impl Encircle {
                 let cover = if !has_art { 0.0 } else if art_dist(e) <= ARTILLERY.range { 25.0 } else { -20.0 };
                 // 护炮：摸到己方炮阵附近的敌军最优先
                 let guard = if has_art && art_dist(e) <= GUARD_RADIUS { GUARD_BONUS } else { 0.0 };
-                foe_values[c] = (9.0 * support as f64, 0.12 * strength, if art { 30.0 } else { 0.0 }, cover, guard);
+                // 保卫己方大本营 / 拔掉敌方大本营守军
+                let hq = if hex_distance(e, my_hq) <= HQ_ALERT { HQ_BONUS } else if e == foe_hq { HQ_BONUS * 0.75 } else { 0.0 };
+                foe_values[c] = (9.0 * support as f64, 0.12 * strength, if art { 30.0 } else { 0.0 }, cover, guard + hq);
             }
             // 候选攻击位：与敌格相邻的空格
             let mut slots: Vec<Axial> = Vec::new();
@@ -373,7 +442,8 @@ impl Encircle {
                     .filter_map(|b| g.cell(b).filter(|&bc| foe_cnt[bc] > 0))
                     .collect();
                 let danger = (enemies.len() as i32 - 1).max(0) as f64 * 12.0;
-                let radius = if has_art && adist[c] <= GUARD_RADIUS + 1 { SLOT_RADIUS + 8 } else { SLOT_RADIUS };
+                let threat = (has_art && adist[c] <= GUARD_RADIUS + 1) || hex_distance(s, my_hq) <= HQ_ALERT + 1;
+                let radius = if threat { SLOT_RADIUS + 8 } else { SLOT_RADIUS };
                 (s, c, enemies, danger, radius)
             }).collect();
 
@@ -554,6 +624,54 @@ impl Encircle {
             }
         }
         orders
+    }
+
+    /// 一个敌人都看不见时的行军：有记忆就去最近见过敌军的地方，否则保持横向队形向敌方大本营推进；
+    /// 冒头的连等主力、步兵不甩开炮兵；接近大本营所在列后直扑大本营。
+    #[allow(clippy::too_many_arguments)]
+    fn march(&mut self, w: &World, me: Faction, g: &Grid, foe_cnt: &[i32], ghosts: &[Axial], foe_hq: Axial, decided: &[bool], orders: &mut Vec<Order>) {
+        let (hq_col, _) = axial_to_offset(foe_hq);
+        let inf: Vec<usize> = (0..w.units.len()).filter(|&i| w.units[i].faction == me && w.units[i].strength > 0.0 && w.units[i].kind == UnitKind::Infantry && !decided[i]).collect();
+        let art: Vec<usize> = (0..w.units.len()).filter(|&i| w.units[i].faction == me && w.units[i].strength > 0.0 && w.units[i].kind == UnitKind::Artillery).collect();
+        let goal_of = |p: Axial| -> Axial {
+            if let Some(&gh) = ghosts.iter().min_by_key(|&&gh| (hex_distance(p, gh), gh.q, gh.r)) {
+                return gh;
+            }
+            let (c, r) = axial_to_offset(p);
+            if (c - hq_col).abs() <= 2 || hex_distance(p, foe_hq) <= HQ_GRAB { foe_hq } else { offset_to_axial(hq_col, r) }
+        };
+        // 推进进度：离目标的距离；冒头超过中位数 3 格的连原地等主力
+        let mut ds: Vec<i32> = inf.iter().map(|&i| hex_distance(w.units[i].pos, goal_of(w.units[i].pos))).collect();
+        ds.sort_unstable();
+        let median = ds.get(ds.len() / 2).copied().unwrap_or(0);
+        let art_pos: Vec<Axial> = art.iter().map(|&i| w.units[i].pos).collect();
+        for &i in &inf {
+            let u = &w.units[i];
+            let goal = goal_of(u.pos);
+            let d = hex_distance(u.pos, goal);
+            let leashed = !art_pos.is_empty() && art_pos.iter().map(|&a| hex_distance(a, u.pos)).min().unwrap_or(0) >= ART_LEASH;
+            let grabbing = goal == foe_hq && d <= HQ_GRAB;
+            if !grabbing && (d + 3 < median || leashed) {
+                hold(orders, u);
+                self.last_dest.remove(&u.id);
+            } else {
+                self.go(w, g, foe_cnt, i, goal, None, orders);
+            }
+        }
+        // 炮兵跟着步兵走，停在步兵后面
+        let inf_pos: Vec<Axial> = inf.iter().map(|&i| w.units[i].pos).collect();
+        for &i in &art {
+            let u = &w.units[i];
+            let goal = goal_of(u.pos);
+            let near_inf = inf_pos.iter().map(|&p| hex_distance(p, u.pos)).min().unwrap_or(i32::MAX);
+            let ahead = inf_pos.iter().any(|&p| hex_distance(p, goal) + 2 < hex_distance(u.pos, goal));
+            if near_inf <= INF_LEASH && !ahead {
+                hold(orders, u);
+                self.last_dest.remove(&u.id);
+            } else {
+                self.go(w, g, foe_cnt, i, goal, Some(3), orders);
+            }
+        }
     }
 
     /// 让第 `i` 个连前往 `goal`；`stop_at` 给出时，在离 goal 还剩这么多格时停（走不到敌占格上）。

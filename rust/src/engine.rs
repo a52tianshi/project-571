@@ -781,6 +781,18 @@ pub const REAR_MARGIN_COLS: i32 = 6;
 pub const MAP_SCALE: i32 = 2;
 pub const MAX_UNITS_PER_SIDE: i32 = 2500;
 
+/// 战争迷雾：每个单位能看到周围这么多格（10 格 ≈ 5 km）内的敌军。
+pub const VISION_RANGE: i32 = 10;
+
+/// 大本营位置：己方后方正中（与地图中心点对称）。任何一个连开进敌方大本营即获胜。
+pub fn headquarters(cols: i32, rows: i32, f: Faction) -> Axial {
+    let col = REAR_MARGIN_COLS * MAP_SCALE / 2;
+    match f {
+        Faction::Blue => offset_to_axial(col, rows / 2),
+        Faction::Red => offset_to_axial(cols - 1 - col, rows - 1 - rows / 2),
+    }
+}
+
 fn go_round_div(a: i32, b: i32) -> i32 {
     // 仅用于非负整数的 ceil 除法
     (a + b - 1) / b
@@ -1255,6 +1267,11 @@ impl World {
         };
         self.scratch
             .find_path_cells(self.cols, self.rows, pos, goal, enemy_cnt, own_cnt, crowd_weight, if faction == Faction::Red { 3 } else { 0 })
+    }
+
+    /// 供外部指挥官使用的寻路（与引擎内部同一套 A*：绕开敌占格、避开己方拥挤处）。
+    pub fn find_route(&mut self, pos: Axial, faction: Faction, goal: Axial) -> Vec<Axial> {
+        self.plan_path(pos, faction, goal, 4)
     }
 
     pub fn issue_order(&mut self, unit_ids: &[String], target: Axial, hold: bool) -> Result<GameState<'_>, String> {
@@ -2148,6 +2165,19 @@ impl World {
     }
 
     fn check_victory(&mut self) {
+        // 攻占大本营：本回合结束时有部队站在敌方大本营上（守军被清空后才能开进去）
+        let hq_b = headquarters(self.cols, self.rows, Faction::Blue);
+        let hq_r = headquarters(self.cols, self.rows, Faction::Red);
+        let blue_took = self.units.iter().any(|u| u.faction == Faction::Blue && u.pos == hq_r);
+        let red_took = self.units.iter().any(|u| u.faction == Faction::Red && u.pos == hq_b);
+        if blue_took != red_took {
+            let f = if blue_took { Faction::Blue } else { Faction::Red };
+            let (who, whose) = if blue_took { ("蓝方", "红方") } else { ("红方", "蓝方") };
+            self.winner = Some(f);
+            self.win_reason = format!("{who}攻占{whose}大本营，赢得会战！");
+            self.add_log(self.win_reason.clone());
+            return;
+        }
         let mut blue_alive = 0;
         let mut red_alive = 0;
         for u in &self.units {
