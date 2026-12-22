@@ -18,7 +18,7 @@
 //!   --blue-cmd "<命令>" / --red-cmd "<命令>"：该方改由你自己的指挥官程序指挥
 //!   --2d：启动时用 2D 视图
 //!   --view blue|red：以某一方视角（战争迷雾）启动，默认全知
-//!   --record 演示.mp4 [--record-secs 45]：把窗口画面录成视频（需要 ffmpeg），录完自动退出
+//!   --record 演示.mp4 [--record-secs 45] [--record-size 1920x1080] [--record-until-end] [--window 1512x850]：把窗口画面录成视频（需要 ffmpeg），录完自动退出
 //!   --demo：自动演示（启动即开打，镜头自动巡游；动鼠标即交还手动控制）
 //!   --connect 127.0.0.1:5800：不启动本体，连接一个已在运行的 `p571-match --host`
 
@@ -400,7 +400,7 @@ impl App {
             cam_zoom: opts.cam_zoom,
             frame_ms: 0.0,
             demo: opts.demo,
-            recorder: opts.record.clone().map(|(path, secs)| Recorder::new(path, secs)),
+            recorder: opts.record.clone().map(|(path, secs)| Recorder::new(path, secs, opts.record_size, opts.record_until_end)),
             started_at: Instant::now(),
             screenshot: opts.screenshot.clone().filter(|(p, _)| !p.is_empty()),
         }
@@ -830,7 +830,8 @@ impl eframe::App for App {
         }
 
         if let Some(rec) = self.recorder.as_mut() {
-            if rec.tick(ui.ctx()) {
+            let over = self.frame.as_ref().is_some_and(|f| f.winner.is_some());
+            if rec.tick(ui.ctx(), over) {
                 self.recorder = None;
             }
             ui.ctx().request_repaint();
@@ -872,6 +873,9 @@ struct Recorder {
     tx: Arc<Mutex<Option<std::sync::mpsc::Sender<(Arc<egui::ColorImage>, f32)>>>>,
     start: Instant,
     secs: f32,
+    /// 录到分出胜负后再多录几秒就停
+    until_end: bool,
+    end_at: Option<f32>,
     writer: Option<std::thread::JoinHandle<()>>,
     requested: usize,
     next_slot: usize,
@@ -881,7 +885,7 @@ struct Recorder {
 impl Recorder {
     const FPS: f32 = 30.0;
 
-    fn new(path: String, secs: f32) -> Recorder {
+    fn new(path: String, secs: f32, size: Option<(usize, usize)>, until_end: bool) -> Recorder {
         let (tx, rx) = std::sync::mpsc::channel::<(Arc<egui::ColorImage>, f32)>();
         let writer = std::thread::spawn(move || {
             let mut ff: Option<(Child, usize, usize)> = None;
@@ -889,22 +893,8 @@ impl Recorder {
             let mut last: Option<Vec<u8>> = None;
             for (img, t) in rx {
                 let [w, h] = img.resolution();
-                let (ow, oh) = (w / 2 / 2 * 2, h / 2 / 2 * 2);
-                // 2×2 平均缩小
-                let px = img.pixels();
-                let mut buf = Vec::with_capacity(ow * oh * 4);
-                for y in 0..oh {
-                    for x in 0..ow {
-                        let mut acc = [0u32; 4];
-                        for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                            let c = px[(2 * y + dy) * w + 2 * x + dx].to_array();
-                            for k in 0..4 {
-                                acc[k] += c[k] as u32;
-                            }
-                        }
-                        buf.extend(acc.iter().map(|v| (v / 4) as u8));
-                    }
-                }
+                let (ow, oh) = size.unwrap_or((w / 2 / 2 * 2, h / 2 / 2 * 2));
+                let buf = resample(img.pixels(), w, h, ow, oh);
                 if ff.is_none() {
                     let child = Command::new("ffmpeg")
                         .args(["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &format!("{ow}x{oh}"), "-r", "30", "-i", "-"])
@@ -946,19 +936,22 @@ impl Recorder {
                 eprintln!("[p571-desktop] 视频已保存 {path}（{written} 帧，{:.1} 秒）", written as f32 / Recorder::FPS);
             }
         });
-        Recorder { tx: Arc::new(Mutex::new(Some(tx))), start: Instant::now(), secs, writer: Some(writer), requested: 0, next_slot: 0, received: Arc::new(std::sync::atomic::AtomicUsize::new(0)) }
+        Recorder { tx: Arc::new(Mutex::new(Some(tx))), start: Instant::now(), secs, until_end, end_at: None, writer: Some(writer), requested: 0, next_slot: 0, received: Arc::new(std::sync::atomic::AtomicUsize::new(0)) }
     }
 
     /// 开头留给窗口完成布局的时间（这段时间窗口尺寸还在变）。
     const WARMUP: f32 = 1.0;
 
     /// 每帧调用；录完后等编码完成并退出程序。
-    fn tick(&mut self, ctx: &egui::Context) -> bool {
+    fn tick(&mut self, ctx: &egui::Context, game_over: bool) -> bool {
         let t = self.start.elapsed().as_secs_f32() - Recorder::WARMUP;
         if t < 0.0 {
             return false;
         }
-        if t >= self.secs {
+        if self.until_end && game_over && self.end_at.is_none() {
+            self.end_at = Some(t + 4.0);
+        }
+        if t >= self.secs || self.end_at.is_some_and(|e| t >= e) {
             eprintln!("[p571-desktop] 录制：请求 {} 次截图，收到 {} 张", self.requested, self.received.load(std::sync::atomic::Ordering::Relaxed));
             self.tx.lock().unwrap().take();
             if let Some(w) = self.writer.take() {
@@ -983,6 +976,34 @@ impl Recorder {
         });
         false
     }
+}
+
+/// 双线性缩放 RGBA 画面（缩小倍数大时先按整数倍做盒式平均，避免锯齿）。
+fn resample(px: &[Color32], w: usize, h: usize, ow: usize, oh: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ow * oh * 4);
+    if (ow, oh) == (w, h) {
+        for p in px {
+            out.extend_from_slice(&p.to_array());
+        }
+        return out;
+    }
+    let (sx, sy) = (w as f32 / ow as f32, h as f32 / oh as f32);
+    let get = |x: usize, y: usize| px[y.min(h - 1) * w + x.min(w - 1)].to_array();
+    for y in 0..oh {
+        let fy = ((y as f32 + 0.5) * sy - 0.5).max(0.0);
+        let (y0, ty) = (fy as usize, fy.fract());
+        for x in 0..ow {
+            let fx = ((x as f32 + 0.5) * sx - 0.5).max(0.0);
+            let (x0, tx) = (fx as usize, fx.fract());
+            let (a, b, c, d) = (get(x0, y0), get(x0 + 1, y0), get(x0, y0 + 1), get(x0 + 1, y0 + 1));
+            for k in 0..4 {
+                let top = a[k] as f32 + (b[k] as f32 - a[k] as f32) * tx;
+                let bot = c[k] as f32 + (d[k] as f32 - c[k] as f32) * tx;
+                out.push((top + (bot - top) * ty).round() as u8);
+            }
+        }
+    }
+    out
 }
 
 /// 最小 PNG 编码（不压缩的 deflate 块），只用于调试截图，避免引入图片库。
@@ -1078,13 +1099,16 @@ struct Opts {
     demo: bool,
     /// 录像：输出路径与时长（秒）
     record: Option<(String, f32)>,
+    record_size: Option<(usize, usize)>,
+    record_until_end: bool,
+    window: Option<(f32, f32)>,
     cam_zoom: f32,
     /// 调试用：运行若干秒后把窗口画面存成 PNG 并退出。
     screenshot: Option<(String, f32)>,
 }
 
 fn parse_opts() -> Opts {
-    let mut o = Opts { size: 100, blue: "encircle".into(), red: "spearhead".into(), speed_ms: 1000.0, play: false, blue_cmd: None, red_cmd: None, connect: None, flat: false, view: None, demo: false, record: None, cam_zoom: 1.0, screenshot: None };
+    let mut o = Opts { size: 100, blue: "encircle".into(), red: "spearhead".into(), speed_ms: 1000.0, play: false, blue_cmd: None, red_cmd: None, connect: None, flat: false, view: None, demo: false, record: None, record_size: None, record_until_end: false, window: None, cam_zoom: 1.0, screenshot: None };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -1098,6 +1122,23 @@ fn parse_opts() -> Opts {
             "--red-cmd" => o.red_cmd = Some(v),
             "--connect" => o.connect = Some(v),
             "--record" => o.record = Some((v, o.record.as_ref().map(|r| r.1).unwrap_or(45.0))),
+            "--record-size" => {
+                let p: Vec<usize> = v.split('x').filter_map(|x| x.parse().ok()).collect();
+                if p.len() == 2 {
+                    o.record_size = Some((p[0] / 2 * 2, p[1] / 2 * 2));
+                }
+            }
+            "--window" => {
+                let p: Vec<f32> = v.split('x').filter_map(|x| x.parse().ok()).collect();
+                if p.len() == 2 {
+                    o.window = Some((p[0], p[1]));
+                }
+            }
+            "--record-until-end" => {
+                o.record_until_end = true;
+                i += 1;
+                continue;
+            }
             "--record-secs" => {
                 let secs = v.parse().unwrap_or(45.0);
                 o.record = o.record.take().map(|(p, _)| (p, secs));
@@ -1135,7 +1176,10 @@ fn parse_opts() -> Opts {
 fn main() -> eframe::Result {
     let opts = parse_opts();
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("Project 571 · 观战").with_inner_size([1600.0, 1000.0]).with_min_inner_size([900.0, 600.0]),
+        viewport: egui::ViewportBuilder::default().with_title("Project 571 · 观战").with_inner_size({
+            let (w, h) = opts.window.unwrap_or((1600.0, 1000.0));
+            [w, h]
+        }).with_min_inner_size([900.0, 600.0]),
         ..Default::default()
     };
     eframe::run_native("Project 571", options, Box::new(move |cc| Ok(Box::new(App::new(cc, &opts)))))

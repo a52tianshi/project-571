@@ -928,9 +928,9 @@ impl World {
             blue_ai,
             red_ai,
             per_side: lay.per_side,
-            scenario_title: format!("571号{}会战 · {} vs {} 步炮全歼", echelon_name(lay.per_side), lay.per_side, lay.per_side),
+            scenario_title: format!("571号{}会战 · {} vs {} 攻占大本营或全歼", echelon_name(lay.per_side), lay.per_side, lay.per_side),
             scenario_desc: format!(
-                "{}×{} 战场，每个牌子为 1 个连（格宽约 500 m，一回合约 5 分钟）。双方各 {} 个步兵连 + {} 个炮兵连（共 {} 个连）。堆叠仅降攻击、防御不变；全歼对手获胜。",
+                "{}×{} 战场，每个牌子为 1 个连（格宽约 500 m，一回合约 5 分钟）。双方各 {} 个步兵连 + {} 个炮兵连（共 {} 个连）。堆叠仅降攻击、防御不变；攻占敌方大本营或全歼对手获胜。",
                 cols, rows, lay.inf, lay.art, lay.per_side * 2
             ),
             cols,

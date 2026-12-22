@@ -89,6 +89,20 @@ fn new_session(cfg: &HostConfig) -> (Option<Session>, Option<String>) {
             Err(e) => err = Some(format!("启动{}方指挥官失败：{e}", if side == Faction::Blue { "蓝" } else { "红" })),
         }
     }
+    // 开局战报写上真实的双方指挥官（新 AI 不属于内置流派，世界里记录的流派名不准）
+    let n = sess.world.per_side;
+    let opening = format!(
+        "[T+00] {n} vs {n} {}就绪：蓝方【{}】 vs 红方【{}】。战争迷雾：视野 {} 格（{} km）；攻占敌方大本营或全歼对手获胜。",
+        echelon_name(n),
+        sess.side_name(Faction::Blue),
+        sess.side_name(Faction::Red),
+        VISION_RANGE,
+        VISION_RANGE as f32 * 0.5
+    );
+    match sess.world.logs.first_mut() {
+        Some(l) => *l = opening,
+        None => sess.world.logs.push(opening),
+    }
     sess.start();
     (Some(sess), err)
 }

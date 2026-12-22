@@ -387,7 +387,15 @@ fn demo_camera(app: &mut App, w: &WatchFrame, rect: Rect, world_w: f32, world_h:
     let aspect = rect.width() / rect.height().max(1.0);
     let fit = (world_w / (2.0 * half * aspect)).max(world_h * 0.92 / (2.0 * half)) * 1.12;
     // 关注点：本回合交战位置的中心；没有交战就看双方部队的中心
-    let pts: Vec<V3> = if !w.events.is_empty() { w.events.iter().map(|e| ground(e.at)).collect() } else { w.units.iter().map(|u| ground(u.pos)).collect() };
+    // 某方视角下只跟随这一方看得见的交战（不把镜头带进迷雾）
+    let mask = sight_mask(w, app.perspective);
+    let (cols, rows) = (w.cols, w.rows);
+    let ev: Vec<V3> = w.events.iter().filter(|e| seen_at(&mask, cols, rows, e.at)).map(|e| ground(e.at)).collect();
+    let pts: Vec<V3> = if !ev.is_empty() {
+        ev
+    } else {
+        w.units.iter().filter(|u| unit_shown(&mask, app.perspective, cols, rows, u)).map(|u| ground(u.pos)).collect()
+    };
     let focus = if pts.is_empty() { map_center } else { pts.iter().fold(V3::default(), |a, &b| a + b) * (1.0 / pts.len() as f32) };
     let near = (fit * 0.2).max(90.0);
     let (p_def, p_low, p_top) = (DEFAULT_PITCH.to_radians(), 34f32.to_radians(), 82f32.to_radians());
