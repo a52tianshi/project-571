@@ -289,7 +289,7 @@ pub struct Unit {
     pub move_progress: i32,
     pub move_required: i32,
     pub attack_penalty: f64,
-    /// 战壕等级 0..=ENTRENCH_MAX：原地不动每 ENTRENCH_TICKS 回合升一级，一动就清零。
+    /// 战壕等级 0..=ENTRENCH_MAX：原地连续不动达到 ENTRENCH_LEVELS 的门槛即升级，一动就清零。
     #[serde(default)]
     pub entrench: i32,
     /// 已连续原地不动的回合数。
@@ -297,10 +297,20 @@ pub struct Unit {
     pub dug_ticks: i32,
 }
 
-/// 战壕：原地不动每这么多回合升一级（一回合约 5 分钟）。
-pub const ENTRENCH_TICKS: i32 = 6;
+/// 战壕：连续原地不动多少回合达到 1/2/3 级（一回合约 5 分钟：30 分钟散兵坑、2 小时标准掩体、6 小时连级阵地）。
+pub const ENTRENCH_LEVELS: [i32; 3] = [6, 24, 72];
 /// 战壕最高等级。
-pub const ENTRENCH_MAX: i32 = 3;
+pub const ENTRENCH_MAX: i32 = ENTRENCH_LEVELS.len() as i32;
+
+/// 连续不动 `dug_ticks` 回合后的战壕等级。
+pub fn entrench_level(dug_ticks: i32) -> i32 {
+    ENTRENCH_LEVELS.iter().filter(|&&t| dug_ticks >= t).count() as i32
+}
+
+/// 达到 `level` 级至少要连续不动多少回合（0 级为 0）。
+pub fn entrench_ticks_for(level: i32) -> i32 {
+    if level <= 0 { 0 } else { ENTRENCH_LEVELS[(level.min(ENTRENCH_MAX) - 1) as usize] }
+}
 /// 每级战壕减免的伤害比例（近战与炮击都算）。
 pub const ENTRENCH_REDUCTION: f64 = 0.15;
 
@@ -1682,7 +1692,7 @@ impl World {
             }
             if u.path.is_empty() {
                 u.dug_ticks += 1;
-                u.entrench = (u.dug_ticks / ENTRENCH_TICKS).min(ENTRENCH_MAX);
+                u.entrench = entrench_level(u.dug_ticks);
             } else {
                 u.dug_ticks = 0;
                 u.entrench = 0;

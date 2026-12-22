@@ -87,11 +87,11 @@ P571_ADDR=127.0.0.1:5800 P571_SIDE=blue python3 ../bots/python/charge_bot.py
           "artillery":{"max_strength":20.0,"attack":16.0,"defense":10.0,"range":10,"speed":2},
           "max_ticks":2000,"tick_ms":100,
           "vision_range":10,"hq_blue":{"q":-10,"r":32},"hq_red":{"q":69,"r":31},
-          "entrench_ticks":6,"entrench_max":3,"entrench_reduction":0.15}}
+          "entrench_levels":[6,24,72],"entrench_max":3,"entrench_reduction":0.15}}
 ```
 
 - `vision_range`：战争迷雾的视野半径（格）；`hq_blue` / `hq_red`：双方大本营位置（公开）。
-- `entrench_*`：战壕规则——原地不动每 `entrench_ticks` 回合升一级，最高 `entrench_max` 级，每级减免 `entrench_reduction` 的伤害（见 combat-and-stacking.md 第 8 节）。
+- `entrench_*`：战壕规则——连续原地不动 `entrench_levels[k]` 回合达到 k+1 级（6 / 24 / 72 回合 = 30 分钟 / 2 小时 / 6 小时），最高 `entrench_max` 级，每级减免 `entrench_reduction` 的伤害（见 combat-and-stacking.md 第 8 节）。
 
 ### observe（本体 → 指挥官，每回合一条）
 

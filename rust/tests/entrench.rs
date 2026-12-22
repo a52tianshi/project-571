@@ -33,9 +33,10 @@ fn digging_in_and_leaving() {
         unit("b1", Faction::Blue, UnitKind::Infantry, a),
         unit("r1", Faction::Red, UnitKind::Infantry, offset_to_axial(50, 20)),
     ]);
-    for t in 1..=ENTRENCH_TICKS * (ENTRENCH_MAX + 2) {
+    for t in 1..=ENTRENCH_LEVELS[2] + 10 {
         w.advance();
-        assert_eq!(w.units[0].entrench, (t / ENTRENCH_TICKS).min(ENTRENCH_MAX));
+        let want = if t >= 72 { 3 } else if t >= 24 { 2 } else if t >= 6 { 1 } else { 0 };
+        assert_eq!(w.units[0].entrench, want, "第 {t} 回合");
     }
     // 下令移动：当回合即离开战壕
     w.units[0].path = vec![a.neighbors()[0]];
@@ -50,7 +51,7 @@ fn trench_reduces_damage() {
     let loss = |level: i32| {
         let c = offset_to_axial(30, 20);
         let mut d = unit("r1", Faction::Red, UnitKind::Infantry, c);
-        d.dug_ticks = (level * ENTRENCH_TICKS - 1).max(0); // 本回合 +1 后恰为 level 级
+        d.dug_ticks = (entrench_ticks_for(level) - 1).max(0); // 本回合 +1 后恰为 level 级
         let mut units = vec![d];
         for (k, n) in c.neighbors().iter().take(3).enumerate() {
             let mut a = unit(&format!("b{k}"), Faction::Blue, UnitKind::Infantry, *n);

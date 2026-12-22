@@ -160,9 +160,9 @@ pub struct Rules {
     pub hq_blue: Axial,
     #[serde(default)]
     pub hq_red: Axial,
-    /// 战壕：原地不动每 entrench_ticks 回合升一级，最高 entrench_max 级，每级减免 entrench_reduction 的伤害。
+    /// 战壕：连续原地不动 entrench_levels[k] 回合达到 k+1 级，最高 entrench_max 级，每级减免 entrench_reduction 的伤害。
     #[serde(default)]
-    pub entrench_ticks: i32,
+    pub entrench_levels: Vec<i32>,
     #[serde(default)]
     pub entrench_max: i32,
     #[serde(default)]
@@ -282,7 +282,7 @@ pub fn world_from_observation(obs: &Observation, cols: i32, rows: i32, per_side:
             move_required: if v.path.is_empty() { 0 } else { HEX_MOVE_COST },
             attack_penalty: 1.0,
             entrench: v.entrench,
-            dug_ticks: v.entrench * ENTRENCH_TICKS,
+            dug_ticks: entrench_ticks_for(v.entrench),
         })
         .collect();
     World::from_units(GameMode::Ext, cols, rows, obs.tick, per_side, units, seed ^ obs.tick as u64, seed.rotate_left(13))
@@ -784,7 +784,7 @@ impl Session {
             vision_range: VISION_RANGE,
             hq_blue: headquarters(self.world.cols, self.world.rows, Faction::Blue),
             hq_red: headquarters(self.world.cols, self.world.rows, Faction::Red),
-            entrench_ticks: ENTRENCH_TICKS,
+            entrench_levels: ENTRENCH_LEVELS.to_vec(),
             entrench_max: ENTRENCH_MAX,
             entrench_reduction: ENTRENCH_REDUCTION,
         }
