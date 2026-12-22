@@ -270,6 +270,38 @@ struct Label {
 /// 画一个立体兵牌；`labels` 收集需要的文字（按画的顺序稍后统一绘制在这块兵牌之上）。
 #[allow(clippy::too_many_arguments)]
 const SANDBAG: Color32 = Color32::from_rgb(214, 186, 120);
+const DITCH: Color32 = Color32::from_rgb(52, 40, 28);
+
+/// 战壕工事：格子边上一圈沙袋墙（外侧）+ 壕沟（内侧深色），朝向敌方的边先修。
+/// 1 级修朝敌的 2 条边，2 级 4 条边，3 级整圈 6 条边。
+fn trench(m: &mut Mesh, pr: &Proj, center: V3, level: i32, faction: Faction, fog: f32) {
+    if level <= 0 {
+        return;
+    }
+    // 尖顶六边形：第 k 条边在角 k 与角 k+1 之间，法线方向角 60k°
+    let facing: f32 = if faction == Faction::Blue { 0.0 } else { 180.0 };
+    let mut sides: Vec<usize> = (0..6).collect();
+    sides.sort_by(|&a, &b| {
+        let d = |k: usize| { let x = (60.0 * k as f32 - facing).rem_euclid(360.0); x.min(360.0 - x) };
+        d(a).total_cmp(&d(b))
+    });
+    let n = (level.clamp(1, 3) * 2) as usize;
+    let at = |k: usize, r: f32, z: f32| {
+        let c = super::corner(k % 6);
+        center + v3(c.x * r, c.y * r, z)
+    };
+    let (r_out, r_top, r_in) = (HEX * 0.95, HEX * 0.86, HEX * 0.66);
+    let berm_h = 1.3 + 0.5 * level as f32;
+    let sand = mix(SANDBAG, HAZE, fog);
+    let ditch = mix(DITCH, HAZE, fog);
+    for &k in sides.iter().take(n) {
+        // 壕沟（深色，贴地）
+        quad3(m, pr, [at(k, r_top, 0.25), at(k + 1, r_top, 0.25), at(k + 1, r_in, 0.25), at(k, r_in, 0.25)], ditch);
+        // 沙袋墙：外坡 + 内侧立面
+        quad3(m, pr, [at(k, r_out, 0.2), at(k + 1, r_out, 0.2), at(k + 1, r_top, berm_h), at(k, r_top, berm_h)], shade(sand, v3(0.0, 0.0, 1.0)));
+        quad3(m, pr, [at(k, r_top, berm_h), at(k + 1, r_top, berm_h), at(k + 1, r_top - 0.6, 0.25), at(k, r_top - 0.6, 0.25)], scale(sand, 0.72));
+    }
+}
 
 fn counter(m: &mut Mesh, pr: &Proj, ax: &CounterAxes, base: V3, u: &WatchUnit, fog: f32, selected: bool, top: bool, labels: &mut Vec<Label>) {
     // 正面（顶面）以格心为中心
@@ -801,6 +833,12 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
                     continue;
                 }
                 if hpx < 10.0 {
+                    let dug = v.iter().map(|d| d.u.entrench).max().unwrap_or(0);
+                    if dug > 0 {
+                        let mut tm = Mesh::default();
+                        trench(&mut tm, &pr, ground(*hex), dug, v[0].u.faction, 0.0);
+                        painter.add(Shape::mesh(tm));
+                    }
                     // 平面小牌：色块 + 白边 + 兵力条
                     let p = pr.s(base + v3(0.0, 0.0, 3.0)).unwrap();
                     let sz = Vec2::new(hpx * 1.5, hpx);
@@ -815,6 +853,8 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
                 let fog = ((depth - dist * 0.9) / (dist * 2.5)).clamp(0.0, 0.5).max(1.0 - fade);
                 let mut m = Mesh::default();
                 let mut labels = Vec::new();
+                let dug = v.iter().map(|d| d.u.entrench).max().unwrap_or(0);
+                trench(&mut m, &pr, ground(*hex), dug, v[0].u.faction, fog);
                 // 像筹码一样往上叠：兵力最强的连在最上面，每层略微错开露出下面的边
                 let shown = v.len().min(3);
                 for level in 0..shown {

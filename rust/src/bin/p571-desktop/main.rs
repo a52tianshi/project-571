@@ -779,11 +779,20 @@ impl App {
             let ratio = (top.strength / tpl(top.kind).max_strength).clamp(0.0, 1.0) as f32;
             let bar = Rect::from_min_size(Pos2::new(body.left() + px * 0.12, body.bottom() - px * 0.22), Vec2::new((size.x - px * 0.24) * ratio, px * 0.1));
             painter.rect_filled(bar, 0.0, BAR);
-            // 战壕：棋子上沿一级一个沙袋块
-            for k in 0..top.entrench.clamp(0, 3) {
-                let x = body.left() + px * (0.12 + 0.24 * k as f32);
-                let sb = Rect::from_min_size(Pos2::new(x, body.top() - px * 0.08), Vec2::new(px * 0.2, px * 0.14));
-                painter.rect_filled(sb, px * 0.04, Color32::from_rgb(214, 186, 120).gamma_multiply(fade));
+            // 战壕：格子边上画沙袋墙，等级越高越粗（1 级半圈朝敌，2/3 级整圈）
+            let dug = stack.iter().map(|d| d.u.entrench).max().unwrap_or(0);
+            if dug > 0 {
+                let r = px * 0.93;
+                let facing: f32 = if blue { 0.0 } else { 180.0 };
+                let st = Stroke::new((px * 0.07 * dug as f32).max(1.0), Color32::from_rgb(214, 186, 120).gamma_multiply(fade));
+                for k in 0..6usize {
+                    let x = (60.0 * k as f32 - facing).rem_euclid(360.0);
+                    if dug == 1 && x.min(360.0 - x) > 60.0 {
+                        continue;
+                    }
+                    let (a, b) = (c + corner(k) * r, c + corner((k + 1) % 6) * r);
+                    painter.line_segment([a, b], st);
+                }
             }
             if stack.len() > 1 && px > 10.0 {
                 painter.text(Pos2::new(body.right(), body.top()), Align2::RIGHT_BOTTOM, format!("×{}", stack.len()), FontId::proportional((px * 0.55).clamp(8.0, 14.0)), YELLOW);
