@@ -98,6 +98,8 @@ pub struct Encircle {
     raid_formed: bool,
     raid_leg: u8,
     raid_lane: i32,
+    /// 不派偷袭小队（供「侦察集中」当战术层用）。
+    no_raid: bool,
 }
 
 struct Grid {
@@ -115,6 +117,21 @@ impl Grid {
 impl Encircle {
     pub fn new() -> Encircle {
         Encircle::default()
+    }
+
+    /// 不派偷袭小队的版本（其余战术不变）。
+    pub fn without_raid() -> Encircle {
+        Encircle { no_raid: true, ..Encircle::default() }
+    }
+
+    /// 大本营守军（连 ID）。
+    pub fn garrison(&self) -> &[String] {
+        &self.garrison
+    }
+
+    /// 忘掉某个连的上次目的地：下回合重新寻路（这期间它的路线被别人改过）。
+    pub fn forget_route(&mut self, id: &str) {
+        self.last_dest.remove(id);
     }
 
     /// 是否已经发起全线冲击（诊断用）。
@@ -715,6 +732,9 @@ impl Encircle {
         let inf: Vec<usize> = (0..w.units.len()).filter(|&i| w.units[i].faction == me && w.units[i].strength > 0.0 && w.units[i].kind == UnitKind::Infantry).collect();
         if !self.raid_formed {
             self.raid_formed = true;
+            if self.no_raid {
+                return;
+            }
             // 绕行哪一侧：离己方开局阵型更远的那条边（双方阵型同排，那边也离敌军更远，更不容易被看见）
             let rows_of = inf.iter().map(|&i| axial_to_offset(w.units[i].pos).1);
             let (top, bottom) = (rows_of.clone().min().unwrap_or(0), rows_of.max().unwrap_or(0));

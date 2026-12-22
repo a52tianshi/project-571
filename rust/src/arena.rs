@@ -1133,6 +1133,7 @@ pub struct BotSummary {
 pub enum Brain {
     Doctrine(Doctrine),
     Encircle(crate::encircle::Encircle),
+    Recon(Box<crate::recon::Recon>),
 }
 
 impl From<Doctrine> for Brain {
@@ -1143,7 +1144,7 @@ impl From<Doctrine> for Brain {
 
 /// 全部自带 AI：(ID, 名称)。界面下拉框与命令行 `--doctrine` 都用它。
 pub fn builtin_ais() -> Vec<(&'static str, &'static str)> {
-    let mut v: Vec<(&'static str, &'static str)> = vec![(crate::encircle::ID, crate::encircle::NAME)];
+    let mut v: Vec<(&'static str, &'static str)> = vec![(crate::encircle::ID, crate::encircle::NAME), (crate::recon::ID, crate::recon::NAME)];
     v.extend(Doctrine::ALL.iter().map(|d| (d.id(), d.name())));
     v
 }
@@ -1152,6 +1153,9 @@ pub fn builtin_ais() -> Vec<(&'static str, &'static str)> {
 pub fn brain_by_id(id: &str) -> Option<Brain> {
     if id == crate::encircle::ID {
         return Some(Brain::Encircle(crate::encircle::Encircle::new()));
+    }
+    if id == crate::recon::ID {
+        return Some(Brain::Recon(Box::new(crate::recon::Recon::new())));
     }
     Doctrine::parse(id).map(Brain::Doctrine)
 }
@@ -1198,6 +1202,7 @@ pub fn run_bot(addr: &str, name: &str, side: Option<Faction>, brain: impl Into<B
                 let orders = match &mut brain {
                     Brain::Doctrine(d) => plan_doctrine(&mut local, me, *d),
                     Brain::Encircle(e) => e.plan(&local, me),
+                    Brain::Recon(r) => r.plan(&local, me),
                 };
                 sent += orders.len();
                 conn.send(&ClientMsg::Orders { tick: obs.tick, orders })?;

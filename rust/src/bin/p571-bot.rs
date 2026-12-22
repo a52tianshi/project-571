@@ -4,7 +4,7 @@
 //!   p571-bot [--addr 127.0.0.1:5800] [--side blue|red] [--doctrine counter] [--name 名字] [--seed 1]
 //!
 //! --addr / --side 不给时读环境变量 P571_ADDR / P571_SIDE（由 p571-match --blue/--red 启动时自动设置）。
-//! AI：encircle（合围歼灭）、balanced（均衡）、spearhead（弱点突破）、dispersed（分散）、attrition（消耗）、counter（机动防御）。
+//! AI：encircle（合围歼灭）、recon（侦察集中）、balanced（均衡）、spearhead（弱点突破）、dispersed（分散）、attrition（消耗）、counter（机动防御）。
 
 use project571_rs::arena::{brain_by_id, builtin_ai_name, builtin_ais, parse_side, run_bot};
 use project571_rs::engine::Doctrine;
