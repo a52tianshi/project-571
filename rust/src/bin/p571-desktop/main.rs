@@ -17,6 +17,8 @@
 //!   --size 100 --blue encircle --red spearhead --speed 100（每回合毫秒）--play（启动即开始）
 //!   --blue-cmd "<命令>" / --red-cmd "<命令>"：该方改由你自己的指挥官程序指挥
 //!   --2d：启动时用 2D 视图
+//!   --record 演示.mp4 [--record-secs 45]：把窗口画面录成视频（需要 ffmpeg），录完自动退出
+//!   --demo：自动演示（启动即开打，镜头自动巡游；动鼠标即交还手动控制）
 //!   --connect 127.0.0.1:5800：不启动本体，连接一个已在运行的 `p571-match --host`
 
 use eframe::egui::{self, epaint::Mesh, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2};
@@ -218,6 +220,9 @@ struct App {
     cam_zoom: f32,
     /// 最近若干帧的平均帧间隔（毫秒）
     frame_ms: f32,
+    /// 自动演示镜头（--demo），用户一动鼠标即关闭
+    demo: bool,
+    recorder: Option<Recorder>,
     started_at: Instant,
     screenshot: Option<(String, f32)>,
 }
@@ -252,6 +257,8 @@ impl App {
             last_map3: (0, 0),
             cam_zoom: opts.cam_zoom,
             frame_ms: 0.0,
+            demo: opts.demo,
+            recorder: opts.record.clone().map(|(path, secs)| Recorder::new(path, secs)),
             started_at: Instant::now(),
             screenshot: opts.screenshot.clone().filter(|(p, _)| !p.is_empty()),
         }
@@ -637,6 +644,12 @@ impl eframe::App for App {
             self.auto_fit = true;
         }
 
+        if let Some(rec) = self.recorder.as_mut() {
+            if rec.tick(ui.ctx()) {
+                self.recorder = None;
+            }
+            ui.ctx().request_repaint();
+        }
         if let Some((path, after)) = self.screenshot.clone() {
             if self.started_at.elapsed().as_secs_f32() >= after {
                 self.screenshot = None;
@@ -665,6 +678,125 @@ impl eframe::App for App {
                 self.board(ui)
             }
         });
+    }
+}
+
+/// 录像：每帧读回窗口画面，按时间戳补齐成恒定 30 帧/秒，缩小一半后交给 ffmpeg 编码成 H.264。
+struct Recorder {
+    /// 发送端放在共享槽里：结束时置空，尚未执行的截图回调就不会再拖住编码线程。
+    tx: Arc<Mutex<Option<std::sync::mpsc::Sender<(Arc<egui::ColorImage>, f32)>>>>,
+    start: Instant,
+    secs: f32,
+    writer: Option<std::thread::JoinHandle<()>>,
+    requested: usize,
+    next_slot: usize,
+    received: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Recorder {
+    const FPS: f32 = 30.0;
+
+    fn new(path: String, secs: f32) -> Recorder {
+        let (tx, rx) = std::sync::mpsc::channel::<(Arc<egui::ColorImage>, f32)>();
+        let writer = std::thread::spawn(move || {
+            let mut ff: Option<(Child, usize, usize)> = None;
+            let mut written = 0usize;
+            let mut last: Option<Vec<u8>> = None;
+            for (img, t) in rx {
+                let [w, h] = img.resolution();
+                let (ow, oh) = (w / 2 / 2 * 2, h / 2 / 2 * 2);
+                // 2×2 平均缩小
+                let px = img.pixels();
+                let mut buf = Vec::with_capacity(ow * oh * 4);
+                for y in 0..oh {
+                    for x in 0..ow {
+                        let mut acc = [0u32; 4];
+                        for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                            let c = px[(2 * y + dy) * w + 2 * x + dx].to_array();
+                            for k in 0..4 {
+                                acc[k] += c[k] as u32;
+                            }
+                        }
+                        buf.extend(acc.iter().map(|v| (v / 4) as u8));
+                    }
+                }
+                if ff.is_none() {
+                    let child = Command::new("ffmpeg")
+                        .args(["-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &format!("{ow}x{oh}"), "-r", "30", "-i", "-"])
+                        .args(["-c:v", "libx264", "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p", "-movflags", "+faststart", &path])
+                        .stdin(Stdio::piped())
+                        .spawn();
+                    match child {
+                        Ok(c) => ff = Some((c, ow, oh)),
+                        Err(e) => {
+                            eprintln!("[p571-desktop] 无法启动 ffmpeg：{e}");
+                            return;
+                        }
+                    }
+                }
+                let Some((child, fw, fh)) = ff.as_mut() else { return };
+                if (ow, oh) != (*fw, *fh) {
+                    continue; // 录制中窗口尺寸变了：丢弃这一帧
+                }
+                let stdin = child.stdin.as_mut().unwrap();
+                // 按时间戳补帧，保证视频时长与实际一致
+                let due = (t * Recorder::FPS) as usize + 1;
+                while written + 1 < due {
+                    if let Some(prev) = &last {
+                        let _ = stdin.write_all(prev);
+                    } else {
+                        let _ = stdin.write_all(&buf);
+                    }
+                    written += 1;
+                }
+                if written < due {
+                    let _ = stdin.write_all(&buf);
+                    written += 1;
+                }
+                last = Some(buf);
+            }
+            if let Some((mut child, _, _)) = ff {
+                drop(child.stdin.take());
+                let _ = child.wait();
+                eprintln!("[p571-desktop] 视频已保存 {path}（{written} 帧，{:.1} 秒）", written as f32 / Recorder::FPS);
+            }
+        });
+        Recorder { tx: Arc::new(Mutex::new(Some(tx))), start: Instant::now(), secs, writer: Some(writer), requested: 0, next_slot: 0, received: Arc::new(std::sync::atomic::AtomicUsize::new(0)) }
+    }
+
+    /// 开头留给窗口完成布局的时间（这段时间窗口尺寸还在变）。
+    const WARMUP: f32 = 1.0;
+
+    /// 每帧调用；录完后等编码完成并退出程序。
+    fn tick(&mut self, ctx: &egui::Context) -> bool {
+        let t = self.start.elapsed().as_secs_f32() - Recorder::WARMUP;
+        if t < 0.0 {
+            return false;
+        }
+        if t >= self.secs {
+            eprintln!("[p571-desktop] 录制：请求 {} 次截图，收到 {} 张", self.requested, self.received.load(std::sync::atomic::Ordering::Relaxed));
+            self.tx.lock().unwrap().take();
+            if let Some(w) = self.writer.take() {
+                let _ = w.join();
+            }
+            std::process::exit(0);
+        }
+        // 按 30 帧/秒节流：到了下一个时间槽才读回画面
+        let slot_now = (t * Recorder::FPS) as usize;
+        if slot_now < self.next_slot {
+            return false;
+        }
+        self.next_slot = slot_now + 1;
+        let slot = self.tx.clone();
+        self.requested += 1;
+        let got = self.received.clone();
+        ctx.request_screenshot(move |img| {
+            got.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Some(tx) = slot.lock().unwrap().as_ref() {
+                let _ = tx.send((img, t));
+            }
+        });
+        false
     }
 }
 
@@ -757,13 +889,16 @@ struct Opts {
     red_cmd: Option<String>,
     connect: Option<String>,
     flat: bool,
+    demo: bool,
+    /// 录像：输出路径与时长（秒）
+    record: Option<(String, f32)>,
     cam_zoom: f32,
     /// 调试用：运行若干秒后把窗口画面存成 PNG 并退出。
     screenshot: Option<(String, f32)>,
 }
 
 fn parse_opts() -> Opts {
-    let mut o = Opts { size: 100, blue: "encircle".into(), red: "spearhead".into(), speed_ms: 1000.0, play: false, blue_cmd: None, red_cmd: None, connect: None, flat: false, cam_zoom: 1.0, screenshot: None };
+    let mut o = Opts { size: 100, blue: "encircle".into(), red: "spearhead".into(), speed_ms: 1000.0, play: false, blue_cmd: None, red_cmd: None, connect: None, flat: false, demo: false, record: None, cam_zoom: 1.0, screenshot: None };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -776,11 +911,22 @@ fn parse_opts() -> Opts {
             "--blue-cmd" => o.blue_cmd = Some(v),
             "--red-cmd" => o.red_cmd = Some(v),
             "--connect" => o.connect = Some(v),
+            "--record" => o.record = Some((v, o.record.as_ref().map(|r| r.1).unwrap_or(45.0))),
+            "--record-secs" => {
+                let secs = v.parse().unwrap_or(45.0);
+                o.record = o.record.take().map(|(p, _)| (p, secs));
+            }
             "--cam-zoom" => o.cam_zoom = v.parse().unwrap_or(1.0),
             "--screenshot" => o.screenshot = Some((v, o.screenshot.as_ref().map(|s| s.1).unwrap_or(5.0))),
             "--after" => {
                 let secs = v.parse().unwrap_or(5.0);
                 o.screenshot = o.screenshot.take().map(|(p, _)| (p, secs)).or(Some((String::new(), secs)));
+            }
+            "--demo" => {
+                o.demo = true;
+                o.play = true;
+                i += 1;
+                continue;
             }
             "--2d" => {
                 o.flat = true;

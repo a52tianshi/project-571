@@ -373,6 +373,48 @@ fn counter(m: &mut Mesh, pr: &Proj, ax: &CounterAxes, base: V3, u: &WatchUnit, f
     let _ = c0;
 }
 
+// ---------------------------------------------------------------- 自动演示
+
+fn smooth(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// 演示镜头：全图 → 推近交战区 → 环绕并压低视角 → 俯视 → 拉回全图，40 秒一轮。
+fn demo_camera(app: &mut App, w: &WatchFrame, rect: Rect, world_w: f32, world_h: f32, map_center: V3, dt: f32) {
+    let t = (app.started_at.elapsed().as_secs_f32() - 1.0).max(0.0) % 40.0;
+    let half = (FOV.to_radians() * 0.5).tan();
+    let aspect = rect.width() / rect.height().max(1.0);
+    let fit = (world_w / (2.0 * half * aspect)).max(world_h * 0.92 / (2.0 * half)) * 1.12;
+    // 关注点：本回合交战位置的中心；没有交战就看双方部队的中心
+    let pts: Vec<V3> = if !w.events.is_empty() { w.events.iter().map(|e| ground(e.at)).collect() } else { w.units.iter().map(|u| ground(u.pos)).collect() };
+    let focus = if pts.is_empty() { map_center } else { pts.iter().fold(V3::default(), |a, &b| a + b) * (1.0 / pts.len() as f32) };
+    let near = (fit * 0.2).max(90.0);
+    let (p_def, p_low, p_top) = (DEFAULT_PITCH.to_radians(), 34f32.to_radians(), 82f32.to_radians());
+    let (dist, pitch, yaw, tgt_k) = if t < 6.0 {
+        (fit, p_def, 0.0, 0.0)
+    } else if t < 13.0 {
+        let k = smooth((t - 6.0) / 7.0);
+        (fit + (near - fit) * k, p_def, 0.0, k)
+    } else if t < 25.0 {
+        let k = smooth((t - 13.0) / 12.0);
+        (near, p_def + (p_low - p_def) * k, 0.9 * k, 1.0)
+    } else if t < 32.0 {
+        let k = smooth((t - 25.0) / 7.0);
+        (near * (1.0 + 0.6 * k), p_low + (p_top - p_low) * k, 0.9 * (1.0 - k), 1.0)
+    } else {
+        let k = smooth((t - 32.0) / 8.0);
+        (near * 1.6 + (fit - near * 1.6) * k, p_top + (p_def - p_top) * k, 0.0, 1.0 - k)
+    };
+    let want = map_center + (focus - map_center) * tgt_k;
+    // 关注点平滑跟随，避免随交战位置跳动
+    let a = (dt * 1.5).min(1.0);
+    app.cam3.target = app.cam3.target + (want - app.cam3.target) * a;
+    app.cam3.dist = dist;
+    app.cam3.pitch = pitch;
+    app.cam3.yaw = yaw;
+}
+
 // ---------------------------------------------------------------- 绘制
 
 enum Obj<'a> {
@@ -437,6 +479,16 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
         app.fit3 = false;
     }
     let dt = ui.input(|i| i.stable_dt).min(0.1);
+    // 自动演示：镜头按脚本巡游；用户一动鼠标就交还手动控制
+    if app.demo {
+        let touched = resp.dragged() || ui.input(|i| i.smooth_scroll_delta.y.abs() > 0.5 || i.zoom_delta() != 1.0 || i.key_down(egui::Key::Q) || i.key_down(egui::Key::E));
+        if touched {
+            app.demo = false;
+        } else {
+            demo_camera(app, &w, rect, world_w, world_h, map_center, dt);
+            ui.ctx().request_repaint();
+        }
+    }
     if q || e {
         app.cam3.yaw += if q { -1.6 } else { 1.6 } * dt;
         ui.ctx().request_repaint();
