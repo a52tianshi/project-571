@@ -1,0 +1,784 @@
+//! 3D 战场视图：自写透视相机，把地图、兵牌、弹道投影成三角形网格交给 egui 绘制（GPU 渲染，无需额外依赖）。
+//!
+//! 兵牌风格参考《钢铁雄心 3》：兵牌正面朝上平躺在地图上，像一块有厚度的棋子（侧面露出厚度、地面有投影）；
+//! 正面左侧为北约兵种符号（步兵 ╳、炮兵 ●，上方 I 表示连级），右侧为竖向兵力条与兵力数字；
+//! 同格多个连像筹码一样叠成一摞。兵牌朝向跟随镜头，旋转后字不会倒。镜头拉远时退化为平面小牌、再远为色点。
+//!
+//! 操作：左键拖动平移，右键 / 中键拖动旋转与俯仰，滚轮缩放；Q / E 旋转，R 复位视角，F 适配全图。
+
+use super::*;
+use eframe::egui::PointerButton;
+use std::ops::{Add, Mul, Neg, Sub};
+
+// ---------------------------------------------------------------- 向量
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct V3 {
+    x: f32,
+    y: f32,
+    z: f32,
+}
+
+const fn v3(x: f32, y: f32, z: f32) -> V3 {
+    V3 { x, y, z }
+}
+
+impl Add for V3 {
+    type Output = V3;
+    fn add(self, o: V3) -> V3 {
+        v3(self.x + o.x, self.y + o.y, self.z + o.z)
+    }
+}
+impl Sub for V3 {
+    type Output = V3;
+    fn sub(self, o: V3) -> V3 {
+        v3(self.x - o.x, self.y - o.y, self.z - o.z)
+    }
+}
+impl Mul<f32> for V3 {
+    type Output = V3;
+    fn mul(self, k: f32) -> V3 {
+        v3(self.x * k, self.y * k, self.z * k)
+    }
+}
+impl Neg for V3 {
+    type Output = V3;
+    fn neg(self) -> V3 {
+        v3(-self.x, -self.y, -self.z)
+    }
+}
+impl V3 {
+    fn dot(self, o: V3) -> f32 {
+        self.x * o.x + self.y * o.y + self.z * o.z
+    }
+    fn cross(self, o: V3) -> V3 {
+        v3(self.y * o.z - self.z * o.y, self.z * o.x - self.x * o.z, self.x * o.y - self.y * o.x)
+    }
+    fn len(self) -> f32 {
+        self.dot(self).sqrt()
+    }
+    fn norm(self) -> V3 {
+        let l = self.len();
+        if l > 1e-6 { self * (1.0 / l) } else { self }
+    }
+}
+
+fn ground(a: Axial) -> V3 {
+    let c = hex_center(a);
+    v3(c.x, c.y, 0.0)
+}
+
+// ---------------------------------------------------------------- 相机
+
+const FOV: f32 = 40.0;
+const PITCH_MIN: f32 = 20.0;
+const PITCH_MAX: f32 = 89.0;
+const DEFAULT_PITCH: f32 = 52.0;
+
+pub struct Cam3 {
+    target: V3,
+    yaw: f32,   // 弧度：0 = 从南往北看
+    pitch: f32, // 弧度：镜头仰角（离地平线）
+    dist: f32,
+}
+
+impl Default for Cam3 {
+    fn default() -> Self {
+        Cam3 { target: V3::default(), yaw: 0.0, pitch: DEFAULT_PITCH.to_radians(), dist: 400.0 }
+    }
+}
+
+struct Proj {
+    eye: V3,
+    f: V3,
+    r: V3,
+    u: V3,
+    focal: f32,
+    c: Pos2,
+}
+
+const LIGHT: V3 = v3(-0.42, -0.5, 0.76);
+
+impl Proj {
+    fn new(cam: &Cam3, rect: Rect) -> Proj {
+        let (sy, cy) = cam.yaw.sin_cos();
+        let (sp, cp) = cam.pitch.sin_cos();
+        let eye = cam.target + v3(sy * cp, cy * cp, sp) * cam.dist;
+        let f = (cam.target - eye).norm();
+        let r = v3(0.0, 0.0, 1.0).cross(f).norm();
+        let u = f.cross(r);
+        let focal = rect.height() * 0.5 / (FOV.to_radians() * 0.5).tan();
+        Proj { eye, f, r, u, focal, c: rect.center() }
+    }
+
+    /// 世界坐标 → 屏幕坐标与深度；在镜头后面则返回 None。
+    fn p(&self, w: V3) -> Option<(Pos2, f32)> {
+        let v = w - self.eye;
+        let z = v.dot(self.f);
+        if z < 1.0 {
+            return None;
+        }
+        let k = self.focal / z;
+        Some((Pos2::new(self.c.x + v.dot(self.r) * k, self.c.y - v.dot(self.u) * k), z))
+    }
+
+    fn s(&self, w: V3) -> Option<Pos2> {
+        self.p(w).map(|x| x.0)
+    }
+
+    /// 屏幕坐标 → 地面（z = 0）上的点。
+    fn ray_ground(&self, s: Pos2) -> Option<V3> {
+        let d = self.f + self.r * ((s.x - self.c.x) / self.focal) + self.u * ((self.c.y - s.y) / self.focal);
+        if d.z >= -1e-4 {
+            return None;
+        }
+        let t = -self.eye.z / d.z;
+        Some(self.eye + d * t)
+    }
+
+    /// 深度雾：越远越接近背景色。
+    fn fog(&self, c: Color32, depth: f32, dist: f32) -> Color32 {
+        let k = ((depth - dist * 0.9) / (dist * 2.5)).clamp(0.0, 0.55);
+        mix(c, HAZE, k)
+    }
+
+    /// 一个世界尺寸在该深度下的屏幕像素。
+    fn px(&self, size: f32, depth: f32) -> f32 {
+        size * self.focal / depth
+    }
+}
+
+// ---------------------------------------------------------------- 颜色
+
+const SKY_TOP: Color32 = Color32::from_rgb(14, 19, 27);
+const HAZE: Color32 = Color32::from_rgb(38, 48, 60);
+const TERRAIN: Color32 = Color32::from_rgb(92, 102, 74);
+const TINT_BLUE: Color32 = Color32::from_rgb(64, 104, 168);
+const TINT_RED: Color32 = Color32::from_rgb(168, 72, 60);
+const BOARD_SIDE: Color32 = Color32::from_rgb(52, 44, 36);
+const CNT_BLUE: Color32 = Color32::from_rgb(62, 98, 160);
+const CNT_RED: Color32 = Color32::from_rgb(158, 56, 48);
+const SYMBOL_BG: Color32 = Color32::from_rgb(228, 230, 216);
+const INK: Color32 = Color32::from_rgb(20, 22, 26);
+
+fn mix(a: Color32, b: Color32, k: f32) -> Color32 {
+    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * k).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgba_unmultiplied(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()), l(a.a(), b.a()))
+}
+
+fn scale(c: Color32, k: f32) -> Color32 {
+    let l = |x: u8| (x as f32 * k).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgba_unmultiplied(l(c.r()), l(c.g()), l(c.b()), c.a())
+}
+
+fn shade(c: Color32, n: V3) -> Color32 {
+    scale(c, 0.52 + 0.55 * n.dot(LIGHT.norm()).max(0.0))
+}
+
+/// 每格固定的明暗噪声（纯装饰，规则里没有地形）。
+fn noise(c: i32, r: i32) -> f32 {
+    let mut h = (c as u32).wrapping_mul(0x9E37_79B1) ^ (r as u32).wrapping_mul(0x85EB_CA77);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2C1B_3C6D);
+    h ^= h >> 12;
+    (h & 0xffff) as f32 / 65535.0
+}
+
+fn strength_color(ratio: f32) -> Color32 {
+    if ratio > 0.6 {
+        Color32::from_rgb(92, 200, 92)
+    } else if ratio > 0.3 {
+        Color32::from_rgb(232, 196, 64)
+    } else {
+        Color32::from_rgb(220, 72, 56)
+    }
+}
+
+// ---------------------------------------------------------------- 网格辅助
+
+fn quad(m: &mut Mesh, p: [Pos2; 4], c: Color32) {
+    let b = m.vertices.len() as u32;
+    for q in p {
+        m.colored_vertex(q, c);
+    }
+    m.add_triangle(b, b + 1, b + 2);
+    m.add_triangle(b, b + 2, b + 3);
+}
+
+fn quad3(m: &mut Mesh, pr: &Proj, p: [V3; 4], c: Color32) {
+    if let (Some(a), Some(b), Some(cc), Some(d)) = (pr.s(p[0]), pr.s(p[1]), pr.s(p[2]), pr.s(p[3])) {
+        quad(m, [a, b, cc, d], c);
+    }
+}
+
+/// 屏幕空间粗线（画成四边形，和兵牌同属一个网格，前后遮挡顺序正确）。
+fn seg(m: &mut Mesh, a: Pos2, b: Pos2, w: f32, c: Color32) {
+    let d = b - a;
+    let l = d.length();
+    if l < 1e-3 {
+        return;
+    }
+    let n = Vec2::new(-d.y, d.x) / l * (w * 0.5);
+    quad(m, [a + n, b + n, b - n, a - n], c);
+}
+
+fn fan(m: &mut Mesh, pts: &[Pos2], c: Color32) {
+    if pts.len() < 3 {
+        return;
+    }
+    let b = m.vertices.len() as u32;
+    for &p in pts {
+        m.colored_vertex(p, c);
+    }
+    for k in 1..pts.len() as u32 - 1 {
+        m.add_triangle(b, b + k, b + k + 1);
+    }
+}
+
+// ---------------------------------------------------------------- 兵牌
+
+/// 兵牌尺寸（世界单位；一格宽约 17.3）。
+const CW: f32 = 13.0;
+const CH: f32 = 8.4;
+const CD: f32 = 2.0;
+/// 一摞里每层的高度。
+const LAYER: f32 = CD + 0.25;
+
+/// 兵牌朝向（平躺）：宽度方向 a（屏幕右）、正面“上方”方向 wv（远离镜头）、正面法线 n（竖直向上）。
+struct CounterAxes {
+    a: V3,
+    wv: V3,
+    n: V3,
+    lift: f32,
+}
+
+impl CounterAxes {
+    fn new(pr: &Proj) -> CounterAxes {
+        let a = v3(pr.r.x, pr.r.y, 0.0).norm();
+        let b = v3(-pr.f.x, -pr.f.y, 0.0).norm(); // 水平指向镜头
+        CounterAxes { a, wv: -b, n: v3(0.0, 0.0, 1.0), lift: CD + 0.3 }
+    }
+}
+
+struct Label {
+    at: Pos2,
+    text: String,
+    size: f32,
+    color: Color32,
+}
+
+/// 画一个立体兵牌；`labels` 收集需要的文字（按画的顺序稍后统一绘制在这块兵牌之上）。
+#[allow(clippy::too_many_arguments)]
+fn counter(m: &mut Mesh, pr: &Proj, ax: &CounterAxes, base: V3, u: &WatchUnit, fog: f32, selected: bool, top: bool, labels: &mut Vec<Label>) {
+    // 正面（顶面）以格心为中心
+    let base = base + v3(0.0, 0.0, ax.lift) - ax.wv * (CH * 0.5);
+    {
+        // 投影：顶面四角沿光线方向落到地面
+        let l = LIGHT.norm();
+        let to_ground = |p: V3| p - l * (p.z / l.z);
+        let pts = [
+            to_ground(base + ax.a * (-CW * 0.5)),
+            to_ground(base + ax.a * (CW * 0.5)),
+            to_ground(base + ax.a * (CW * 0.5) + ax.wv * CH),
+            to_ground(base + ax.a * (-CW * 0.5) + ax.wv * CH),
+        ];
+        let flat = |p: V3| v3(p.x, p.y, 0.15);
+        quad3(m, pr, [flat(pts[0]), flat(pts[1]), flat(pts[2]), flat(pts[3])], Color32::from_rgba_unmultiplied(0, 0, 0, (90.0 * (1.0 - fog)) as u8));
+    }
+    let at = |fu: f32, fv: f32, back: bool| base + ax.a * (fu - CW * 0.5) + ax.wv * fv - if back { ax.n * CD } else { V3::default() };
+    let body = if u.faction == Faction::Blue { CNT_BLUE } else { CNT_RED };
+    let body = mix(body, HAZE, fog);
+    // 六个面：可见的才画（凸体，无需排序）
+    let faces: [([(f32, f32, bool); 4], V3); 6] = [
+        ([(0.0, 0.0, false), (CW, 0.0, false), (CW, CH, false), (0.0, CH, false)], ax.n),
+        ([(CW, 0.0, true), (0.0, 0.0, true), (0.0, CH, true), (CW, CH, true)], -ax.n),
+        ([(0.0, CH, false), (CW, CH, false), (CW, CH, true), (0.0, CH, true)], ax.wv),
+        ([(0.0, 0.0, true), (CW, 0.0, true), (CW, 0.0, false), (0.0, 0.0, false)], -ax.wv),
+        ([(CW, 0.0, false), (CW, 0.0, true), (CW, CH, true), (CW, CH, false)], ax.a),
+        ([(0.0, 0.0, true), (0.0, 0.0, false), (0.0, CH, false), (0.0, CH, true)], -ax.a),
+    ];
+    let mut front_visible = false;
+    for (k, (pts, nrm)) in faces.iter().enumerate() {
+        let w: Vec<V3> = pts.iter().map(|&(fu, fv, b)| at(fu, fv, b)).collect();
+        let center = (w[0] + w[2]) * 0.5;
+        if (pr.eye - center).dot(*nrm) <= 0.0 {
+            continue;
+        }
+        let col = if k == 0 { shade(body, *nrm) } else { scale(shade(body, *nrm), 0.8) };
+        quad3(m, pr, [w[0], w[1], w[2], w[3]], col);
+        if k == 0 {
+            front_visible = true;
+        }
+    }
+    let Some((c0, depth)) = pr.p(at(CW * 0.5, CH * 0.5, false)) else { return };
+    let s = |fu: f32, fv: f32| pr.s(at(fu, fv, false));
+    // 正面在屏幕上的实际高度（平躺时随俯仰角缩短）
+    let hpx = match (s(CW * 0.5, 0.0), s(CW * 0.5, CH)) {
+        (Some(p), Some(q)) => (q - p).length(),
+        _ => pr.px(CH, depth),
+    };
+    // 外框
+    let edge = if selected { SELECT } else { scale(body, 1.45) };
+    let ew = if selected { 2.2 } else { (hpx * 0.04).clamp(0.6, 1.6) };
+    let corners = [s(0.0, 0.0), s(CW, 0.0), s(CW, CH), s(0.0, CH)];
+    if let [Some(p0), Some(p1), Some(p2), Some(p3)] = corners {
+        for (a, b) in [(p0, p1), (p1, p2), (p2, p3), (p3, p0)] {
+            seg(m, a, b, ew, edge);
+        }
+    }
+    // 一摞里只有最上面一块画符号与数字，下面的只露厚度和边
+    if !front_visible || hpx < 12.0 || !top {
+        return;
+    }
+    // 北约兵种符号框
+    let (x0, x1, y0, y1) = (1.1, 6.9, 1.6, 6.1);
+    if let (Some(a), Some(b), Some(c), Some(d)) = (s(x0, y0), s(x1, y0), s(x1, y1), s(x0, y1)) {
+        quad(m, [a, b, c, d], mix(SYMBOL_BG, HAZE, fog));
+        let lw = (hpx * 0.035).clamp(0.7, 2.2);
+        for (p, q) in [(a, b), (b, c), (c, d), (d, a)] {
+            seg(m, p, q, lw, INK);
+        }
+        if u.kind == UnitKind::Infantry {
+            seg(m, a, c, lw, INK);
+            seg(m, b, d, lw, INK);
+        } else {
+            let (cx, cy, rr) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5, 1.2);
+            let ring: Vec<Pos2> = (0..12).filter_map(|k| {
+                let t = k as f32 / 12.0 * std::f32::consts::TAU;
+                s(cx + rr * t.cos(), cy + rr * t.sin())
+            }).collect();
+            fan(m, &ring, INK);
+        }
+        // 连级标记：符号框上方一道竖线
+        if let (Some(p), Some(q)) = (s((x0 + x1) * 0.5, y1 + 0.35), s((x0 + x1) * 0.5, y1 + 1.6)) {
+            seg(m, p, q, lw * 1.2, scale(SYMBOL_BG, 0.95));
+        }
+    }
+    // 竖向兵力条
+    let ratio = (u.strength / tpl(u.kind).max_strength).clamp(0.0, 1.0) as f32;
+    let (bx0, bx1, by0, by1) = (7.7, 8.9, 1.0, 7.4);
+    if let (Some(a), Some(b), Some(c), Some(d)) = (s(bx0, by0), s(bx1, by0), s(bx1, by1), s(bx0, by1)) {
+        quad(m, [a, b, c, d], scale(body, 0.45));
+    }
+    let top = by0 + (by1 - by0) * ratio;
+    if let (Some(a), Some(b), Some(c), Some(d)) = (s(bx0, by0), s(bx1, by0), s(bx1, top), s(bx0, top)) {
+        quad(m, [a, b, c, d], mix(strength_color(ratio), HAZE, fog));
+    }
+    // 兵力数字
+    if hpx >= 22.0 {
+        if let Some(p) = s(10.9, CH * 0.45) {
+            labels.push(Label { at: p, text: format!("{:.0}", u.strength), size: (hpx * 0.3).clamp(8.0, 22.0), color: Color32::from_rgb(240, 240, 232) });
+        }
+    }
+    let _ = c0;
+}
+
+// ---------------------------------------------------------------- 绘制
+
+enum Obj<'a> {
+    Stack(Axial, Vec<&'a WatchUnit>),
+    Arc { from: V3, to: V3, color: Color32, width: f32 },
+    Clash(Axial),
+}
+
+pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
+    let (resp, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
+    let rect = resp.rect;
+    // 天空渐变
+    {
+        let mut m = Mesh::default();
+        let (t, b) = (rect.top(), rect.bottom());
+        let top = [rect.left_top(), rect.right_top()];
+        let bot = [Pos2::new(rect.right(), b), Pos2::new(rect.left(), b)];
+        let bi = m.vertices.len() as u32;
+        m.colored_vertex(top[0], SKY_TOP);
+        m.colored_vertex(top[1], SKY_TOP);
+        m.colored_vertex(bot[0], HAZE);
+        m.colored_vertex(bot[1], HAZE);
+        m.add_triangle(bi, bi + 1, bi + 2);
+        m.add_triangle(bi, bi + 2, bi + 3);
+        let _ = t;
+        painter.add(Shape::mesh(m));
+    }
+    let Some(w) = app.frame.clone() else {
+        painter.text(rect.center(), Align2::CENTER_CENTER, "正在连接游戏本体……", FontId::proportional(18.0), Color32::GRAY);
+        return;
+    };
+    let (cols, rows) = (w.cols, w.rows);
+    let ctrl = w.tile_ctrl.as_bytes();
+    if ctrl.len() != (cols * rows) as usize {
+        return;
+    }
+    let blue_at = |c: i32, r: i32| ctrl[(r * cols + c) as usize] == b'b';
+    let inside = |c: i32, r: i32| c >= 0 && r >= 0 && c < cols && r < rows;
+    let world_w = HEX * SQRT3 * (cols as f32 + 0.5);
+    let world_h = HEX * (1.5 * rows as f32 + 0.5);
+    let map_center = v3(world_w * 0.5 - HEX * SQRT3 * 0.5, world_h * 0.5 - HEX, 0.0);
+
+    // ---- 相机：适配 / 键盘 / 鼠标
+    if (cols, rows) != app.last_map3 {
+        app.last_map3 = (cols, rows);
+        app.fit3 = true;
+    }
+    let (q, e, r_key) = ui.input(|i| (i.key_down(egui::Key::Q), i.key_down(egui::Key::E), i.key_pressed(egui::Key::R)));
+    if r_key {
+        app.fit3 = true;
+    }
+    if app.fit3 {
+        let half = (FOV.to_radians() * 0.5).tan();
+        let aspect = rect.width() / rect.height().max(1.0);
+        app.cam3 = Cam3 {
+            target: map_center,
+            yaw: 0.0,
+            pitch: DEFAULT_PITCH.to_radians(),
+            dist: (world_w / (2.0 * half * aspect)).max(world_h * 0.92 / (2.0 * half)) * 1.12 * app.cam_zoom,
+        };
+        app.cam_zoom = 1.0;
+        app.fit3 = false;
+    }
+    let dt = ui.input(|i| i.stable_dt).min(0.1);
+    if q || e {
+        app.cam3.yaw += if q { -1.6 } else { 1.6 } * dt;
+        ui.ctx().request_repaint();
+    }
+    let mut pr = Proj::new(&app.cam3, rect);
+    if resp.dragged_by(PointerButton::Primary) {
+        if let Some(cur) = resp.interact_pointer_pos() {
+            let prev = cur - resp.drag_delta();
+            if let (Some(g0), Some(g1)) = (pr.ray_ground(prev), pr.ray_ground(cur)) {
+                app.cam3.target = app.cam3.target + (g0 - g1);
+            }
+        }
+    }
+    if resp.dragged_by(PointerButton::Secondary) || resp.dragged_by(PointerButton::Middle) {
+        let d = resp.drag_delta();
+        app.cam3.yaw += d.x * 0.006;
+        app.cam3.pitch = (app.cam3.pitch - d.y * 0.005).clamp(PITCH_MIN.to_radians(), PITCH_MAX.to_radians());
+    }
+    if let Some(hover) = resp.hover_pos() {
+        let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+        let factor = pinch * (scroll * 0.002).exp();
+        if (factor - 1.0).abs() > 1e-4 {
+            let before = Proj::new(&app.cam3, rect).ray_ground(hover);
+            app.cam3.dist = (app.cam3.dist / factor).clamp(25.0, (world_w.max(world_h)) * 3.0);
+            let after = Proj::new(&app.cam3, rect).ray_ground(hover);
+            if let (Some(b), Some(a)) = (before, after) {
+                app.cam3.target = app.cam3.target + (b - a);
+            }
+        }
+    }
+    // 镜头中心不离开地图太远
+    app.cam3.target.x = app.cam3.target.x.clamp(-world_w * 0.2, world_w * 1.2);
+    app.cam3.target.y = app.cam3.target.y.clamp(-world_h * 0.2, world_h * 1.2);
+    pr = Proj::new(&app.cam3, rect);
+    if resp.clicked() {
+        if let Some(g) = resp.interact_pointer_pos().and_then(|p| pr.ray_ground(p)) {
+            let a = pixel_to_axial(Vec2::new(g.x, g.y));
+            let (c, r) = axial_to_offset(a);
+            app.selected = if inside(c, r) { Some(a) } else { None };
+        }
+    }
+    let dist = app.cam3.dist;
+
+    // ---- 可见范围：屏幕四角与边中点打到地面的范围（打不到地面的方向取远处）
+    let mut lo = v3(f32::MAX, f32::MAX, 0.0);
+    let mut hi = v3(f32::MIN, f32::MIN, 0.0);
+    let far = app.cam3.target + v3(pr.f.x, pr.f.y, 0.0).norm() * (dist * 6.0);
+    for sp in [rect.left_top(), rect.center_top(), rect.right_top(), rect.left_center(), rect.right_center(), rect.left_bottom(), rect.center_bottom(), rect.right_bottom()] {
+        let g = pr.ray_ground(sp).unwrap_or(far);
+        let g = if (g - app.cam3.target).len() > dist * 6.0 { far } else { g };
+        lo = v3(lo.x.min(g.x), lo.y.min(g.y), 0.0);
+        hi = v3(hi.x.max(g.x), hi.y.max(g.y), 0.0);
+    }
+    let row_lo = ((lo.y / (1.5 * HEX)).floor() as i32 - 2).max(0);
+    let row_hi = ((hi.y / (1.5 * HEX)).ceil() as i32 + 2).min(rows - 1);
+    let col_lo = ((lo.x / (SQRT3 * HEX)).floor() as i32 - 2).max(0);
+    let col_hi = ((hi.x / (SQRT3 * HEX)).ceil() as i32 + 2).min(cols - 1);
+    let screen = rect.expand(40.0);
+
+    // ---- 地图板侧面（厚度）
+    {
+        let mut m = Mesh::default();
+        let thick = v3(0.0, 0.0, -7.0);
+        let (x0, x1, y0, y1) = (-HEX * SQRT3 * 0.5, world_w - HEX * SQRT3 * 0.5, -HEX, world_h - HEX);
+        let step = HEX * SQRT3;
+        let mut edge = |a: V3, b: V3, nrm: V3| {
+            if (pr.eye - a).dot(nrm) <= 0.0 {
+                return;
+            }
+            let n = ((b - a).len() / step).ceil().max(1.0) as i32;
+            for k in 0..n {
+                let p = a + (b - a) * (k as f32 / n as f32);
+                let q2 = a + (b - a) * ((k + 1) as f32 / n as f32);
+                let col = pr.p(p).map(|x| pr.fog(shade(BOARD_SIDE, nrm), x.1, dist)).unwrap_or(BOARD_SIDE);
+                quad3(&mut m, &pr, [p, q2, q2 + thick, p + thick], col);
+            }
+        };
+        edge(v3(x0, y1, 0.0), v3(x1, y1, 0.0), v3(0.0, 1.0, 0.0));
+        edge(v3(x1, y0, 0.0), v3(x0, y0, 0.0), v3(0.0, -1.0, 0.0));
+        edge(v3(x0, y0, 0.0), v3(x0, y1, 0.0), v3(-1.0, 0.0, 0.0));
+        edge(v3(x1, y1, 0.0), v3(x1, y0, 0.0), v3(1.0, 0.0, 0.0));
+        painter.add(Shape::mesh(m));
+    }
+
+    // ---- 地面六角格
+    let corners: Vec<V3> = (0..6).map(|k| {
+        let c = corner(k) * HEX;
+        v3(c.x, c.y, 0.0)
+    }).collect();
+    let mut tiles = Mesh::default();
+    let mut grid = Mesh::default();
+    for r in row_lo..=row_hi {
+        for c in col_lo..=col_hi {
+            let center = ground(offset_to_axial(c, r));
+            let Some((sc, depth)) = pr.p(center) else { continue };
+            let tpx = pr.px(HEX, depth);
+            if !screen.expand(tpx * 2.0).contains(sc) {
+                continue;
+            }
+            let pts: Vec<Option<Pos2>> = corners.iter().map(|&k| pr.s(center + k)).collect();
+            if pts.iter().any(|p| p.is_none()) {
+                continue;
+            }
+            let pts: Vec<Pos2> = pts.into_iter().flatten().collect();
+            let tint = if blue_at(c, r) { TINT_BLUE } else { TINT_RED };
+            let nz = noise(c, r);
+            let base = scale(mix(TERRAIN, tint, 0.42), 0.9 + 0.16 * nz);
+            fan(&mut tiles, &pts, pr.fog(base, depth, dist));
+            if tpx > 7.0 {
+                let gc = Color32::from_rgba_unmultiplied(10, 14, 18, ((tpx - 7.0) * 9.0).clamp(0.0, 90.0) as u8);
+                for k in 0..6 {
+                    seg(&mut grid, pts[k], pts[(k + 1) % 6], 0.8, gc);
+                }
+            }
+        }
+    }
+    painter.add(Shape::mesh(tiles));
+    painter.add(Shape::mesh(grid));
+
+    // ---- 战线：发光的立墙
+    {
+        let mut m = Mesh::default();
+        for r in row_lo..=row_hi {
+            for c in col_lo..=col_hi {
+                if !blue_at(c, r) {
+                    continue;
+                }
+                let pos = offset_to_axial(c, r);
+                for (k, (dq, dr)) in EDGE_DIRS.iter().enumerate() {
+                    let nb = Axial { q: pos.q + dq, r: pos.r + dr };
+                    let (nc, nr) = axial_to_offset(nb);
+                    if !inside(nc, nr) || blue_at(nc, nr) {
+                        continue;
+                    }
+                    let center = ground(pos);
+                    let a = center + corners[k];
+                    let b = center + corners[(k + 1) % 6];
+                    let h = v3(0.0, 0.0, 2.4);
+                    if let (Some(pa), Some(pb), Some(pha), Some(phb)) = (pr.s(a), pr.s(b), pr.s(a + h), pr.s(b + h)) {
+                        let bi = m.vertices.len() as u32;
+                        let glow = Color32::from_rgba_unmultiplied(255, 236, 160, 190);
+                        let fade = Color32::from_rgba_unmultiplied(255, 236, 160, 0);
+                        m.colored_vertex(pa, glow);
+                        m.colored_vertex(pb, glow);
+                        m.colored_vertex(phb, fade);
+                        m.colored_vertex(pha, fade);
+                        m.add_triangle(bi, bi + 1, bi + 2);
+                        m.add_triangle(bi, bi + 2, bi + 3);
+                        seg(&mut m, pa, pb, 1.6, Color32::from_rgb(255, 244, 200));
+                    }
+                }
+            }
+        }
+        painter.add(Shape::mesh(m));
+    }
+
+    let visible = |a: Axial| {
+        let (c, r) = axial_to_offset(a);
+        c >= col_lo && c <= col_hi && r >= row_lo && r <= row_hi
+    };
+
+    // ---- 行军箭头（贴地）
+    {
+        let mut m = Mesh::default();
+        for u in w.units.iter().filter(|u| visible(u.pos) && u.bombard_target.is_none()) {
+            let Some(n) = u.next else { continue };
+            let (a, b) = (ground(u.pos), ground(n));
+            let Some((_, depth)) = pr.p(a) else { continue };
+            if pr.px(HEX, depth) < 5.0 {
+                continue;
+            }
+            let dir = (b - a).norm();
+            let side = v3(-dir.y, dir.x, 0.0);
+            let col = if u.faction == Faction::Blue { Color32::from_rgba_unmultiplied(150, 200, 255, 200) } else { Color32::from_rgba_unmultiplied(255, 160, 150, 200) };
+            let z = v3(0.0, 0.0, 0.3);
+            let s0 = a + dir * 4.0 + z;
+            let s1 = a + dir * 11.0 + z;
+            let tip = a + dir * 15.5 + z;
+            quad3(&mut m, &pr, [s0 + side * 0.9, s1 + side * 0.9, s1 - side * 0.9, s0 - side * 0.9], col);
+            if let (Some(p1), Some(p2), Some(p3)) = (pr.s(s1 + side * 2.6), pr.s(tip), pr.s(s1 - side * 2.6)) {
+                fan(&mut m, &[p1, p2, p3], col);
+            }
+        }
+        painter.add(Shape::mesh(m));
+    }
+
+    // ---- 选中格 / 悬停格（贴地）
+    let ring = |a: Axial, col: Color32, wd: f32| {
+        let center = ground(a);
+        let pts: Vec<Pos2> = corners.iter().filter_map(|&k| pr.s(center + k * 0.92 + v3(0.0, 0.0, 0.2))).collect();
+        if pts.len() == 6 {
+            painter.add(Shape::closed_line(pts, Stroke::new(wd, col)));
+        }
+    };
+    let hover_hex = resp.hover_pos().and_then(|h| pr.ray_ground(h)).map(|g| pixel_to_axial(Vec2::new(g.x, g.y)));
+    if let Some(h) = hover_hex {
+        let (c, r) = axial_to_offset(h);
+        if inside(c, r) {
+            ring(h, Color32::from_rgba_unmultiplied(255, 255, 255, 90), 1.2);
+        }
+    }
+    if let Some(a) = app.selected {
+        ring(a, SELECT, 2.4);
+    }
+
+    // ---- 立体物体：按深度从远到近
+    let mut objs: Vec<(f32, Obj)> = Vec::new();
+    let mut stacks: HashMap<Axial, Vec<&WatchUnit>> = HashMap::new();
+    for u in w.units.iter().filter(|u| visible(u.pos)) {
+        stacks.entry(u.pos).or_default().push(u);
+    }
+    for (pos, mut v) in stacks {
+        let Some((sc, depth)) = pr.p(ground(pos)) else { continue };
+        if !screen.contains(sc) {
+            continue;
+        }
+        v.sort_by(|a, b| b.strength.total_cmp(&a.strength).then(a.id.cmp(&b.id)));
+        objs.push((depth, Obj::Stack(pos, v)));
+    }
+    // 炮兵持续炮击：细弹道；本回合交火：亮弹道
+    for u in w.units.iter().filter(|u| visible(u.pos)) {
+        if let Some(t) = u.bombard_target {
+            if let Some((_, depth)) = pr.p(ground(u.pos)) {
+                objs.push((depth, Obj::Arc { from: ground(u.pos), to: ground(t), color: Color32::from_rgba_unmultiplied(255, 150, 60, 38), width: 0.8 }));
+            }
+        }
+    }
+    for e in &w.events {
+        let Some((_, depth)) = pr.p(ground(e.at)) else { continue };
+        if e.kind == "ranged" {
+            for f in &e.from {
+                objs.push((depth - 0.5, Obj::Arc { from: ground(*f), to: ground(e.at), color: Color32::from_rgba_unmultiplied(255, 170, 70, 140), width: 1.6 }));
+            }
+        } else {
+            objs.push((depth - 1.0, Obj::Clash(e.at)));
+        }
+    }
+    objs.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    let ax = CounterAxes::new(&pr);
+    let blink = (ui.input(|i| i.time) * 4.0).sin() as f32 * 0.5 + 0.5;
+    for (depth, obj) in &objs {
+        match obj {
+            Obj::Stack(pos, v) => {
+                let base = ground(*pos);
+                let hpx = pr.px(CH, *depth) * app.cam3.pitch.sin();
+                let blue = v[0].faction == Faction::Blue;
+                let body = if blue { CNT_BLUE } else { CNT_RED };
+                let selected = app.selected == Some(*pos);
+                if hpx < 3.0 {
+                    let p = pr.s(base).unwrap();
+                    painter.rect_filled(Rect::from_center_size(p, Vec2::splat(2.4)), 0.0, if blue { BLUE_EDGE } else { RED_EDGE });
+                    continue;
+                }
+                if hpx < 10.0 {
+                    // 平面小牌：色块 + 白边 + 兵力条
+                    let p = pr.s(base + v3(0.0, 0.0, 3.0)).unwrap();
+                    let sz = Vec2::new(hpx * 1.5, hpx);
+                    let rr = Rect::from_center_size(p, sz);
+                    painter.rect_filled(rr, 1.0, body);
+                    painter.rect_stroke(rr, 1.0, Stroke::new(1.0, if selected { SELECT } else if blue { BLUE_EDGE } else { RED_EDGE }), egui::StrokeKind::Outside);
+                    let ratio = (v[0].strength / tpl(v[0].kind).max_strength).clamp(0.0, 1.0) as f32;
+                    painter.rect_filled(Rect::from_min_size(rr.left_bottom() - Vec2::new(0.0, 2.0), Vec2::new(sz.x * ratio, 2.0)), 0.0, strength_color(ratio));
+                    continue;
+                }
+                let fog = ((depth - dist * 0.9) / (dist * 2.5)).clamp(0.0, 0.5);
+                let mut m = Mesh::default();
+                let mut labels = Vec::new();
+                // 像筹码一样往上叠：兵力最强的连在最上面，每层略微错开露出下面的边
+                let shown = v.len().min(3);
+                for level in 0..shown {
+                    let k = shown - 1 - level;
+                    let off = ax.n * (level as f32 * LAYER) + ax.a * (level as f32 * 0.7) + ax.wv * (level as f32 * 0.9);
+                    counter(&mut m, &pr, &ax, base + off, v[k], fog, selected && k == 0, k == 0, &mut labels);
+                }
+                painter.add(Shape::mesh(m));
+                for l in labels {
+                    painter.text(l.at, Align2::CENTER_CENTER, l.text, FontId::proportional(l.size), l.color);
+                }
+                if v.len() > 1 && hpx >= 14.0 {
+                    let top = (shown - 1) as f32;
+                    if let Some(p) = pr.s(base + v3(0.0, 0.0, ax.lift + top * LAYER) + ax.a * (CW * 0.5 + top * 0.7) + ax.wv * (CH * 0.5 + top * 0.9)) {
+                        let rad = (hpx * 0.22).clamp(6.0, 12.0);
+                        painter.circle_filled(p, rad, Color32::from_rgb(24, 26, 30));
+                        painter.circle_stroke(p, rad, Stroke::new(1.0, YELLOW));
+                        painter.text(p, Align2::CENTER_CENTER, format!("{}", v.len()), FontId::proportional(rad * 1.2), YELLOW);
+                    }
+                }
+            }
+            Obj::Arc { from, to, color, width } => {
+                let span = (*to - *from).len();
+                let h = span * 0.22 + 4.0;
+                let pts: Vec<Pos2> = (0..=16).filter_map(|k| {
+                    let t = k as f32 / 16.0;
+                    let p = *from + (*to - *from) * t + v3(0.0, 0.0, 6.0 * (1.0 - t) + 4.0 * h * t * (1.0 - t));
+                    pr.s(p)
+                }).collect();
+                if pts.len() >= 2 {
+                    painter.add(Shape::line(pts, Stroke::new(*width, *color)));
+                }
+                if *width > 1.2 {
+                    if let Some((p, d)) = pr.p(*to + v3(0.0, 0.0, 0.3)) {
+                        let rad = pr.px(HEX * (0.45 + 0.25 * blink), d);
+                        painter.circle_stroke(p, rad, Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 140, 40, 200)));
+                    }
+                }
+            }
+            Obj::Clash(at) => {
+                // 交叉刀剑（悬浮在接战格上方）
+                if let Some((p, d)) = pr.p(ground(*at) + v3(0.0, 0.0, CH + 6.0)) {
+                    let s = pr.px(4.0, d).clamp(4.0, 18.0);
+                    let col = Color32::from_rgb(255, 214, 90);
+                    let st = Stroke::new((s * 0.22).max(1.2), col);
+                    painter.circle_filled(p, s * 1.25, Color32::from_rgba_unmultiplied(30, 24, 10, 170));
+                    painter.line_segment([p + Vec2::new(-s, -s), p + Vec2::new(s, s)], st);
+                    painter.line_segment([p + Vec2::new(s, -s), p + Vec2::new(-s, s)], st);
+                    painter.line_segment([p + Vec2::new(-s * 0.9, s * 0.4), p + Vec2::new(-s * 0.4, s * 0.9)], st);
+                    painter.line_segment([p + Vec2::new(s * 0.9, s * 0.4), p + Vec2::new(s * 0.4, s * 0.9)], st);
+                }
+                if let Some((p, d)) = pr.p(ground(*at) + v3(0.0, 0.0, 0.3)) {
+                    painter.circle_stroke(p, pr.px(HEX * 0.7, d), Stroke::new(1.4, Color32::from_rgba_unmultiplied(255, 214, 90, (120.0 + 120.0 * blink) as u8)));
+                }
+            }
+        }
+    }
+    if !w.events.is_empty() {
+        ui.ctx().request_repaint(); // 弹着点 / 接战标记有呼吸动画
+    }
+
+    // ---- 角落提示
+    let hint = match hover_hex {
+        Some(h) if inside(axial_to_offset(h).0, axial_to_offset(h).1) => {
+            let (c, r) = axial_to_offset(h);
+            format!("({c}, {r})  ")
+        }
+        _ => String::new(),
+    };
+    painter.text(
+        rect.left_bottom() + Vec2::new(8.0, -8.0),
+        Align2::LEFT_BOTTOM,
+        format!("{hint}左键平移 · 右键旋转/俯仰 · 滚轮缩放 · Q/E 旋转 · R 复位"),
+        FontId::proportional(12.0),
+        Color32::from_gray(150),
+    );
+}

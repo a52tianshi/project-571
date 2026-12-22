@@ -9,11 +9,14 @@
 //!   cargo build --release
 //!   ./target/release/p571-desktop
 //!
-//! 操作：鼠标拖动平移地图，滚轮 / 触控板捏合缩放，点击格子查看驻军；空格暂停 / 继续，N 单步，F 适配全图。
+//! 视图：默认 3D 战场（钢铁雄心 3 风格立体兵牌，见 view3d.rs），顶栏可切回 2D。
+//! 操作：左键拖动平移，右键拖动旋转 / 俯仰（3D），滚轮 / 触控板捏合缩放，点击格子查看驻军；
+//! 空格暂停 / 继续，N 单步，F 适配全图，Q / E 旋转、R 复位视角（3D）。
 //!
 //! 启动参数（都可省略）：
 //!   --size 100 --blue encircle --red spearhead --speed 100（每回合毫秒）--play（启动即开始）
 //!   --blue-cmd "<命令>" / --red-cmd "<命令>"：该方改由你自己的指挥官程序指挥
+//!   --2d：启动时用 2D 视图
 //!   --connect 127.0.0.1:5800：不启动本体，连接一个已在运行的 `p571-match --host`
 
 use eframe::egui::{self, epaint::Mesh, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2};
@@ -25,6 +28,8 @@ use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+mod view3d;
 
 const HEX: f32 = 10.0; // 世界坐标里一格的“半径”（尖顶六角格中心到顶点）
 const SQRT3: f32 = 1.732_050_8;
@@ -204,6 +209,15 @@ struct App {
     last_board_size: Vec2,
     last_map: (i32, i32),
     selected: Option<Axial>,
+    /// 3D 视图（默认）或 2D 俯视
+    view3d: bool,
+    cam3: view3d::Cam3,
+    fit3: bool,
+    last_map3: (i32, i32),
+    /// 调试：首次适配时镜头距离的倍数（<1 拉近）
+    cam_zoom: f32,
+    /// 最近若干帧的平均帧间隔（毫秒）
+    frame_ms: f32,
     started_at: Instant,
     screenshot: Option<(String, f32)>,
 }
@@ -232,6 +246,12 @@ impl App {
             last_board_size: Vec2::ZERO,
             last_map: (0, 0),
             selected: None,
+            view3d: !opts.flat,
+            cam3: view3d::Cam3::default(),
+            fit3: true,
+            last_map3: (0, 0),
+            cam_zoom: opts.cam_zoom,
+            frame_ms: 0.0,
             started_at: Instant::now(),
             screenshot: opts.screenshot.clone().filter(|(p, _)| !p.is_empty()),
         }
@@ -271,13 +291,18 @@ impl App {
             if ui.button("重开新局").clicked() {
                 cmds.push(Control::Reset { size: Some(self.size), blue: None, red: None });
                 self.selected = None;
+                self.fit3 = true;
                 self.fit_pending = true;
                 self.auto_fit = true;
             }
             if ui.button("适配全图 (F)").clicked() {
                 self.fit_pending = true;
                 self.auto_fit = true;
+                self.fit3 = true;
             }
+            ui.separator();
+            ui.selectable_value(&mut self.view3d, true, "3D");
+            ui.selectable_value(&mut self.view3d, false, "2D");
         });
         for c in cmds {
             self.send(c);
@@ -330,6 +355,7 @@ impl App {
             ui.colored_label(RED_EDGE, format!("红方 {ru} 连（兵力 {rs:.0}）· 战损 {}", w.red_destroyed));
             ui.label(format!("指挥官：{} / {}", w.blue_name, w.red_name));
             ui.label(format!("地图 {} × {}，每回合本体耗时 {:.2} ms", w.cols, w.rows, w.engine_ms));
+            ui.weak(format!("画面 {:.0} 帧/秒（{:.1} ms/帧）", 1000.0 / self.frame_ms.max(0.1), self.frame_ms));
             if let Some(l) = &self.link {
                 ui.weak(format!("游戏本体 {}{}", l.addr, if l.child.is_some() { "（由本程序启动）" } else { "" }));
             }
@@ -595,6 +621,8 @@ impl eframe::App for App {
                 self.error = Some(msg);
             }
         }
+        let udt = ui.input(|i| i.unstable_dt) * 1000.0;
+        self.frame_ms = if self.frame_ms == 0.0 { udt } else { self.frame_ms * 0.95 + udt * 0.05 };
         let (space, n_key, f_key) = ui.input(|i| (i.key_pressed(egui::Key::Space), i.key_pressed(egui::Key::N), i.key_pressed(egui::Key::F)));
         if space {
             let paused = self.frame.as_ref().map(|f| f.paused).unwrap_or(true);
@@ -604,6 +632,7 @@ impl eframe::App for App {
             self.send(Control::Step { n: 1 });
         }
         if f_key {
+            self.fit3 = true;
             self.fit_pending = true;
             self.auto_fit = true;
         }
@@ -629,7 +658,13 @@ impl eframe::App for App {
 
         egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
         egui::Panel::right("side").resizable(true).default_size(360.0).show(ui, |ui| self.side_panel(ui));
-        egui::CentralPanel::default().show(ui, |ui| self.board(ui));
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+            if self.view3d {
+                view3d::board(self, ui)
+            } else {
+                self.board(ui)
+            }
+        });
     }
 }
 
@@ -721,12 +756,14 @@ struct Opts {
     blue_cmd: Option<String>,
     red_cmd: Option<String>,
     connect: Option<String>,
+    flat: bool,
+    cam_zoom: f32,
     /// 调试用：运行若干秒后把窗口画面存成 PNG 并退出。
     screenshot: Option<(String, f32)>,
 }
 
 fn parse_opts() -> Opts {
-    let mut o = Opts { size: 100, blue: "encircle".into(), red: "spearhead".into(), speed_ms: 1000.0, play: false, blue_cmd: None, red_cmd: None, connect: None, screenshot: None };
+    let mut o = Opts { size: 100, blue: "encircle".into(), red: "spearhead".into(), speed_ms: 1000.0, play: false, blue_cmd: None, red_cmd: None, connect: None, flat: false, cam_zoom: 1.0, screenshot: None };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -739,10 +776,16 @@ fn parse_opts() -> Opts {
             "--blue-cmd" => o.blue_cmd = Some(v),
             "--red-cmd" => o.red_cmd = Some(v),
             "--connect" => o.connect = Some(v),
+            "--cam-zoom" => o.cam_zoom = v.parse().unwrap_or(1.0),
             "--screenshot" => o.screenshot = Some((v, o.screenshot.as_ref().map(|s| s.1).unwrap_or(5.0))),
             "--after" => {
                 let secs = v.parse().unwrap_or(5.0);
                 o.screenshot = o.screenshot.take().map(|(p, _)| (p, secs)).or(Some((String::new(), secs)));
+            }
+            "--2d" => {
+                o.flat = true;
+                i += 1;
+                continue;
             }
             "--play" => {
                 o.play = true;

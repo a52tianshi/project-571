@@ -10,7 +10,7 @@
 | `src/host.rs` | 主机模式：本体常驻、启动双方指挥官、接受观众与控制命令 |
 | `src/bin/p571-match.rs` | 游戏本体（对战模式 / `--host` 主机模式） |
 | `src/bin/p571-bot.rs` | 自带 AI 指挥官 |
-| `src/bin/p571-desktop.rs` | 桌面观战程序（egui / eframe），只做显示与操作，以观众身份连接本体 |
+| `src/bin/p571-desktop/` | 桌面观战程序（egui / eframe），只做显示与操作，以观众身份连接本体；`view3d.rs` 为 3D 战场视图 |
 | `tests/` | 规则测试（`engine.rs`）与真实 TCP 对战测试（`arena.rs`） |
 | `examples/` | 统计与诊断工具：`balance`（流派克制矩阵）、`fairness`（同流派蓝红胜率）、`duel`（兵种单挑）、`lethality`（杀伤速度）、`breach`、`stall`、`bench`、`one_game`；`encircle_eval`（合围歼灭对五个流派的战绩）、`encircle_trace`（单局诊断） |
 
@@ -30,7 +30,8 @@ cargo build --release        # 生成 p571-desktop、p571-match、p571-bot（需
 ./target/release/p571-desktop --size 1000 --blue counter --red spearhead --speed 100 --play
 ```
 
-- 操作：拖动平移、滚轮 / 捏合缩放、点击格子查看驻军；空格暂停 / 继续，N 单步，F 适配全图。
+- 视图：默认 3D（自写透视相机，地图、兵牌、弹道投影成三角形交给 egui 在 GPU 上绘制，无额外依赖）；兵牌仿钢铁雄心 3，正面朝上平躺、带厚度与投影，左侧北约兵种符号、右侧竖向兵力条与数字，同格像筹码一样叠起；拉远后退化为平面小牌、色点。`--2d` 以 2D 启动。
+- 操作：左键拖动平移、右键拖动旋转 / 俯仰、滚轮 / 捏合缩放、点击格子查看驻军；空格暂停 / 继续，N 单步，F 适配全图，Q / E 旋转、R 复位视角。1000 档全图约 3 ms/帧。
 - 启动参数：`--size` 每方连数、`--blue` / `--red` 流派、`--speed` 每回合毫秒、`--play` 启动即开始；调试用 `--screenshot 路径 --after 秒数`（运行若干秒后把窗口存成 PNG 并退出）。
 - 架构：桌面程序启动 `p571-match --host --exit-when-alone` 子进程并以观众身份连入；`--connect 地址` 则观看已在运行的本体；`--blue-cmd` / `--red-cmd` 让某方由你的程序指挥。
 - 渲染：只画屏幕内可见的格子，底图合成一个网格一次提交给 GPU；缩得很小时兵牌简化成色块。实测 1000 对 1000、10× 倍速稳定每秒约 10 回合（每份局面约 360 KB），游戏本体每回合约 0.7~1.2 ms。
