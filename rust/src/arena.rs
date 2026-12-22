@@ -46,6 +46,9 @@ pub enum ClientMsg {
         room: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
+        /// 对战服务器上比赛中的观战视角（服务器按这一方的视野过滤）；不填按蓝方。
+        #[serde(default)]
+        side: Option<Faction>,
     },
     /// 对战服务器大厅：连上后的第一条。之后服务器每秒推一次房间列表 `rooms`，客户端可发下面几条大厅命令。
     Lobby { name: String },
@@ -79,6 +82,13 @@ pub enum ClientMsg {
     },
     /// 大厅（房主）：关闭房间（对局中关闭则对局作废）。
     CloseRoom { room: String, key: String },
+    /// 大厅（房主）：开局前改房间设置（每方连数）。
+    ConfigRoom {
+        room: String,
+        key: String,
+        #[serde(default)]
+        size: Option<i32>,
+    },
     /// 观众发给主机模式游戏本体的控制命令（暂停、倍速、单步、重开、换流派）。
     Control { cmd: Control },
 }
@@ -138,7 +148,7 @@ pub enum ServerMsg {
     /// 大厅：命令失败的原因。
     LobbyError { reason: String },
     /// 对战服务器：观战连接的身份（是否房主）。
-    WatchRole { room: String, owner: bool },
+    WatchRole { room: String, owner: bool, side: Option<Faction> },
 }
 
 /// 对战服务器上一个房间的概况（大厅列表与后台共用，不含局面细节）。
@@ -1034,6 +1044,13 @@ impl Session {
     /// 当前指挥 `side` 的指挥官名字。
     pub fn side_name(&self, side: Faction) -> &str {
         &self.sides[side_idx(side)].stats.name
+    }
+
+    /// 断开两边指挥官（先送完已排队的消息，如结束消息）。
+    pub(crate) fn release_sides(&mut self) {
+        for i in 0..2 {
+            self.drop_side(i);
+        }
     }
 
     /// 是否已经发出第一份局面（开局）。

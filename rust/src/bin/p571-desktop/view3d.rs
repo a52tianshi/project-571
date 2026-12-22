@@ -512,7 +512,8 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
         return;
     };
     let (cols, rows) = (w.cols, w.rows);
-    let ctrl = w.tile_ctrl.as_bytes();
+    let ctrl_v = app.ctrl_view(&w);
+    let ctrl = ctrl_v.as_slice();
     if ctrl.len() != (cols * rows) as usize {
         return;
     }

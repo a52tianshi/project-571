@@ -110,7 +110,7 @@ function renderRooms(st) {
       <td>${state}</td>
       <td>${side(r.blue, r.state !== "playing" || r.blue_online, "b")} <span class="meta">vs</span> ${side(r.red, r.state !== "playing" || r.red_online, "r")}</td>
       <td>${r.state === "playing" ? `第 ${r.tick} 回合<div class="bar"><div style="width:${pct}%"></div></div>` : "-"}</td>
-      <td>${r.state === "playing" ? `<span class="b">${r.blue_left}</span> : <span class="r">${r.red_left}</span>` : `每方 ${r.size} 连`}</td>
+      <td>每方 ${r.size} 连${r.state === "playing" ? `<span class="meta">（比赛中不公开剩余）</span>` : ""}</td>
       <td>${frame}</td>
       <td>${issues}</td>
       <td>${r.tick_ms ? `${r.tick_ms} ms${r.paused ? " · 暂停" : ""}` : "-"}</td>
@@ -119,7 +119,7 @@ function renderRooms(st) {
       <td class="meta">${clock(r.started || r.created)}</td>
     </tr>`;
     });
-    $("rooms").innerHTML = `<table><thead><tr><th>房间</th><th>状态</th><th>蓝方 vs 红方</th><th>进度</th><th>剩余连数</th><th>帧 P95 / 最大 (ms)</th><th>超预算 / 晚开始</th><th>每回合</th><th>观众</th><th>房主</th><th>开始</th></tr></thead><tbody>${rows.join("")}</tbody></table>`;
+    $("rooms").innerHTML = `<table><thead><tr><th>房间</th><th>状态</th><th>蓝方 vs 红方</th><th>进度</th><th>规模</th><th>帧 P95 / 最大 (ms)</th><th>超预算 / 晚开始</th><th>每回合</th><th>观众</th><th>房主</th><th>开始</th></tr></thead><tbody>${rows.join("")}</tbody></table>`;
 }
 function renderFinished(st) {
     if (st.finished.length === 0) {

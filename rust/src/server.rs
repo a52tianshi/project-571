@@ -184,9 +184,10 @@ struct Joiner {
 /// 发给房间线程的事件。
 enum RoomEvent {
     Join(Joiner),
-    Watch { conn: Conn, leftover: Vec<u8>, owner: bool },
+    Watch { conn: Conn, leftover: Vec<u8>, owner: bool, side: Faction },
     Seat { side: Faction, ai: Option<String> },
     Start { tick_ms: Option<u64> },
+    Config { size: Option<i32> },
     Close,
 }
 
@@ -313,7 +314,8 @@ fn handshake(s: &Arc<Shared>, stream: TcpStream) -> io::Result<()> {
             s.lobbies.fetch_sub(1, Ordering::Relaxed);
             return r;
         }
-        ClientMsg::Watch { room, key, .. } => {
+        ClientMsg::Watch { room, key, side, .. } => {
+            let side = side.unwrap_or(Faction::Blue);
             let Some(room) = room.and_then(|r| clean_room_name(&r)) else {
                 reject(conn, "观战请指定房间（room）");
                 return Ok(());
@@ -322,7 +324,7 @@ fn handshake(s: &Arc<Shared>, stream: TcpStream) -> io::Result<()> {
             match lobby.rooms.get(&room) {
                 Some(e) => {
                     let owner = !e.key.is_empty() && key.as_deref() == Some(e.key.as_str());
-                    let _ = e.tx.send(RoomEvent::Watch { conn, leftover: buf, owner });
+                    let _ = e.tx.send(RoomEvent::Watch { conn, leftover: buf, owner, side });
                 }
                 None => {
                     drop(lobby);
@@ -499,6 +501,7 @@ fn lobby_session(s: &Arc<Shared>, mut conn: Conn, mut buf: Vec<u8>, name: String
             ClientMsg::SetSeat { room, key, side, ai } => owner_cmd(s, &room, &key, RoomEvent::Seat { side, ai }),
             ClientMsg::StartRoom { room, key, tick_ms } => owner_cmd(s, &room, &key, RoomEvent::Start { tick_ms }),
             ClientMsg::CloseRoom { room, key } => owner_cmd(s, &room, &key, RoomEvent::Close),
+            ClientMsg::ConfigRoom { room, key, size } => owner_cmd(s, &room, &key, RoomEvent::Config { size }),
             _ => ServerMsg::LobbyError { reason: "大厅里不能发这条消息".into() },
         };
         if !matches!(reply, ServerMsg::Rooms { .. }) {
@@ -547,6 +550,76 @@ impl Seat {
 struct Watcher {
     remote: Remote,
     owner: bool,
+    /// 比赛中看到的视角（服务器按这一方的视野过滤后再发）
+    side: Faction,
+}
+
+/// 一方视角的观战画面：比赛中观众只能看到这一方知道的东西（防止开观战连接看全图作弊）。
+/// 每回合都要更新（不管有没有这一方的观众），中途进来的观众看到的也只是这一方一路看到的。
+struct SideView {
+    side: Faction,
+    /// 这一方记得的地图归属：视野内实时更新，视野外保持最后看到的样子
+    ctrl: Vec<u8>,
+    /// 这一方看得见的交战（最新的在前）
+    logs: VecDeque<String>,
+    last_tick: i32,
+    frame: Option<Arc<WatchFrame>>,
+}
+
+impl SideView {
+    fn new(side: Faction) -> SideView {
+        SideView { side, ctrl: Vec::new(), logs: VecDeque::new(), last_tick: -1, frame: None }
+    }
+
+    /// 由完整画面生成这一方视角的画面。同一回合重复调用不会重复记战报。
+    fn observe(&mut self, full: &WatchFrame) -> Arc<WatchFrame> {
+        if full.tick == self.last_tick {
+            if let Some(f) = &self.frame {
+                let mut f = (**f).clone();
+                f.paused = full.paused;
+                f.tick_ms = full.tick_ms;
+                return Arc::new(f);
+            }
+        }
+        let (cols, rows) = (full.cols, full.rows);
+        let mask = crate::arena::vision_mask(cols, rows, full.units.iter().filter(|u| u.faction == self.side).map(|u| u.pos), VISION_RANGE);
+        let seen = |a: Axial| {
+            let (c, r) = axial_to_offset(a);
+            c >= 0 && r >= 0 && c < cols && r < rows && mask[(r * cols + c) as usize]
+        };
+        let tiles = full.tile_ctrl.as_bytes();
+        if self.ctrl.len() != tiles.len() {
+            self.ctrl = tiles.to_vec(); // 开局：双方各占一半，公开信息
+        }
+        for (i, &t) in tiles.iter().enumerate() {
+            if mask.get(i).copied().unwrap_or(false) {
+                self.ctrl[i] = t;
+            }
+        }
+        let events: Vec<_> = full.events.iter().filter(|e| seen(e.at)).map(|e| crate::arena::EventView { from: e.from.iter().copied().filter(|&f| seen(f)).collect(), ..e.clone() }).collect();
+        if full.tick != self.last_tick {
+            for e in &events {
+                self.logs.push_front(format!("[T+{:02}] {}", full.tick, e.summary));
+            }
+            self.logs.truncate(40);
+        }
+        self.last_tick = full.tick;
+        let units = full
+            .units
+            .iter()
+            .filter(|u| u.faction == self.side || seen(u.pos))
+            .map(|u| if u.faction == self.side { u.clone() } else { crate::arena::WatchUnit { next: None, path_len: 0, bombard_target: None, move_progress: 0, ..u.clone() } })
+            .collect();
+        let f = Arc::new(WatchFrame {
+            units,
+            events,
+            tile_ctrl: String::from_utf8_lossy(&self.ctrl).into_owned(),
+            logs: self.logs.iter().cloned().collect(),
+            ..full.clone()
+        });
+        self.frame = Some(f.clone());
+        f
+    }
 }
 
 fn seat_label(seat: &Seat) -> String {
@@ -558,15 +631,16 @@ fn seat_label(seat: &Seat) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_room(s: Arc<Shared>, name: String, info: Arc<Mutex<RoomInfo>>, rx: mpsc::Receiver<RoomEvent>, size: i32, tick_ms: u64, wants: [Option<String>; 2], manual: bool) {
+fn run_room(s: Arc<Shared>, name: String, info: Arc<Mutex<RoomInfo>>, rx: mpsc::Receiver<RoomEvent>, mut size: i32, tick_ms: u64, wants: [Option<String>; 2], manual: bool) {
     let sides = [Faction::Blue, Faction::Red];
-    let t = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(571);
-    let world = World::new_scaled_seeded(GameMode::Ext, Doctrine::Balanced, Doctrine::Balanced, size, t, t.rotate_left(17) ^ 0x571);
-    let mut sess = Session::detached(world, tick_ms, s.cfg.max_ticks);
+    let new_world = |size: i32| {
+        let t = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(571);
+        World::new_scaled_seeded(GameMode::Ext, Doctrine::Balanced, Doctrine::Balanced, size, t, t.rotate_left(17) ^ 0x571)
+    };
+    // 等人时给观众看的局面；开局时换成新的一局，打完后留着最后的局面给大家看结果
+    let mut sess = Session::detached(new_world(size), tick_ms, s.cfg.max_ticks);
     let mut seats: [Seat; 2] = [Seat::default(), Seat::default()];
     let mut watchers: Vec<Watcher> = Vec::new();
-    let mut paused = false;
-    let mut end_note: Option<String> = None;
     let set_seat = |seat: &mut Seat, k: usize, want: Option<String>, info: &Mutex<RoomInfo>| {
         seat.kill_bot();
         if let Some(j) = seat.joiner.take() {
@@ -585,9 +659,9 @@ fn run_room(s: Arc<Shared>, name: String, info: Arc<Mutex<RoomInfo>>, rx: mpsc::
     }
 
     // 观众帧：等人时座位写在名字栏里
-    let frame_of = |sess: &Session, seats: &[Seat; 2], paused: bool, err: Option<String>| -> Arc<WatchFrame> {
+    let frame_of = |sess: &Session, seats: &[Seat; 2], waiting: bool, paused: bool, err: Option<String>| -> Arc<WatchFrame> {
         let mut f = sess.watch_frame();
-        if !sess_started(sess) {
+        if waiting {
             f.blue_name = seat_label(&seats[0]);
             f.red_name = seat_label(&seats[1]);
             f.paused = true;
@@ -599,17 +673,19 @@ fn run_room(s: Arc<Shared>, name: String, info: Arc<Mutex<RoomInfo>>, rx: mpsc::
         f.error = err;
         Arc::new(f)
     };
-    let add_watcher = |watchers: &mut Vec<Watcher>, conn: Conn, leftover: Vec<u8>, owner: bool| {
+    let add_watcher = |watchers: &mut Vec<Watcher>, conn: Conn, leftover: Vec<u8>, owner: bool, side: Faction| {
         if watchers.len() >= MAX_WATCHERS_PER_ROOM {
             reject(conn, "这个房间的观众已满");
             return;
         }
         if let Ok(r) = Remote::spawn(conn, leftover, Faction::Blue) {
-            r.send_must(&ServerMsg::WatchRole { room: name.clone(), owner });
-            watchers.push(Watcher { remote: r, owner });
+            r.send_must(&ServerMsg::WatchRole { room: name.clone(), owner, side: Some(side) });
+            watchers.push(Watcher { remote: r, owner, side });
         }
     };
 
+    // 房主建的房间：打完一局回到等人状态，可以接着开下一局；指挥官程序自动开的房间打完就关
+    loop {
     // ---------------- 等人 / 等房主开局
     let opened = Instant::now();
     let deadline = Instant::now() + Duration::from_secs(if manual { MANUAL_WAIT_SECS } else { s.cfg.wait_secs });
@@ -627,7 +703,7 @@ fn run_room(s: Arc<Shared>, name: String, info: Arc<Mutex<RoomInfo>>, rx: mpsc::
                     None => reject(j.conn, "房间没有空位"),
                 }
             }
-            Ok(RoomEvent::Watch { conn, leftover, owner }) => add_watcher(&mut watchers, conn, leftover, owner),
+            Ok(RoomEvent::Watch { conn, leftover, owner, side }) => add_watcher(&mut watchers, conn, leftover, owner, side),
             Ok(RoomEvent::Seat { side, ai }) => {
                 let k = side_idx(side);
                 set_seat(&mut seats[k], k, ai, &info);
@@ -639,6 +715,16 @@ fn run_room(s: Arc<Shared>, name: String, info: Arc<Mutex<RoomInfo>>, rx: mpsc::
                 }
                 start_req = true;
             }
+            Ok(RoomEvent::Config { size: Some(n) }) => {
+                let n = n.clamp(50, s.cfg.max_size.max(50));
+                if n != size || sess.started() {
+                    size = n;
+                    let ms = sess.tick_ms;
+                    sess = Session::detached(new_world(size), ms, s.cfg.max_ticks);
+                    info.lock().unwrap().size = size;
+                }
+            }
+            Ok(RoomEvent::Config { size: None }) => {}
             Ok(RoomEvent::Close) => break Some("房主关闭了房间".to_string()),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break Some("房间已关闭".to_string()),
@@ -684,7 +770,7 @@ fn run_room(s: Arc<Shared>, name: String, info: Arc<Mutex<RoomInfo>>, rx: mpsc::
         }
         if !watchers.is_empty() && last_push.elapsed() >= Duration::from_millis(500) {
             last_push = Instant::now();
-            let f = frame_of(&sess, &seats, true, info.lock().unwrap().error.clone());
+            let f = frame_of(&sess, &seats, true, true, info.lock().unwrap().error.clone());
             for w in &watchers {
                 w.remote.post_watch(f.clone());
             }
@@ -697,7 +783,7 @@ fn run_room(s: Arc<Shared>, name: String, info: Arc<Mutex<RoomInfo>>, rx: mpsc::
             }
             seat.kill_bot();
         }
-        let mut f = (*frame_of(&sess, &seats, true, None)).clone();
+        let mut f = (*frame_of(&sess, &seats, true, true, None)).clone();
         f.win_reason = reason.clone();
         let f = Arc::new(f);
         for w in watchers.drain(..) {
@@ -715,7 +801,12 @@ fn run_room(s: Arc<Shared>, name: String, info: Arc<Mutex<RoomInfo>>, rx: mpsc::
         return;
     }
 
-    // ---------------- 开局
+    // ---------------- 开局：新的一局
+    let ms = sess.tick_ms;
+    sess = Session::detached(new_world(size), ms, s.cfg.max_ticks);
+    let mut end_note: Option<String> = None;
+    let mut paused = false;
+    let mut views = [SideView::new(Faction::Blue), SideView::new(Faction::Red)];
     let [b_seat, r_seat] = &mut seats;
     let (b, r) = (b_seat.joiner.take().unwrap(), r_seat.joiner.take().unwrap());
     let (bn, rn) = (b.name.clone(), r.name.clone());
@@ -748,7 +839,7 @@ fn run_room(s: Arc<Shared>, name: String, info: Arc<Mutex<RoomInfo>>, rx: mpsc::
             }
             match rx.recv_timeout(next - now) {
                 Ok(RoomEvent::Join(j)) => reject(j.conn, "对局已经开始"),
-                Ok(RoomEvent::Watch { conn, leftover, owner }) => add_watcher(&mut watchers, conn, leftover, owner),
+                Ok(RoomEvent::Watch { conn, leftover, owner, side }) => add_watcher(&mut watchers, conn, leftover, owner, side),
                 Ok(RoomEvent::Close) => {
                     end_note = Some("房主关闭了房间，对局作废".into());
                     sess.max_ticks = sess.world.tick;
@@ -792,9 +883,10 @@ fn run_room(s: Arc<Shared>, name: String, info: Arc<Mutex<RoomInfo>>, rx: mpsc::
             next = begin + interval;
             if last_paused_push.elapsed() >= Duration::from_millis(500) {
                 last_paused_push = Instant::now();
-                let f = frame_of(&sess, &seats, true, None);
+                let full = frame_of(&sess, &seats, false, true, None);
+                let fogged = [views[0].observe(&full), views[1].observe(&full)];
                 for w in &watchers {
-                    w.remote.post_watch(f.clone());
+                    w.remote.post_watch(fogged[side_idx(w.side)].clone());
                 }
             }
             info.lock().unwrap().paused = true;
@@ -840,10 +932,12 @@ fn run_room(s: Arc<Shared>, name: String, info: Arc<Mutex<RoomInfo>>, rx: mpsc::
         while room_frames.front().is_some_and(|f| begin - f.0 > Duration::from_secs(FRAME_WINDOW_SECS)) {
             room_frames.pop_front();
         }
-        if !watchers.is_empty() {
-            let f = frame_of(&sess, &seats, false, None);
+        // 比赛中：每回合按双方视野各生成一份画面，观众只收到自己所选一方的（视野外的敌军、地图归属、交战都不发）
+        {
+            let full = frame_of(&sess, &seats, false, false, None);
+            let fogged = [views[0].observe(&full), views[1].observe(&full)];
             for w in &watchers {
-                w.remote.post_watch(f.clone());
+                w.remote.post_watch(fogged[side_idx(w.side)].clone());
             }
         }
         let mut v: Vec<f64> = room_frames.iter().map(|f| f.1).collect();
@@ -854,8 +948,10 @@ fn run_room(s: Arc<Shared>, name: String, info: Arc<Mutex<RoomInfo>>, rx: mpsc::
         i.tick_ms = sess.tick_ms;
         i.paused = false;
         i.watchers = watchers.len();
-        i.blue_left = w.units.iter().filter(|u| u.faction == Faction::Blue && u.strength > 0.0).count();
-        i.red_left = w.units.iter().filter(|u| u.faction == Faction::Red && u.strength > 0.0).count();
+        // 比赛中不公开双方剩余连数（会暴露对方兵力），打完再写
+        let _ = w;
+        i.blue_left = 0;
+        i.red_left = 0;
         i.blue_online = online[0];
         i.red_online = online[1];
         i.frame_last_ms = ms;
@@ -880,13 +976,12 @@ fn run_room(s: Arc<Shared>, name: String, info: Arc<Mutex<RoomInfo>>, rx: mpsc::
         i.red_online = false;
     }
     s.matches_total.fetch_add(1, Ordering::Relaxed);
-    // 结束画面：给观众留着看结果
-    let mut f = (*frame_of(&sess, &seats, true, None)).clone();
-    if f.win_reason.is_empty() {
-        f.win_reason = reason.clone();
+    if sess.world.win_reason.is_empty() {
+        sess.world.win_reason = reason.clone();
     }
-    let f = Arc::new(f);
-    drop(sess); // 关掉两边指挥官的连接（先把结束消息送完）
+    // 结束画面：给观众留着看结果
+    let f = frame_of(&sess, &seats, false, true, None);
+    sess.release_sides(); // 关掉两边指挥官的连接（先把结束消息送完）
     for seat in seats.iter_mut() {
         // 自带 AI 收到结束消息会自己退出；稍等一下再收尸
         if let Some(b) = seat.bot.as_mut() {
@@ -899,13 +994,31 @@ fn run_room(s: Arc<Shared>, name: String, info: Arc<Mutex<RoomInfo>>, rx: mpsc::
         }
         seat.kill_bot();
     }
+    if manual {
+        // 回到房间：保留座位设置，自带 AI 重新就位；画面停在这一局的结果上，等房主开下一局
+        for k in 0..2 {
+            let want = seats[k].want.clone();
+            set_seat(&mut seats[k], k, want, &info);
+        }
+        for w in &watchers {
+            w.remote.post_watch(f.clone());
+        }
+        let mut i = info.lock().unwrap();
+        i.state = "waiting".into();
+        i.reason = format!("上一局：{}", i.reason);
+        i.blue.clear();
+        i.red.clear();
+        i.paused = false;
+        drop(i);
+        continue;
+    }
     let until = Instant::now() + LINGER;
     while Instant::now() < until && !watchers.is_empty() {
         for w in &watchers {
             w.remote.post_watch(f.clone());
         }
         match rx.recv_timeout(Duration::from_secs(1)) {
-            Ok(RoomEvent::Watch { conn, leftover, owner }) => add_watcher(&mut watchers, conn, leftover, owner),
+            Ok(RoomEvent::Watch { conn, leftover, owner, side }) => add_watcher(&mut watchers, conn, leftover, owner, side),
             Ok(RoomEvent::Join(j)) => reject(j.conn, "对局已经结束"),
             Ok(RoomEvent::Close) => break,
             _ => {}
@@ -917,10 +1030,8 @@ fn run_room(s: Arc<Shared>, name: String, info: Arc<Mutex<RoomInfo>>, rx: mpsc::
         w.remote.close();
     }
     finish_room(&s, &name, &info);
-}
-
-fn sess_started(sess: &Session) -> bool {
-    sess.started()
+    return;
+    }
 }
 
 fn finish_room(s: &Shared, name: &str, info: &Arc<Mutex<RoomInfo>>) {

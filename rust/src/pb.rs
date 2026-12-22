@@ -20,7 +20,7 @@ pub struct HexList {
 pub struct Empty {}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ClientMsg {
-    #[prost(oneof = "client_msg::Msg", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9")]
+    #[prost(oneof = "client_msg::Msg", tags = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10")]
     pub msg: ::core::option::Option<client_msg::Msg>,
 }
 /// Nested message and enum types in `ClientMsg`.
@@ -45,6 +45,8 @@ pub mod client_msg {
         StartRoom(super::StartRoom),
         #[prost(message, tag = "9")]
         CloseRoom(super::CloseRoom),
+        #[prost(message, tag = "10")]
+        ConfigRoom(super::ConfigRoom),
     }
 }
 /// 指挥官连上后的第一条。side 不填 = 不挑阵营。
@@ -90,6 +92,8 @@ pub struct Orders {
     pub orders: ::prost::alloc::vec::Vec<Order>,
 }
 /// 观众连上后的第一条。连对战服务器时 room 指定房间，带上建房得到的 key 就是房主（可调速 / 暂停）。
+/// side：对战服务器上比赛进行中只能以一方视角观战（服务器按这一方的视野过滤后再发，防止开全图作弊），
+/// 不填按蓝方；对局结束后画面是全知的。本机主机模式不过滤。换视角就重新连一次。
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Watch {
     #[prost(string, tag = "1")]
@@ -98,6 +102,8 @@ pub struct Watch {
     pub room: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(string, optional, tag = "3")]
     pub key: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(enumeration = "Side", tag = "4")]
+    pub side: i32,
 }
 /// 观众的控制命令（本机主机模式全部有效；对战服务器上只有房主的 pause / resume / speed 有效）。
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -187,6 +193,16 @@ pub struct CloseRoom {
     pub room: ::prost::alloc::string::String,
     #[prost(string, tag = "2")]
     pub key: ::prost::alloc::string::String,
+}
+/// 大厅（房主）：开局前改房间设置。
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ConfigRoom {
+    #[prost(string, tag = "1")]
+    pub room: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub key: ::prost::alloc::string::String,
+    #[prost(int32, optional, tag = "3")]
+    pub size: ::core::option::Option<i32>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ServerMsg {
@@ -522,6 +538,9 @@ pub struct WatchRole {
     pub room: ::prost::alloc::string::String,
     #[prost(bool, tag = "2")]
     pub owner: bool,
+    /// 比赛中看到的是哪一方的视角（SIDE_NONE = 全知，仅本机主机模式）
+    #[prost(enumeration = "Side", tag = "3")]
+    pub side: i32,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]

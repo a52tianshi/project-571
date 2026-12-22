@@ -295,18 +295,20 @@ struct Link {
     child: Option<Child>,
     /// 对战服务器的房间里，本连接是不是房主（本机模式下恒为真：随便控制）。
     owner: Arc<AtomicBool>,
+    /// 对战服务器上观战所选的视角
+    side: Faction,
 }
 
 impl Link {
     fn connect(addr: &str, child: Option<Child>, ctx: egui::Context) -> io::Result<Link> {
-        let link = Link::open(addr, &ClientMsg::Watch { name: "桌面观战".into(), room: None, key: None }, child, ctx)?;
+        let link = Link::open(addr, &ClientMsg::Watch { name: "桌面观战".into(), room: None, key: None, side: None }, child, ctx)?;
         link.owner.store(true, Ordering::Relaxed);
         Ok(link)
     }
 
     /// 观战对战服务器上的一个房间；带房主密钥就能调速 / 暂停。
-    fn connect_room(addr: &str, name: &str, room: &str, key: Option<String>, ctx: egui::Context) -> io::Result<Link> {
-        Link::open(addr, &ClientMsg::Watch { name: name.to_string(), room: Some(room.to_string()), key }, None, ctx)
+    fn connect_room(addr: &str, name: &str, room: &str, key: Option<String>, side: Faction, ctx: egui::Context) -> io::Result<Link> {
+        Link::open(addr, &ClientMsg::Watch { name: name.to_string(), room: Some(room.to_string()), key, side: Some(side) }, None, ctx)
     }
 
     fn is_owner(&self) -> bool {
@@ -349,7 +351,11 @@ impl Link {
             drop(l);
             ctx.request_repaint();
         });
-        Ok(Link { addr: addr.to_string(), writer, latest, lost, child, owner })
+        let side = match hello {
+            ClientMsg::Watch { side: Some(f), .. } => *f,
+            _ => Faction::Blue,
+        };
+        Ok(Link { addr: addr.to_string(), writer, latest, lost, child, owner, side })
     }
 
     fn send(&mut self, cmd: Control) {
@@ -411,9 +417,43 @@ struct App {
     recorder: Option<Recorder>,
     started_at: Instant,
     screenshot: Option<(String, f32)>,
+    /// 蓝 / 红两个视角各自记得的地图归属：视野内实时更新，视野外保持最后看到的样子（不泄露视野外的敌军动向）。
+    ctrl_memory: [Vec<u8>; 2],
+    ctrl_tick: i32,
 }
 
 impl App {
+    /// 新局面到达时更新两个视角的归属记忆。
+    fn remember_ctrl(&mut self, w: &WatchFrame) {
+        let n = (w.cols * w.rows).max(0) as usize;
+        let ctrl = w.tile_ctrl.as_bytes();
+        if ctrl.len() != n {
+            return;
+        }
+        // 新开一局（回合倒退或地图变了）：从开局的一分为二重新记起
+        if w.tick < self.ctrl_tick || self.ctrl_memory[0].len() != n {
+            let init: Vec<u8> = (0..n).map(|i| if (i as i32 % w.cols) < w.cols / 2 { b'b' } else { b'r' }).collect();
+            self.ctrl_memory = [init.clone(), init];
+        }
+        self.ctrl_tick = w.tick;
+        for (k, f) in [Faction::Blue, Faction::Red].into_iter().enumerate() {
+            if let Some(mask) = sight_mask(w, Some(f)) {
+                for i in 0..n {
+                    if mask[i] {
+                        self.ctrl_memory[k][i] = ctrl[i];
+                    }
+                }
+            }
+        }
+    }
+
+    /// 当前视角下显示的地图归属。
+    fn ctrl_view(&self, w: &WatchFrame) -> Vec<u8> {
+        match self.perspective {
+            Some(f) if self.ctrl_memory[if f == Faction::Blue { 0 } else { 1 }].len() == w.tile_ctrl.len() => self.ctrl_memory[if f == Faction::Blue { 0 } else { 1 }].clone(),
+            _ => w.tile_ctrl.as_bytes().to_vec(),
+        }
+    }
     fn new(cc: &eframe::CreationContext<'_>, opts: &Opts) -> App {
         install_cjk_font(&cc.egui_ctx);
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
@@ -471,6 +511,8 @@ impl App {
             recorder: opts.record.clone().map(|(path, secs)| Recorder::new(path, secs, opts.record_size, opts.record_until_end)),
             started_at: Instant::now(),
             screenshot: opts.screenshot.clone().filter(|(p, _)| !p.is_empty()),
+            ctrl_memory: [Vec::new(), Vec::new()],
+            ctrl_tick: 0,
         };
         if let (false, Some(room)) = (local, opts.watch.clone()) {
             app.enter_room(&room, &ctx);
@@ -497,6 +539,8 @@ impl App {
         self.auto_fit = true;
         self.fit3 = true;
         self.error = None;
+        self.ctrl_memory = [Vec::new(), Vec::new()];
+        self.ctrl_tick = 0;
     }
 
     /// 大厅里点“本机对战”：在本机启动游戏本体。
@@ -530,6 +574,7 @@ impl App {
         // 对战服务器的房间：开局前不能调速（开局速度在房间面板里选）
         let playing = !online || self.room.as_deref().and_then(|r| self.lobby.room(r)).is_some_and(|r| r.state == "playing");
         let mut back = false;
+        let mut switch_side: Option<Faction> = None;
         ui.horizontal_wrapped(|ui| {
             if ui.button("← 大厅").clicked() {
                 back = true;
@@ -585,9 +630,28 @@ impl App {
             ui.selectable_value(&mut self.view3d, false, "2D");
             ui.separator();
             ui.label("视角");
-            ui.selectable_value(&mut self.perspective, None, "全知");
-            ui.selectable_value(&mut self.perspective, Some(Faction::Blue), "蓝方");
-            ui.selectable_value(&mut self.perspective, Some(Faction::Red), "红方");
+            if online {
+                // 对战服务器：比赛中服务器只发所选一方看得见的东西，换视角要重新连；全知只在开局前 / 打完后
+                let watch_side = self.link.as_ref().map(|l| l.side).unwrap_or(Faction::Blue);
+                ui.add_enabled_ui(!playing, |ui| {
+                    if ui.selectable_label(self.perspective.is_none(), "全知").on_disabled_hover_text("比赛中不能看全知，防止开全图作弊").clicked() {
+                        self.perspective = None;
+                    }
+                });
+                for (f, l) in [(Faction::Blue, "蓝方"), (Faction::Red, "红方")] {
+                    if ui.selectable_label(self.perspective == Some(f), l).clicked() {
+                        if f != watch_side {
+                            switch_side = Some(f);
+                        } else {
+                            self.perspective = Some(f);
+                        }
+                    }
+                }
+            } else {
+                ui.selectable_value(&mut self.perspective, None, "全知");
+                ui.selectable_value(&mut self.perspective, Some(Faction::Blue), "蓝方");
+                ui.selectable_value(&mut self.perspective, Some(Faction::Red), "红方");
+            }
         });
         for c in cmds {
             self.send(c);
@@ -595,6 +659,10 @@ impl App {
         if back {
             let ctx = ui.ctx().clone();
             self.back_to_lobby(&ctx);
+        }
+        if let (Some(f), Some(room)) = (switch_side, self.room.clone()) {
+            let ctx = ui.ctx().clone();
+            self.enter_room_as(&room, f, &ctx);
         }
     }
 
@@ -712,7 +780,8 @@ impl App {
             return;
         };
         let (cols, rows) = (w.cols, w.rows);
-        let ctrl = w.tile_ctrl.as_bytes();
+        let ctrl_v = self.ctrl_view(&w);
+        let ctrl = ctrl_v.as_slice();
         if ctrl.len() != (cols * rows) as usize {
             return;
         }
@@ -982,14 +1051,17 @@ impl eframe::App for App {
             return;
         }
         // 键盘
-        if let Some(l) = self.link.as_ref() {
-            if let Some(f) = l.latest.lock().unwrap().take() {
-                self.anim.on_frame(self.frame.as_deref(), &f);
-                self.frame = Some(f);
-            }
-            if let Some(msg) = l.lost.lock().unwrap().clone() {
-                self.error = Some(msg);
-            }
+        let (fresh, lost) = match self.link.as_ref() {
+            Some(l) => (l.latest.lock().unwrap().take(), l.lost.lock().unwrap().clone()),
+            None => (None, None),
+        };
+        if let Some(f) = fresh {
+            self.anim.on_frame(self.frame.as_deref(), &f);
+            self.remember_ctrl(&f);
+            self.frame = Some(f);
+        }
+        if let Some(msg) = lost {
+            self.error = Some(msg);
         }
         if self.anim.animating() || self.frame.as_ref().is_some_and(|f| !f.paused && f.winner.is_none()) {
             ui.ctx().request_repaint();

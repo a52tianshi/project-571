@@ -203,7 +203,7 @@ pub fn encode_client(m: &ClientMsg) -> Vec<u8> {
                 .map(|o| pb::Order { unit: o.unit.clone(), hold: o.hold, bombard: o.bombard.map(hex), path: o.path.as_deref().map(hexes), move_to: o.move_to.map(hex) })
                 .collect(),
         }),
-        ClientMsg::Watch { name, room, key } => Msg::Watch(pb::Watch { name, room, key }),
+        ClientMsg::Watch { name, room, key, side: s } => Msg::Watch(pb::Watch { name, room, key, side: side_opt(s) }),
         ClientMsg::Control { cmd } => {
             use pb::control::Cmd;
             let cmd = match cmd {
@@ -221,6 +221,7 @@ pub fn encode_client(m: &ClientMsg) -> Vec<u8> {
         ClientMsg::SetSeat { room, key, side: s, ai } => Msg::SetSeat(pb::SetSeat { room, key, side: side(s), ai }),
         ClientMsg::StartRoom { room, key, tick_ms } => Msg::StartRoom(pb::StartRoom { room, key, tick_ms }),
         ClientMsg::CloseRoom { room, key } => Msg::CloseRoom(pb::CloseRoom { room, key }),
+        ClientMsg::ConfigRoom { room, key, size } => Msg::ConfigRoom(pb::ConfigRoom { room, key, size }),
     };
     framed(&pb::ClientMsg { msg: Some(msg) })
 }
@@ -238,7 +239,7 @@ pub fn decode_client(body: &[u8]) -> io::Result<ClientMsg> {
                 .map(|o| Order { unit: o.unit, hold: o.hold, bombard: o.bombard.as_ref().map(axial), path: o.path.as_ref().map(axials), move_to: o.move_to.as_ref().map(axial) })
                 .collect(),
         },
-        Msg::Watch(w) => ClientMsg::Watch { name: w.name, room: w.room, key: w.key },
+        Msg::Watch(w) => ClientMsg::Watch { name: w.name, room: w.room, key: w.key, side: faction(w.side) },
         Msg::Control(c) => {
             use pb::control::Cmd;
             let cmd = match c.cmd.ok_or_else(|| bad("空控制命令"))? {
@@ -256,6 +257,7 @@ pub fn decode_client(body: &[u8]) -> io::Result<ClientMsg> {
         Msg::SetSeat(s) => ClientMsg::SetSeat { room: s.room, key: s.key, side: faction(s.side).ok_or_else(|| bad("缺少阵营"))?, ai: s.ai },
         Msg::StartRoom(s) => ClientMsg::StartRoom { room: s.room, key: s.key, tick_ms: s.tick_ms },
         Msg::CloseRoom(c) => ClientMsg::CloseRoom { room: c.room, key: c.key },
+        Msg::ConfigRoom(c) => ClientMsg::ConfigRoom { room: c.room, key: c.key, size: c.size },
     })
 }
 
@@ -331,7 +333,7 @@ impl ServerEncoder {
             ServerMsg::Rooms { rooms, finished } => Msg::Rooms(pb::Rooms { rooms: rooms.iter().map(room).collect(), finished: finished.iter().map(room).collect() }),
             ServerMsg::RoomCreated { room, key } => Msg::RoomCreated(pb::RoomCreated { room: room.clone(), key: key.clone() }),
             ServerMsg::LobbyError { reason } => Msg::LobbyError(pb::LobbyError { reason: reason.clone() }),
-            ServerMsg::WatchRole { room, owner } => Msg::WatchRole(pb::WatchRole { room: room.clone(), owner: *owner }),
+            ServerMsg::WatchRole { room, owner, side: s } => Msg::WatchRole(pb::WatchRole { room: room.clone(), owner: *owner, side: side_opt(*s) }),
         };
         framed(&pb::ServerMsg { msg: Some(msg) })
     }
@@ -603,7 +605,7 @@ impl ServerDecoder {
             Msg::Rooms(r) => ServerMsg::Rooms { rooms: r.rooms.into_iter().map(room_info).collect(), finished: r.finished.into_iter().map(room_info).collect() },
             Msg::RoomCreated(r) => ServerMsg::RoomCreated { room: r.room, key: r.key },
             Msg::LobbyError(e) => ServerMsg::LobbyError { reason: e.reason },
-            Msg::WatchRole(w) => ServerMsg::WatchRole { room: w.room, owner: w.owner },
+            Msg::WatchRole(w) => ServerMsg::WatchRole { room: w.room, owner: w.owner, side: faction(w.side) },
         })
     }
 

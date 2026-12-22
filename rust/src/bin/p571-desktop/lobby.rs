@@ -17,38 +17,21 @@ pub fn speed_label(ms: u64) -> String {
     SPEEDS.iter().find(|s| s.1 == ms).map(|s| s.0.to_string()).unwrap_or_else(|| format!("{ms} ms/回合"))
 }
 
-/// 座位选择。
+/// 座位选择（本机程序在服务器看来也是“等人连入”，由房间面板里的“启动”按钮在本机启动）。
 #[derive(Clone, PartialEq, Debug)]
 pub enum SeatChoice {
     /// 等别人的指挥官连进来
     Wait,
     /// 服务器的自带 AI（easy / medium / hard）
     Ai(&'static str),
-    /// 本机程序：在本机启动这条命令，让它连到服务器的这个房间
-    Local,
 }
 
 impl SeatChoice {
-    pub fn label(&self) -> String {
-        match self {
-            SeatChoice::Wait => "等人连入".into(),
-            SeatChoice::Ai(id) => format!("服务器 {}", builtin_ai_name(id).unwrap_or(id)),
-            SeatChoice::Local => "本机程序".into(),
-        }
-    }
-
-    pub fn all() -> Vec<SeatChoice> {
-        let mut v = vec![SeatChoice::Wait];
-        v.extend(builtin_ais().into_iter().map(|(id, _)| SeatChoice::Ai(id)));
-        v.push(SeatChoice::Local);
-        v
-    }
-
-    /// 发给服务器的座位设置（本机程序在服务器看来也是“等人连入”）。
+    /// 发给服务器的座位设置。
     pub fn server_ai(&self) -> Option<String> {
         match self {
             SeatChoice::Ai(id) => Some(id.to_string()),
-            _ => None,
+            SeatChoice::Wait => None,
         }
     }
 }
@@ -139,16 +122,12 @@ pub struct LobbyUi {
     pub connect_error: Option<String>,
     /// 我建的房间：房间名 → 房主密钥
     pub my_rooms: HashMap<String, String>,
-    // 新建房间表单
+    // 新建房间与房间面板
     pub new_name: String,
-    pub new_size: i32,
     pub new_speed: u64,
-    pub seats: [SeatChoice; 2],
     pub local_cmd: [String; 2],
     /// 本机程序座位启动的进程
     pub children: Vec<Child>,
-    /// 等建房结果，拿到后要在本机启动的程序：[(阵营, 命令)]
-    pending_local: Vec<(Faction, String)>,
 }
 
 impl LobbyUi {
@@ -163,12 +142,9 @@ impl LobbyUi {
             connect_error: None,
             my_rooms: HashMap::new(),
             new_name: String::new(),
-            new_size: 100,
             new_speed: 200,
-            seats: [SeatChoice::Wait, SeatChoice::Ai("hard")],
             local_cmd: [String::new(), String::new()],
             children: Vec::new(),
-            pending_local: Vec::new(),
         }
     }
 
@@ -246,12 +222,7 @@ impl App {
         // 建房成功：记下密钥，启动本机程序，进房
         let created = self.lobby.conn.as_ref().and_then(|c| c.state.lock().unwrap().created.take());
         if let Some((room, key)) = created {
-            self.lobby.my_rooms.insert(room.clone(), key.clone());
-            for (side, cmd) in std::mem::take(&mut self.lobby.pending_local) {
-                if let Err(e) = self.lobby.launch_local(&room, side, &cmd) {
-                    self.error = Some(e);
-                }
-            }
+            self.lobby.my_rooms.insert(room.clone(), key);
             self.enter_room(&room, &ctx);
             return;
         }
@@ -329,7 +300,7 @@ impl App {
                             ui.weak("vs");
                             ui.colored_label(RED_EDGE, seat_text(&r.red, &r.red_seat));
                         });
-                        ui.label(if r.state == "playing" { format!("第 {} 回合 · {}:{}", r.tick, r.blue_left, r.red_left) } else { format!("每方 {} 连", r.size) });
+                        ui.label(if r.state == "playing" { format!("第 {} 回合", r.tick) } else { format!("每方 {} 连", r.size) });
                         ui.label(speed_label(r.tick_ms));
                         ui.label(r.watchers.to_string());
                         if ui.button(if mine { "进入" } else { "观战" }).clicked() {
@@ -356,69 +327,19 @@ impl App {
                     }
                 }
 
-                // ---- 新建房间
+                // ---- 新建房间：只起个名字，进房后再设座位、规模、速度
                 let ui = &mut cols[1];
                 ui.heading("新建房间");
-                ui.weak("你当房主：设好两边座位，人齐了点“开始对战”。别人的指挥官程序连服务器时在 hello 里带上房间名就能坐进“等人连入”的座位。");
-                egui::Grid::new("create").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+                ui.weak("你当房主。进房后设两边座位（等人 / 服务器 AI / 本机程序）、规模和速度，人齐了点“开始对战”。");
+                ui.horizontal(|ui| {
                     ui.label("房间名");
                     ui.add(egui::TextEdit::singleline(&mut self.lobby.new_name).hint_text("可不填，自动起名").desired_width(200.0));
-                    ui.end_row();
-                    ui.label("规模");
-                    egui::ComboBox::from_id_salt("new_size").selected_text(format!("{0} vs {0}", self.lobby.new_size)).show_ui(ui, |ui| {
-                        for n in [50, 100, 250] {
-                            ui.selectable_value(&mut self.lobby.new_size, n, format!("{n} vs {n}"));
-                        }
-                    });
-                    ui.end_row();
-                    for (k, (label, color)) in [("蓝方", BLUE_EDGE), ("红方", RED_EDGE)].into_iter().enumerate() {
-                        ui.colored_label(color, label);
-                        ui.vertical(|ui| {
-                            egui::ComboBox::from_id_salt(format!("seat{k}")).selected_text(self.lobby.seats[k].label()).width(200.0).show_ui(ui, |ui| {
-                                for c in SeatChoice::all() {
-                                    let l = c.label();
-                                    ui.selectable_value(&mut self.lobby.seats[k], c, l);
-                                }
-                            });
-                            if self.lobby.seats[k] == SeatChoice::Local {
-                                ui.add(egui::TextEdit::singleline(&mut self.lobby.local_cmd[k]).hint_text("启动命令，如 python3 my_bot.py").desired_width(260.0));
-                            }
-                        });
-                        ui.end_row();
-                    }
-                    ui.label("速度");
-                    ui.horizontal(|ui| {
-                        for (l, ms) in SPEEDS {
-                            ui.selectable_value(&mut self.lobby.new_speed, ms, l);
-                        }
-                    });
-                    ui.end_row();
                 });
                 ui.add_space(6.0);
-                if ui.add_enabled(connected, egui::Button::new("创建并进入房间")).clicked() {
-                    let mut ok = true;
-                    let mut local = Vec::new();
-                    for (k, f) in [Faction::Blue, Faction::Red].into_iter().enumerate() {
-                        if self.lobby.seats[k] == SeatChoice::Local {
-                            if self.lobby.local_cmd[k].trim().is_empty() {
-                                self.error = Some("选了本机程序，请填上启动命令".into());
-                                ok = false;
-                            }
-                            local.push((f, self.lobby.local_cmd[k].clone()));
-                        }
-                    }
-                    if ok {
-                        self.error = None;
-                        self.lobby.pending_local = local;
-                        let name = self.lobby.new_name.trim().to_string();
-                        self.lobby.send(ClientMsg::CreateRoom {
-                            room: (!name.is_empty()).then_some(name),
-                            size: Some(self.lobby.new_size),
-                            tick_ms: Some(self.lobby.new_speed),
-                            blue: self.lobby.seats[0].server_ai(),
-                            red: self.lobby.seats[1].server_ai(),
-                        });
-                    }
+                if ui.add_enabled(connected, egui::Button::new("新建房间")).clicked() {
+                    self.error = None;
+                    let name = self.lobby.new_name.trim().to_string();
+                    self.lobby.send(ClientMsg::CreateRoom { room: (!name.is_empty()).then_some(name), size: Some(100), tick_ms: Some(self.lobby.new_speed), blue: None, red: None });
                 }
             });
         });
@@ -426,10 +347,16 @@ impl App {
 
     /// 进某个房间观战（自己建的房间带上房主密钥）。
     pub fn enter_room(&mut self, room: &str, ctx: &egui::Context) {
+        self.enter_room_as(room, Faction::Blue, ctx);
+    }
+
+    /// 以某一方的视角进房（比赛中服务器只发这一方看得见的东西）；换视角就重新连一次。
+    pub fn enter_room_as(&mut self, room: &str, side: Faction, ctx: &egui::Context) {
         let key = self.lobby.my_rooms.get(room).cloned();
-        match Link::connect_room(&self.lobby.server, &self.lobby.nickname, room, key, ctx.clone()) {
+        match Link::connect_room(&self.lobby.server, &self.lobby.nickname, room, key, side, ctx.clone()) {
             Ok(l) => {
                 self.reset_view();
+                self.perspective = Some(side);
                 self.link = Some(l);
                 self.room = Some(room.to_string());
                 self.screen = Screen::Game;
@@ -439,7 +366,7 @@ impl App {
         }
     }
 
-    /// 房间面板（观战界面右侧）：座位、开局、关房。
+    /// 房间面板（观战界面右侧）：房主在这里设座位、规模、速度，开局、关房。
     pub fn room_panel(&mut self, ui: &mut egui::Ui, room: &str) {
         let info = self.lobby.room(room);
         let key = self.lobby.my_rooms.get(room).cloned();
@@ -449,8 +376,15 @@ impl App {
             ui.weak("房间信息加载中，或房间已关闭。");
             return;
         };
-        if !info.owner.is_empty() {
-            ui.weak(format!("房主 {} · 每方 {} 连 · {} · 观众 {}", info.owner, info.size, speed_label(info.tick_ms), info.watchers));
+        ui.weak(format!(
+            "{}每方 {} 连 · {} · 观众 {}",
+            if info.owner.is_empty() { String::new() } else { format!("房主 {} · ", info.owner) },
+            info.size,
+            speed_label(info.tick_ms),
+            info.watchers
+        ));
+        if info.state == "playing" {
+            ui.weak("比赛中只能看一方的视角（顶栏切换蓝方 / 红方），打完后可以看全知。");
         }
         if let Some(e) = &info.error {
             ui.colored_label(ERROR, e);
@@ -458,51 +392,66 @@ impl App {
         if info.state != "waiting" {
             return;
         }
+        if info.reason.starts_with("上一局") {
+            ui.colored_label(SELECT, &info.reason);
+            if let Some(w) = &info.winner {
+                ui.colored_label(SELECT, format!("{w} 胜，剩余 {}:{}", info.blue_left, info.red_left));
+            }
+        }
         let key = key.unwrap_or_default();
         for (k, (side, label, color)) in [(Faction::Blue, "蓝方", BLUE_EDGE), (Faction::Red, "红方", RED_EDGE)].into_iter().enumerate() {
             let (name, seat) = if k == 0 { (&info.blue, &info.blue_seat) } else { (&info.red, &info.red_seat) };
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.colored_label(color, label);
                 ui.label(if name.is_empty() { if seat.is_empty() { "空位，等人连入".to_string() } else { "AI 启动中".to_string() } } else { format!("{name} 已就位") });
             });
-            if owner {
+            if !owner {
+                continue;
+            }
+            ui.horizontal(|ui| {
+                let cur = if seat.is_empty() { SeatChoice::Wait } else { SeatChoice::Ai(match seat.as_str() { "easy" => "easy", "medium" => "medium", _ => "hard" }) };
+                for c in [SeatChoice::Wait, SeatChoice::Ai("easy"), SeatChoice::Ai("medium"), SeatChoice::Ai("hard")] {
+                    let short = match &c {
+                        SeatChoice::Ai(id) => builtin_ai_name(id).unwrap_or(id).to_string(),
+                        _ => "等人".to_string(),
+                    };
+                    if ui.selectable_label(cur == c, short).clicked() && cur != c {
+                        self.lobby.send(ClientMsg::SetSeat { room: room.to_string(), key: key.clone(), side, ai: c.server_ai() });
+                    }
+                }
+            });
+            if seat.is_empty() && name.is_empty() {
                 ui.horizontal(|ui| {
-                    ui.weak("改成");
-                    for c in [SeatChoice::Wait, SeatChoice::Ai("easy"), SeatChoice::Ai("medium"), SeatChoice::Ai("hard")] {
-                        let cur = if seat.is_empty() { SeatChoice::Wait } else { SeatChoice::Ai(match seat.as_str() { "easy" => "easy", "medium" => "medium", _ => "hard" }) };
-                        let short = match &c {
-                            SeatChoice::Ai(id) => builtin_ai_name(id).unwrap_or(id).trim_end_matches(" AI").to_string(),
-                            _ => "等人".to_string(),
-                        };
-                        if ui.selectable_label(cur == c, short).clicked() && cur != c {
-                            let ai = c.server_ai();
-                            self.lobby.send(ClientMsg::SetSeat { room: room.to_string(), key: key.clone(), side, ai });
+                    ui.add(egui::TextEdit::singleline(&mut self.lobby.local_cmd[k]).hint_text("本机程序：启动命令").desired_width(200.0));
+                    if ui.button("启动").on_hover_text("在本机启动你的指挥官程序，让它坐进这个座位").clicked() {
+                        let cmd = self.lobby.local_cmd[k].clone();
+                        if let Err(e) = self.lobby.launch_local(room, side, &cmd) {
+                            self.error = Some(e);
                         }
                     }
                 });
-                if seat.is_empty() && name.is_empty() {
-                    ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut self.lobby.local_cmd[k]).hint_text("本机程序启动命令").desired_width(190.0));
-                        if ui.button("启动").clicked() {
-                            let cmd = self.lobby.local_cmd[k].clone();
-                            if let Err(e) = self.lobby.launch_local(room, side, &cmd) {
-                                self.error = Some(e);
-                            }
-                        }
-                    });
-                }
             }
         }
         if owner {
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.label("开局速度");
+                ui.label("规模");
+                for n in [50, 100, 250] {
+                    if ui.selectable_label(info.size == n, format!("{n} vs {n}")).clicked() && info.size != n {
+                        self.lobby.send(ClientMsg::ConfigRoom { room: room.to_string(), key: key.clone(), size: Some(n) });
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("速度");
                 for (l, ms) in SPEEDS {
                     ui.selectable_value(&mut self.lobby.new_speed, ms, l);
                 }
             });
             let ready = !info.blue.is_empty() && !info.red.is_empty();
             ui.horizontal(|ui| {
-                if ui.add_enabled(ready, egui::Button::new("▶ 开始对战")).on_disabled_hover_text("两边都就位后才能开始").clicked() {
+                if ui.add_enabled(ready, egui::Button::new(if info.reason.starts_with("上一局") { "▶ 再来一局" } else { "▶ 开始对战" })).on_disabled_hover_text("两边都就位后才能开始").clicked() {
                     self.lobby.send(ClientMsg::StartRoom { room: room.to_string(), key: key.clone(), tick_ms: Some(self.lobby.new_speed) });
                 }
                 if ui.button("关闭房间").clicked() {
@@ -510,7 +459,7 @@ impl App {
                 }
             });
         } else {
-            ui.weak(format!("让你的指挥官程序连 {}，hello 里带 \"room\":\"{room}\" 就能坐进空位。", self.lobby.server));
+            ui.weak(format!("让你的指挥官程序连 {}，hello 里带 room = \"{room}\" 就能坐进空位。", self.lobby.server));
         }
     }
 }

@@ -52,6 +52,7 @@ message ClientMsg {
     SetSeat set_seat = 7;
     StartRoom start_room = 8;
     CloseRoom close_room = 9;
+    ConfigRoom config_room = 10;
   }
 }
 
@@ -81,10 +82,13 @@ message Orders {
 }
 
 // 观众连上后的第一条。连对战服务器时 room 指定房间，带上建房得到的 key 就是房主（可调速 / 暂停）。
+// side：对战服务器上比赛进行中只能以一方视角观战（服务器按这一方的视野过滤后再发，防止开全图作弊），
+// 不填按蓝方；对局结束后画面是全知的。本机主机模式不过滤。换视角就重新连一次。
 message Watch {
   string name = 1;
   optional string room = 2;
   optional string key = 3;
+  Side side = 4;
 }
 
 // 观众的控制命令（本机主机模式全部有效；对战服务器上只有房主的 pause / resume / speed 有效）。
@@ -140,6 +144,13 @@ message StartRoom {
 message CloseRoom {
   string room = 1;
   string key = 2;
+}
+
+// 大厅（房主）：开局前改房间设置。
+message ConfigRoom {
+  string room = 1;
+  string key = 2;
+  optional int32 size = 3;
 }
 
 // ======================================================== 服务器 → 客户端
@@ -327,4 +338,5 @@ message LobbyError {
 message WatchRole {
   string room = 1;
   bool owner = 2;
+  Side side = 3;  // 比赛中看到的是哪一方的视角（SIDE_NONE = 全知，仅本机主机模式）
 }

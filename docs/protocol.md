@@ -196,7 +196,7 @@ for msg in conn.messages():
 
 | 方向 | 消息 | 说明 |
 |---|---|---|
-| 观众 → 本体 | `ClientMsg.watch` | 连上后第一条（代替 hello）。连对战服务器时带 `room`，房主再带 `key` |
+| 观众 → 本体 | `ClientMsg.watch` | 连上后第一条（代替 hello）。连对战服务器时带 `room`，房主再带 `key`。对战服务器上比赛中只能以 `side` 一方的视角观战：服务器按这一方的视野过滤，防止开全图作弊。本机主机模式不过滤 |
 | 观众 → 本体 | `ClientMsg.control`：`pause` / `resume` | 暂停 / 继续 |
 | 观众 → 本体 | `ClientMsg.control`：`speed_tick_ms` | 每回合间隔（毫秒） |
 | 观众 → 本体 | `ClientMsg.control`：`step` | 暂停并推进 n 回合（仅本机主机模式） |
