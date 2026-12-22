@@ -38,6 +38,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+mod command;
 mod lobby;
 mod view3d;
 use lobby::{speed_label, LobbyUi, SPEEDS};
@@ -56,7 +57,6 @@ const BLUE_EDGE: Color32 = Color32::from_rgb(124, 184, 255);
 const RED_BODY: Color32 = Color32::from_rgb(140, 35, 35);
 const RED_EDGE: Color32 = Color32::from_rgb(255, 148, 148);
 const ART: Color32 = Color32::from_rgb(253, 186, 116);
-const BAR: Color32 = Color32::from_rgb(245, 158, 11);
 const ORANGE: Color32 = Color32::from_rgb(249, 115, 22);
 const YELLOW: Color32 = Color32::from_rgb(250, 204, 21);
 const SELECT: Color32 = Color32::from_rgb(253, 224, 71);
@@ -420,6 +420,8 @@ struct App {
     /// 蓝 / 红两个视角各自记得的地图归属：视野内实时更新，视野外保持最后看到的样子（不泄露视野外的敌军动向）。
     ctrl_memory: [Vec<u8>; 2],
     ctrl_tick: i32,
+    /// 亲手指挥（坐在对战服务器房间的一个座位上）
+    cmd: command::Command,
 }
 
 impl App {
@@ -456,7 +458,7 @@ impl App {
     }
     fn new(cc: &eframe::CreationContext<'_>, opts: &Opts) -> App {
         install_cjk_font(&cc.egui_ctx);
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        apply_theme(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
         let local = opts.local_mode();
         let (link, error) = if local {
@@ -513,6 +515,7 @@ impl App {
             screenshot: opts.screenshot.clone().filter(|(p, _)| !p.is_empty()),
             ctrl_memory: [Vec::new(), Vec::new()],
             ctrl_tick: 0,
+            cmd: command::Command::default(),
         };
         if let (false, Some(room)) = (local, opts.watch.clone()) {
             app.enter_room_as(&room, opts.view.unwrap_or(Faction::Blue), &ctx);
@@ -557,6 +560,7 @@ impl App {
     }
 
     fn back_to_lobby(&mut self, ctx: &egui::Context) {
+        self.cmd = command::Command::default();
         self.link = None;
         self.room = None;
         self.reset_view();
@@ -675,6 +679,26 @@ impl App {
             }
             if let Some(room) = self.room.clone() {
                 self.room_panel(ui, &room);
+                ui.separator();
+            }
+            if let Some(seat) = self.cmd.seat.as_ref() {
+                let (label, color) = if seat.side == Faction::Blue { ("蓝方", BLUE_EDGE) } else { ("红方", RED_EDGE) };
+                ui.colored_label(color, format!("你在指挥{label}"));
+                let (mut inf, mut art) = (0, 0);
+                if let Some(w) = &self.frame {
+                    for u in w.units.iter().filter(|u| self.cmd.picked.contains(&u.id)) {
+                        if u.kind == UnitKind::Infantry { inf += 1 } else { art += 1 }
+                    }
+                }
+                ui.label(format!("选中 {} 个连（步兵 {inf}，炮兵 {art}）", inf + art));
+                if !self.cmd.active() {
+                    ui.weak(if seat.is_over() { "本局已结束，等房主开下一局" } else { "已就位，等房主开局" });
+                }
+                ui.weak("左键点选 / 拖框选 · Shift 加选 · ⌘/Ctrl+A 全选 · Esc 取消\n右键空地：开过去（自动铺开）· 右键敌军：进攻 / 炮击 · H 固守\n平移：中键拖动或 WASD / 方向键 · 右键拖动旋转");
+                let rj: Vec<String> = seat.rejected.lock().unwrap().iter().rev().take(4).cloned().collect();
+                for r in rj {
+                    ui.colored_label(ERROR, egui::RichText::new(r).size(12.0));
+                }
                 ui.separator();
             }
             let Some(w) = self.frame.clone() else {
@@ -809,7 +833,10 @@ impl App {
             self.cam.center = Vec2::new(world_size.x / 2.0 - HEX * SQRT3 / 2.0, world_size.y / 2.0 - HEX);
             self.fit_pending = false;
         }
-        if resp.dragged() {
+        // 亲手指挥时：左键框选 / 点选，右键单击下命令；平移改用中键 / 右键拖动
+        let commanding = self.cmd.seat.is_some();
+        let panning = if commanding { resp.dragged_by(egui::PointerButton::Middle) || resp.dragged_by(egui::PointerButton::Secondary) } else { resp.dragged() };
+        if panning {
             self.cam.center -= resp.drag_delta() / self.cam.zoom;
             self.auto_fit = false;
         }
@@ -824,11 +851,51 @@ impl App {
                 self.auto_fit = false;
             }
         }
+        let shift = ui.input(|i| i.modifiers.shift);
+        let in_map = |a: Axial| {
+            let (c, r) = axial_to_offset(a);
+            c >= 0 && c < cols && r >= 0 && r < rows
+        };
         if resp.clicked() {
             if let Some(p) = resp.interact_pointer_pos() {
                 let a = pixel_to_axial(self.cam.to_world(rect, p));
-                let (c, r) = axial_to_offset(a);
-                self.selected = if c >= 0 && c < cols && r >= 0 && r < rows { Some(a) } else { None };
+                self.selected = if in_map(a) { Some(a) } else { None };
+                if commanding && in_map(a) {
+                    self.cmd.pick_hex(&w, a, shift);
+                }
+            }
+        }
+        if commanding && resp.clicked_by(egui::PointerButton::Secondary) {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let a = pixel_to_axial(self.cam.to_world(rect, p));
+                if in_map(a) && self.cmd.active() {
+                    self.cmd.order_to(&w, a);
+                }
+            }
+        }
+        if commanding {
+            if resp.drag_started_by(egui::PointerButton::Primary) {
+                self.cmd.box_start = resp.interact_pointer_pos();
+            }
+            if let (Some(a), Some(b)) = (self.cmd.box_start, resp.interact_pointer_pos().or(resp.hover_pos())) {
+                let r = Rect::from_two_pos(a, b);
+                if resp.drag_stopped_by(egui::PointerButton::Primary) {
+                    if let Some(side) = self.cmd.side() {
+                        if !shift {
+                            self.cmd.picked.clear();
+                        }
+                        for d in disp.iter().filter(|d| d.u.faction == side) {
+                            if r.contains(self.cam.to_screen(rect, d.at)) {
+                                self.cmd.picked.insert(d.u.id.clone());
+                            }
+                        }
+                    }
+                    self.cmd.box_start = None;
+                } else if resp.dragged_by(egui::PointerButton::Primary) {
+                    painter.rect(r, 0.0, Color32::from_rgba_unmultiplied(253, 224, 71, 24), Stroke::new(1.2, SELECT), egui::StrokeKind::Inside);
+                } else {
+                    self.cmd.box_start = None;
+                }
             }
         }
 
@@ -967,7 +1034,8 @@ impl App {
                 painter.rect_filled(body.translate(Vec2::new(px * 0.1, -px * 0.12)), px * 0.12, if blue { blue_edge.gamma_multiply(0.5) } else { red_edge.gamma_multiply(0.5) });
             }
             painter.rect_filled(body, px * 0.12, if blue { blue_body } else { red_body });
-            painter.rect_stroke(body, px * 0.12, Stroke::new(1.0, if blue { blue_edge } else { red_edge }), egui::StrokeKind::Inside);
+            let picked = stack.iter().any(|d| self.cmd.picked.contains(&d.u.id));
+            painter.rect_stroke(body, px * 0.12, if picked { Stroke::new(2.2, SELECT) } else { Stroke::new(1.0, if blue { blue_edge } else { red_edge }) }, egui::StrokeKind::Inside);
             if top.kind == UnitKind::Artillery {
                 painter.circle_filled(c + Vec2::new(0.0, -px * 0.15), px * 0.14, ART);
             } else {
@@ -977,9 +1045,6 @@ impl App {
                 painter.line_segment([o + Vec2::new(-dx, -dy), o + Vec2::new(dx, dy)], st);
                 painter.line_segment([o + Vec2::new(dx, -dy), o + Vec2::new(-dx, dy)], st);
             }
-            let ratio = (top.strength / tpl(top.kind).max_strength).clamp(0.0, 1.0) as f32;
-            let bar = Rect::from_min_size(Pos2::new(body.left() + px * 0.12, body.bottom() - px * 0.22), Vec2::new((size.x - px * 0.24) * ratio, px * 0.1));
-            painter.rect_filled(bar, 0.0, BAR);
             // 战壕：格子边上画沙袋墙，等级越高越粗（1 级半圈朝敌，2/3 级整圈）
             let dug = stack.iter().map(|d| d.u.entrench).max().unwrap_or(0);
             if dug > 0 {
@@ -1006,6 +1071,15 @@ impl App {
             let pts: Vec<Pos2> = (0..6).map(|k| cam.to_screen(rect, hex_center(hq) + corner(k) * HEX * 0.95)).collect();
             painter.add(Shape::closed_line(pts, Stroke::new(2.0, col)));
             painter.text(c, Align2::CENTER_CENTER, "★", FontId::proportional((px * 1.2).clamp(10.0, 28.0)), col);
+        }
+
+        // ---- 亲手指挥：选中部队到目的地的连线
+        if commanding {
+            for d in disp.iter().filter(|d| self.cmd.picked.contains(&d.u.id)) {
+                if let Some(&t) = self.cmd.dest.get(&d.u.id) {
+                    painter.line_segment([cam.to_screen(rect, d.at), cam.to_screen(rect, hex_center(t))], Stroke::new(1.2, Color32::from_rgba_unmultiplied(253, 224, 71, 150)));
+                }
+            }
         }
 
         // ---- 选中格
@@ -1061,7 +1135,30 @@ impl eframe::App for App {
         if let Some(f) = fresh {
             self.anim.on_frame(self.frame.as_deref(), &f);
             self.remember_ctrl(&f);
+            self.cmd.prune(&f);
             self.frame = Some(f);
+        }
+        // 亲手指挥：对局结束后服务器会断开指挥连接；房间回到等人状态时自动重新坐回原来的位置
+        if let (Some(seat), Some(room)) = (self.cmd.seat.as_ref(), self.room.clone()) {
+            if seat.is_over() && self.lobby.room(&room).is_some_and(|r| r.state == "waiting") {
+                let side = seat.side;
+                self.cmd.seat = command::CommandSeat::connect(&self.lobby.server, &self.lobby.nickname, &room, side).ok();
+                self.cmd.dest.clear();
+            }
+        }
+        if self.cmd.seat.is_some() {
+            let (h, esc, all) = ui.input(|i| (i.key_pressed(egui::Key::H), i.key_pressed(egui::Key::Escape), i.modifiers.command && i.key_pressed(egui::Key::A)));
+            if esc {
+                self.cmd.picked.clear();
+            }
+            if let Some(w) = self.frame.clone() {
+                if all {
+                    self.cmd.pick_all(&w);
+                }
+            }
+            if h && self.cmd.active() {
+                self.cmd.hold();
+            }
         }
         if let Some(msg) = lost {
             self.error = Some(msg);
@@ -1294,6 +1391,46 @@ fn encode_png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
 }
 
 /// 加载系统里的中文字体（egui 自带字体不含中文）。按平台依次尝试常见字体文件。
+/// 界面主题：军事地图风格——深橄榄灰面板、米白文字、黄铜色强调。
+fn apply_theme(ctx: &egui::Context) {
+    let mut v = egui::Visuals::dark();
+    let cream = Color32::from_rgb(228, 220, 196);
+    let brass = Color32::from_rgb(196, 162, 92);
+    v.override_text_color = Some(cream);
+    v.panel_fill = Color32::from_rgb(30, 33, 28);
+    v.window_fill = Color32::from_rgb(34, 37, 31);
+    v.extreme_bg_color = Color32::from_rgb(20, 22, 19);
+    v.faint_bg_color = Color32::from_rgb(38, 41, 34);
+    v.hyperlink_color = brass;
+    v.selection.bg_fill = Color32::from_rgb(120, 98, 52);
+    v.selection.stroke = Stroke::new(1.0, Color32::from_rgb(240, 214, 150));
+    v.window_stroke = Stroke::new(1.0, Color32::from_rgb(86, 82, 62));
+    let w = &mut v.widgets;
+    w.noninteractive.bg_fill = Color32::from_rgb(30, 33, 28);
+    w.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(70, 72, 58));
+    w.noninteractive.fg_stroke = Stroke::new(1.0, cream);
+    w.inactive.bg_fill = Color32::from_rgb(54, 57, 46);
+    w.inactive.weak_bg_fill = Color32::from_rgb(48, 51, 41);
+    w.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(88, 86, 66));
+    w.inactive.fg_stroke = Stroke::new(1.0, cream);
+    w.hovered.bg_fill = Color32::from_rgb(74, 76, 58);
+    w.hovered.weak_bg_fill = Color32::from_rgb(68, 70, 54);
+    w.hovered.bg_stroke = Stroke::new(1.0, brass);
+    w.hovered.fg_stroke = Stroke::new(1.5, Color32::from_rgb(246, 238, 214));
+    w.active.bg_fill = Color32::from_rgb(110, 92, 52);
+    w.active.weak_bg_fill = Color32::from_rgb(110, 92, 52);
+    w.active.bg_stroke = Stroke::new(1.0, Color32::from_rgb(240, 214, 150));
+    w.open.bg_fill = Color32::from_rgb(60, 62, 50);
+    for wv in [&mut w.noninteractive, &mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+        wv.corner_radius = egui::CornerRadius::same(2);
+    }
+    ctx.set_visuals(v);
+    ctx.all_styles_mut(|st| {
+        st.spacing.item_spacing = Vec2::new(8.0, 6.0);
+        st.spacing.button_padding = Vec2::new(8.0, 3.0);
+    });
+}
+
 fn install_cjk_font(ctx: &egui::Context) {
     let candidates = [
         "/System/Library/Fonts/Hiragino Sans GB.ttc",

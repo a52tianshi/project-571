@@ -156,10 +156,10 @@ const TERRAIN: Color32 = Color32::from_rgb(92, 102, 74);
 const TINT_BLUE: Color32 = Color32::from_rgb(64, 104, 168);
 const TINT_RED: Color32 = Color32::from_rgb(168, 72, 60);
 const BOARD_SIDE: Color32 = Color32::from_rgb(52, 44, 36);
-const CNT_BLUE: Color32 = Color32::from_rgb(62, 98, 160);
-const CNT_RED: Color32 = Color32::from_rgb(158, 56, 48);
-const SYMBOL_BG: Color32 = Color32::from_rgb(228, 230, 216);
-const INK: Color32 = Color32::from_rgb(20, 22, 26);
+const CNT_BLUE: Color32 = Color32::from_rgb(70, 104, 150);
+const CNT_RED: Color32 = Color32::from_rgb(150, 62, 52);
+/// 牌面上北约符号的线条颜色（米白）。
+const SYMBOL_LINE: Color32 = Color32::from_rgb(236, 230, 210);
 
 fn mix(a: Color32, b: Color32, k: f32) -> Color32 {
     let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * k).round().clamp(0.0, 255.0) as u8;
@@ -184,15 +184,6 @@ fn noise(c: i32, r: i32) -> f32 {
     (h & 0xffff) as f32 / 65535.0
 }
 
-fn strength_color(ratio: f32) -> Color32 {
-    if ratio > 0.6 {
-        Color32::from_rgb(92, 200, 92)
-    } else if ratio > 0.3 {
-        Color32::from_rgb(232, 196, 64)
-    } else {
-        Color32::from_rgb(220, 72, 56)
-    }
-}
 
 // ---------------------------------------------------------------- 网格辅助
 
@@ -360,58 +351,35 @@ fn counter(m: &mut Mesh, pr: &Proj, ax: &CounterAxes, base: V3, u: &WatchUnit, f
             seg(m, a, b, ew, edge);
         }
     }
-    // 一摞里只有最上面一块画符号与数字，下面的只露厚度和边
-    if !front_visible || hpx < 12.0 || !top {
+    // 一摞里只有最上面一块画符号，下面的只露厚度和边
+    if !front_visible || hpx < 8.0 || !top {
         return;
     }
-    // 北约兵种符号框
-    let (x0, x1, y0, y1) = (1.1, 6.9, 1.6, 6.1);
+    // 整块牌面就是一个北约兵种符号：内框 + 步兵 ╳ / 炮兵实心圆点，上方一道竖线表示连级。不显示兵力。
+    let lw = (hpx * 0.05).clamp(0.8, 2.6);
+    let ink = mix(SYMBOL_LINE, HAZE, fog);
+    let (x0, x1, y0, y1) = (CW * 0.16, CW * 0.84, CH * 0.14, CH * 0.72);
     if let (Some(a), Some(b), Some(c), Some(d)) = (s(x0, y0), s(x1, y0), s(x1, y1), s(x0, y1)) {
-        quad(m, [a, b, c, d], mix(SYMBOL_BG, HAZE, fog));
-        let lw = (hpx * 0.035).clamp(0.7, 2.2);
         for (p, q) in [(a, b), (b, c), (c, d), (d, a)] {
-            seg(m, p, q, lw, INK);
+            seg(m, p, q, lw, ink);
         }
         if u.kind == UnitKind::Infantry {
-            seg(m, a, c, lw, INK);
-            seg(m, b, d, lw, INK);
+            seg(m, a, c, lw, ink);
+            seg(m, b, d, lw, ink);
         } else {
-            let (cx, cy, rr) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5, 1.2);
-            let ring: Vec<Pos2> = (0..12).filter_map(|k| {
-                let t = k as f32 / 12.0 * std::f32::consts::TAU;
+            let (cx, cy, rr) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5, (y1 - y0) * 0.26);
+            let ring: Vec<Pos2> = (0..16).filter_map(|k| {
+                let t = k as f32 / 16.0 * std::f32::consts::TAU;
                 s(cx + rr * t.cos(), cy + rr * t.sin())
             }).collect();
-            fan(m, &ring, INK);
+            fan(m, &ring, ink);
         }
         // 连级标记：符号框上方一道竖线
-        if let (Some(p), Some(q)) = (s((x0 + x1) * 0.5, y1 + 0.35), s((x0 + x1) * 0.5, y1 + 1.6)) {
-            seg(m, p, q, lw * 1.2, scale(SYMBOL_BG, 0.95));
+        if let (Some(p), Some(q)) = (s((x0 + x1) * 0.5, y1 + CH * 0.06), s((x0 + x1) * 0.5, CH * 0.93)) {
+            seg(m, p, q, lw, ink);
         }
     }
-    // 竖向兵力条
-    let ratio = (u.strength / tpl(u.kind).max_strength).clamp(0.0, 1.0) as f32;
-    let (bx0, bx1, by0, by1) = (7.7, 8.9, 1.0, 7.4);
-    if let (Some(a), Some(b), Some(c), Some(d)) = (s(bx0, by0), s(bx1, by0), s(bx1, by1), s(bx0, by1)) {
-        quad(m, [a, b, c, d], scale(body, 0.45));
-    }
-    let top = by0 + (by1 - by0) * ratio;
-    if let (Some(a), Some(b), Some(c), Some(d)) = (s(bx0, by0), s(bx1, by0), s(bx1, top), s(bx0, top)) {
-        quad(m, [a, b, c, d], mix(strength_color(ratio), HAZE, fog));
-    }
-    // 战壕：正面底边一级一个沙袋块
-    for k in 0..u.entrench.clamp(0, 3) {
-        let (sx0, sx1) = (1.1 + k as f32 * 2.0, 2.7 + k as f32 * 2.0);
-        if let (Some(a), Some(b), Some(c), Some(d)) = (s(sx0, 0.3), s(sx1, 0.3), s(sx1, 1.35), s(sx0, 1.35)) {
-            quad(m, [a, b, c, d], mix(SANDBAG, HAZE, fog));
-        }
-    }
-    // 兵力数字
-    if hpx >= 22.0 {
-        if let Some(p) = s(10.9, CH * 0.45) {
-            labels.push(Label { at: p, text: format!("{:.0}", u.strength), size: (hpx * 0.3).clamp(8.0, 22.0), color: Color32::from_rgb(240, 240, 232) });
-        }
-    }
-    let _ = c0;
+    let _ = (c0, labels);
 }
 
 // ---------------------------------------------------------------- 自动演示
@@ -568,7 +536,10 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
         ui.ctx().request_repaint();
     }
     let mut pr = Proj::new(&app.cam3, rect);
-    if resp.dragged_by(PointerButton::Primary) {
+    // 亲手指挥时：左键框选 / 点选，右键单击下命令；平移改用中键拖动或 WASD / 方向键
+    let commanding = app.cmd.seat.is_some();
+    let pan_button = if commanding { PointerButton::Middle } else { PointerButton::Primary };
+    if resp.dragged_by(pan_button) {
         if let Some(cur) = resp.interact_pointer_pos() {
             let prev = cur - resp.drag_delta();
             if let (Some(g0), Some(g1)) = (pr.ray_ground(prev), pr.ray_ground(cur)) {
@@ -576,7 +547,29 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
             }
         }
     }
-    if resp.dragged_by(PointerButton::Secondary) || resp.dragged_by(PointerButton::Middle) {
+    if commanding {
+        let (kw, ka, ks, kd) = ui.input(|i| {
+            (
+                i.key_down(egui::Key::W) || i.key_down(egui::Key::ArrowUp),
+                (i.key_down(egui::Key::A) && !i.modifiers.command) || i.key_down(egui::Key::ArrowLeft),
+                i.key_down(egui::Key::S) || i.key_down(egui::Key::ArrowDown),
+                i.key_down(egui::Key::D) || i.key_down(egui::Key::ArrowRight),
+            )
+        });
+        if kw || ka || ks || kd {
+            let fwd = v3(pr.f.x, pr.f.y, 0.0).norm();
+            let right = v3(fwd.y, -fwd.x, 0.0);
+            let step = app.cam3.dist * 0.9 * dt;
+            let mut mv = v3(0.0, 0.0, 0.0);
+            if kw { mv = mv + fwd; }
+            if ks { mv = mv - fwd; }
+            if kd { mv = mv - right; }
+            if ka { mv = mv + right; }
+            app.cam3.target = app.cam3.target + mv * step;
+            ui.ctx().request_repaint();
+        }
+    }
+    if resp.dragged_by(PointerButton::Secondary) || (!commanding && resp.dragged_by(PointerButton::Middle)) {
         let d = resp.drag_delta();
         app.cam3.yaw += d.x * 0.006;
         app.cam3.pitch = (app.cam3.pitch - d.y * 0.005).clamp(PITCH_MIN.to_radians(), PITCH_MAX.to_radians());
@@ -597,11 +590,50 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
     app.cam3.target.x = app.cam3.target.x.clamp(-world_w * 0.2, world_w * 1.2);
     app.cam3.target.y = app.cam3.target.y.clamp(-world_h * 0.2, world_h * 1.2);
     pr = Proj::new(&app.cam3, rect);
+    let shift = ui.input(|i| i.modifiers.shift);
     if resp.clicked() {
         if let Some(g) = resp.interact_pointer_pos().and_then(|p| pr.ray_ground(p)) {
             let a = pixel_to_axial(Vec2::new(g.x, g.y));
             let (c, r) = axial_to_offset(a);
             app.selected = if inside(c, r) { Some(a) } else { None };
+            if commanding && inside(c, r) {
+                app.cmd.pick_hex(&w, a, shift);
+            }
+        }
+    }
+    if commanding && resp.clicked_by(PointerButton::Secondary) {
+        if let Some(g) = resp.interact_pointer_pos().and_then(|p| pr.ray_ground(p)) {
+            let a = pixel_to_axial(Vec2::new(g.x, g.y));
+            let (c, r) = axial_to_offset(a);
+            if inside(c, r) && app.cmd.active() {
+                app.cmd.order_to(&w, a);
+            }
+        }
+    }
+    // 框选
+    if commanding {
+        if resp.drag_started_by(PointerButton::Primary) {
+            app.cmd.box_start = resp.interact_pointer_pos();
+        }
+        if let (Some(a), Some(b)) = (app.cmd.box_start, resp.interact_pointer_pos().or(resp.hover_pos())) {
+            let r = Rect::from_two_pos(a, b);
+            if resp.drag_stopped_by(PointerButton::Primary) {
+                if let Some(side) = app.cmd.side() {
+                    if !shift {
+                        app.cmd.picked.clear();
+                    }
+                    for d in disp.iter().filter(|d| d.u.faction == side) {
+                        if pr.s(at3(d)).is_some_and(|p| r.contains(p)) {
+                            app.cmd.picked.insert(d.u.id.clone());
+                        }
+                    }
+                }
+                app.cmd.box_start = None;
+            } else if resp.dragged_by(PointerButton::Primary) {
+                painter.rect(r, 0.0, Color32::from_rgba_unmultiplied(253, 224, 71, 24), Stroke::new(1.2, SELECT), egui::StrokeKind::Inside);
+            } else {
+                app.cmd.box_start = None;
+            }
         }
     }
     let dist = app.cam3.dist;
@@ -772,6 +804,25 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
     if let Some(a) = app.selected {
         ring(a, SELECT, 2.4);
     }
+    // 亲手指挥：选中部队到目的地的连线与目标格
+    if commanding {
+        let mut m = Mesh::default();
+        let mut targets: Vec<Axial> = Vec::new();
+        for d in disp.iter().filter(|d| app.cmd.picked.contains(&d.u.id)) {
+            if let Some(&t) = app.cmd.dest.get(&d.u.id) {
+                if let (Some(a), Some(b)) = (pr.s(at3(d) + v3(0.0, 0.0, 0.4)), pr.s(ground(t) + v3(0.0, 0.0, 0.4))) {
+                    seg(&mut m, a, b, 1.4, Color32::from_rgba_unmultiplied(253, 224, 71, 150));
+                }
+                if !targets.contains(&t) {
+                    targets.push(t);
+                }
+            }
+        }
+        painter.add(Shape::mesh(m));
+        for t in targets {
+            ring(t, Color32::from_rgba_unmultiplied(253, 224, 71, 200), 1.6);
+        }
+    }
 
     // ---- 立体物体：按深度从远到近
     let mut objs: Vec<(f32, Obj)> = Vec::new();
@@ -827,7 +878,7 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
                 let blue = v[0].u.faction == Faction::Blue;
                 let body = if blue { CNT_BLUE } else { CNT_RED };
                 let body = mix(body, HAZE, 1.0 - fade);
-                let selected = app.selected == Some(*hex);
+                let selected = app.selected == Some(*hex) || v.iter().any(|d| app.cmd.picked.contains(&d.u.id));
                 if hpx < 3.0 {
                     let p = pr.s(base).unwrap();
                     painter.rect_filled(Rect::from_center_size(p, Vec2::splat(2.4)), 0.0, if blue { BLUE_EDGE } else { RED_EDGE });
@@ -845,9 +896,19 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
                     let sz = Vec2::new(hpx * 1.5, hpx);
                     let rr = Rect::from_center_size(p, sz);
                     painter.rect_filled(rr, 1.0, body);
-                    painter.rect_stroke(rr, 1.0, Stroke::new(1.0, if selected { SELECT } else if blue { BLUE_EDGE } else { RED_EDGE }), egui::StrokeKind::Outside);
-                    let ratio = (v[0].u.strength / tpl(v[0].u.kind).max_strength).clamp(0.0, 1.0) as f32;
-                    painter.rect_filled(Rect::from_min_size(rr.left_bottom() - Vec2::new(0.0, 2.0), Vec2::new(sz.x * ratio, 2.0)), 0.0, strength_color(ratio));
+                    painter.rect_stroke(rr, 1.0, Stroke::new(if selected { 2.0 } else { 1.0 }, if selected { SELECT } else { scale(body, 1.5) }), egui::StrokeKind::Outside);
+                    // 小牌上也只画北约符号
+                    if hpx >= 6.0 {
+                        let ir = rr.shrink2(Vec2::new(sz.x * 0.18, sz.y * 0.2));
+                        let st = Stroke::new(1.0, SYMBOL_LINE);
+                        painter.rect_stroke(ir, 0.0, st, egui::StrokeKind::Middle);
+                        if v[0].u.kind == UnitKind::Infantry {
+                            painter.line_segment([ir.left_top(), ir.right_bottom()], st);
+                            painter.line_segment([ir.right_top(), ir.left_bottom()], st);
+                        } else {
+                            painter.circle_filled(ir.center(), ir.height() * 0.25, SYMBOL_LINE);
+                        }
+                    }
                     continue;
                 }
                 // 阵亡的连在这一段过渡里淡出

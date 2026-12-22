@@ -399,12 +399,27 @@ impl App {
             }
         }
         let key = key.unwrap_or_default();
+        let mut switch_to: Option<Faction> = None;
         for (k, (side, label, color)) in [(Faction::Blue, "蓝方", BLUE_EDGE), (Faction::Red, "红方", RED_EDGE)].into_iter().enumerate() {
             let (name, seat) = if k == 0 { (&info.blue, &info.blue_seat) } else { (&info.red, &info.red_seat) };
             ui.add_space(4.0);
+            let mine = self.cmd.seat.as_ref().is_some_and(|s| s.side == side && s.room == room);
             ui.horizontal(|ui| {
                 ui.colored_label(color, label);
-                ui.label(if name.is_empty() { if seat.is_empty() { "空位，等人连入".to_string() } else { "AI 启动中".to_string() } } else { format!("{name} 已就位") });
+                ui.label(if mine { "你在指挥这边".to_string() } else if name.is_empty() { if seat.is_empty() { "空位，等人连入".to_string() } else { "AI 启动中".to_string() } } else { format!("{name} 已就位") });
+                if mine {
+                    if ui.button("离开座位").clicked() {
+                        self.cmd = super::command::Command::default();
+                    }
+                } else if seat.is_empty() && name.is_empty() && self.cmd.seat.is_none() && ui.button("我来指挥").on_hover_text("你亲手指挥这一方（钢铁雄心式：框选部队、右键下命令）").clicked() {
+                    match super::command::CommandSeat::connect(&self.lobby.server, &self.lobby.nickname, room, side) {
+                        Ok(c) => {
+                            self.cmd = super::command::Command { seat: Some(c), ..Default::default() };
+                            switch_to = Some(side);
+                        }
+                        Err(e) => self.error = Some(format!("坐不进去：{e}")),
+                    }
+                }
             });
             if !owner {
                 // 不是房主也能把自己的程序带进空着的“等人连入”座位
@@ -443,6 +458,13 @@ impl App {
                         }
                     }
                 });
+            }
+        }
+        // 坐进座位后，观战视角切到这一方
+        if let Some(f) = switch_to {
+            if self.link.as_ref().is_some_and(|l| l.side != f) {
+                let ctx = ui.ctx().clone();
+                self.enter_room_as(room, f, &ctx);
             }
         }
         if owner {
