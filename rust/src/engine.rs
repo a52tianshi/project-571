@@ -321,6 +321,9 @@ pub const ENTRENCH_REDUCTION_ART: f64 = 0.05;
 /// 炮击破坏工事：每被炮击命中一次，挖掘进度倒退这么多回合（约 1 小时），持续挨炮的阵地战壕会一级级掉下来。
 pub const BOMBARD_DIG_LOSS: i32 = 12;
 
+/// 步炮协同：本回合挨了炮击的守军（被压制）在近战中的反击倍率——挨着炮的人抬不起头还手。
+pub const SUPPRESSED_RETURN_FIRE: f64 = 0.5;
+
 /// 该战壕等级下近战实际承受的伤害倍率。
 pub fn entrench_factor(level: i32) -> f64 {
     1.0 - ENTRENCH_REDUCTION * level.clamp(0, ENTRENCH_MAX) as f64
@@ -1693,7 +1696,7 @@ impl World {
         let mut engaged = vec![false; self.units.len()];
         let mut suppressed = vec![false; self.units.len()];
         self.resolve_ranged_bombardments(&mut engaged, &mut suppressed);
-        self.resolve_melee_combats(&mut engaged);
+        self.resolve_melee_combats(&mut engaged, &suppressed);
         self.prune_destroyed_units(&mut engaged, &mut suppressed);
         self.rebuild_occupancy();
         self.resolve_movement(&engaged, &suppressed);
@@ -1962,7 +1965,7 @@ impl World {
         }
     }
 
-    fn resolve_melee_combats(&mut self, engaged: &mut [bool]) {
+    fn resolve_melee_combats(&mut self, engaged: &mut [bool], suppressed: &[bool]) {
         struct Clash {
             target_pos: Axial,
             attacker_faction: Faction,
@@ -2003,6 +2006,8 @@ impl World {
             dmg_to_def: f64,
             dmg_to_att: f64,
             destroyed_def: i32,
+            /// 守军本回合挨了炮击（被压制，反击减半）
+            pinned: bool,
         }
         let mut results: Vec<ClashResult> = Vec::with_capacity(clashes.len());
         for (_key, c) in clashes {
@@ -2055,8 +2060,10 @@ impl World {
                 let d = &self.units[d_idx];
                 let dt = tpl(d.kind);
                 let d_ratio = f64::max(0.25, d.strength / f64::max(1.0, dt.max_strength));
-                total_def_fire += dt.attack * d_ratio * d.attack_penalty;
+                let pinned = if suppressed.get(d_idx).copied().unwrap_or(false) { SUPPRESSED_RETURN_FIRE } else { 1.0 };
+                total_def_fire += dt.attack * d_ratio * d.attack_penalty * pinned;
             }
+            let pinned_def = def_indices.iter().any(|&d| suppressed.get(d).copied().unwrap_or(false));
 
             let lead_def_ratio = f64::max(0.25, self.units[lead].strength / f64::max(1.0, lead_tpl.max_strength));
             let eff_def = lead_tpl.defense * lead_def_ratio;
@@ -2075,6 +2082,7 @@ impl World {
                 dmg_to_def,
                 dmg_to_att,
                 destroyed_def: 0,
+                pinned: pinned_def,
             });
         }
 
@@ -2129,7 +2137,10 @@ impl World {
                 });
             } else {
                 let lvl = self.units[r.lead].entrench;
-                let trench = if lvl > 0 { format!("，守军据壕 {} 级固守", lvl) } else { String::new() };
+                let mut trench = if lvl > 0 { format!("，守军据壕 {} 级固守", lvl) } else { String::new() };
+                if r.pinned {
+                    trench.push_str("，守军被炮火压制、反击减半");
+                }
                 self.events.push(CombatEvent {
                     tick: self.tick,
                     kind: "melee",

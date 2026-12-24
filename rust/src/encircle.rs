@@ -65,6 +65,15 @@ const RAID_MAX: usize = 5;
 const RAID_LANE: i32 = 2;
 /// 沿航道走到离敌方大本营这么多列处，再折向大本营。
 const RAID_FLANK: i32 = 12;
+/// 敌方可见炮兵数 × 这个倍数 ≤ 己方炮兵数，才算炮战占上风、可以全线冲击。
+const COUNTER_BATTERY_RATIO: usize = 2;
+/// 炮战没打赢时，总攻最晚推迟到这一回合。
+const ASSAULT_DEADLINE_GUNS: i32 = 420;
+/// 步炮协同：敌格战壕达到这一级、且己方炮兵够得着时，步兵先不冲，等炮火把工事轰下来。
+const PREP_LEVEL: i32 = 2;
+/// 炮兵对“步兵正在冲 / 等着冲”的敌格的火力加成（压制守军、拆工事）。
+const ASSAULT_FIRE_BONUS: f64 = 2.0;
+const PREP_FIRE_BONUS: f64 = 2.5;
 /// 大规模会战每回合分给各连的 A* 扩展预算。
 const LARGE_BATTLE_PATH_BUDGET: usize = 160_000;
 const MAX_PATH_EXPANSIONS: usize = 20_000;
@@ -100,6 +109,8 @@ pub struct Encircle {
     raid_lane: i32,
     /// 不派偷袭小队（供「侦察集中」当战术层用）。
     no_raid: bool,
+    /// 反炮兵：炮兵已在敌炮射程外集结完毕、正在一起推进
+    gun_push: bool,
 }
 
 struct Grid {
@@ -256,6 +267,18 @@ impl Encircle {
         let dist_of = |a: Axial| g.cell(a).map(|c| edist[c]).unwrap_or(i32::MAX);
         let art_dist = |a: Axial| g.cell(a).map(|c| adist[c]).unwrap_or(i32::MAX);
         let has_art = !own_art.is_empty();
+        // 己方炮兵本回合够得着（已在射程内、能马上开火）的敌格：冲这些格子时炮兵会同时压制守军
+        let gun_reach = |e: Axial| own_art.iter().any(|&i| {
+            let d = hex_distance(w.units[i].pos, e);
+            (2..=ARTILLERY.range).contains(&d)
+        });
+        // 看得见的敌方炮兵：步兵列阵时躲在它们射程外，炮兵先跟它们打炮战（反炮兵），炮战占上风再全线冲击
+        let foe_guns_at: Vec<Axial> = foe_hexes.iter().copied().filter(|&e| foe_units[&g.cell(e).unwrap()].iter().any(|&k| w.units[k].kind == UnitKind::Artillery)).collect();
+        let foe_gun_count: usize = foe_guns_at.iter().map(|&e| foe_units[&g.cell(e).unwrap()].iter().filter(|&&k| w.units[k].kind == UnitKind::Artillery).count()).sum();
+        let near_foe_gun = |a: Axial| foe_guns_at.iter().map(|&e| hex_distance(e, a)).min().unwrap_or(i32::MAX);
+        let duel_won = foe_gun_count * COUNTER_BATTERY_RATIO <= own_art.len();
+        // 需要先炮火准备的敌格（战壕高、炮够得着）：步兵先不冲
+        let mut prep: std::collections::HashSet<Axial> = std::collections::HashSet::new();
 
         // ---- 何时全线冲击
         if !self.assault {
@@ -263,10 +286,13 @@ impl Encircle {
             let contact = own_inf.iter().filter(|&&i| dist_of(w.units[i].pos) <= 1).count();
             let guns_ready = own_art.iter().filter(|&&i| dist_of(w.units[i].pos) <= ARTILLERY.range).count();
             let art_ok = !has_art || guns_ready as f64 >= ART_READY * own_art.len() as f64;
+            // 炮战没打赢（敌炮还多）时推迟总攻，最晚推到 ASSAULT_DEADLINE_GUNS
+            let deadline = if duel_won { ASSAULT_DEADLINE } else { ASSAULT_DEADLINE_GUNS };
             if own_inf.is_empty()
-                || (ready as f64 >= ASSAULT_READY * own_inf.len() as f64 && art_ok)
-                || contact * 10 >= own_inf.len()
-                || w.tick >= ASSAULT_DEADLINE
+                || (ready as f64 >= ASSAULT_READY * own_inf.len() as f64 && art_ok && duel_won)
+                || (contact * 10 >= own_inf.len() && duel_won)
+                || contact * 3 >= own_inf.len()
+                || w.tick >= deadline
             {
                 self.assault = true;
             }
@@ -365,9 +391,16 @@ impl Encircle {
                     let lead = *defs.iter().max_by(|&&a, &&b| w.units[a].strength.total_cmp(&w.units[b].strength)).unwrap();
                     let eff_def = tpl(w.units[lead].kind).defense * ratio(&w.units[lead]);
                     let def_pen = stack_attack_efficiency(defs.len() as i32);
-                    let def_fire: f64 = defs.iter().map(|&d| tpl(w.units[d].kind).attack * ratio(&w.units[d]) * def_pen).sum();
+                    // 步炮协同：炮兵够得着的格子本回合会挨炮，守军被压制、反击减半
+                    let covered = gun_reach(*t);
+                    let pin = if covered { SUPPRESSED_RETURN_FIRE } else { 1.0 };
+                    let def_fire: f64 = defs.iter().map(|&d| tpl(w.units[d].kind).attack * ratio(&w.units[d]) * def_pen * pin).sum();
                     let dmg = casualties(power, eff_def) * entrench_factor(w.units[lead].entrench);
                     let back = casualties(def_fire, att_def);
+                    // 工事完好又有炮可以先轰：先不冲，等炮火把战壕打下来（能一口气打死的除外）
+                    if covered && w.units[lead].entrench >= PREP_LEVEL && dmg < w.units[lead].strength {
+                        return (0.0, 0.0);
+                    }
                     let kill = if dmg >= w.units[lead].strength { 30.0 } else { 0.0 };
                     let art = if w.units[lead].kind == UnitKind::Artillery { 1.5 } else { 1.0 };
                     let score = dmg * art - 0.6 * back + kill;
@@ -395,7 +428,16 @@ impl Encircle {
                 }
             }
         }
-        // 贴敌但交换比不利：原地固守，等友军凑方向
+        // 记下等炮火准备的敌格（贴着它、但上面因为工事完好没有冲的）
+        for (t, atts) in &melee_targets {
+            if !focus.contains_key(t) && !atts.is_empty() {
+                let defs = &foe_units[&g.cell(*t).unwrap()];
+                if defs.iter().any(|&d| w.units[d].entrench >= PREP_LEVEL) && gun_reach(*t) {
+                    prep.insert(*t);
+                }
+            }
+        }
+        // 贴敌但交换比不利 / 等炮火准备：原地固守，等友军凑方向、等炮
         for &i in &contact {
             if !decided[i] {
                 decided[i] = true;
@@ -418,6 +460,23 @@ impl Encircle {
                 let u = &w.units[i];
                 let d = dist_of(u.pos);
                 let leashed = has_art && art_dist(u.pos) >= ART_LEASH;
+                // 还没冲击、炮战也没打赢：不进敌方炮兵射程，在射程外一格等着（已经在射程里的往外退）
+                let dg = near_foe_gun(u.pos);
+                if !duel_won && d > 1 && dg <= ARTILLERY.range {
+                    let back = neighbors_for(u.pos, me).into_iter().filter(|&b| g.cell(b).is_some_and(|c| foe_cnt[c] == 0) && near_foe_gun(b) > dg).max_by_key(|&b| (near_foe_gun(b), -own_cnt[g.cell(b).unwrap()]));
+                    match back {
+                        Some(b) if u.path.first() != Some(&b) => orders.push(Order { unit: u.id.clone(), path: Some(vec![b]), ..Default::default() }),
+                        Some(_) => {}
+                        None => hold(&mut orders, u),
+                    }
+                    self.last_dest.remove(&u.id);
+                    continue;
+                }
+                if !duel_won && dg == ARTILLERY.range + 1 {
+                    hold(&mut orders, u);
+                    self.last_dest.remove(&u.id);
+                    continue;
+                }
                 if d <= STAGE_DIST || d + 2 < median || leashed {
                     // 列阵时也不扎堆：堆叠格里的连挪到旁边不更靠近敌人的空格
                     let c = g.cell(u.pos).unwrap();
@@ -542,6 +601,17 @@ impl Encircle {
         let duel_started = artillery_duel && own_art.iter().any(|&i| dist_of(w.units[i].pos) <= ARTILLERY.range);
         let mut gun_moves = vec![false; n];
         let mut remaining: HashMap<usize, f64> = HashMap::new(); // 敌连 → 本回合已分配炮火后的预计剩余兵力
+        // 反炮兵集结：八成炮兵到了敌炮射程外一格（或更近），就一起推进
+        if !self.gun_push && !foe_guns_at.is_empty() && !own_art.is_empty() {
+            let staged = own_art.iter().filter(|&&i| near_foe_gun(w.units[i].pos) <= ARTILLERY.range + 2).count();
+            if staged * 10 >= own_art.len() * 8 {
+                self.gun_push = true;
+            }
+        }
+        if duel_won || self.assault {
+            self.gun_push = false;
+        }
+        let gun_push_now = self.gun_push;
         for &i in &own_art {
             let u = &w.units[i];
             let d = dist_of(u.pos);
@@ -567,6 +637,39 @@ impl Encircle {
                         }
                         continue;
                     }
+                }
+            }
+            // 反炮兵：还没全线冲击、炮战也没打赢时，炮兵先在敌炮射程外一格集结，多数到位后一起推进、同时开火
+            //（一门门挪进去会被对方已经架好、挖了壕的炮挨个打掉）
+            let dg = near_foe_gun(u.pos);
+            if !self.assault && !duel_won && dg != i32::MAX && !foe_inf_near {
+                if !gun_push_now && dg <= ARTILLERY.range + 1 {
+                    // 已经到集结线（或误入射程）：在射程内能打炮就打，否则原地等
+                    if dg <= ARTILLERY.range {
+                        let gun = *foe_guns_at.iter().min_by_key(|&&e| (hex_distance(e, u.pos), e.q, e.r)).unwrap();
+                        if u.bombard_target != Some(gun) && hex_distance(gun, u.pos) >= 2 {
+                            orders.push(Order { unit: u.id.clone(), bombard: Some(gun), ..Default::default() });
+                        }
+                    } else {
+                        hold(&mut orders, u);
+                    }
+                    self.last_dest.remove(&u.id);
+                    continue;
+                }
+                if dg > ARTILLERY.range {
+                    let gun = *foe_guns_at.iter().min_by_key(|&&e| (hex_distance(e, u.pos), e.q, e.r)).unwrap();
+                    let stop = if gun_push_now { ARTILLERY.range - 1 } else { ARTILLERY.range + 1 };
+                    self.go(w, &g, &foe_cnt, i, gun, Some(stop), &mut orders);
+                    continue;
+                }
+                // 推进中且已在射程内：优先打敌炮
+                let gun = *foe_guns_at.iter().min_by_key(|&&e| (hex_distance(e, u.pos), e.q, e.r)).unwrap();
+                if hex_distance(gun, u.pos) >= 2 {
+                    if u.bombard_target != Some(gun) {
+                        orders.push(Order { unit: u.id.clone(), bombard: Some(gun), ..Default::default() });
+                    }
+                    self.last_dest.remove(&u.id);
+                    continue;
                 }
             }
             // 射程内：按预期伤害挑目标（逐个敌连核算剩余兵力，算到能打死就换目标）
@@ -600,8 +703,17 @@ impl Encircle {
                         continue;
                     }
                     let mut sc = dmg * if art { 2.0 } else { 1.0 } + kills as f64 * 6.0;
+                    // 步炮协同：优先轰步兵正在冲的格子（压制守军），其次是步兵等着冲、工事还完好的格子（拆工事）
                     if focus.contains_key(&e) {
-                        sc *= 1.4;
+                        sc *= ASSAULT_FIRE_BONUS;
+                    } else if prep.contains(&e) {
+                        sc *= PREP_FIRE_BONUS;
+                    } else {
+                        let lvl = units.iter().map(|&k| w.units[k].entrench).max().unwrap_or(0);
+                        let c2 = g.cell(e).unwrap();
+                        if lvl >= PREP_LEVEL && idist[c2] <= STAGE_DIST + 1 {
+                            sc *= 1.6;
+                        }
                     }
                     // 打开缺口：冲击时集中轰击己方正在合围的敌格；列阵时轰击离己方战线最近、马上要进攻的敌军
                     let c = g.cell(e).unwrap();
