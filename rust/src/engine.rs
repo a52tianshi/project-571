@@ -272,6 +272,10 @@ pub struct Tile {
     pub col: i32,
     pub row: i32,
     pub controller: Faction,
+    /// 这一格的工事：哪一方挖的、累计挖了多少回合。工事属于格子，同格的连共享、换防上来的连立刻享有；
+    /// 部队离开后工事还在；被敌方占领就清零（朝向反了，不能直接用）。
+    pub dug: i32,
+    pub dug_side: Faction,
 }
 
 #[derive(Clone, Serialize)]
@@ -318,7 +322,7 @@ pub fn entrench_ticks_for(level: i32) -> i32 {
 pub const ENTRENCH_REDUCTION: f64 = 0.15;
 pub const ENTRENCH_REDUCTION_FIRE: f64 = 0.25;
 pub const ENTRENCH_REDUCTION_ART: f64 = 0.05;
-/// 炮击破坏工事：每被炮击命中一次，挖掘进度倒退这么多回合（约 1 小时），持续挨炮的阵地战壕会一级级掉下来。
+/// 炮击破坏工事：每轮炮击使目标格的挖掘进度倒退这么多回合（约 1 小时），持续挨炮的阵地战壕会一级级掉下来。
 pub const BOMBARD_DIG_LOSS: i32 = 12;
 
 /// 步炮协同：本回合挨了炮击的守军（被压制）在近战中的反击倍率——挨着炮的人抬不起头还手。
@@ -967,6 +971,8 @@ impl World {
                     col: c,
                     row: r,
                     controller: if c < cols / 2 { Faction::Blue } else { Faction::Red },
+                    dug: 0,
+                    dug_side: if c < cols / 2 { Faction::Blue } else { Faction::Red },
                 });
             }
         }
@@ -1514,6 +1520,8 @@ impl World {
                     col: c,
                     row: r,
                     controller: if c < cols / 2 { Faction::Blue } else { Faction::Red },
+                    dug: 0,
+                    dug_side: if c < cols / 2 { Faction::Blue } else { Faction::Red },
                 });
             }
         }
@@ -1696,6 +1704,7 @@ impl World {
         let mut engaged = vec![false; self.units.len()];
         let mut suppressed = vec![false; self.units.len()];
         self.resolve_ranged_bombardments(&mut engaged, &mut suppressed);
+        self.refresh_unit_entrench(); // 炮击拆掉的工事本回合近战就生效
         self.resolve_melee_combats(&mut engaged, &suppressed);
         self.prune_destroyed_units(&mut engaged, &mut suppressed);
         self.rebuild_occupancy();
@@ -1704,20 +1713,61 @@ impl World {
         self.check_victory();
     }
 
-    /// 战壕：本回合没有行军路线的单位继续挖壕，有路线的（要动了）立即离开战壕。
+    /// 战壕（属于格子）：格子里有己方部队停着不动（没有行军路线），这一格的工事就继续往上挖；
+    /// 格子被敌方占领（归属变了）工事清零。停着的连享有所在格的工事等级，要动了（有路线）就离开战壕。
     fn update_entrenchment(&mut self) {
+        let mut digging: Vec<Option<Faction>> = vec![None; self.tiles.len()];
+        for u in self.units.iter().filter(|u| u.strength > 0.0 && u.path.is_empty()) {
+            if let Some(ti) = self.tile_idx(u.pos) {
+                digging[ti] = Some(u.faction);
+            }
+        }
+        for (ti, t) in self.tiles.iter_mut().enumerate() {
+            if t.controller != t.dug_side {
+                t.dug = 0;
+                t.dug_side = t.controller;
+            }
+            if let Some(f) = digging[ti] {
+                if f != t.dug_side {
+                    t.dug = 0;
+                    t.dug_side = f;
+                }
+                t.dug = (t.dug + 1).min(ENTRENCH_LEVELS[ENTRENCH_LEVELS.len() - 1]);
+            }
+        }
+        self.refresh_unit_entrench();
+    }
+
+    /// 每个连的战壕等级 = 所在格的工事等级（停着、且是自己这一方的工事才算）。
+    fn refresh_unit_entrench(&mut self) {
+        let cols = self.cols;
+        let rows = self.rows;
         for u in self.units.iter_mut() {
             if u.strength <= 0.0 {
                 continue;
             }
-            if u.path.is_empty() {
-                u.dug_ticks += 1;
-                u.entrench = entrench_level(u.dug_ticks);
-            } else {
-                u.dug_ticks = 0;
-                u.entrench = 0;
+            let (c, r) = axial_to_offset(u.pos);
+            let t = (c >= 0 && r >= 0 && c < cols && r < rows).then(|| &self.tiles[(r * cols + c) as usize]);
+            match t {
+                Some(t) if u.path.is_empty() && t.dug_side == u.faction => {
+                    u.dug_ticks = t.dug;
+                    u.entrench = entrench_level(t.dug);
+                }
+                _ => {
+                    u.dug_ticks = 0;
+                    u.entrench = 0;
+                }
             }
         }
+    }
+
+    /// 直接设定某一格的工事（测试与工具用）。
+    pub fn fortify(&mut self, pos: Axial, side: Faction, ticks: i32) {
+        if let Some(ti) = self.tile_idx(pos) {
+            self.tiles[ti].dug = ticks;
+            self.tiles[ti].dug_side = side;
+        }
+        self.refresh_unit_entrench();
     }
 
     fn check_ranged_standoff(&mut self) {
@@ -1926,13 +1976,15 @@ impl World {
 
         for v in volleys {
             let mut destroyed_now = 0;
+            // 炮击破坏工事：每轮炮击使这一格的挖掘进度倒退 BOMBARD_DIG_LOSS 回合
+            if !v.fire {
+                if let Some(ti) = self.tile_idx(v.target) {
+                    self.tiles[ti].dug = (self.tiles[ti].dug - BOMBARD_DIG_LOSS).max(0);
+                }
+            }
             for &(idx, d) in &v.hits {
                 if !v.fire {
                     suppressed[idx] = true;
-                    // 炮击破坏工事
-                    let u = &mut self.units[idx];
-                    u.dug_ticks = (u.dug_ticks - BOMBARD_DIG_LOSS).max(0);
-                    u.entrench = entrench_level(u.dug_ticks);
                 }
                 let prev = self.units[idx].strength;
                 self.units[idx].strength = f64::max(0.0, self.units[idx].strength - d);
