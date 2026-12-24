@@ -589,7 +589,7 @@ impl Encircle {
                         if rem <= 0.0 {
                             continue;
                         }
-                        let shot = casualties(my_atk, tpl(t.kind).defense * ratio(t)) * entrench_factor(t.entrench);
+                        let shot = casualties(my_atk, tpl(t.kind).defense * ratio(t)) * entrench_factor_art(t.entrench);
                         dmg += shot.min(rem);
                         if shot >= rem {
                             kills += 1;
@@ -619,7 +619,7 @@ impl Encircle {
                 for &k in &foe_units[&g.cell(e).unwrap()] {
                     let t = &w.units[k];
                     let rem = remaining.entry(k).or_insert(t.strength);
-                    *rem -= casualties(atk, tpl(t.kind).defense * ratio(t)) * entrench_factor(t.entrench);
+                    *rem -= casualties(atk, tpl(t.kind).defense * ratio(t)) * entrench_factor_art(t.entrench);
                 }
                 if u.bombard_target != Some(e) {
                     orders.push(Order { unit: u.id.clone(), bombard: Some(e), ..Default::default() });

@@ -267,8 +267,18 @@ pub struct Rules {
     pub entrench_levels: ::prost::alloc::vec::Vec<i32>,
     #[prost(int32, tag = "10")]
     pub entrench_max: i32,
+    /// 近战：每级减伤比例
     #[prost(double, tag = "11")]
     pub entrench_reduction: f64,
+    /// 步兵直射火力：每级减伤比例
+    #[prost(double, tag = "12")]
+    pub entrench_reduction_fire: f64,
+    /// 炮击：每级减伤比例
+    #[prost(double, tag = "13")]
+    pub entrench_reduction_art: f64,
+    /// 每被炮击命中一次，挖掘进度倒退的回合数
+    #[prost(int32, tag = "14")]
+    pub bombard_dig_loss: i32,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Welcome {

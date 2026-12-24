@@ -245,7 +245,7 @@ pub const ARTILLERY: UnitTemplate = UnitTemplate {
     icon: "art",
     max_strength: 20.0, // 由 60 下调
     max_morale: 100.0,
-    attack: 16.0, // 由 26 下调：炮击改为覆盖整格后单发威力降低
+    attack: 10.0, // 由 16 下调：炮兵主要用来压制、拆工事，歼灭靠步兵冲锋
     defense: 10.0,
     range: 10, // 约 5 km（1 格约 0.5 km）
     speed: 2,
@@ -311,12 +311,29 @@ pub fn entrench_level(dug_ticks: i32) -> i32 {
 pub fn entrench_ticks_for(level: i32) -> i32 {
     if level <= 0 { 0 } else { ENTRENCH_LEVELS[(level.min(ENTRENCH_MAX) - 1) as usize] }
 }
-/// 每级战壕减免的伤害比例（近战与炮击都算）。
+/// 每级战壕减免的伤害比例，按伤害类型不同：
+/// - 近战突击：每级 15%（冲进壕沟肉搏，守方有利但挡不住）；
+/// - 步兵直射火力（2 格）：每级 25%（壕沟本来就是防枪弹的，3 级减 75%）；
+/// - 炮击：每级 5%（炮击是对付壕沟的手段，壕沟对炮弹帮助有限）。
 pub const ENTRENCH_REDUCTION: f64 = 0.15;
+pub const ENTRENCH_REDUCTION_FIRE: f64 = 0.25;
+pub const ENTRENCH_REDUCTION_ART: f64 = 0.05;
+/// 炮击破坏工事：每被炮击命中一次，挖掘进度倒退这么多回合（约 1 小时），持续挨炮的阵地战壕会一级级掉下来。
+pub const BOMBARD_DIG_LOSS: i32 = 12;
 
-/// 该战壕等级下实际承受的伤害倍率。
+/// 该战壕等级下近战实际承受的伤害倍率。
 pub fn entrench_factor(level: i32) -> f64 {
     1.0 - ENTRENCH_REDUCTION * level.clamp(0, ENTRENCH_MAX) as f64
+}
+
+/// 该战壕等级下步兵直射火力实际承受的伤害倍率。
+pub fn entrench_factor_fire(level: i32) -> f64 {
+    1.0 - ENTRENCH_REDUCTION_FIRE * level.clamp(0, ENTRENCH_MAX) as f64
+}
+
+/// 该战壕等级下炮击实际承受的伤害倍率。
+pub fn entrench_factor_art(level: i32) -> f64 {
+    1.0 - ENTRENCH_REDUCTION_ART * level.clamp(0, ENTRENCH_MAX) as f64
 }
 
 #[derive(Clone, Serialize)]
@@ -1871,7 +1888,7 @@ impl World {
                 for &a in &shot_atk {
                     sum += compute_casualties(a, eff_def);
                 }
-                let d = sum * self.roll_damage_factor() * entrench_factor(self.units[lead].entrench);
+                let d = sum * self.roll_damage_factor() * entrench_factor_fire(self.units[lead].entrench);
                 hits.push((lead, d));
                 dmg = d;
             } else {
@@ -1885,7 +1902,7 @@ impl World {
                     for &a in &shot_atk {
                         sum += compute_casualties(a, eff);
                     }
-                    let d = sum * factor * entrench_factor(du.entrench);
+                    let d = sum * factor * entrench_factor_art(du.entrench);
                     hits.push((d_idx, d));
                     dmg += d;
                 }
@@ -1909,6 +1926,10 @@ impl World {
             for &(idx, d) in &v.hits {
                 if !v.fire {
                     suppressed[idx] = true;
+                    // 炮击破坏工事
+                    let u = &mut self.units[idx];
+                    u.dug_ticks = (u.dug_ticks - BOMBARD_DIG_LOSS).max(0);
+                    u.entrench = entrench_level(u.dug_ticks);
                 }
                 let prev = self.units[idx].strength;
                 self.units[idx].strength = f64::max(0.0, self.units[idx].strength - d);

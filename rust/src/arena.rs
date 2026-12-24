@@ -283,6 +283,13 @@ pub struct Rules {
     pub entrench_max: i32,
     #[serde(default)]
     pub entrench_reduction: f64,
+    /// 步兵直射火力、炮击各自每级战壕减伤比例；每被炮击命中一次挖掘进度倒退的回合数。
+    #[serde(default)]
+    pub entrench_reduction_fire: f64,
+    #[serde(default)]
+    pub entrench_reduction_art: f64,
+    #[serde(default)]
+    pub bombard_dig_loss: i32,
 }
 
 fn default_vision() -> i32 {
@@ -910,6 +917,9 @@ impl Session {
             entrench_levels: ENTRENCH_LEVELS.to_vec(),
             entrench_max: ENTRENCH_MAX,
             entrench_reduction: ENTRENCH_REDUCTION,
+            entrench_reduction_fire: ENTRENCH_REDUCTION_FIRE,
+            entrench_reduction_art: ENTRENCH_REDUCTION_ART,
+            bombard_dig_loss: BOMBARD_DIG_LOSS,
         }
     }
 
