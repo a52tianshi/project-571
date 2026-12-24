@@ -192,6 +192,7 @@ message Rules {
   double entrench_reduction_fire = 12;      // 步兵直射火力：每级减伤比例
   double entrench_reduction_art = 13;       // 炮击：每级减伤比例
   int32 bombard_dig_loss = 14;              // 每被炮击命中一次，挖掘进度倒退的回合数
+  int32 stack_limit = 15;                   // 每格最多停留几个己方连（路过可临时多挤一个）
 }
 
 message Welcome {

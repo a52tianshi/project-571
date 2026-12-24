@@ -279,6 +279,9 @@ pub struct Rules {
     /// 每被炮击命中一次，挖掘进度倒退的回合数
     #[prost(int32, tag = "14")]
     pub bombard_dig_loss: i32,
+    /// 每格最多停留几个己方连（路过可临时多挤一个）
+    #[prost(int32, tag = "15")]
+    pub stack_limit: i32,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Welcome {

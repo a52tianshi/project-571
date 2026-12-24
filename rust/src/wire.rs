@@ -328,6 +328,7 @@ impl ServerEncoder {
                     entrench_reduction_fire: rules.entrench_reduction_fire,
                     entrench_reduction_art: rules.entrench_reduction_art,
                     bombard_dig_loss: rules.bombard_dig_loss,
+                    stack_limit: rules.stack_limit,
                 }),
             }),
             ServerMsg::Observe(o) => Msg::Observe(self.observe(o)),
@@ -602,6 +603,7 @@ impl ServerDecoder {
                         entrench_reduction_fire: r.entrench_reduction_fire,
                         entrench_reduction_art: r.entrench_reduction_art,
                         bombard_dig_loss: r.bombard_dig_loss,
+                        stack_limit: r.stack_limit,
                     },
                 }
             }
