@@ -210,17 +210,11 @@ impl Encircle {
                     None => break,
                 }
             }
-            // 守军：大本营格放满（每格上限 STACK_LIMIT 个），其余守在大本营周围，敌方方向优先
-            let ring: Vec<Axial> = {
-                let mut v = neighbors_for(my_hq, me).to_vec();
-                v.retain(|&b| g.cell(b).is_some());
-                v
-            };
-            for (k, id) in self.garrison.clone().iter().enumerate() {
+            // 守军全部叠在大本营格上据壕固守：敌人得把整摞打光才能开进来
+            for id in self.garrison.clone().iter() {
                 let Some(i) = (0..w.units.len()).find(|&i| &w.units[i].id == id) else { continue };
                 decided[i] = true;
-                let k = k as i32;
-                let post = if k < STACK_LIMIT || ring.is_empty() { my_hq } else { ring[((k - STACK_LIMIT) as usize) % ring.len()] };
+                let post = my_hq;
                 let u = &w.units[i];
                 if u.pos == post {
                     hold(&mut orders, u);

@@ -290,9 +290,6 @@ pub struct Rules {
     pub entrench_reduction_art: f64,
     #[serde(default)]
     pub bombard_dig_loss: i32,
-    /// 每格最多停留几个己方连。
-    #[serde(default)]
-    pub stack_limit: i32,
 }
 
 fn default_vision() -> i32 {
@@ -923,7 +920,6 @@ impl Session {
             entrench_reduction_fire: ENTRENCH_REDUCTION_FIRE,
             entrench_reduction_art: ENTRENCH_REDUCTION_ART,
             bombard_dig_loss: BOMBARD_DIG_LOSS,
-            stack_limit: STACK_LIMIT,
         }
     }
 

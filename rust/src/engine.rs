@@ -258,10 +258,6 @@ pub fn tpl(kind: UnitKind) -> &'static UnitTemplate {
     }
 }
 
-/// 每格最多停留几个己方连（类似“战斗宽度”）。行军途中可以穿过友军所在的格子，但停下时不能超过这个数；
-/// 目标格已满就自动停到旁边最近的空位。
-pub const STACK_LIMIT: i32 = 2;
-
 pub fn stack_attack_efficiency(friendly: i32) -> f64 {
     if friendly <= 1 {
         return 1.0;
@@ -1705,7 +1701,6 @@ impl World {
         self.rebuild_occupancy();
         self.resolve_movement(&engaged, &suppressed);
         self.rebuild_occupancy();
-        self.decongest(&engaged);
         self.check_victory();
     }
 
@@ -2112,17 +2107,9 @@ impl World {
             let (dcol, drow) = def_tile.map(|(_, c, r)| (c, r)).unwrap_or((0, 0));
             if !any_def_left {
                 let mut advanced = 0;
-                // 堆叠上限：只有最强的 STACK_LIMIT 个连跟进占领，其余留在原地（去掉指向这一格的那一步）
-                let mut order: Vec<usize> = r.valid_att.iter().copied().filter(|&a| self.units[a].strength > 0.0).collect();
-                order.sort_by(|&a, &b| self.units[b].strength.total_cmp(&self.units[a].strength).then(a.cmp(&b)));
-                for (k, &a_idx) in order.iter().enumerate() {
+                for &a_idx in &r.valid_att {
                     let att = &mut self.units[a_idx];
-                    if k as i32 >= STACK_LIMIT {
-                        if att.path.first() == Some(&r.target_pos) {
-                            att.path.remove(0);
-                        }
-                        att.move_progress = 0;
-                        att.move_required = if att.path.is_empty() { 0 } else { HEX_MOVE_COST };
+                    if att.strength <= 0.0 {
                         continue;
                     }
                     att.pos = r.target_pos;
@@ -2228,51 +2215,6 @@ impl World {
             }
         }
 
-        // 堆叠上限：这一步是终点（走完就停）且目标格友军已满时，改停到当前位置旁边、离目标最近的空位；
-        // 旁边也没有空位就原地等一回合再试。路过（还没到终点）不受限制。
-        let mut stopping: std::collections::HashMap<(i32, Axial), i32> = std::collections::HashMap::new();
-        let mut moves2 = Vec::with_capacity(moves.len());
-        for (i, next, cell) in moves {
-            let (faction, pos) = (self.units[i].faction, self.units[i].pos);
-            let fkey = if faction == Faction::Blue { 0 } else { 1 };
-            if self.units[i].path.len() != 1 {
-                // 路过：允许临时多挤一个（上限 + 1），再多就等一回合（让 AI 绕路），免得一群部队穿过同一格时堆成一摞
-                let here = self.faction_count_at(next, faction) as i32 + stopping.get(&(fkey, next)).copied().unwrap_or(0);
-                if here >= STACK_LIMIT + 1 {
-                    let speed = tpl(self.units[i].kind).speed;
-                    self.units[i].move_progress = HEX_MOVE_COST - speed;
-                    continue;
-                }
-                *stopping.entry((fkey, next)).or_insert(0) += 1;
-                moves2.push((i, next, cell));
-                continue;
-            }
-            let load = |w: &World, a: Axial, st: &std::collections::HashMap<(i32, Axial), i32>| w.faction_count_at(a, faction) as i32 + st.get(&(fkey, a)).copied().unwrap_or(0);
-            if load(self, next, &stopping) < STACK_LIMIT {
-                *stopping.entry((fkey, next)).or_insert(0) += 1;
-                moves2.push((i, next, cell));
-                continue;
-            }
-            let alt = pos
-                .neighbors()
-                .into_iter()
-                .filter(|&b| self.tile_idx(b).is_some() && self.faction_count_at(b, faction.enemy()) == 0 && load(self, b, &stopping) < STACK_LIMIT)
-                .min_by_key(|&b| (hex_distance(b, next), b.q, b.r));
-            match alt {
-                Some(b) => {
-                    *stopping.entry((fkey, b)).or_insert(0) += 1;
-                    self.units[i].path = vec![b];
-                    moves2.push((i, b, grid_cell(b, self.cols, self.rows)));
-                }
-                None => {
-                    // 原地等：保留路线，行军进度留在差一点进格的位置
-                    let speed = tpl(self.units[i].kind).speed;
-                    self.units[i].move_progress = HEX_MOVE_COST - speed;
-                }
-            }
-        }
-        let moves = moves2;
-
         let mut claim: std::collections::HashMap<i32, u8> = std::collections::HashMap::with_capacity(moves.len());
         for &(i, _, cell) in &moves {
             let bit = if self.units[i].faction == Faction::Blue { 1 } else { 2 };
@@ -2301,52 +2243,6 @@ impl World {
                 if self.tiles[ti].controller != faction {
                     self.tiles[ti].controller = faction;
                 }
-            }
-        }
-    }
-
-    /// 堆叠上限兜底：停着不动（没有路线、本回合没在交战）的己方连超过 STACK_LIMIT 的格子，
-    /// 多出来的连（兵力弱的先走）自动去旁边最近的空位。路过时停下（命令改成固守）也会被挪开。
-    fn decongest(&mut self, engaged: &[bool]) {
-        let mut still: BTreeMap<(u8, i32, i32), Vec<usize>> = BTreeMap::new();
-        let mut load: std::collections::HashMap<(u8, Axial), i32> = std::collections::HashMap::new();
-        for (i, u) in self.units.iter().enumerate() {
-            if u.strength <= 0.0 {
-                continue;
-            }
-            let f = if u.faction == Faction::Blue { 0 } else { 1 };
-            *load.entry((f, u.pos)).or_insert(0) += 1;
-            if u.path.is_empty() && !engaged.get(i).copied().unwrap_or(false) {
-                still.entry((f, u.pos.q, u.pos.r)).or_default().push(i);
-            }
-        }
-        for ((f, q, r), mut v) in still {
-            let here = Axial { q, r };
-            let total = load.get(&(f, here)).copied().unwrap_or(0);
-            if total <= STACK_LIMIT {
-                continue;
-            }
-            // 强的留下，弱的挪走；只挪停着的，最多挪到总数降到上限
-            v.sort_by(|&a, &b| self.units[a].strength.total_cmp(&self.units[b].strength).then(a.cmp(&b)));
-            let mut excess = total - STACK_LIMIT;
-            for i in v {
-                if excess <= 0 {
-                    break;
-                }
-                let faction = self.units[i].faction;
-                let spot = here
-                    .neighbors()
-                    .into_iter()
-                    .filter(|&b| self.tile_idx(b).is_some() && self.faction_count_at(b, faction.enemy()) == 0 && load.get(&(f, b)).copied().unwrap_or(0) < STACK_LIMIT)
-                    .min_by_key(|&b| (load.get(&(f, b)).copied().unwrap_or(0), b.q, b.r));
-                let Some(b) = spot else { break };
-                *load.entry((f, b)).or_insert(0) += 1;
-                *load.entry((f, here)).or_insert(0) -= 1;
-                let u = &mut self.units[i];
-                u.path = vec![b];
-                u.move_required = HEX_MOVE_COST;
-                u.bombard_target = None;
-                excess -= 1;
             }
         }
     }
