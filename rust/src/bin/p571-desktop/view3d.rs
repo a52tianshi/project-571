@@ -885,7 +885,7 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
                     continue;
                 }
                 if hpx < 10.0 {
-                    let dug = v.iter().map(|d| d.u.entrench).max().unwrap_or(0);
+                    let dug = (v.iter().map(|d| d.u.entrench).max().unwrap_or(0) + 79) / 80; // 0～240 折成 0～3 档画沙袋
                     if dug > 0 {
                         let mut tm = Mesh::default();
                         trench(&mut tm, &pr, ground(*hex), dug, v[0].u.faction, 0.0);
@@ -915,7 +915,7 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
                 let fog = ((depth - dist * 0.9) / (dist * 2.5)).clamp(0.0, 0.5).max(1.0 - fade);
                 let mut m = Mesh::default();
                 let mut labels = Vec::new();
-                let dug = v.iter().map(|d| d.u.entrench).max().unwrap_or(0);
+                let dug = (v.iter().map(|d| d.u.entrench).max().unwrap_or(0) + 79) / 80; // 0～240 折成 0～3 档画沙袋
                 trench(&mut m, &pr, ground(*hex), dug, v[0].u.faction, fog);
                 // 像筹码一样往上叠：兵力最强的连在最上面，每层略微错开露出下面的边
                 let shown = v.len().min(3);

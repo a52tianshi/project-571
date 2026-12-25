@@ -1,4 +1,4 @@
-//! 战壕（地图属性、有朝向）：有部队停着就朝敌方向逐级挖壕；同格共享、换防的连立刻享有；易手不清零；只护正面。
+//! 战壕（地图属性、有朝向、数值 0～240）：有部队停着就朝敌方向每回合 +1；同格共享、换防的连立刻享有；易手不清零；只护正面。
 use project571_rs::engine::*;
 
 fn unit(id: &str, f: Faction, kind: UnitKind, pos: Axial) -> Unit {
@@ -33,10 +33,9 @@ fn digging_in_and_leaving() {
         unit("b1", Faction::Blue, UnitKind::Infantry, a),
         unit("r1", Faction::Red, UnitKind::Infantry, offset_to_axial(50, 20)),
     ]);
-    for t in 1..=ENTRENCH_LEVELS[2] + 10 {
+    for t in 1..=ENTRENCH_MAX + 10 {
         w.advance();
-        let want = if t >= 72 { 3 } else if t >= 24 { 2 } else if t >= 6 { 1 } else { 0 };
-        assert_eq!(w.units[0].entrench, want, "第 {t} 回合");
+        assert_eq!(w.units[0].entrench, t.min(ENTRENCH_MAX), "第 {t} 回合");
     }
     // 下令移动：当回合即离开战壕
     w.units[0].path = vec![a.neighbors()[0]];
@@ -48,7 +47,7 @@ fn digging_in_and_leaving() {
 #[test]
 fn trench_reduces_damage() {
     // 同一处三面围攻，守军据壕与否各打一回合，比较守军损失
-    let loss = |level: i32| {
+    let loss = |v: i32| {
         let c = offset_to_axial(30, 20);
         let d = unit("r1", Faction::Red, UnitKind::Infantry, c);
         let mut units = vec![d];
@@ -59,16 +58,23 @@ fn trench_reduces_damage() {
             units.push(a);
         }
         let mut w = world(units);
-        w.fortify(c, entrench_ticks_for(level)); // 四面都挖到 level 级
+        w.fortify(c, v); // 四面都挖到 v
         w.advance();
         let r = w.units.iter().find(|u| u.id == "r1").unwrap();
-        assert_eq!(r.entrench, level);
-        INFANTRY.max_strength - r.strength
+        assert_eq!(r.entrench, (v + 1).min(ENTRENCH_MAX));
+        // 守军本回合先朝最近的敌人挖了 1，结算用的是挖过之后的工事：按每路来袭方向取平均
+        let dug = w.tiles.iter().find(|t| t.pos == c).unwrap().dug;
+        let mult = c.neighbors().iter().take(3).map(|&n| entrench_factor(trench_from(&dug, hex_dir_toward(c, n).unwrap()))).sum::<f64>() / 3.0;
+        (INFANTRY.max_strength - r.strength, mult)
     };
-    let open = loss(0);
-    let dug = loss(ENTRENCH_MAX);
-    let want = open * entrench_factor(ENTRENCH_MAX);
-    assert!((dug - want).abs() < 1e-6, "open {open} dug {dug} want {want}");
+    let (open, m0) = loss(0);
+    let base = open / m0; // 完全没有工事时的损失
+    for v in [ENTRENCH_MAX / 2, ENTRENCH_MAX] {
+        let (got, m) = loss(v);
+        assert!((got - base * m).abs() < 1e-6, "工事 {v}：损失 {got}，应为 {}", base * m);
+    }
+    assert!(loss(ENTRENCH_MAX).0 < loss(ENTRENCH_MAX / 2).0 && loss(ENTRENCH_MAX / 2).0 < open);
+    assert!((entrench_factor(ENTRENCH_MAX / 2) - (1.0 - ENTRENCH_REDUCTION / 2.0)).abs() < 1e-9);
 }
 
 #[test]
@@ -83,7 +89,7 @@ fn trench_belongs_to_the_hex_and_relief_inherits_it() {
     for _ in 0..30 {
         w.advance();
     }
-    assert_eq!(w.units[0].entrench, 2, "停 30 回合应有 2 级");
+    assert_eq!(w.units[0].entrench, 30, "停 30 回合工事应为 30");
     // 换防：b1 撤出，b2 进来
     w.units[0].path = vec![a.neighbors()[3]];
     w.units[0].move_required = HEX_MOVE_COST;
@@ -94,7 +100,7 @@ fn trench_belongs_to_the_hex_and_relief_inherits_it() {
     }
     let b2 = w.units.iter().find(|u| u.id == "b2").unwrap();
     assert_eq!(b2.pos, a, "b2 应已进入阵地");
-    assert_eq!(b2.entrench, 2, "换防上来的连应立刻享有阵地的工事");
+    assert!(b2.entrench >= 30, "换防上来的连应立刻享有阵地的工事：{}", b2.entrench);
 }
 
 #[test]
@@ -108,7 +114,7 @@ fn trench_only_covers_its_front() {
         a.move_required = HEX_MOVE_COST;
         units.push(a);
         let mut w = world(units);
-        w.fortify_dir(c, 0, ENTRENCH_LEVELS[2]);
+        w.fortify_dir(c, 0, ENTRENCH_MAX);
         w.advance();
         INFANTRY.max_strength - w.units.iter().find(|u| u.id == "r1").unwrap().strength
     };
@@ -116,14 +122,15 @@ fn trench_only_covers_its_front() {
     let side = loss(1);
     let rear = loss(3);
     assert!((front - side).abs() < 1e-6, "相邻方向也在正面 120° 内：{front} vs {side}");
-    assert!((front - rear * entrench_factor(ENTRENCH_MAX)).abs() < 1e-6, "front {front} rear {rear}");
+    // 背面：守军本回合朝来敌（背面）刚挖了 1
+    assert!((front / entrench_factor(ENTRENCH_MAX) - rear / entrench_factor(1)).abs() < 1e-6, "front {front} rear {rear}");
 }
 
 #[test]
 fn captured_trench_stays_and_faces_the_old_way() {
     let c = offset_to_axial(30, 20);
     let mut w = world(vec![unit("b1", Faction::Blue, UnitKind::Infantry, c)]);
-    w.fortify_dir(c, 0, ENTRENCH_LEVELS[2]);
+    w.fortify_dir(c, 0, ENTRENCH_MAX);
     // 换成红方停在这一格：工事还在（不清零）
     w.units[0].faction = Faction::Red;
     w.advance();

@@ -777,13 +777,13 @@ impl App {
                     if code == 0 {
                         ui.weak("工事：无");
                     } else {
-                        let dug: Vec<String> = (0..6).filter(|&d| trench_code_level(code, d) > 0).map(|d| format!("朝{} {} 级", DIR_NAMES[d], trench_code_level(code, d))).collect();
+                        let dug: Vec<String> = (0..6).filter(|&d| trench_code_value(code, d) > 0).map(|d| format!("朝{} {}", DIR_NAMES[d], trench_code_value(code, d))).collect();
                         ui.colored_label(Color32::from_rgb(214, 186, 120), format!("工事：{}{}", dug.join("、"), if here.is_empty() { "（空阵地）" } else { "" }));
                         // 按来袭方向：朝 d 的工事护住 d 及左右相邻两个方向
-                        let vs = |d: usize| (0..3).map(|k| trench_code_level(code, (d + 5 + k) % 6)).max().unwrap_or(0);
+                        let vs = |d: usize| (0..3).map(|k| trench_code_value(code, (d + 5 + k) % 6)).max().unwrap_or(0);
                         let cover: Vec<String> = (0..6).map(|d| format!("{} {}", DIR_NAMES[d], vs(d))).collect();
-                        ui.label(egui::RichText::new(format!("来袭方向的防护等级：{}", cover.join(" · "))).size(12.0));
-                        let best = (0..6).map(|d| trench_code_level(code, d)).max().unwrap_or(0);
+                        ui.label(egui::RichText::new(format!("来袭方向的工事（满值 {ENTRENCH_MAX}）：{}", cover.join(" · "))).size(12.0));
+                        let best = (0..6).map(|d| trench_code_value(code, d)).max().unwrap_or(0);
                         ui.label(egui::RichText::new(format!(
                             "正面挨打减伤：近战 {:.0}%、步兵火力 {:.0}%；炮击（不分方向）{:.0}%；背面不吃工事",
                             100.0 * (1.0 - entrench_factor(best)),
@@ -982,14 +982,14 @@ impl App {
                     let center = cam.to_screen(rect, hex_center(pos));
                     let alpha = if held.contains(&pos) { 1.0 } else { 0.55 };
                     for (d, dir) in AXIAL.iter().enumerate() {
-                        let lvl = trench_code_level(code, d);
-                        if lvl == 0 {
+                        let v = trench_code_value(code, d);
+                        if v == 0 {
                             continue;
                         }
                         let Some(k) = EDGE_DIRS.iter().position(|e| e == dir) else { continue };
                         let rr = px * 0.86;
                         let (a, b) = (center + corner(k) * rr, center + corner((k + 1) % 6) * rr);
-                        let st = Stroke::new((px * 0.07 * lvl as f32).max(1.0), Color32::from_rgb(214, 186, 120).gamma_multiply(alpha));
+                        let st = Stroke::new((px * 0.21 * v as f32 / ENTRENCH_MAX as f32).max(1.0), Color32::from_rgb(214, 186, 120).gamma_multiply(alpha));
                         painter.line_segment([a, b], st);
                     }
                 }

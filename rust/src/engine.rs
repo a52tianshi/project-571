@@ -293,54 +293,46 @@ pub struct Unit {
     pub move_progress: i32,
     pub move_required: i32,
     pub attack_penalty: f64,
-    /// 战壕等级 0..=ENTRENCH_MAX：原地连续不动达到 ENTRENCH_LEVELS 的门槛即升级，一动就清零。
+    /// 所在格工事的数值（0..=ENTRENCH_MAX，取最深的一面；行军中为 0）。显示与 AI 估算用，实际结算按来袭方向。
     #[serde(default)]
     pub entrench: i32,
-    /// 已连续原地不动的回合数。
+    /// 同 `entrench`（旧字段，保留兼容）。
     #[serde(default)]
     pub dug_ticks: i32,
 }
 
-/// 战壕：连续原地不动多少回合达到 1/2/3 级（一回合约 5 分钟：30 分钟散兵坑、2 小时标准掩体、6 小时连级阵地）。
-pub const ENTRENCH_LEVELS: [i32; 3] = [6, 24, 72];
-/// 战壕最高等级。
-pub const ENTRENCH_MAX: i32 = ENTRENCH_LEVELS.len() as i32;
-
-/// 连续不动 `dug_ticks` 回合后的战壕等级。
-pub fn entrench_level(dug_ticks: i32) -> i32 {
-    ENTRENCH_LEVELS.iter().filter(|&&t| dug_ticks >= t).count() as i32
-}
-
-/// 达到 `level` 级至少要连续不动多少回合（0 级为 0）。
-pub fn entrench_ticks_for(level: i32) -> i32 {
-    if level <= 0 { 0 } else { ENTRENCH_LEVELS[(level.min(ENTRENCH_MAX) - 1) as usize] }
-}
-/// 每级战壕减免的伤害比例，按伤害类型不同：
-/// - 近战突击：每级 15%（冲进壕沟肉搏，守方有利但挡不住）；
-/// - 步兵直射火力（2 格）：每级 25%（壕沟本来就是防枪弹的，3 级减 75%）；
-/// - 炮击：每级 5%（炮击是对付壕沟的手段，壕沟对炮弹帮助有限）。
-pub const ENTRENCH_REDUCTION: f64 = 0.15;
-pub const ENTRENCH_REDUCTION_FIRE: f64 = 0.25;
-pub const ENTRENCH_REDUCTION_ART: f64 = 0.05;
-/// 炮击破坏工事：每轮炮击使目标格的挖掘进度倒退这么多回合（约 1 小时），持续挨炮的阵地战壕会一级级掉下来。
+/// 战壕是一个数值 0..=ENTRENCH_MAX（每个方向一个）：有部队停着就每回合 +1，满值 240 回合（一回合约 5 分钟，约 20 小时挖成完整阵地）。
+pub const ENTRENCH_MAX: i32 = 240;
+/// 工事满值时减免的伤害比例，按伤害类型不同；数值不满时按比例线性折算：
+/// - 近战突击：满值减 45%（冲进壕沟肉搏，守方有利但挡不住）；
+/// - 步兵直射火力（2 格）：满值减 75%（壕沟本来就是防枪弹的）；
+/// - 炮击：满值减 15%（炮击是对付壕沟的手段，壕沟对炮弹帮助有限）。
+pub const ENTRENCH_REDUCTION: f64 = 0.45;
+pub const ENTRENCH_REDUCTION_FIRE: f64 = 0.75;
+pub const ENTRENCH_REDUCTION_ART: f64 = 0.15;
+/// 炮击破坏工事：每轮炮击使目标格各个方向的工事数值减少这么多。
 pub const BOMBARD_DIG_LOSS: i32 = 12;
 
 /// 步炮协同：本回合挨了炮击的守军（被压制）在近战中的反击倍率——挨着炮的人抬不起头还手。
 pub const SUPPRESSED_RETURN_FIRE: f64 = 0.5;
 
-/// 该战壕等级下近战实际承受的伤害倍率。
-pub fn entrench_factor(level: i32) -> f64 {
-    1.0 - ENTRENCH_REDUCTION * level.clamp(0, ENTRENCH_MAX) as f64
+fn trench_frac(v: i32) -> f64 {
+    v.clamp(0, ENTRENCH_MAX) as f64 / ENTRENCH_MAX as f64
 }
 
-/// 该战壕等级下步兵直射火力实际承受的伤害倍率。
-pub fn entrench_factor_fire(level: i32) -> f64 {
-    1.0 - ENTRENCH_REDUCTION_FIRE * level.clamp(0, ENTRENCH_MAX) as f64
+/// 工事数值 `v` 下近战实际承受的伤害倍率。
+pub fn entrench_factor(v: i32) -> f64 {
+    1.0 - ENTRENCH_REDUCTION * trench_frac(v)
 }
 
-/// 该战壕等级下炮击实际承受的伤害倍率。
-pub fn entrench_factor_art(level: i32) -> f64 {
-    1.0 - ENTRENCH_REDUCTION_ART * level.clamp(0, ENTRENCH_MAX) as f64
+/// 工事数值 `v` 下步兵直射火力实际承受的伤害倍率。
+pub fn entrench_factor_fire(v: i32) -> f64 {
+    1.0 - ENTRENCH_REDUCTION_FIRE * trench_frac(v)
+}
+
+/// 工事数值 `v` 下炮击实际承受的伤害倍率。
+pub fn entrench_factor_art(v: i32) -> f64 {
+    1.0 - ENTRENCH_REDUCTION_ART * trench_frac(v)
 }
 
 /// 从 `from` 看 `to` 落在哪个方向（0..6，AXIAL_DIRS 顺序；同格返回 None）。
@@ -352,29 +344,28 @@ pub fn hex_dir_toward(from: Axial, to: Axial) -> Option<usize> {
     (0..6).min_by_key(|&d| (hex_distance(nb[d], to), d))
 }
 
-/// 一格工事对从方向 `d` 来的攻击有几级：取朝 d、d±1 的工事中最深的。
-pub fn trench_level_from(dug: &[i32; 6], d: usize) -> i32 {
-    let best = dug[d].max(dug[(d + 1) % 6]).max(dug[(d + 5) % 6]);
-    entrench_level(best)
+/// 一格工事对从方向 `d` 来的攻击的数值：取朝 d、d±1 的工事中最深的。
+pub fn trench_from(dug: &[i32; 6], d: usize) -> i32 {
+    dug[d].max(dug[(d + 1) % 6]).max(dug[(d + 5) % 6])
 }
 
-/// 一格工事的 6 个方向等级打包成 12 位（每个方向 2 位，方向 0 在最低位），协议与显示用。
-pub fn trench_code(dug: &[i32; 6]) -> u16 {
-    (0..6).fold(0u16, |acc, d| acc | ((entrench_level(dug[d]).clamp(0, 3) as u16) << (2 * d)))
+/// 一格工事最深的一面（炮弹从天上来，不分正反面；也用于显示）。
+pub fn trench_max(dug: &[i32; 6]) -> i32 {
+    *dug.iter().max().unwrap_or(&0)
 }
 
-/// `trench_code` 的反过程：第 d 个方向的等级。
-pub fn trench_code_level(code: u16, d: usize) -> i32 {
-    ((code >> (2 * d)) & 3) as i32
+/// 一格工事的 6 个方向数值打包成 48 位（每个方向 1 字节 0..=240，方向 0 在最低字节），协议与显示用。
+pub fn trench_code(dug: &[i32; 6]) -> u64 {
+    (0..6).fold(0u64, |acc, d| acc | ((dug[d].clamp(0, ENTRENCH_MAX) as u64) << (8 * d)))
+}
+
+/// `trench_code` 的反过程：第 d 个方向的数值。
+pub fn trench_code_value(code: u64, d: usize) -> i32 {
+    ((code >> (8 * d)) & 0xFF) as i32
 }
 
 /// 迷雾里看不到的格子（协议内部用，不会发出去）。
-pub const TRENCH_UNKNOWN: u16 = u16::MAX;
-
-/// 一格工事的最深一级（炮弹从天上来，不分正反面；也用于显示）。
-pub fn trench_level_max(dug: &[i32; 6]) -> i32 {
-    entrench_level(*dug.iter().max().unwrap_or(&0))
-}
+pub const TRENCH_UNKNOWN: u64 = u64::MAX;
 
 #[derive(Clone, Serialize)]
 pub struct CombatEvent {
@@ -1747,7 +1738,7 @@ impl World {
     /// 战壕（地图属性、有朝向）：格子里有部队停着不动（没有行军路线），就朝最近的敌军方向
     /// （看不到敌军就朝敌方大本营）往深里挖，每回合每格 +1。跟谁占着无关，易手不清零。
     fn update_entrenchment(&mut self) {
-        let cap = ENTRENCH_LEVELS[ENTRENCH_LEVELS.len() - 1];
+        let cap = ENTRENCH_MAX;
         let mut digging: Vec<Option<Faction>> = vec![None; self.tiles.len()];
         for u in self.units.iter().filter(|u| u.strength > 0.0 && u.path.is_empty()) {
             if let Some(ti) = self.tile_idx(u.pos) {
@@ -1785,8 +1776,8 @@ impl World {
             let t = (c >= 0 && r >= 0 && c < cols && r < rows).then(|| &self.tiles[(r * cols + c) as usize]);
             match t {
                 Some(t) if u.path.is_empty() => {
-                    u.dug_ticks = *t.dug.iter().max().unwrap_or(&0);
-                    u.entrench = trench_level_max(&t.dug);
+                    u.entrench = trench_max(&t.dug);
+                    u.dug_ticks = u.entrench;
                 }
                 _ => {
                     u.dug_ticks = 0;
@@ -1803,7 +1794,7 @@ impl World {
             return 0;
         }
         match (self.tile_idx(u.pos), hex_dir_toward(u.pos, from)) {
-            (Some(ti), Some(d)) => trench_level_from(&self.tiles[ti].dug, d),
+            (Some(ti), Some(d)) => trench_from(&self.tiles[ti].dug, d),
             _ => 0,
         }
     }
@@ -2248,7 +2239,7 @@ impl World {
                 });
             } else {
                 let lvl = r.from_positions.iter().map(|&p| self.trench_vs(r.lead, p)).max().unwrap_or(0);
-                let mut trench = if lvl > 0 { format!("，守军据壕 {} 级固守", lvl) } else { String::new() };
+                let mut trench = if lvl > 0 { format!("，守军据壕固守（工事 {}）", lvl) } else { String::new() };
                 if r.pinned {
                     trench.push_str("，守军被炮火压制、反击减半");
                 }

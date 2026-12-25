@@ -2,10 +2,10 @@
 //!
 //! 打法（用户设计）：
 //! 1. 战线：在己方前方选一列，大部分步兵一格一个连排成一条连续的竖线（偏移坐标同一列相邻两行的格子必相邻），
-//!    到位后原地不动，工事朝敌挖到 3 级。连死了由预备队补位。
+//!    到位后原地不动，工事朝敌一直往深里挖。连死了由预备队补位。
 //! 2. 炮兵：排在战线后 ART_BACK 列，沿战线均匀分开；优先炮击贴近战线的敌军。
 //! 3. 预备队：战线中段后方待命，补战线缺口、清理突进战线后方的敌军、回援大本营。大本营上留 GARRISON 个连。
-//! 4. 两翼：上下两支突击队先在战线两端后方集结；战线大部分挖到最高级（或到 LAUNCH_DEADLINE 回合）后，
+//! 4. 两翼：上下两支突击队先在战线两端后方集结；战线大部分工事到 LAUNCH_DUG（或到 LAUNCH_DEADLINE 回合）后，
 //!    沿地图上下边缘向敌后推进（按航点整队前进），绕过敌军正面后转向，打敌军背面（背后不吃工事）、夺敌方大本营。
 
 use crate::engine::*;
@@ -24,7 +24,8 @@ const RESERVE_SHARE: f64 = 0.10;
 const LINE_AHEAD: i32 = 8;
 /// 炮兵在战线后多少列。
 const ART_BACK: i32 = 3;
-/// 战线这么多比例的格子挖到最高级就放两翼出击。
+/// 战线这么多比例的格子工事挖到 LAUNCH_DUG 就放两翼出击。
+const LAUNCH_DUG: i32 = 72;
 const LAUNCH_READY: f64 = 0.8;
 const LAUNCH_DEADLINE: i32 = 220;
 /// 两翼航道宽度（行），航点间距（列）。
@@ -233,7 +234,7 @@ impl Frontline {
         // ---- 两翼
         let line_ready = {
             let manned: Vec<&Unit> = self.slots.iter().filter_map(|s| s.1.as_ref().map(|id| units[id.as_str()])).filter(|u| line_cells.contains(&u.pos)).collect();
-            manned.iter().filter(|u| u.entrench >= ENTRENCH_MAX).count() as f64 >= LAUNCH_READY * self.slots.len().max(1) as f64
+            manned.iter().filter(|u| u.entrench >= LAUNCH_DUG).count() as f64 >= LAUNCH_READY * self.slots.len().max(1) as f64
         };
         let (foe_hq_col, _) = axial_to_offset(foe_hq);
         let deep_col = foe_hq_col - fwd * 2;

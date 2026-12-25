@@ -36,7 +36,7 @@ fn observation_deltas_roundtrip_even_when_ticks_are_skipped() {
     let (mut enc, mut dec) = (ServerEncoder::new(), ServerDecoder::new());
     let (mut full_bytes, mut delta_bytes) = (0usize, 0usize);
     let mut sent = 0;
-    let mut mem = vec![0u16; w.tiles.len()];
+    let mut mem = vec![0u64; w.tiles.len()];
     let mut dug_seen = 0;
     while w.winner.is_none() && w.tick < 400 {
         w.advance();

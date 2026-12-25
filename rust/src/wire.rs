@@ -282,7 +282,7 @@ struct FrameEnc {
     units: HashMap<u32, WatchUnit>,
     strings: Option<[String; 7]>,
     tiles: Vec<u8>,
-    trench: Vec<u16>,
+    trench: Vec<u64>,
     logs: Vec<String>,
 }
 
@@ -291,19 +291,19 @@ struct FrameEnc {
 pub struct ServerEncoder {
     obs_handles: Handles,
     obs_units: HashMap<u32, UnitView>,
-    obs_trench: Vec<u16>,
+    obs_trench: Vec<u64>,
     frame: FrameEnc,
 }
 
 /// 工事增量：`now` 里与上次发过的不同、且不是 TRENCH_UNKNOWN 的格子。
-fn trench_delta(prev: &mut Vec<u16>, now: &[u16]) -> Vec<u32> {
+fn trench_delta(prev: &mut Vec<u64>, now: &[u64]) -> Vec<u64> {
     if prev.len() != now.len() {
         *prev = vec![0; now.len()];
     }
     let mut out = Vec::new();
     for (i, &c) in now.iter().enumerate() {
         if c != TRENCH_UNKNOWN && c != prev[i] {
-            out.push(((i as u32) << 12) | c as u32);
+            out.push(((i as u64) << 48) | c);
             prev[i] = c;
         }
     }
@@ -311,14 +311,14 @@ fn trench_delta(prev: &mut Vec<u16>, now: &[u16]) -> Vec<u32> {
 }
 
 /// 把工事增量合并进记忆。
-fn trench_apply(state: &mut Vec<u16>, n: usize, delta: &[u32]) {
+fn trench_apply(state: &mut Vec<u64>, n: usize, delta: &[u64]) {
     if state.len() != n {
         *state = vec![0; n];
     }
     for &v in delta {
-        let i = (v >> 12) as usize;
+        let i = (v >> 48) as usize;
         if i < n {
-            state[i] = (v & 0xFFF) as u16;
+            state[i] = v & 0xFFFF_FFFF_FFFF;
         }
     }
 }
@@ -596,7 +596,7 @@ impl ServerEncoder {
 pub struct ServerDecoder {
     obs_ids: HashMap<u32, String>,
     obs_units: BTreeMap<u32, UnitView>,
-    obs_trench: Vec<u16>,
+    obs_trench: Vec<u64>,
     /// 地图格子数（Welcome 里给出）
     obs_n: usize,
     frame_ids: HashMap<u32, String>,
@@ -652,7 +652,7 @@ impl ServerDecoder {
     }
 
     fn observe(&mut self, o: pb::Observe) -> io::Result<Observation> {
-        let n = self.obs_n.max(self.obs_trench.len()).max(o.trench.iter().map(|&v| (v >> 12) as usize + 1).max().unwrap_or(0));
+        let n = self.obs_n.max(self.obs_trench.len()).max(o.trench.iter().map(|&v| (v >> 48) as usize + 1).max().unwrap_or(0));
         trench_apply(&mut self.obs_trench, n, &o.trench);
         for h in &o.removed {
             self.obs_units.remove(h);

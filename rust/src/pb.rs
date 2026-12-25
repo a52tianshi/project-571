@@ -263,17 +263,19 @@ pub struct Rules {
     pub hq_blue: ::core::option::Option<Hex>,
     #[prost(message, optional, tag = "8")]
     pub hq_red: ::core::option::Option<Hex>,
+    /// 已不用（空）：工事改成数值了
     #[prost(int32, repeated, tag = "9")]
     pub entrench_levels: ::prost::alloc::vec::Vec<i32>,
+    /// 工事满值（240）：停着每回合 +1
     #[prost(int32, tag = "10")]
     pub entrench_max: i32,
-    /// 近战：每级减伤比例
+    /// 近战：工事满值时的减伤比例（不满按比例）
     #[prost(double, tag = "11")]
     pub entrench_reduction: f64,
-    /// 步兵直射火力：每级减伤比例
+    /// 步兵直射火力：同上
     #[prost(double, tag = "12")]
     pub entrench_reduction_fire: f64,
-    /// 炮击：每级减伤比例
+    /// 炮击：同上（不分方向）
     #[prost(double, tag = "13")]
     pub entrench_reduction_art: f64,
     /// 每被炮击命中一次，挖掘进度倒退的回合数
@@ -322,6 +324,7 @@ pub struct UnitDelta {
     pub clear_bombard: bool,
     #[prost(int32, optional, tag = "10")]
     pub move_progress: ::core::option::Option<i32>,
+    /// 所在格工事数值（0～240，取最深的一面）
     #[prost(int32, optional, tag = "11")]
     pub entrench: ::core::option::Option<i32>,
     /// 路线从头去掉这么多格（走完了几步；有 path 字段时不用）
@@ -358,11 +361,11 @@ pub struct Observe {
     /// 上一回合被拒绝或被截断的命令说明
     #[prost(string, repeated, tag = "6")]
     pub rejected: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
-    /// 工事有变化的格子（只发视野内的；视野外保持上次看到的）：每个数 = (格子序号 << 12) | 6 个方向的等级，
-    /// 每个方向 2 位（0～3 级），方向 0 在最低位。方向顺序同 Hex 邻格：(+1,0) (+1,-1) (0,-1) (-1,0) (-1,+1) (0,+1)。
+    /// 工事有变化的格子（只发视野内的；视野外保持上次看到的）：每个数 = (格子序号 << 48) | 6 个方向的工事数值，
+    /// 每个方向 1 字节（0～240），方向 0 在最低字节。方向顺序同 Hex 邻格：(+1,0) (+1,-1) (0,-1) (-1,0) (-1,+1) (0,+1)。
     /// 格子序号按行优先（row * cols + col，偏移坐标）。第一份里发所有有工事的格子。
-    #[prost(uint32, repeated, tag = "7")]
-    pub trench: ::prost::alloc::vec::Vec<u32>,
+    #[prost(uint64, repeated, tag = "7")]
+    pub trench: ::prost::alloc::vec::Vec<u64>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct End {
@@ -403,6 +406,7 @@ pub struct WatchUnitDelta {
     pub clear_bombard: bool,
     #[prost(int32, optional, tag = "13")]
     pub move_progress: ::core::option::Option<i32>,
+    /// 同上
     #[prost(int32, optional, tag = "14")]
     pub entrench: ::core::option::Option<i32>,
 }
@@ -467,8 +471,8 @@ pub struct Frame {
     #[prost(int32, tag = "26")]
     pub vision_range: i32,
     /// 工事有变化的格子，格式同 Observe.trench
-    #[prost(uint32, repeated, tag = "27")]
-    pub trench: ::prost::alloc::vec::Vec<u32>,
+    #[prost(uint64, repeated, tag = "27")]
+    pub trench: ::prost::alloc::vec::Vec<u64>,
 }
 /// 对战服务器上一个房间的概况。
 #[derive(Clone, PartialEq, ::prost::Message)]

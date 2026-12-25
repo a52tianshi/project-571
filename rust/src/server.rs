@@ -560,7 +560,7 @@ struct SideView {
     /// 这一方记得的地图归属：视野内实时更新，视野外保持最后看到的样子
     ctrl: Vec<u8>,
     /// 这一方记得的每格工事（同上）
-    trench: Vec<u16>,
+    trench: Vec<u64>,
     /// 这一方看得见的交战（最新的在前）
     logs: VecDeque<String>,
     last_tick: i32,

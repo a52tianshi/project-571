@@ -219,9 +219,9 @@ pub struct WatchFrame {
     pub units: Vec<WatchUnit>,
     /// 每格归属，按行优先，`b` 蓝 / `r` 红。
     pub tile_ctrl: String,
-    /// 每格工事（按行优先，`trench_code` 打包的 6 个方向等级）。
+    /// 每格工事（按行优先，`trench_code` 打包的 6 个方向数值）。
     #[serde(default)]
-    pub tile_trench: Vec<u16>,
+    pub tile_trench: Vec<u64>,
     pub events: Vec<EventView>,
     /// 最新的在前。
     pub logs: Vec<String>,
@@ -279,7 +279,7 @@ pub struct Rules {
     pub hq_blue: Axial,
     #[serde(default)]
     pub hq_red: Axial,
-    /// 战壕：连续原地不动 entrench_levels[k] 回合达到 k+1 级，最高 entrench_max 级，每级减免 entrench_reduction 的伤害。
+    /// 战壕：数值 0..=entrench_max，停着每回合 +1；满值时减免 entrench_reduction（近战）/ _fire / _art 的伤害，不满按比例。entrench_levels 已不用（空）。
     #[serde(default)]
     pub entrench_levels: Vec<i32>,
     #[serde(default)]
@@ -351,10 +351,10 @@ pub struct Observation {
     pub events: Vec<EventView>,
     /// 上一回合你的命令中被拒绝或被截断的说明。
     pub rejected: Vec<String>,
-    /// 每格工事（按行优先，`trench_code` 打包的 6 个方向等级）。发送方：视野外为 `TRENCH_UNKNOWN`；
+    /// 每格工事（按行优先，`trench_code` 打包的 6 个方向数值）。发送方：视野外为 `TRENCH_UNKNOWN`；
     /// 接收方解码后是记忆中的最新情况（没见过的格子为 0）。
     #[serde(default)]
-    pub trench: Vec<u16>,
+    pub trench: Vec<u64>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -412,7 +412,7 @@ pub fn world_from_observation(obs: &Observation, cols: i32, rows: i32, per_side:
             move_required: if v.path.is_empty() { 0 } else { HEX_MOVE_COST },
             attack_penalty: 1.0,
             entrench: v.entrench,
-            dug_ticks: entrench_ticks_for(v.entrench),
+            dug_ticks: v.entrench,
         })
         .collect();
     let mut w = World::from_units(GameMode::Ext, cols, rows, obs.tick, per_side, units, seed ^ obs.tick as u64, seed.rotate_left(13));
@@ -420,7 +420,7 @@ pub fn world_from_observation(obs: &Observation, cols: i32, rows: i32, per_side:
         for (t, &code) in w.tiles.iter_mut().zip(&obs.trench) {
             if code != TRENCH_UNKNOWN {
                 for d in 0..6 {
-                    t.dug[d] = entrench_ticks_for(trench_code_level(code, d));
+                    t.dug[d] = trench_code_value(code, d);
                 }
             }
         }
@@ -557,7 +557,7 @@ struct Frame {
     rows: i32,
     units: Vec<UnitView>,
     events: Vec<EventView>,
-    trench: Vec<u16>,
+    trench: Vec<u64>,
 }
 
 impl Frame {
@@ -935,7 +935,7 @@ impl Session {
             vision_range: VISION_RANGE,
             hq_blue: headquarters(self.world.cols, self.world.rows, Faction::Blue),
             hq_red: headquarters(self.world.cols, self.world.rows, Faction::Red),
-            entrench_levels: ENTRENCH_LEVELS.to_vec(),
+            entrench_levels: Vec::new(),
             entrench_max: ENTRENCH_MAX,
             entrench_reduction: ENTRENCH_REDUCTION,
             entrench_reduction_fire: ENTRENCH_REDUCTION_FIRE,

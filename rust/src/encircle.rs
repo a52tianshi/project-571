@@ -69,8 +69,8 @@ const RAID_FLANK: i32 = 12;
 const COUNTER_BATTERY_RATIO: usize = 2;
 /// 炮战没打赢时，总攻最晚推迟到这一回合。
 const ASSAULT_DEADLINE_GUNS: i32 = 420;
-/// 步炮协同：敌格战壕达到这一级、且己方炮兵够得着时，步兵先不冲，等炮火把工事轰下来。
-const PREP_LEVEL: i32 = 2;
+/// 步炮协同：敌格工事数值达到这么多（0～240）、且己方炮兵够得着时，步兵先不冲，等炮火把工事轰下来。
+const PREP_LEVEL: i32 = 120;
 /// 炮兵对“步兵正在冲 / 等着冲”的敌格的火力加成（压制守军、拆工事）。
 const ASSAULT_FIRE_BONUS: f64 = 2.0;
 const PREP_FIRE_BONUS: f64 = 2.5;
