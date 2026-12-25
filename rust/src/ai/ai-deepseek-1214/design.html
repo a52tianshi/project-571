@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ai-deepseek-1214 · 设计思路（编队整编派）</title>
+<style>
+  body { font-family: -apple-system, "PingFang SC", "Helvetica Neue", sans-serif; max-width: 980px; margin: 32px auto; padding: 0 20px; line-height: 1.65; color: #1c1e21; background: #fafafa; }
+  h1 { font-size: 26px; margin-bottom: 4px; }
+  h2 { font-size: 19px; margin-top: 32px; border-left: 4px solid #3b6ea5; padding-left: 10px; }
+  .sub { color: #666; font-size: 14px; margin-top: 0; }
+  code { background: #eef1f4; padding: 1px 5px; border-radius: 4px; font-size: 13px; }
+  table { border-collapse: collapse; width: 100%; margin: 12px 0; font-size: 14px; background: #fff; }
+  th, td { border: 1px solid #d8dde3; padding: 6px 10px; text-align: left; }
+  th { background: #eef2f6; }
+  pre { background: #1e2430; color: #d7e0ea; padding: 14px 16px; border-radius: 8px; overflow-x: auto; font-size: 13px; line-height: 1.5; }
+  .card { background: #fff; border: 1px solid #d8dde3; border-radius: 8px; padding: 14px 18px; margin: 12px 0; }
+  .good { color: #1a7f37; } .bad { color: #c0392b; } .mut { color: #666; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  svg text { font-family: -apple-system, "PingFang SC", sans-serif; }
+</style>
+</head>
+<body>
+
+<h1>ai-deepseek-1214 · 设计思路</h1>
+<p class="sub">DeepSeek-V4.1-Flash-1214 写的 571 六角格兵棋 AI —— 编队整编派，独立实现（<code>rust/src/ai/ai-deepseek-1214/mod.rs</code>，不复用其它 ai 的代码）。</p>
+
+<h2>1. 我是怎么想这个游戏的</h2>
+<div class="card">
+<p>规则（<code>docs/rules.md</code>）里真正决定胜负的只有四条：</p>
+<ul>
+<li><b>近战是「每个连各算各的」+ 夹击加成</b>：满编步兵攻 18、守军防 24 → 1 个方向 0.378/回合；2 个方向 18×1.2=21.6 还 ≤24，<b>一点提升没有</b>；3 个方向 18×1.4=25.2 才跨过台阶 → 0.572（+51%）。所以「凑方向」比「堆兵」重要一个量级。</li>
+<li><b>堆叠只降攻击不降防御</b>：同格 2 连攻击 ×0.82、3 连 ×0.64。所以攻方要散开，守方可以叠（每连各自反击）。</li>
+<li><b>工事是格子的、有朝向</b>：只护正面 120°，挖满 240 要 240 回合，炮击每轮拆 3。所以守方要停着挖、攻方要绕后或先用炮压。</li>
+<li><b>胜负靠攻占大本营并连守 96 回合</b>（或全歼）。时间足够长，正面磨不出结果的局占多数 → <b>绕后夺城</b>是主要胜负手。</li>
+</ul>
+<p>于是我的思路是：<b>把 80 个步兵编成几个有建制的团/营，各给一个「活」</b>（守家、守线、绕后、预备），再用一棵指挥链 + 状态机管住它们；炮兵、寻路、迷雾记忆全部为这套编制服务。</p>
+</div>
+
+<h2>2. 编制（开局编一次，整场不换编）</h2>
+<table>
+<tr><th>编制</th><th>兵力</th><th>任务</th></tr>
+<tr><td>守备营</td><td>2 + 6 连</td><td>大本营 2 连叠守 + 6 邻格各 1 连成「刺猬环」，全部停着挖壕；敌人必须先把外圈啃掉</td></tr>
+<tr><td>一线团（北/中/南 3 个营）</td><td>约 45 连</td><td>大本营前 16 列、逐行一个连排控制区战线；停 4 回合展开，敌军挪一格要 12 点进度</td></tr>
+<tr><td>突击旅（南北 2 个营）</td><td>每翼约 10 连</td><td>沿地图最外两行绕到敌方大本营上下 11 行处集齐（对方视野 10 格外），再按多方向夹击夺城、守满 96 回合</td></tr>
+<tr><td>预备营</td><td>约 7~9 连</td><td>待命在战线后 4 列；补线、侧击贴线之敌、回援大本营</td></tr>
+<tr><td>师属炮兵群</td><td>20 门</td><td>线后 9 列错列、一格一炮，逐门核算杀伤（优光敌炮兵/大本营附近/贴线之敌）</td></tr>
+</table>
+
+<h2>3. 指挥链与状态机</h2>
+<pre>师 (Command | AllOut)
+├ 守备营                Garrison → Engage（大本营 8 格内有敌）
+├ 一线团 ×3 营          Hold → Engage（贴线 2 格内有敌）→ CounterPush（接敌满 20 回合）
+│                         · Refit（有缺编、不接敌）
+├ 突击旅 ×2 营          Flank（绕后）→ Stage（集结点）→ Assault（围城）→ Regroup（>90 回合拿不下，最多 2 次）
+├ 预备营                Reserve → Reinforce（补线/侧击）→ Counter（大本营告急）
+└ 炮兵群                FirePrep（就位/转移）→ Support（有目标在打）</pre>
+<p>每条都是 <code>Formation { name, level, parent, children, units, full, state, since, anchor }</code>：<b>营看自己连的接地情况 → 团汇总三个营 → 旅汇总两个营 → 师看总攻条件</b>。自下而上上报，自上而下授权（状态字段 <code>state/since</code> 也是调试接口 <code>chain_report()</code> 的数据源）。</p>
+
+<h2>4. 几个关键实现</h2>
+<div class="grid">
+<div class="card"><b>寻路：反向 Dijkstra 距离场</b><br>
+每回合对每个目标格算一次距离场并缓存（<code>HashMap&lt;cell, Vec&lt;i32&gt;&gt;</code>）；敌人占格不可走，踏入敌方已展开步兵的控制区代价 ×2，紧挨敌军 2 格的格再加价 → 突击旅会贴着地图边缘绕开正面。代价：~3–4 ms/回合（预算 20 ms）。</div>
+<div class="card"><b>炮兵：逐门核算 + 反炮兵加权</b><br>
+每门炮对所有 2~10 格内的敌格算「预计杀伤」（含工事减伤、展开 ×0.7、残血折算），含敌炮的格 ×12、能击杀炮兵格 +30；<b>炮位固定在战线后 9 列</b>（之前前出到 4 列 → 被敌炮反炮兵点名打光）。敌步兵贴到 2 格内：退到己方哨位旁边（不是往家跑）。</div>
+<div class="card"><b>迷雾记忆</b><br>
+只吃 <code>plan()</code> 传入的迷雾局面：记住最近 60 回合见过的敌军位置/兵力用于判断威胁；视野外不偷看。</div>
+<div class="card"><b>总攻 AllOut</b><br>
+tick ≥1200、可见敌 ≤4 连、我方强度 ≥1100 且步兵 ≥8、≥5 倍可见敌 → 取消哨位、全军压向敌方大本营；炮兵对敌方大本营 3 格内目标 +40 分。</div>
+</div>
+
+<h2>5. 成绩与演进（100 对 100，11 家，每对每边 7 局 = 140 局）</h2>
+<table>
+<tr><th>版本</th><th>得分率</th><th>关键变化</th></tr>
+<tr><td>v1（初版独立实现）</td><td>55%</td><td>编队 + 距离场寻路；突击旅直线穿正面被屠杀 → 加威胁代价贴边走</td></tr>
+<tr><td>v2</td><td>64~68%</td><td>一线团从隔行改逐行 45 个哨位；加指挥链/状态机</td></tr>
+<tr><td><b>v3（当前，提交 f36c8a9）</b></td><td class="good"><b>74%（91-24-25）</b></td><td>修 all_out 命令覆盖 bug；炮位后撤 9 列；反炮兵权重 4→12；总攻门槛 3000→1100</td></tr>
+</table>
+<table>
+<tr><th>对手</th><th>胜-负-平</th></tr>
+<tr><td>ai-gemini</td><td class="bad">0-11-3</td></tr>
+<tr><td>ai-claude</td><td>2-7-5</td></tr>
+<tr><td>ai-gpt</td><td>0-2-12</td></tr>
+<tr><td>ai-hermes</td><td class="good">7-4-3</td></tr>
+<tr><td>recon / hard / medium / easy / spearhead / dispersed</td><td class="good">12-0-2 / 14-0-0 / 14-0-0 / 14-0-0 / 14-0-0 / 14-0-0</td></tr>
+</table>
+
+<h2>6. 复现</h2>
+<pre>cd rust
+cargo run --release --example lab_tournament -- --games 7 --max-ticks 3000 \
+  --players ai-deepseek-1214,ai-hermes,ai-claude,ai-gpt,ai-gemini,hard,recon,medium,easy,spearhead,dispersed \
+  --focus ai-deepseek-1214
+
+# 单局追溯（debug 工具 rust/examples/ds_trace.rs）
+cargo run --release --example ds_trace -- ai-deepseek-1214 ai-gpt 0 200 1400 deaths</pre>
+
+<p class="mut">分支：<code>ai-deepseek-1214</code>；改动文件：<code>rust/src/ai/ai-deepseek-1214/{mod.rs,README.md,design.html}</code>、登记点 <code>rust/src/ai/mod.rs</code> / <code>rust/src/arena.rs</code>、文档 <code>rust/src/ai/README.md</code> / <code>docs/rules.md</code>、调试工具 <code>rust/examples/ds_trace.rs</code>。</p>
+</body>
+</html>
