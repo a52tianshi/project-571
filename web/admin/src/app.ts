@@ -14,6 +14,7 @@ interface Room {
   vs_ai: string | null; size: number; tick: number; max_ticks: number;
   blue_left: number; red_left: number; winner: string | null; reason: string;
   created: number; started: number; finished: number;
+  replay?: string;
   frame_last_ms: number; frame_p95_ms: number; frame_max_ms: number;
   over_budget: number; late: number;
   owner: string; tick_ms: number; paused: boolean; watchers: number;
@@ -175,9 +176,10 @@ function renderFinished(st: Status): void {
       <td>${r.started ? `${r.tick} 回合 · ${mins}` : "-"}</td>
       <td>${r.started ? `<span class="b">${r.blue_left}</span> : <span class="r">${r.red_left}</span>` : "-"}</td>
       <td class="meta">${esc(r.reason)}</td>
+      <td>${r.replay ? `<a href="./replays/${encodeURIComponent(r.replay)}" download>下载</a>` : `<span class="meta">-</span>`}</td>
     </tr>`;
   });
-  $("finished").innerHTML = `<table><thead><tr><th>结束</th><th>房间</th><th>对阵</th><th>胜方</th><th>时长</th><th>剩余</th><th>结果</th></tr></thead><tbody>${rows.join("")}</tbody></table>`;
+  $("finished").innerHTML = `<table><thead><tr><th>结束</th><th>房间</th><th>对阵</th><th>胜方</th><th>时长</th><th>剩余</th><th>结果</th><th>复盘</th></tr></thead><tbody>${rows.join("")}</tbody></table>`;
 }
 
 function renderCharts(st: Status): void {

@@ -560,6 +560,9 @@ pub struct RoomInfo {
     pub over_budget: u64,
     #[prost(uint64, tag = "28")]
     pub late: u64,
+    /// 已结束的对局：复盘文件名，从后台端口 GET /replays/<replay> 下载（.p571）
+    #[prost(string, tag = "29")]
+    pub replay: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Rooms {

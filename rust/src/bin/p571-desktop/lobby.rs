@@ -334,6 +334,7 @@ impl App {
                 if let Some(room) = enter {
                     self.enter_room(&room, &ctx);
                 }
+                let mut download: Option<String> = None;
                 if !finished.is_empty() {
                     ui.add_space(12.0);
                     ui.heading("最近结束");
@@ -345,7 +346,17 @@ impl App {
                             ui.colored_label(RED_EDGE, if r.red.is_empty() { "-" } else { &r.red });
                             ui.label(r.winner.clone().map(|w| format!("{w} 胜")).unwrap_or_default());
                             ui.weak(&r.reason);
+                            if !r.replay.is_empty() && ui.small_button("下载复盘").on_hover_text("从服务器下载这局的复盘（全知画面），存到本机复盘目录并打开").clicked() {
+                                download = Some(r.replay.clone());
+                            }
                         });
+                    }
+                }
+
+                if let Some(file) = download {
+                    match download_replay(&self.lobby.server, &file) {
+                        Ok(path) => self.open_replay(&path, &ctx),
+                        Err(e) => self.error = Some(format!("下载复盘失败：{e}")),
                     }
                 }
 
@@ -518,4 +529,29 @@ impl App {
             ui.weak(format!("也可以在别处启动你的程序：连 {}，hello 里带 room = \"{room}\"。人齐后由房主开局。", self.lobby.server));
         }
     }
+}
+
+/// 从对战服务器的后台端口（与对战端口同一主机的 5711）下载复盘，存进本机复盘目录，返回本地路径。
+pub fn download_replay(server: &str, file: &str) -> std::io::Result<std::path::PathBuf> {
+    use std::io::{Read, Write};
+    let host = server.rsplit_once(':').map(|(h, _)| h).unwrap_or(server);
+    let addr = format!("{host}:5711");
+    let sock = std::net::ToSocketAddrs::to_socket_addrs(&addr)?.next().ok_or_else(|| std::io::Error::other(format!("解析不了 {addr}")))?;
+    let mut s = std::net::TcpStream::connect_timeout(&sock, std::time::Duration::from_secs(5))?;
+    s.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
+    write!(s, "GET /replays/{file} HTTP/1.0\r\nHost: {host}\r\nConnection: close\r\n\r\n")?;
+    let mut resp = Vec::new();
+    s.read_to_end(&mut resp)?;
+    let split = resp.windows(4).position(|w| w == b"\r\n\r\n").ok_or_else(|| std::io::Error::other("服务器回应不完整"))?;
+    let head = String::from_utf8_lossy(&resp[..split]);
+    if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
+        return Err(std::io::Error::other(head.lines().next().unwrap_or("下载失败").to_string()));
+    }
+    let body = &resp[split + 4..];
+    super::replay::decode(body)?; // 先确认是能放的复盘
+    let dir = super::replay::replay_dir();
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("服务器_{file}"));
+    std::fs::write(&path, body)?;
+    Ok(path)
 }

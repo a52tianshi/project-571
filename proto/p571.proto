@@ -340,6 +340,7 @@ message RoomInfo {
   double frame_max_ms = 26;
   uint64 over_budget = 27;
   uint64 late = 28;
+  string replay = 29;  // 已结束的对局：复盘文件名，从后台端口 GET /replays/<replay> 下载（.p571）
 }
 
 message Rooms {

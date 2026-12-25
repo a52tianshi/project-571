@@ -136,9 +136,10 @@ function renderFinished(st) {
       <td>${r.started ? `${r.tick} 回合 · ${mins}` : "-"}</td>
       <td>${r.started ? `<span class="b">${r.blue_left}</span> : <span class="r">${r.red_left}</span>` : "-"}</td>
       <td class="meta">${esc(r.reason)}</td>
+      <td>${r.replay ? `<a href="./replays/${encodeURIComponent(r.replay)}" download>下载</a>` : `<span class="meta">-</span>`}</td>
     </tr>`;
     });
-    $("finished").innerHTML = `<table><thead><tr><th>结束</th><th>房间</th><th>对阵</th><th>胜方</th><th>时长</th><th>剩余</th><th>结果</th></tr></thead><tbody>${rows.join("")}</tbody></table>`;
+    $("finished").innerHTML = `<table><thead><tr><th>结束</th><th>房间</th><th>对阵</th><th>胜方</th><th>时长</th><th>剩余</th><th>结果</th><th>复盘</th></tr></thead><tbody>${rows.join("")}</tbody></table>`;
 }
 function renderCharts(st) {
     const h = st.history;

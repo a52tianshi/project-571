@@ -154,6 +154,7 @@ fn room(r: &RoomInfo) -> pb::RoomInfo {
         frame_max_ms: r.frame_max_ms,
         over_budget: r.over_budget,
         late: r.late,
+        replay: r.replay.clone(),
     }
 }
 
@@ -187,6 +188,7 @@ fn room_info(r: pb::RoomInfo) -> RoomInfo {
         frame_max_ms: r.frame_max_ms,
         over_budget: r.over_budget,
         late: r.late,
+        replay: r.replay.clone(),
     }
 }
 

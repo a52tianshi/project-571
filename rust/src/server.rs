@@ -57,6 +57,10 @@ pub struct ServerConfig {
     pub wait_secs: u64,
     /// 后台密码（HTTP Basic，用户名 admin）；None 表示不设密码。
     pub admin_password: Option<String>,
+    /// 每局结束后把复盘存到这个目录（后台 GET /replays 列出、GET /replays/<文件> 下载）；None 不存。
+    pub replay_dir: Option<std::path::PathBuf>,
+    /// 复盘目录最多留多少个文件（旧的先删）。
+    pub replay_keep: usize,
 }
 
 impl Default for ServerConfig {
@@ -71,6 +75,8 @@ impl Default for ServerConfig {
             max_rooms: 6,
             wait_secs: 300,
             admin_password: None,
+            replay_dir: Some("replays".into()),
+            replay_keep: 1000,
         }
     }
 }
@@ -843,6 +849,17 @@ fn run_room(s: Arc<Shared>, name: String, info: Arc<Mutex<RoomInfo>>, rx: mpsc::
         sess.max_ticks = 0;
     }
     sess.start();
+    // 录复盘：每回合录一份全知画面（比赛中谁都拿不到，打完才能下载），格式同客户端导出的 .p571
+    let mut tape = s.cfg.replay_dir.as_ref().map(|_| (crate::wire::ServerEncoder::new(), crate::replay::Tape::default()));
+    let record = |tape: &mut Option<(crate::wire::ServerEncoder, crate::replay::Tape)>, f: &WatchFrame| {
+        if let Some((enc, t)) = tape.as_mut() {
+            let mut bytes = enc.encode_frame(f);
+            if let Ok(Some(body)) = crate::wire::take_frame(&mut bytes) {
+                t.push(body, f.tick);
+            }
+        }
+    };
+    info.lock().unwrap().replay.clear();
     let mut interval = Duration::from_millis(sess.tick_ms);
     let mut next = Instant::now() + interval;
     let mut gone_since: [Option<Instant>; 2] = [None, None];
@@ -970,6 +987,7 @@ fn run_room(s: Arc<Shared>, name: String, info: Arc<Mutex<RoomInfo>>, rx: mpsc::
         // 比赛中：每回合按双方视野各生成一份画面，观众只收到自己所选一方的（视野外的敌军、地图归属、交战都不发）
         {
             let full = frame_of(&sess, &seats, false, false, None);
+            record(&mut tape, &full);
             let fogged = [views[0].observe(&full), views[1].observe(&full)];
             for w in &watchers {
                 w.remote.post_watch(fogged[side_idx(w.side)].clone());
@@ -1016,6 +1034,15 @@ fn run_room(s: Arc<Shared>, name: String, info: Arc<Mutex<RoomInfo>>, rx: mpsc::
     }
     // 结束画面：给观众留着看结果
     let f = frame_of(&sess, &seats, false, true, None);
+    record(&mut tape, &f);
+    if let (Some(dir), Some((_, t))) = (s.cfg.replay_dir.as_ref(), tape.take()) {
+        if sum.tick > 0 {
+            match save_replay(dir, s.cfg.replay_keep, &t, s.matches_total.load(Ordering::Relaxed)) {
+                Ok(file) => info.lock().unwrap().replay = file,
+                Err(e) => eprintln!("[p571-server] 存复盘失败：{e}"),
+            }
+        }
+    }
     sess.release_sides(); // 关掉两边指挥官的连接（先把结束消息送完）
     for seat in seats.iter_mut() {
         // 自带 AI 收到结束消息会自己退出；稍等一下再收尸
@@ -1075,6 +1102,55 @@ fn run_room(s: Arc<Shared>, name: String, info: Arc<Mutex<RoomInfo>>, rx: mpsc::
     finish_room(&s, &name, &info);
     return;
     }
+}
+
+/// 把一局的复盘存进 `dir`，文件名只用 ASCII（如 `20261225-131205-0042.p571`），返回文件名。目录里超过 `keep` 个就删最旧的。
+fn save_replay(dir: &std::path::Path, keep: usize, t: &crate::replay::Tape, n: u64) -> io::Result<String> {
+    std::fs::create_dir_all(dir)?;
+    let stamp: String = now_rfc3339().chars().filter(|c| c.is_ascii_digit()).take(14).collect();
+    let file = format!("{}-{}-{:04}.p571", &stamp[..8.min(stamp.len())], &stamp[8.min(stamp.len())..], n % 10000);
+    std::fs::write(dir.join(&file), crate::replay::encode(&t.bodies, t.start)?)?;
+    let mut all = replay_files(dir);
+    while all.len() > keep.max(1) {
+        if let Some(old) = all.pop() {
+            let _ = std::fs::remove_file(dir.join(old));
+        }
+    }
+    Ok(file)
+}
+
+/// 目录里的复盘文件名（新的在前）。
+fn replay_files(dir: &std::path::Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .map(|rd| rd.filter_map(|e| e.ok()).filter_map(|e| e.file_name().into_string().ok()).filter(|n| valid_replay_name(n)).collect())
+        .unwrap_or_default();
+    v.sort_unstable_by(|a, b| b.cmp(a));
+    v
+}
+
+fn valid_replay_name(n: &str) -> bool {
+    n.ends_with(".p571") && n.len() <= 64 && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.') && !n.contains("..")
+}
+
+/// GET /replays：最近的复盘（文件名、大小、文件头里的对阵与结果），JSON。
+fn replays_json(s: &Shared, limit: usize) -> Vec<u8> {
+    #[derive(Serialize)]
+    struct Item {
+        file: String,
+        bytes: u64,
+        #[serde(flatten)]
+        meta: crate::replay::Meta,
+    }
+    let Some(dir) = s.cfg.replay_dir.as_ref() else { return b"[]".to_vec() };
+    let items: Vec<Item> = replay_files(dir)
+        .into_iter()
+        .take(limit)
+        .filter_map(|f| {
+            let p = dir.join(&f);
+            Some(Item { bytes: std::fs::metadata(&p).ok()?.len(), meta: crate::replay::read_meta(&p).unwrap_or_default(), file: f })
+        })
+        .collect();
+    serde_json::to_vec(&items).unwrap_or_default()
 }
 
 fn finish_room(s: &Shared, name: &str, info: &Arc<Mutex<RoomInfo>>) {
@@ -1329,6 +1405,24 @@ fn serve_http(s: &Shared, mut stream: TcpStream, expected_auth: Option<&str>) ->
         "/rules.md" => respond(&mut stream, "200 OK", "text/markdown; charset=utf-8", "", RULES_MD.as_bytes()),
         "/api/status" => respond(&mut stream, "200 OK", "application/json; charset=utf-8", "", &status_json(s, since)),
         "/healthz" => respond(&mut stream, "200 OK", "text/plain", "", b"ok"),
+        "/replays" | "/replays/" => {
+            let limit = query.split('&').find_map(|kv| kv.strip_prefix("limit=")).and_then(|v| v.parse::<usize>().ok()).unwrap_or(200).min(1000);
+            respond(&mut stream, "200 OK", "application/json; charset=utf-8", "Access-Control-Allow-Origin: *\r\n", &replays_json(s, limit))
+        }
+        p if p.starts_with("/replays/") => {
+            let name = &p["/replays/".len()..];
+            let file = s.cfg.replay_dir.as_ref().filter(|_| valid_replay_name(name)).map(|d| d.join(name));
+            match file.and_then(|f| std::fs::read(f).ok()) {
+                Some(data) => respond(
+                    &mut stream,
+                    "200 OK",
+                    "application/octet-stream",
+                    &format!("Content-Disposition: attachment; filename=\"{name}\"\r\nAccess-Control-Allow-Origin: *\r\n"),
+                    &data,
+                ),
+                None => respond(&mut stream, "404 Not Found", "text/plain; charset=utf-8", "", "没有这个复盘".as_bytes()),
+            }
+        }
         _ => respond(&mut stream, "404 Not Found", "text/plain; charset=utf-8", "", b"not found"),
     }
 }

@@ -14,6 +14,8 @@ B=$PWD/target/release/p571-bot
   --blue "$B --doctrine lab-claude --name Claude" --red "$B --doctrine lab-gemini --name Gemini"
 ```
 
+- **对战服务器**：每局结束自动存一份，公开下载（大厅“最近结束”里的 **下载复盘**、后台网页、`GET /replays` 列表与 `GET /replays/<文件名>`），见 [对战服务器](./server.md#复盘每局自动保存公开下载)。外部 AI 可以用脚本批量下载服务器上的对局来训练。
+
 ## 放
 
 - `p571-desktop --replay 文件.p571`，或者大厅里点 **打开复盘** 选最近的文件。
@@ -26,6 +28,12 @@ B=$PWD/target/release/p571-bot
 - 对阵、地图、结果、开战与结束的战场时钟、双方战损、双方 AI 每回合平均 / 最慢计算时间。
 - 兵力变化表：每个战场小时一行（步兵连数、炮兵连数、总兵力）。
 - 完整战报日志（按时间顺序，跨帧去重）。
+
+## 外部程序读复盘（训练用）
+
+- 第一行 `P571REPLAY2`，第二行 JSON 文件头，之后整个是 raw deflate（zlib 的 `inflateInit2(-15)` / Python `zlib.decompress(data, -15)`）。
+- 解压后：varint 开局帧号，然后每帧 `varint 长度 + pb.ServerMsg`，用仓库里的 `proto/p571.proto` 生成解析代码；`ServerMsg.frame` 是增量，按顺序把单位增量合并进上一帧（Rust 可直接用 `project571_rs::replay::{decode, Player}`）。
+- 每帧有全部单位（位置、兵力、行军路线下一步、炮击目标、工事、是否展开）、本回合交战、新增战报，以及双方 AI 的计算时间。
 
 ## 文件格式（`.p571`，自包含，可以直接发给别人）
 

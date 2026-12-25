@@ -201,6 +201,9 @@ pub struct RoomInfo {
     /// 超过 10 ms 预算的帧数、比预定时刻晚了半个回合以上才开始的帧数。
     pub over_budget: u64,
     pub late: u64,
+    /// 已结束的对局：复盘文件名，从后台端口（5711）GET /replays/<replay> 下载。
+    #[serde(default)]
+    pub replay: String,
 }
 
 /// 观众看到的完整局面。
