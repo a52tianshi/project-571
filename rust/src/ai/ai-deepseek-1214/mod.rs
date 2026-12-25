@@ -28,7 +28,7 @@ const STAGE_DIST: i32 = 11;
 /// 集结点最多等多少回合。
 const STAGE_WAIT: i32 = 20;
 /// 每翼步兵占步兵总数的比例。
-const WING_SHARE: f64 = 0.12;
+const WING_SHARE: f64 = 0.08;
 /// 大本营警戒半径。
 const HQ_ALERT: i32 = 18;
 /// 情报保留回合数。
@@ -266,6 +266,12 @@ pub struct Ai {
     ring: Vec<(Axial, String)>,
     slots: Vec<Slot>,
     reserve: Vec<String>,
+    /// 师直属侦察连（4 个）
+    scouts: Vec<String>,
+    /// 三个扇区（北/中/南）是否已判明敌军集火 → 收拢进阵地
+    fortify: [bool; 3],
+    /// 各扇区 14 格内可见敌连数
+    sector_mass: [usize; 3],
     wings: Vec<Wing>,
     guns: Vec<String>,
     intel: HashMap<String, Rec>,
@@ -325,9 +331,16 @@ impl Ai {
         // ---- 突击旅：按行取最北、最南的各一翼
         let wing_n = ((n as f64 * WING_SHARE).round() as usize).clamp(3, 16).min(inf.len() / 3);
         inf.sort_by_key(|&i| (axial_to_offset(w.units[i].pos).1, w.units[i].id.clone()));
-        let north_ids: Vec<String> = inf.drain(..wing_n.min(inf.len())).map(|i| w.units[i].id.clone()).collect();
+        let mut north_ids: Vec<String> = inf.drain(..wing_n.min(inf.len())).map(|i| w.units[i].id.clone()).collect();
         let take = wing_n.min(inf.len());
-        let south_ids: Vec<String> = inf.drain(inf.len() - take..).map(|i| w.units[i].id.clone()).collect();
+        let mut south_ids: Vec<String> = inf.drain(inf.len() - take..).map(|i| w.units[i].id.clone()).collect();
+        // 侦察连从突击旅抽（每翼 2 个），别动预备营的补线力量
+        if let Some(id) = north_ids.pop() {
+            self.scouts.push(id);
+        }
+        if let Some(id) = south_ids.pop() {
+            self.scouts.push(id);
+        }
         let stage_col = (fq_col - fwd * 2).clamp(1, w.cols - 2);
         for (north, ids) in [(true, north_ids), (false, south_ids)] {
             if ids.is_empty() {
@@ -393,6 +406,21 @@ impl Ai {
         }
         for i in pool {
             self.reserve.push(w.units[i].id.clone());
+        }
+        // 第 3、4 个侦察连也从突击旅抽（每翼再抽 1 个）
+        let mut extra = 0;
+        while extra < 2 {
+            let wsrc = if extra == 0 { self.wings.get_mut(0) } else { self.wings.get_mut(1) };
+            if let Some(wg) = wsrc {
+                if wg.ids.len() > 4 {
+                    if let Some(id) = wg.ids.pop() {
+                        self.scouts.push(id);
+                        extra += 1;
+                        continue;
+                    }
+                }
+            }
+            break;
         }
 
         // ---- 师属炮兵群
@@ -515,6 +543,7 @@ impl Ai {
         self.garrison.retain(|id| own_idx.contains_key(id.as_str()));
         self.ring.retain(|(_, id)| own_idx.contains_key(id.as_str()));
         self.reserve.retain(|id| own_idx.contains_key(id.as_str()));
+        self.scouts.retain(|id| own_idx.contains_key(id.as_str()));
         self.guns.retain(|id| own_idx.contains_key(id.as_str()));
         for s in self.slots.iter_mut() {
             if s.owner.as_ref().is_some_and(|id| !own_idx.contains_key(id.as_str())) {
@@ -712,6 +741,91 @@ impl Ai {
                 order_attack(&mut orders, u, cell);
             } else {
                 let d = field_get(&mut fields, g, &foe_cnt, &zoc, &threat, cell);
+                let p = route(g, d, u.pos);
+                order_go(&mut orders, u, &p);
+            }
+        }
+
+        // =============== 3.4 直属侦察连 + 敌集火判断 → 收拢进阵地 ===============
+        let half_sector = ((w.rows - 2) / 6).max(4);
+        let s_lo = [(hq_row - half_sector * 2).max(1), hq_row - half_sector, hq_row + 1];
+        let s_hi = [hq_row - half_sector, hq_row, (hq_row + half_sector * 2).min(w.rows - 2)];
+        for si in 0..3 {
+            let mut n = 0usize;
+            for e in w.units.iter().filter(|u| u.faction != me && u.strength > 0.0) {
+                let (ec, er) = axial_to_offset(e.pos);
+                if er >= s_lo[si] && er <= s_hi[si] && ec >= self.line_col - 4 && (ec - self.line_col).abs() <= 14 {
+                    n += 1;
+                }
+            }
+            // 滞回：≥6 个连聚到这一扇区 → 收拢进阵地；≤2 个 → 回一线
+            if n >= 8 {
+                self.fortify[si] = true;
+            } else if n <= 3 {
+                self.fortify[si] = false;
+            }
+            self.sector_mass[si] = n;
+        }
+        for si in 0..3 {
+            if !self.fortify[si] {
+                continue;
+            }
+            // 收拢：哨位连两两叠到隔行格上（叠 2 只降攻不降防，就地挖壕）
+            let mut owners: Vec<usize> = Vec::new();
+            for s in &self.slots {
+                let (_, sr) = axial_to_offset(s.pos);
+                if sr >= s_lo[si] && sr <= s_hi[si] {
+                    if let Some(id) = &s.owner {
+                        if let Some(&i) = own_idx.get(id.as_str()) {
+                            if !decided[i] {
+                                owners.push(i);
+                            }
+                        }
+                    }
+                }
+            }
+            owners.sort_by_key(|&i| axial_to_offset(w.units[i].pos).1);
+            for j in 0..owners.len() {
+                let i = owners[j];
+                let row = axial_to_offset(w.units[owners[(j / 2) * 2]].pos).1;
+                let dest = offset_to_axial(self.line_col, row);
+                let u = &w.units[i];
+                decided[i] = true;
+                orders.retain(|o| o.unit != u.id);
+                if u.pos == dest {
+                    order_hold(&mut orders, u);
+                } else {
+                    let d = field_get(&mut fields, g, &foe_cnt, &zoc, &threat, dest);
+                    let p = route(g, d, u.pos);
+                    order_go(&mut orders, u, &p);
+                }
+            }
+        }
+        // 直属侦察连：贴到线前 8 列，敌人逼近 3 格就退回线后
+        let scout_rows = [
+            hq_row - half_sector,
+            hq_row - 5,
+            hq_row + 5,
+            hq_row + half_sector,
+        ];
+        for (si, id) in self.scouts.clone().iter().enumerate() {
+            let Some(&i) = own_idx.get(id.as_str()) else { continue };
+            if decided[i] {
+                continue;
+            }
+            decided[i] = true;
+            let u = &w.units[i];
+            let row = scout_rows[si % scout_rows.len()].clamp(1, w.rows - 2);
+            let danger = foe_cells.iter().any(|&c| hex_distance(g.pos(c), u.pos) <= 3);
+            let goal = if danger {
+                offset_to_axial((self.line_col - 2).max(1), axial_to_offset(u.pos).1)
+            } else {
+                offset_to_axial((self.line_col + 8).min(w.cols - 2), row)
+            };
+            if u.pos == goal {
+                order_hold(&mut orders, u);
+            } else {
+                let d = field_get(&mut fields, g, &foe_cnt, &zoc, &threat, goal);
                 let p = route(g, d, u.pos);
                 order_go(&mut orders, u, &p);
             }
