@@ -689,7 +689,7 @@ impl Ai {
             }
             let cell = self.slots[k].pos;
             let urgent = w.units.iter().any(|e| e.faction != me && e.strength > 0.0 && hex_distance(e.pos, cell) <= 6);
-            if !urgent && self.reserve.len() <= 2 {
+            if !urgent && self.reserve.len() <= 1 {
                 continue;
             }
             let j = (0..self.reserve.len())
@@ -759,9 +759,9 @@ impl Ai {
                 }
             }
             // 滞回：≥6 个连聚到这一扇区 → 收拢进阵地；≤2 个 → 回一线
-            if n >= 8 {
+            if n >= 10 {
                 self.fortify[si] = true;
-            } else if n <= 3 {
+            } else if n <= 4 {
                 self.fortify[si] = false;
             }
             self.sector_mass[si] = n;
@@ -777,7 +777,7 @@ impl Ai {
                 if sr >= s_lo[si] && sr <= s_hi[si] {
                     if let Some(id) = &s.owner {
                         if let Some(&i) = own_idx.get(id.as_str()) {
-                            if !decided[i] {
+                            if !decided[i] && w.units[i].strength > 0.0 {
                                 owners.push(i);
                             }
                         }
@@ -816,11 +816,11 @@ impl Ai {
             decided[i] = true;
             let u = &w.units[i];
             let row = scout_rows[si % scout_rows.len()].clamp(1, w.rows - 2);
-            let danger = foe_cells.iter().any(|&c| hex_distance(g.pos(c), u.pos) <= 3);
+            let danger = foe_cells.iter().any(|&c| hex_distance(g.pos(c), u.pos) <= 4);
             let goal = if danger {
-                offset_to_axial((self.line_col - 2).max(1), axial_to_offset(u.pos).1)
+                offset_to_axial((self.line_col - 1).max(1), axial_to_offset(u.pos).1)
             } else {
-                offset_to_axial((self.line_col + 8).min(w.cols - 2), row)
+                offset_to_axial((self.line_col + 6).min(w.cols - 2), row)
             };
             if u.pos == goal {
                 order_hold(&mut orders, u);
