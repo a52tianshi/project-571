@@ -4498,12 +4498,12 @@ mod selfplay_lab {
         let mut sum_idle_ratio = 0.0f64;
         let mut samples = 0usize;
 
-        for foe in ["lab-gemini", "lab-claude", "lab-hermes", "cqline"] {
+        for foe in ["lab-gemini", "lab-claude", "lab-hermes", "hard"] {
             for s in 0..2 {
                 let mut w = World::new_scaled_seeded(
                     GameMode::Ext,
-                    Doctrine::Balanced,
-                    Doctrine::Balanced,
+                    Doctrine::Spearhead,
+                    Doctrine::Spearhead,
                     100,
                     1000 + s,
                     7 * s + 3,

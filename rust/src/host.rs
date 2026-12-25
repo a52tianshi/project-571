@@ -53,8 +53,8 @@ impl Default for HostConfig {
 /// 世界里记录的流派（只用于开局战报等文字；新 AI 不属于五个流派，记为均衡）。
 fn doctrine_of(c: &Commander) -> Doctrine {
     match c {
-        Commander::Builtin(id) => Doctrine::parse(crate::arena::resolve_ai(id)).unwrap_or(Doctrine::Balanced),
-        Commander::Cmd(_) => Doctrine::Balanced,
+        Commander::Builtin(id) => Doctrine::parse(crate::arena::resolve_ai(id)).unwrap_or(Doctrine::Spearhead),
+        Commander::Cmd(_) => Doctrine::Spearhead,
     }
 }
 

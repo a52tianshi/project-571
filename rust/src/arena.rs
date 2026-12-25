@@ -1319,7 +1319,7 @@ pub fn run_match(listener: TcpListener, cfg: &MatchConfig) -> io::Result<MatchSu
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(571);
         (t, t.rotate_left(17) ^ 0x571)
     });
-    let mut world = World::new_scaled_seeded(GameMode::Ext, Doctrine::Balanced, Doctrine::Balanced, cfg.units_per_side, s1, s2);
+    let mut world = World::new_scaled_seeded(GameMode::Ext, Doctrine::Spearhead, Doctrine::Spearhead, cfg.units_per_side, s1, s2);
     world.mode = GameMode::Ext;
     let mut sess = Session::new(world, listener, cfg.tick_ms, cfg.max_ticks);
 
@@ -1381,12 +1381,11 @@ pub struct BotSummary {
     pub orders_sent: usize,
 }
 
-/// 自带 AI 的“大脑”：内置五个流派之一，或独立实现的新 AI。
+/// 自带 AI 的“大脑”：内置四个流派之一，或独立实现的新 AI。
 pub enum Brain {
     Doctrine(Doctrine),
     Encircle(crate::ai::encircle::Encircle),
     Recon(Box<crate::ai::recon::Recon>),
-    Frontline(Box<crate::ai::frontline::Frontline>),
     AiClaude(Box<crate::ai::claude::Ai>),
     AiGpt(Box<crate::ai::gpt::Ai>),
     AiGemini(Box<crate::ai::gemini::Ai>),
@@ -1400,7 +1399,6 @@ impl Brain {
             Brain::Doctrine(d) => plan_doctrine(local, me, *d),
             Brain::Encircle(e) => e.plan(local, me),
             Brain::Recon(r) => r.plan(local, me),
-            Brain::Frontline(f) => f.plan(local, me),
             Brain::AiClaude(a) => a.plan(local, me),
             Brain::AiGpt(a) => a.plan(local, me),
             Brain::AiGemini(a) => a.plan(local, me),
@@ -1429,12 +1427,11 @@ pub fn builtin_ais() -> Vec<(&'static str, &'static str)> {
     DIFFICULTY_TIERS.iter().map(|&(id, name, _)| (id, name)).collect()
 }
 
-/// 全部自带 AI（三档难度 + 具体实现：合围歼灭、侦察集中、内置五个流派）。命令行 `--doctrine` 都认。
+/// 全部自带 AI（三档难度 + 具体实现：合围歼灭、侦察集中、内置四个流派、擂台四家）。命令行 `--doctrine` 都认。
 pub fn all_builtin_ais() -> Vec<(&'static str, &'static str)> {
     let mut v = builtin_ais();
     v.push((crate::ai::encircle::ID, crate::ai::encircle::NAME));
     v.push((crate::ai::recon::ID, crate::ai::recon::NAME));
-    v.push((crate::ai::frontline::ID, crate::ai::frontline::NAME));
     v.push((crate::ai::claude::ID, crate::ai::claude::NAME));
     v.push((crate::ai::gpt::ID, crate::ai::gpt::NAME));
     v.push((crate::ai::gemini::ID, crate::ai::gemini::NAME));
@@ -1457,9 +1454,6 @@ pub fn brain_by_id(id: &str) -> Option<Brain> {
     }
     if id == crate::ai::recon::ID {
         return Some(Brain::Recon(Box::new(crate::ai::recon::Recon::new())));
-    }
-    if id == crate::ai::frontline::ID {
-        return Some(Brain::Frontline(Box::new(crate::ai::frontline::Frontline::new())));
     }
     match id {
         crate::ai::claude::ID => return Some(Brain::AiClaude(Box::default())),

@@ -1,9 +1,9 @@
-//! 内置五个流派（引擎自带的战术 AI，最早的 Go 版移植过来）：每回合给一方全部部队下命令。
+//! 内置四个流派（引擎自带的战术 AI，最早的 Go 版移植过来）：每回合给一方全部部队下命令。
 //! 初级 AI = `attrition`（稳扎护炮·集火残血），中级 AI = `counter`（机动防御·集火反击）；
-//! 另外三个 `spearhead` / `dispersed` / `balanced` 只能在命令行或对战设置里按 ID 选。
+//! 另外两个 `spearhead` / `dispersed` 只能在命令行或对战设置里按 ID 选（原来的 `balanced` 已删掉）。
 //!
 //! 这是 `engine` 的子模块（`engine.rs` 里用 `#[path]` 引进来），所以能直接读写 `World` 的内部状态。
-//! 五个流派共用同一套打法，区别只在 `doctrine_weights` 的几组权重。说明见同目录 README.md。
+//! 四个流派共用同一套打法，区别只在 `doctrine_weights` 的几组权重。说明见同目录 README.md。
 use super::*;
 
 /// 弱点突破参数：局部兵力统计半径、离己方中心距离的权重、突破口加分扇区半径。
@@ -73,17 +73,6 @@ fn doctrine_weights(d: Doctrine) -> DoctrineWeights {
             focus_single_point: false,
             density_bonus: COUNTER_DENSITY_BONUS,
             hold_defense: true,
-        },
-        Doctrine::Balanced => DoctrineWeights {
-            dist_penalty: 13.0,
-            wounded_bonus: 48.0,
-            artillery_bonus: 28.0,
-            slot_crowd_cost: 35,
-            path_crowd_weight: 4,
-            protect_own_art: false,
-            focus_single_point: false,
-            density_bonus: 0.0,
-            hold_defense: false,
         },
     }
 }

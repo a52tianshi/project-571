@@ -6,10 +6,9 @@
 
 | 文件夹 | ID（命令行 `--doctrine` / 房间座位） | 界面上叫 | 是什么 |
 |---|---|---|---|
-| [ai-doctrines/](./ai-doctrines/) | `easy` `medium` `spearhead` `dispersed` `attrition` `counter` `balanced` | **初级 AI**（= `attrition`）、**中级 AI**（= `counter`） | 引擎自带的五个流派，同一套打法、五组权重 |
+| [ai-doctrines/](./ai-doctrines/) | `easy` `medium` `spearhead` `dispersed` `attrition` `counter` | **初级 AI**（= `attrition`）、**中级 AI**（= `counter`） | 引擎自带的四个流派，同一套打法、四组权重 |
 | [ai-encircle/](./ai-encircle/) | `hard` / `encircle` | **高级 AI** | 合围歼灭：同步接敌、凑方向围攻、步炮协同，挖壕守家 + 偷袭 |
 | [ai-recon/](./ai-recon/) | `recon` | 侦察集中 | 先派侦察兵摸清敌军，再全军打最薄的地段 |
-| [ai-cqline/](./ai-cqline/) | `cqline` | cq战线 | 三三制编成，正面一格一连挖满死守，两翼绕到敌方大本营背后一起冲 |
 | [ai-claude/](./ai-claude/) | `ai-claude` | ai-claude（Claude Opus 5.5） | 擂台选手 |
 | [ai-gpt/](./ai-gpt/) | `ai-gpt` | ai-gpt（gpt-6.2-sol） | 擂台选手 |
 | [ai-gemini/](./ai-gemini/) | `ai-gemini` | ai-gemini（Gemini 4 Carbon） | 擂台选手 |
@@ -19,26 +18,26 @@
 
 ## 现在谁强
 
-2026-12-25，100 对 100，全部 AI 两两各执蓝红 3 局（396 局），回合上限 3000，规则含展开与“近战每个连用自己的攻防”：
+2026-12-25，100 对 100，全部 AI 两两各执蓝红 3 局（270 局），回合上限 3000，规则含展开与“近战每个连用自己的攻防”：
 
 | 名次 | AI | 写它的模型 | 得分率 | 胜-负-平 | 其中攻占大本营 | 出招 ms/回合 |
 |---:|---|---|---:|---:|---:|---:|
-| 1 | [ai-hermes](./ai-hermes/) | DeepSeek V4.1 Flash | 87% | 52-3-11 | 47 | 0.26 |
-| 2 | [ai-claude](./ai-claude/) | Claude Opus 5.5 | 84% | 53-8-5 | 52 | 0.54 |
-| 3 | [ai-gpt](./ai-gpt/) | gpt-6.2-sol | 84% | 50-5-11 | 1 | 0.31 |
-| 4 | [ai-gemini](./ai-gemini/) | Gemini 4 Carbon | 83% | 53-10-3 | 41 | 2.06 |
-| 5 | [cqline](./ai-cqline/) cq战线 | Claude Opus 5.5 | 63% | 34-17-15 | 34 | 0.16 |
-| 6 | [spearhead](./ai-doctrines/) 弱点突破 | （内置流派） | 55% | 36-30-0 | 12 | 0.39 |
-| 7 | [hard](./ai-encircle/) 高级 = 合围歼灭 | Claude Opus 5.5 | 42% | 25-35-6 | 2 | 0.36 |
-| 8 | [recon](./ai-recon/) 侦察集中 | Claude Opus 5.5 | 37% | 20-37-9 | 1 | 0.47 |
-| 9 | [medium](./ai-doctrines/) 中级 = 机动防御 | （内置流派） | 29% | 19-47-0 | 2 | 0.28 |
-| 10 | [dispersed](./ai-doctrines/) 扇形包抄 | （内置流派） | 23% | 15-51-0 | 3 | 0.31 |
-| 11 | [easy](./ai-doctrines/) 初级 = 稳扎护炮 | （内置流派） | 8% | 5-61-0 | 1 | 0.31 |
-| 12 | [balanced](./ai-doctrines/) 均衡协同 | （内置流派） | 6% | 4-62-0 | 1 | 0.30 |
+| 1 | [ai-gpt](./ai-gpt/) | gpt-6.2-sol | 87% | 44-4-6 | 3 | 0.32 |
+| 2 | [ai-hermes](./ai-hermes/) | DeepSeek V4.1 Flash | 84% | 41-4-9 | 36 | 0.23 |
+| 3 | [ai-claude](./ai-claude/) | Claude Opus 5.5 | 81% | 41-8-5 | 39 | 0.52 |
+| 4 | [ai-gemini](./ai-gemini/) | Gemini 4 Carbon | 79% | 41-10-3 | 27 | 1.87 |
+| 5 | [spearhead](./ai-doctrines/) 弱点突破 | （内置流派） | 56% | 30-24-0 | 12 | 0.39 |
+| 6 | [hard](./ai-encircle/) 高级 = 合围歼灭 | Claude Opus 5.5 | 37% | 19-33-2 | 2 | 0.33 |
+| 7 | [recon](./ai-recon/) 侦察集中 | Claude Opus 5.5 | 32% | 15-34-5 | 1 | 0.46 |
+| 8 | [medium](./ai-doctrines/) 中级 = 机动防御 | （内置流派） | 24% | 13-41-0 | 2 | 0.27 |
+| 9 | [dispersed](./ai-doctrines/) 扇形包抄 | （内置流派） | 17% | 9-45-0 | 3 | 0.32 |
+| 10 | [easy](./ai-doctrines/) 初级 = 稳扎护炮 | （内置流派） | 4% | 2-52-0 | 1 | 0.32 |
 
-三档难度的顺序已经和实力对不上：高级（合围歼灭）现在打不过内置流派里的弱点突破，初级（稳扎护炮）也比中级弱很多但不是最弱。之后可以按这张表重新挑三档。
+三档难度的顺序已经和实力对不上：高级（合围歼灭）现在打不过内置流派里的弱点突破。之后可以按这张表重新挑三档。
 
-复现：`cd rust && cargo run --release --example lab_tournament -- --games 3 --max-ticks 3000 --players ai-hermes,ai-claude,ai-gpt,ai-gemini,cqline,hard,recon,medium,easy,spearhead,dispersed,balanced`
+2026-12-25 删掉了 cq战线（`cqline`）和均衡协同（`balanced`）。
+
+复现：`cd rust && cargo run --release --example lab_tournament -- --games 3 --max-ticks 3000 --players ai-hermes,ai-claude,ai-gpt,ai-gemini,hard,recon,medium,easy,spearhead,dispersed`
 
 ## 代码怎么组织
 

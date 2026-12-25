@@ -22,7 +22,7 @@ fn unit(id: &str, faction: Faction, kind: UnitKind, pos: Axial, strength: f64, s
 }
 
 fn world(units: Vec<Unit>) -> World {
-    let mut w = World::new_battle(GameMode::Pve, Doctrine::Balanced, Doctrine::Balanced);
+    let mut w = World::new_battle(GameMode::Pve, Doctrine::Spearhead, Doctrine::Spearhead);
     w.disable_variance = true;
     w.ai_external = true;
     w.units = units;

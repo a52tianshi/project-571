@@ -49,7 +49,7 @@ P571_ADDR=157.10.162.210:5710 python3 ../bots/python/charge_bot.py --vs hard
 - `P571_SIDE`：`blue` / `red`；
 - `P571_ROOM`：仅对战服务器，要进的房间。
 
-自带 AI（`p571-bot --doctrine`）：三档难度 `easy` / `medium` / `hard`。也可以直接写具体 AI 的 ID：`encircle`、`recon`、`balanced`、`spearhead`、`dispersed`、`attrition`、`counter`。
+自带 AI（`p571-bot --doctrine`）：三档难度 `easy` / `medium` / `hard`。也可以直接写具体 AI 的 ID：`encircle`、`recon`、`spearhead`、`dispersed`、`attrition`、`counter`。
 
 ---
 

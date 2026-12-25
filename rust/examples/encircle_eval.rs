@@ -6,7 +6,7 @@ use project571_rs::encircle::Encircle;
 use project571_rs::engine::*;
 
 fn play(enc_side: Faction, other: Doctrine, n: i32, seed: u64, max_ticks: i32) -> (Option<Faction>, i32, usize, usize, bool) {
-    let mut w = World::new_scaled_seeded(GameMode::Ext, Doctrine::Balanced, Doctrine::Balanced, n, 1000 + seed, 7 * seed + 3);
+    let mut w = World::new_scaled_seeded(GameMode::Ext, Doctrine::Spearhead, Doctrine::Spearhead, n, 1000 + seed, 7 * seed + 3);
     w.ai_external = true;
     let mut ai = Encircle::new();
     while w.winner.is_none() && w.tick < max_ticks {

@@ -14,9 +14,7 @@
 pub mod encircle;
 #[path = "ai-recon/mod.rs"]
 pub mod recon;
-#[path = "ai-cqline/mod.rs"]
-pub mod frontline;
-// 五个流派（含初级、中级）在 ai-doctrines/，作为 engine 的子模块编译，见 engine.rs
+// 四个流派（含初级、中级）在 ai-doctrines/，作为 engine 的子模块编译，见 engine.rs
 
 // ---- 擂台选手（四个大模型各写一个）
 #[path = "ai-claude/mod.rs"]

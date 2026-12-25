@@ -63,7 +63,7 @@ fn standard_scenario_is_company_level_division_100v100() {
 #[test]
 fn scaled_scenarios_are_point_symmetric_at_every_size() {
     for n in [10, 50, 100, 250, 400, 1000, 2500] {
-        let w = World::new_scaled(GameMode::Eve, Doctrine::Balanced, Doctrine::Balanced, n);
+        let w = World::new_scaled(GameMode::Eve, Doctrine::Spearhead, Doctrine::Spearhead, n);
         assert_eq!(w.units.len() as i32, 2 * n, "n={n}");
         assert_eq!(w.rows % 2, 0, "n={n}: 行数必须为偶数才能中心对称");
         let mut seen = HashSet::new();
@@ -85,7 +85,7 @@ fn scaled_scenarios_are_point_symmetric_at_every_size() {
 #[test]
 fn stacking_reduces_attack_only_not_defense() {
     let trial = |stack: usize| -> f64 {
-        let mut w = World::new_battle(GameMode::Pve, Doctrine::Balanced, Doctrine::Balanced);
+        let mut w = World::new_battle(GameMode::Pve, Doctrine::Spearhead, Doctrine::Spearhead);
         w.disable_variance = true;
         let art = offset_to_axial(30, 30);
         let def = offset_to_axial(33, 30);
@@ -102,7 +102,7 @@ fn stacking_reduces_attack_only_not_defense() {
 
 #[test]
 fn infantry_fires_at_two_hexes_while_advancing() {
-    let mut w = World::new_battle(GameMode::Pve, Doctrine::Balanced, Doctrine::Balanced);
+    let mut w = World::new_battle(GameMode::Pve, Doctrine::Spearhead, Doctrine::Spearhead);
     w.disable_variance = true;
     let (bp, rp) = (offset_to_axial(40, 30), offset_to_axial(42, 30));
     assert_eq!(hex_distance(bp, rp), 2);
@@ -118,7 +118,7 @@ fn infantry_fires_at_two_hexes_while_advancing() {
 
 #[test]
 fn artillery_fire_suppresses_but_does_not_pin() {
-    let mut w = World::new_battle(GameMode::Pve, Doctrine::Balanced, Doctrine::Balanced);
+    let mut w = World::new_battle(GameMode::Pve, Doctrine::Spearhead, Doctrine::Spearhead);
     w.disable_variance = true;
     let (ap, ip) = (offset_to_axial(50, 30), offset_to_axial(42, 30));
     w.units = vec![unit("r-art", Faction::Red, UnitKind::Artillery, ap, 20.0), unit("b-inf", Faction::Blue, UnitKind::Infantry, ip, 100.0)];
@@ -131,7 +131,7 @@ fn artillery_fire_suppresses_but_does_not_pin() {
 
 #[test]
 fn group_order_spreads_infantry_and_attacks_from_several_sides() {
-    let mut w = World::new_battle(GameMode::Pve, Doctrine::Balanced, Doctrine::Balanced);
+    let mut w = World::new_battle(GameMode::Pve, Doctrine::Spearhead, Doctrine::Spearhead);
     let ids: Vec<String> = w.units.iter().filter(|u| u.faction == Faction::Blue && u.kind == UnitKind::Infantry).take(20).map(|u| u.id.clone()).collect();
     let target = w.units.iter().find(|u| u.faction == Faction::Red && u.kind == UnitKind::Infantry).unwrap().pos;
     let st = w.issue_order(&ids, target, false).unwrap();
@@ -147,7 +147,7 @@ fn group_order_spreads_infantry_and_attacks_from_several_sides() {
 
 #[test]
 fn external_orders_are_validated() {
-    let mut w = World::new_scaled_seeded(GameMode::Ext, Doctrine::Balanced, Doctrine::Balanced, 10, 1, 1);
+    let mut w = World::new_scaled_seeded(GameMode::Ext, Doctrine::Spearhead, Doctrine::Spearhead, 10, 1, 1);
     w.ai_external = true;
     let enemy = w.units.iter().find(|u| u.faction == Faction::Red).unwrap().clone();
     let mine = w.units.iter().find(|u| u.faction == Faction::Blue && u.kind == UnitKind::Infantry).unwrap().clone();

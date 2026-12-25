@@ -14,7 +14,7 @@ fn record(reset_at: i32) -> (Tape, Vec<(i32, usize, usize)>, usize) {
     let mut w = World::new_scaled_seeded(GameMode::Eve, Doctrine::Spearhead, Doctrine::Counter, 30, 3, 9);
     for k in 0..260 {
         if k == reset_at {
-            w = World::new_scaled_seeded(GameMode::Eve, Doctrine::Balanced, Doctrine::Counter, 30, 5, 7);
+            w = World::new_scaled_seeded(GameMode::Eve, Doctrine::Spearhead, Doctrine::Counter, 30, 5, 7);
             logs.clear();
             pushed = 0;
         }

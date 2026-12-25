@@ -1,6 +1,6 @@
 //! AI 擂台循环赛：每对 AI 各执蓝红打若干局（同一组种子，双方迷雾），多线程并行。
 //! 用法：cargo run --release --example lab_tournament -- [--games 3] [--size 100] [--max-ticks 1500]
-//!       [--players ai-claude,ai-gpt,ai-gemini,ai-hermes,hard,cqline,medium] [--focus ai-gpt]
+//!       [--players ai-claude,ai-gpt,ai-gemini,ai-hermes,hard,spearhead,medium] [--focus ai-gpt]
 //! --focus X：只打 X 参与的对局（自测用，快）。积分：胜 1、平 0.5、负 0。
 //! 输出：积分榜、两两胜负矩阵、每个 AI 每回合出招的平均耗时（预算 20 ms）。
 use project571_rs::arena::{brain_by_id, fogged_world};
@@ -26,7 +26,7 @@ struct Outcome {
 }
 
 fn play(g: &Game, size: i32, max_ticks: i32) -> Outcome {
-    let mut w = World::new_scaled_seeded(GameMode::Ext, Doctrine::Balanced, Doctrine::Balanced, size, 1000 + g.seed, 7 * g.seed + 3);
+    let mut w = World::new_scaled_seeded(GameMode::Ext, Doctrine::Spearhead, Doctrine::Spearhead, size, 1000 + g.seed, 7 * g.seed + 3);
     w.ai_external = true;
     let mut b = brain_by_id(&g.blue).unwrap_or_else(|| panic!("未知 AI {}", g.blue));
     let mut r = brain_by_id(&g.red).unwrap_or_else(|| panic!("未知 AI {}", g.red));
@@ -62,7 +62,7 @@ fn main() {
     let size: i32 = get("--size").and_then(|v| v.parse().ok()).unwrap_or(100);
     let max_ticks: i32 = get("--max-ticks").and_then(|v| v.parse().ok()).unwrap_or(1500);
     let players: Vec<String> = get("--players")
-        .unwrap_or_else(|| "ai-claude,ai-gpt,ai-gemini,ai-hermes,hard,cqline,medium".into())
+        .unwrap_or_else(|| "ai-claude,ai-gpt,ai-gemini,ai-hermes,hard,spearhead,medium".into())
         .split(',')
         .map(|s| s.trim().to_string())
         .collect();

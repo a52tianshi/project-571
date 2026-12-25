@@ -140,7 +140,6 @@ pub enum GameMode {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Doctrine {
-    Balanced,
     Spearhead,
     Dispersed,
     Attrition,
@@ -150,7 +149,6 @@ pub enum Doctrine {
 impl Doctrine {
     pub fn parse(s: &str) -> Option<Doctrine> {
         match s {
-            "balanced" => Some(Doctrine::Balanced),
             "spearhead" => Some(Doctrine::Spearhead),
             "dispersed" => Some(Doctrine::Dispersed),
             "attrition" => Some(Doctrine::Attrition),
@@ -159,12 +157,11 @@ impl Doctrine {
         }
     }
     /// 全部流派（界面列表用）。
-    pub const ALL: [Doctrine; 5] = [Doctrine::Spearhead, Doctrine::Dispersed, Doctrine::Attrition, Doctrine::Counter, Doctrine::Balanced];
+    pub const ALL: [Doctrine; 4] = [Doctrine::Spearhead, Doctrine::Dispersed, Doctrine::Attrition, Doctrine::Counter];
 
     /// 协议与命令行里用的英文 ID。
     pub fn id(self) -> &'static str {
         match self {
-            Doctrine::Balanced => "balanced",
             Doctrine::Spearhead => "spearhead",
             Doctrine::Dispersed => "dispersed",
             Doctrine::Attrition => "attrition",
@@ -181,7 +178,6 @@ impl Doctrine {
             Doctrine::Dispersed => "严禁堆叠·扇形包抄",
             Doctrine::Attrition => "稳扎护炮·集火残血",
             Doctrine::Counter => "机动防御·集火反击",
-            Doctrine::Balanced => "均衡协同",
         }
     }
 }
@@ -199,7 +195,6 @@ pub fn all_doctrines() -> Vec<DoctrineSpec> {
         DoctrineSpec { id: Doctrine::Dispersed, name: "严禁堆叠·扇形包抄", description: "极力避免同格拥挤，两翼大范围散开打多路夹击" },
         DoctrineSpec { id: Doctrine::Attrition, name: "稳扎护炮·集火残血", description: "步兵贴近己方炮阵结阵防守反击，极高优先级收割残血" },
         DoctrineSpec { id: Doctrine::Counter, name: "机动防御·集火反击", description: "以逸待劳：敌军逼近己方炮阵前原地待命，炮兵专轰敌军扎堆的格子，敌军进入炮阵 12 格内再出击护炮" },
-        DoctrineSpec { id: Doctrine::Balanced, name: "均衡协同", description: "兼顾阵线展开、残血集火与切后排" },
     ]
 }
 
@@ -807,7 +802,7 @@ pub const GROUP_SLOT_CAP: i32 = 2;
 /// 右键敌占格时整组进攻的敌军范围。
 pub const GROUP_ASSAULT_RADIUS: i32 = 3;
 
-/// 内置五个流派（初级 = 消耗护炮、中级 = 机动防御）的战术 AI：代码在 `src/ai/ai-doctrines/`，
+/// 内置四个流派（初级 = 消耗护炮、中级 = 机动防御）的战术 AI：代码在 `src/ai/ai-doctrines/`，
 /// 作为本模块的子模块编进来（要直接读 `World` 的内部状态）。
 #[path = "ai/ai-doctrines/mod.rs"]
 mod doctrines;
@@ -1519,8 +1514,8 @@ impl World {
         let mut w = World {
             match_id: String::new(),
             mode,
-            blue_ai: Doctrine::Balanced,
-            red_ai: Doctrine::Balanced,
+            blue_ai: Doctrine::Spearhead,
+            red_ai: Doctrine::Spearhead,
             per_side,
             scenario_title: String::new(),
             scenario_desc: String::new(),

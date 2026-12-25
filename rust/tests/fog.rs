@@ -25,7 +25,7 @@ fn unit(id: &str, f: Faction, kind: UnitKind, pos: Axial) -> Unit {
 #[test]
 fn fog_hides_enemies_beyond_vision() {
     // 开局双方相距很远：谁也看不见对方
-    let w = World::new_scaled_seeded(GameMode::Ext, Doctrine::Balanced, Doctrine::Balanced, 100, 1, 2);
+    let w = World::new_scaled_seeded(GameMode::Ext, Doctrine::Spearhead, Doctrine::Spearhead, 100, 1, 2);
     for me in [Faction::Blue, Faction::Red] {
         let obs = observe(&w, me, Vec::new());
         assert!(obs.units.iter().all(|u| u.faction == me), "开局不应看见任何敌军");

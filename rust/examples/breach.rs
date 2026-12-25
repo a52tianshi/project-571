@@ -15,7 +15,7 @@ fn max_stack(w: &World, f: Faction) -> usize {
 
 fn main() {
     println!("== ① AI 对 AI（均衡 vs 均衡）：蓝步兵列号 [最西 / 中位 / 最东]，红步兵列号 [最西 / 中位 / 最东]；蓝炮兵在第 6 列附近，红炮兵在第 39 列附近 ==");
-    let mut w = World::new_scaled_seeded(GameMode::Eve, Doctrine::Balanced, Doctrine::Balanced, 100, 77, 78);
+    let mut w = World::new_scaled_seeded(GameMode::Eve, Doctrine::Spearhead, Doctrine::Spearhead, 100, 77, 78);
     let mut captures = 0;
     while w.winner.is_none() && w.tick < 400 {
         w.advance();
@@ -32,7 +32,7 @@ fn main() {
     println!("结束：第 {} 回合 胜方 {:?}", w.tick, w.winner);
 
     println!("\n== ② 人打 AI：每 3 回合把全部蓝方步兵框选后右键下令攻击红方炮兵中心（红方 AI=均衡） ==");
-    let mut w = World::new_scaled_seeded(GameMode::Pve, Doctrine::Balanced, Doctrine::Balanced, 100, 77, 78);
+    let mut w = World::new_scaled_seeded(GameMode::Pve, Doctrine::Spearhead, Doctrine::Spearhead, 100, 77, 78);
     let mut reached_art = false;
     while w.winner.is_none() && w.tick < 400 {
         if w.tick % 3 == 0 {

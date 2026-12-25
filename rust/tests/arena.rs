@@ -37,7 +37,7 @@ fn two_builtin_bots_play_a_full_match_over_tcp() {
 fn hand_written_client_gets_rejections_for_illegal_orders() {
     let (addr, host) = start_match(10, 8, 100);
     let a = addr.clone();
-    let other = thread::spawn(move || run_bot(&a, "对手", None, Doctrine::Balanced, 3).unwrap());
+    let other = thread::spawn(move || run_bot(&a, "对手", None, Doctrine::Spearhead, 3).unwrap());
     thread::sleep(Duration::from_millis(200));
 
     let stream = TcpStream::connect(&addr).unwrap();
@@ -89,7 +89,7 @@ fn hand_written_client_gets_rejections_for_illegal_orders() {
 fn realtime_engine_is_not_slowed_by_a_slow_controller() {
     let (addr, host) = start_match(30, 60, 20);
     let a = addr.clone();
-    let fast = thread::spawn(move || run_bot(&a, "快", Some(Faction::Red), Doctrine::Balanced, 4).unwrap());
+    let fast = thread::spawn(move || run_bot(&a, "快", Some(Faction::Red), Doctrine::Spearhead, 4).unwrap());
     thread::sleep(Duration::from_millis(100));
     let slow = thread::spawn(move || {
         let stream = TcpStream::connect(&addr).unwrap();

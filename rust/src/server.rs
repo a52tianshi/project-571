@@ -653,7 +653,7 @@ fn run_room(s: Arc<Shared>, name: String, info: Arc<Mutex<RoomInfo>>, rx: mpsc::
     let idle = Duration::from_secs(s.cfg.wait_secs.max(1));
     let new_world = |size: i32| {
         let t = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(571);
-        World::new_scaled_seeded(GameMode::Ext, Doctrine::Balanced, Doctrine::Balanced, size, t, t.rotate_left(17) ^ 0x571)
+        World::new_scaled_seeded(GameMode::Ext, Doctrine::Spearhead, Doctrine::Spearhead, size, t, t.rotate_left(17) ^ 0x571)
     };
     // 等人时给观众看的局面；开局时换成新的一局，打完后留着最后的局面给大家看结果
     let mut sess = Session::detached(new_world(size), tick_ms, s.cfg.max_ticks);

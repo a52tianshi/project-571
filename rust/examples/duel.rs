@@ -2,7 +2,7 @@
 use project571_rs::engine::*;
 
 fn duel(n_inf: usize, n_art: usize, dist: i32, verbose: bool) {
-    let mut w = World::new_scaled_seeded(GameMode::Pve, Doctrine::Balanced, Doctrine::Balanced, 100, 1, 2);
+    let mut w = World::new_scaled_seeded(GameMode::Pve, Doctrine::Spearhead, Doctrine::Spearhead, 100, 1, 2);
     w.units.clear();
     let art_col = 30;
     for k in 0..n_art {

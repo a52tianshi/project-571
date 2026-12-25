@@ -74,7 +74,7 @@ fn observation_deltas_roundtrip_even_when_ticks_are_skipped() {
 
 #[test]
 fn watch_frame_deltas_roundtrip() {
-    let mut w = World::new_scaled_seeded(GameMode::Ext, Doctrine::Balanced, Doctrine::Attrition, 50, 5, 11);
+    let mut w = World::new_scaled_seeded(GameMode::Ext, Doctrine::Spearhead, Doctrine::Attrition, 50, 5, 11);
     let (mut enc, mut dec) = (ServerEncoder::new(), ServerDecoder::new());
     let mut logs: Vec<String> = Vec::new();
     while w.winner.is_none() && w.tick < 300 {

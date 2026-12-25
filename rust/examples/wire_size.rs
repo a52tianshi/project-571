@@ -6,7 +6,7 @@ use project571_rs::wire::ServerEncoder;
 
 fn main() {
     let n: i32 = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(100);
-    let mut w = World::new_scaled_seeded(GameMode::Ext, Doctrine::Balanced, Doctrine::Balanced, n, 7, 3);
+    let mut w = World::new_scaled_seeded(GameMode::Ext, Doctrine::Spearhead, Doctrine::Spearhead, n, 7, 3);
     w.ai_external = true;
     let (mut blue, mut red) = (brain_by_id("hard").unwrap(), brain_by_id("medium").unwrap());
     let (mut enc_obs, mut enc_frame) = (ServerEncoder::new(), ServerEncoder::new());

@@ -12,8 +12,8 @@ fn play(
 ) -> (Option<Faction>, i32, usize, usize, Vec<std::time::Duration>) {
     let mut w = World::new_scaled_seeded(
         GameMode::Ext,
-        Doctrine::Balanced,
-        Doctrine::Balanced,
+        Doctrine::Spearhead,
+        Doctrine::Spearhead,
         n,
         1000 + seed,
         7 * seed + 3,

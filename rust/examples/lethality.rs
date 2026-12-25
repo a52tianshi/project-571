@@ -9,7 +9,7 @@ fn main() {
     let mut deaths = 0u64;
     let mut per_tick_loss: Vec<f64> = Vec::new();
     for seed in 0..games {
-        let mut w = World::new_scaled_seeded(GameMode::Eve, Doctrine::Balanced, Doctrine::Balanced, 100, 500 + seed, 17 * seed + 1);
+        let mut w = World::new_scaled_seeded(GameMode::Eve, Doctrine::Spearhead, Doctrine::Spearhead, 100, 500 + seed, 17 * seed + 1);
         let mut first_hit: HashMap<String, i32> = HashMap::new();
         let mut last: HashMap<String, f64> = w.units.iter().map(|u| (u.id.clone(), u.strength)).collect();
         while w.winner.is_none() && w.tick < 800 {

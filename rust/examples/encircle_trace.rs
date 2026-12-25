@@ -9,7 +9,7 @@ fn main() {
     let d = Doctrine::parse(a.first().map(|s| s.as_str()).unwrap_or("spearhead")).unwrap();
     let seed: u64 = a.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
     let side = if a.get(2).map(|s| s.as_str()) == Some("red") { Faction::Red } else { Faction::Blue };
-    let mut w = World::new_scaled_seeded(GameMode::Ext, Doctrine::Balanced, Doctrine::Balanced, 100, 1000 + seed, 7 * seed + 3);
+    let mut w = World::new_scaled_seeded(GameMode::Ext, Doctrine::Spearhead, Doctrine::Spearhead, 100, 1000 + seed, 7 * seed + 3);
     w.ai_external = true;
     let mut ai = Encircle::new();
     while w.winner.is_none() && w.tick < 1500 {

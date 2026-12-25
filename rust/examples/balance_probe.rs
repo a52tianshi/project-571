@@ -10,7 +10,7 @@ fn main(){
   let (mut k_art, mut k_fire, mut k_melee) = (0usize,0usize,0usize);
   let mut left = (0usize,0usize);
   for s in 0..games { for side in [Faction::Blue, Faction::Red] {
-    let mut w = World::new_scaled_seeded(GameMode::Ext, Doctrine::Balanced, Doctrine::Balanced, n, 1000+s, 7*s+3);
+    let mut w = World::new_scaled_seeded(GameMode::Ext, Doctrine::Spearhead, Doctrine::Spearhead, n, 1000+s, 7*s+3);
     w.ai_external = true;
     let mut b = brain_by_id(&ai).unwrap();
     let mut f = if foe=="idle" { None } else { Some(brain_by_id(&foe).unwrap()) };

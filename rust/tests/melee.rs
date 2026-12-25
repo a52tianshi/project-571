@@ -10,7 +10,7 @@ fn unit(id: &str, faction: Faction, pos: Axial) -> Unit {
 /// 守方 18 分别打每个攻方（防御 24）→ 每个攻方掉 max(1.5, 2.52)×0.15 = 0.378，合计 1.89。
 #[test]
 fn each_company_uses_its_own_attack_and_defense() {
-    let mut w = World::new_battle(GameMode::Pve, Doctrine::Balanced, Doctrine::Balanced);
+    let mut w = World::new_battle(GameMode::Pve, Doctrine::Spearhead, Doctrine::Spearhead);
     w.disable_variance = true;
     w.ai_external = true;
     let c = offset_to_axial(40, 30);

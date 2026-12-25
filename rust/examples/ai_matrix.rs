@@ -4,7 +4,7 @@ use project571_rs::arena::{brain_by_id, builtin_ais, fogged_world};
 use project571_rs::engine::*;
 
 fn play(a: &str, b: &str, a_side: Faction, n: i32, seed: u64) -> Option<bool> {
-    let mut w = World::new_scaled_seeded(GameMode::Ext, Doctrine::Balanced, Doctrine::Balanced, n, 1000 + seed, 7 * seed + 3);
+    let mut w = World::new_scaled_seeded(GameMode::Ext, Doctrine::Spearhead, Doctrine::Spearhead, n, 1000 + seed, 7 * seed + 3);
     w.ai_external = true;
     let (mut ba, mut bb) = (brain_by_id(a).unwrap(), brain_by_id(b).unwrap());
     while w.winner.is_none() && w.tick < 1500 {

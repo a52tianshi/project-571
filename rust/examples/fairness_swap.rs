@@ -15,7 +15,7 @@ fn mirror(w: &mut World) {
 
 fn main() {
     let games: u64 = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(120);
-    for d in [Doctrine::Balanced, Doctrine::Spearhead] {
+    for d in [Doctrine::Spearhead, Doctrine::Spearhead] {
         for swapped in [false, true] {
             let (mut blue, mut red) = (0, 0);
             for seed in 0..games {

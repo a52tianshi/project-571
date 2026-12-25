@@ -11,7 +11,7 @@ fn main() {
     let verbose = a.get(2).is_some();
     let (mut bw, mut rw, mut hq) = (0, 0, 0);
     for s in 0..games {
-        let mut w = World::new_scaled_seeded(GameMode::Ext, Doctrine::Balanced, Doctrine::Balanced, n, 1000 + s, 7 * s + 3);
+        let mut w = World::new_scaled_seeded(GameMode::Ext, Doctrine::Spearhead, Doctrine::Spearhead, n, 1000 + s, 7 * s + 3);
         w.ai_external = true;
         let (mut blue, mut red) = (Encircle::new(), Encircle::new());
         while w.winner.is_none() && w.tick < 1500 {
