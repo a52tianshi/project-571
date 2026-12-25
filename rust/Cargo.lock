@@ -2575,6 +2575,7 @@ name = "project571-rs"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "flate2",
  "prost",
  "serde",
  "serde_json",

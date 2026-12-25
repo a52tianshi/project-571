@@ -1,20 +1,53 @@
 //! 复盘与战报。
 //!
 //! - 录：观战时把收到的每一帧（增量编码的 protobuf）原样存进 `Tape`，开销很小（每帧几 KB）。
-//! - 导出复盘：`.p571` 文件 = 文件头 + 开局帧号 + 逐帧数据（长度前缀）。同一条连接里本机“重开新局”过，
+//! - 导出复盘：`.p571` 文件 = `P571REPLAY2` + 一行 JSON 文件头（谁打谁、结果、时长、协议版本）+ deflate 压缩的帧流（开局帧号 + 逐帧数据）。
+//!   文件自带全部信息，拷给别人，同版本或更新的客户端都能打开。同一条连接里本机“重开新局”过，
 //!   就从最近一局的第一帧开始放（前面的帧只用来把增量解码到位）。
 //! - 放：`Player` 按顺序解码（桌面客户端用后台线程驱动它）、按设定速度把画面交给界面；可暂停、调速、单步、拖动进度（每 64 帧存一个解码存档点）。
 //! - 战报：把录像从头解一遍，生成 Markdown：对阵、结果、兵力随时间变化、完整战报日志。
-use crate::arena::{ServerMsg, WatchFrame};
+use crate::arena::{ServerMsg, WatchFrame, PROTOCOL_VERSION};
+use serde::{Deserialize, Serialize};
 use crate::engine::{battle_clock, battle_elapsed, Faction, UnitKind};
 use crate::wire::ServerDecoder;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-const MAGIC: &[u8] = b"P571REPLAY1\n";
+/// v1：未压缩（旧文件，只读）。
+const MAGIC_V1: &[u8] = b"P571REPLAY1\n";
+/// v2：`P571REPLAY2\n` + 一行 JSON 文件头（`Meta`，不解码也能看是谁打谁）+ deflate 压缩的帧流。
+const MAGIC_V2: &[u8] = b"P571REPLAY2\n";
 /// 每隔多少帧存一个解码存档点（拖动进度时从这里接着解）。
 const CHECKPOINT_EVERY: usize = 64;
+
+/// 复盘文件头：列表里显示、打开前检查版本用。
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct Meta {
+    /// 录像用的观战协议版本（`arena::PROTOCOL_VERSION`）；比本程序新的文件可能打不开
+    pub protocol: u32,
+    pub title: String,
+    pub blue: String,
+    pub red: String,
+    /// 结果（胜方与原因；没打完为空）
+    pub result: String,
+    /// 最后一帧的回合数
+    pub ticks: i32,
+    pub frames: usize,
+    pub cols: i32,
+    pub rows: i32,
+    pub per_side: i32,
+    /// 导出时间（UTC）
+    pub saved: String,
+}
+
+impl Meta {
+    /// 一行说明：蓝 对 红 · 结果 · 历时
+    pub fn line(&self) -> String {
+        let res = if self.result.is_empty() { "未分胜负".to_string() } else { self.result.clone() };
+        format!("{} 对 {} · {} · 历时 {}", self.blue, self.red, res, battle_elapsed(self.ticks))
+    }
+}
 
 /// 录下来的帧。
 #[derive(Default)]
@@ -68,8 +101,8 @@ fn get_varint(buf: &[u8], at: &mut usize) -> io::Result<u64> {
     }
 }
 
-pub fn encode(bodies: &[Vec<u8>], start: usize) -> Vec<u8> {
-    let mut out = MAGIC.to_vec();
+fn frames_bytes(bodies: &[Vec<u8>], start: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bodies.iter().map(|b| b.len() + 4).sum());
     put_varint(&mut out, start as u64);
     for b in bodies {
         put_varint(&mut out, b.len() as u64);
@@ -78,17 +111,44 @@ pub fn encode(bodies: &[Vec<u8>], start: usize) -> Vec<u8> {
     out
 }
 
-pub fn decode(bytes: &[u8]) -> io::Result<(Vec<Vec<u8>>, usize)> {
-    if !bytes.starts_with(MAGIC) {
-        return Err(io::Error::other("不是 Project 571 复盘文件"));
+/// 编成 v2 复盘文件（文件头 + 压缩的帧流）。
+pub fn encode(bodies: &[Vec<u8>], start: usize) -> io::Result<Vec<u8>> {
+    let meta = Report::build(bodies, start)?.meta();
+    Ok(encode_with(bodies, start, &meta))
+}
+
+pub fn encode_with(bodies: &[Vec<u8>], start: usize, meta: &Meta) -> Vec<u8> {
+    use std::io::Write;
+    let mut out = MAGIC_V2.to_vec();
+    out.extend_from_slice(serde_json::to_string(meta).unwrap_or_default().as_bytes());
+    out.push(b'\n');
+    let mut z = flate2::write::DeflateEncoder::new(out, flate2::Compression::best());
+    let _ = z.write_all(&frames_bytes(bodies, start));
+    z.finish().unwrap_or_default()
+}
+
+/// 只读文件头（不解压帧流）。v1 旧文件没有文件头，返回 None。
+pub fn read_meta(path: &Path) -> Option<Meta> {
+    use std::io::{BufRead, Read};
+    let mut r = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    let mut magic = vec![0u8; MAGIC_V2.len()];
+    r.read_exact(&mut magic).ok()?;
+    if magic != MAGIC_V2 {
+        return None;
     }
-    let mut at = MAGIC.len();
-    let start = get_varint(bytes, &mut at)? as usize;
+    let mut line = String::new();
+    r.read_line(&mut line).ok()?;
+    serde_json::from_str(line.trim_end()).ok()
+}
+
+fn parse_frames(raw: &[u8]) -> io::Result<(Vec<Vec<u8>>, usize)> {
+    let mut at = 0;
+    let start = get_varint(raw, &mut at)? as usize;
     let mut bodies = Vec::new();
-    while at < bytes.len() {
-        let n = get_varint(bytes, &mut at)? as usize;
-        let end = at.checked_add(n).filter(|&e| e <= bytes.len()).ok_or_else(|| io::Error::other("复盘文件被截断"))?;
-        bodies.push(bytes[at..end].to_vec());
+    while at < raw.len() {
+        let n = get_varint(raw, &mut at)? as usize;
+        let end = at.checked_add(n).filter(|&e| e <= raw.len()).ok_or_else(|| io::Error::other("复盘文件被截断"))?;
+        bodies.push(raw[at..end].to_vec());
         at = end;
     }
     if bodies.is_empty() {
@@ -96,6 +156,25 @@ pub fn decode(bytes: &[u8]) -> io::Result<(Vec<Vec<u8>>, usize)> {
     }
     let start = start.min(bodies.len() - 1);
     Ok((bodies, start))
+}
+
+/// 读复盘文件（v2 或旧的 v1），返回逐帧数据和最近一局的开头。
+pub fn decode(bytes: &[u8]) -> io::Result<(Vec<Vec<u8>>, usize)> {
+    if let Some(rest) = bytes.strip_prefix(MAGIC_V2) {
+        use std::io::Read;
+        let nl = rest.iter().position(|&b| b == b'\n').ok_or_else(|| io::Error::other("复盘文件头不完整"))?;
+        let meta: Meta = serde_json::from_slice(&rest[..nl]).map_err(|e| io::Error::other(format!("复盘文件头坏了：{e}")))?;
+        if meta.protocol > PROTOCOL_VERSION {
+            return Err(io::Error::other(format!("这个复盘是新版本录的（协议 {}，本程序 {}），请升级客户端", meta.protocol, PROTOCOL_VERSION)));
+        }
+        let mut raw = Vec::new();
+        flate2::read::DeflateDecoder::new(&rest[nl + 1..]).read_to_end(&mut raw).map_err(|e| io::Error::other(format!("复盘文件损坏：{e}")))?;
+        return parse_frames(&raw);
+    }
+    if let Some(rest) = bytes.strip_prefix(MAGIC_V1) {
+        return parse_frames(rest);
+    }
+    Err(io::Error::other("不是 Project 571 复盘文件"))
 }
 
 /// 复盘、战报默认存放的目录：~/Documents/p571复盘
@@ -128,9 +207,10 @@ pub fn save(bodies: &[Vec<u8>], start: usize, path: &Path) -> io::Result<PathBuf
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(path, encode(bodies, start))?;
+    let rep = Report::build(bodies, start)?;
+    std::fs::write(path, encode_with(bodies, start, &rep.meta()))?;
     let report = path.with_file_name(format!("{}_战报.md", path.file_stem().and_then(|s| s.to_str()).unwrap_or("复盘")));
-    std::fs::write(&report, Report::build(bodies, start)?.markdown())?;
+    std::fs::write(&report, rep.markdown())?;
     Ok(report)
 }
 
@@ -142,7 +222,7 @@ pub fn export(bodies: &[Vec<u8>], start: usize) -> io::Result<(PathBuf, PathBuf)
     let stem = file_stem(&rep.last);
     let replay = dir.join(format!("{stem}.p571"));
     let report = dir.join(format!("{stem}_战报.md"));
-    std::fs::write(&replay, encode(bodies, start))?;
+    std::fs::write(&replay, encode_with(bodies, start, &rep.meta()))?;
     std::fs::write(&report, rep.markdown())?;
     Ok((replay, report))
 }
@@ -214,6 +294,27 @@ impl Report {
             samples.push(sample(&last));
         }
         Ok(Report { first, last, samples, logs, frames })
+    }
+
+    pub fn meta(&self) -> Meta {
+        let l = &self.last;
+        let result = match l.winner {
+            Some(w) => format!("{}胜：{}", if w == Faction::Blue { "蓝方" } else { "红方" }, l.win_reason),
+            None => l.win_reason.clone(),
+        };
+        Meta {
+            protocol: PROTOCOL_VERSION,
+            title: l.title.clone(),
+            blue: l.blue_name.clone(),
+            red: l.red_name.clone(),
+            result,
+            ticks: l.tick,
+            frames: self.frames,
+            cols: l.cols,
+            rows: l.rows,
+            per_side: l.per_side,
+            saved: crate::engine::now_rfc3339(),
+        }
     }
 
     pub fn markdown(&self) -> String {

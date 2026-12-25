@@ -47,7 +47,9 @@ fn record(reset_at: i32) -> (Tape, Vec<(i32, usize, usize)>) {
 fn replay_file_roundtrip_and_seek() {
     let (tape, truth) = record(100);
     assert_eq!(tape.start, 100, "回合倒退处记为最近一局的开头");
-    let file = encode(&tape.bodies, tape.start);
+    let file = encode(&tape.bodies, tape.start).unwrap();
+    let raw: usize = tape.bodies.iter().map(|b| b.len()).sum();
+    assert!(file.len() * 2 < raw, "压缩后 {} 字节，原始 {raw}", file.len());
     let (bodies, start) = decode(&file).unwrap();
     assert_eq!((bodies.len(), start), (tape.bodies.len(), tape.start));
     assert!(decode(b"not a replay").is_err());
@@ -81,4 +83,40 @@ fn battle_report_has_result_strength_table_and_full_log() {
     let n = truth.len();
     assert_eq!(md.matches("战报 ").count(), n, "全部 {n} 条战报都在且不重复");
     assert!(md.contains(&format!("战报 {}\n", truth[n - 1].0)));
+}
+
+#[test]
+fn replay_header_and_old_v1_files() {
+    let (tape, _) = record(-1);
+    let file = encode(&tape.bodies, tape.start).unwrap();
+    let dir = std::env::temp_dir().join(format!("p571-replay-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("t.p571");
+    std::fs::write(&path, &file).unwrap();
+    let m = project571_rs::replay::read_meta(&path).expect("v2 文件头");
+    assert_eq!((m.title.as_str(), m.blue.as_str(), m.red.as_str(), m.frames), ("复盘测试", "蓝", "红", tape.bodies.len()));
+    assert_eq!(m.protocol, PROTOCOL_VERSION);
+    // 旧的 v1（未压缩）文件照样能读
+    let mut v1 = b"P571REPLAY1\n".to_vec();
+    v1.push(tape.start as u8);
+    for b in &tape.bodies {
+        let mut n = b.len() as u64;
+        loop {
+            let byte = (n & 0x7f) as u8;
+            n >>= 7;
+            if n == 0 {
+                v1.push(byte);
+                break;
+            }
+            v1.push(byte | 0x80);
+        }
+        v1.extend_from_slice(b);
+    }
+    assert_eq!(decode(&v1).unwrap().0.len(), tape.bodies.len());
+    // 新版本录的文件：明确报错，不乱放
+    let newer = String::from_utf8_lossy(&file[..file.iter().skip(12).position(|&b| b == b'\n').unwrap() + 12]).replace(&format!("\"protocol\":{PROTOCOL_VERSION}"), "\"protocol\":999");
+    let mut f2 = newer.into_bytes();
+    f2.extend_from_slice(&file[file.iter().skip(12).position(|&b| b == b'\n').unwrap() + 12..]);
+    assert!(decode(&f2).unwrap_err().to_string().contains("新版本"));
+    let _ = std::fs::remove_dir_all(&dir);
 }

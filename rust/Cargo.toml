@@ -8,6 +8,7 @@ eframe = { version = "0.38.1", optional = true }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
 prost = "0.14.1"
+flate2 = "1.1.11"
 
 [profile.release]
 lto = "fat"

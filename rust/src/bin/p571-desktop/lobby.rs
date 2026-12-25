@@ -279,7 +279,11 @@ impl App {
                     }
                     for f in files {
                         let name = f.file_stem().and_then(|s| s.to_str()).unwrap_or("?").to_string();
-                        if ui.button(name).clicked() {
+                        let label = match super::replay::read_meta(&f) {
+                            Some(m) => format!("{}　{}", m.line(), m.saved.chars().take(10).collect::<String>()),
+                            None => name,
+                        };
+                        if ui.button(label).clicked() {
                             self.open_replay(&f, &ctx);
                             ui.close();
                         }

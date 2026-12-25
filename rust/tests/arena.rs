@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 fn start_match(size: i32, max_ticks: i32, tick_ms: u64) -> (String, thread::JoinHandle<MatchSummary>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
-    let cfg = MatchConfig { units_per_side: size, max_ticks, tick_ms, connect_timeout: Duration::from_secs(10), seed: Some((5, 7)) };
+    let cfg = MatchConfig { units_per_side: size, max_ticks, tick_ms, connect_timeout: Duration::from_secs(10), seed: Some((5, 7)), replay: None };
     (addr, thread::spawn(move || run_match(listener, &cfg).unwrap()))
 }
 
