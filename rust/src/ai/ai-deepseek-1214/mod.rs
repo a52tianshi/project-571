@@ -270,6 +270,8 @@ pub struct Ai {
     scouts: Vec<String>,
     /// 三个扇区（北/中/南）是否已判明敌军集火 → 收拢进阵地
     fortify: [bool; 3],
+    /// 整编后的战线间距：1=每行一个连（满编）；2/3=隔行/隔两行（兵力不足时收缩）
+    line_spacing: i32,
     /// 各扇区 14 格内可见敌连数
     sector_mass: [usize; 3],
     wings: Vec<Wing>,
@@ -561,6 +563,31 @@ impl Ai {
         let mut foe_cells: Vec<usize> = foe_units.keys().copied().collect();
         foe_cells.sort_unstable();
 
+        // ---- 换编/整编：每 64 回合按当前存活/位置重新分编
+        if w.tick % 64 == 0 {
+            if self.line_spacing == 0 {
+                self.line_spacing = 1;
+            }
+            self.refresh_org(w, me);
+            // 整编：步兵少于 45 连 → 隔行守（2 行 1 连）；少于 30 连 → 3 行 1 连；空出来的连进预备营
+            let alive_inf = w
+                .units
+                .iter()
+                .filter(|u| u.faction == me && u.strength > 0.0 && u.kind == UnitKind::Infantry)
+                .count() as i32;
+            let sp = if alive_inf < 30 { 3 } else if alive_inf < 45 { 2 } else { 1 };
+            if sp != self.line_spacing {
+                self.line_spacing = sp;
+                for k in 0..self.slots.len() {
+                    if (k as i32) % sp != 0 {
+                        if let Some(id) = self.slots[k].owner.take() {
+                            self.reserve.push(id);
+                        }
+                    }
+                }
+                self.refresh_org(w, me);
+            }
+        }
         // ---- 指挥链状态刷新（师 → 旅/团/营）
         self.update_states(w, &foe_units, &own_idx, my_hq, w.tick);
         // 指挥链快照（调试/回放用）：设了 DS_CHAIN_FILE 就每 8 回合把整棵树写进文件
@@ -568,7 +595,7 @@ impl Ai {
             if let Ok(path) = std::env::var("DS_CHAIN_FILE") {
                 if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
                     use std::io::Write;
-                    let _ = writeln!(f, "=== {} ===\n{}", w.tick, self.chain_report());
+                    let _ = writeln!(f, "=== {} ===\n{}", w.tick, self.chain_report(w));
                 }
             }
         }
@@ -693,7 +720,7 @@ impl Ai {
 
         // =============== 3. 一线团（隔行哨位） ===============
         for k in 0..self.slots.len() {
-            if self.slots[k].owner.is_some() {
+            if self.slots[k].owner.is_some() || (k as i32) % self.line_spacing.max(1) != 0 {
                 continue;
             }
             let cell = self.slots[k].pos;
@@ -1143,30 +1170,143 @@ impl Ai {
         orders
     }
 
-    /// 指挥链快照（调试/展示用）：每行一个建制单位，带层级缩进和当前状态。
-    pub fn chain_report(&self) -> String {
-        let mut out = String::new();
-        fn walk(forms: &[Formation], i: usize, depth: usize, out: &mut String) {
+    /// 换编：把在建制里的连刷新成当前还活着的；一线团三个营按哨位所在行重新切（北/中/南 各 1/3），
+    /// 预备营 = 还没编进作战建制的活步兵连。
+    fn refresh_org(&mut self, w: &World, me: Faction) {
+        let alive: Vec<String> = w
+            .units
+            .iter()
+            .filter(|u| u.faction == me && u.strength > 0.0)
+            .map(|u| u.id.clone())
+            .collect();
+        let is_alive = |id: &str| alive.iter().any(|a| a == id);
+        // 一线团按哨位行序分三段
+        let mut su: Vec<(i32, String)> = Vec::new();
+        for s in &self.slots {
+            if let Some(id) = &s.owner {
+                if is_alive(id.as_str()) {
+                    su.push((axial_to_offset(s.pos).1, id.clone()));
+                }
+            }
+        }
+        su.sort_by_key(|(r, _)| *r);
+        let n = su.len();
+        let a = n / 3;
+        let b = 2 * n / 3;
+        let north: Vec<String> = su[..a].iter().map(|(_, id)| id.clone()).collect();
+        let mid: Vec<String> = su[a..b].iter().map(|(_, id)| id.clone()).collect();
+        let south: Vec<String> = su[b..].iter().map(|(_, id)| id.clone()).collect();
+        for (idx, v) in [(3usize, north), (4, mid), (5, south)] {
+            if let Some(f) = self.forms.get_mut(idx) {
+                f.units = v;
+            }
+        }
+        let line: Vec<String> = [3usize, 4, 5]
+            .iter()
+            .flat_map(|&k| self.forms.get(k).map(|f| f.units.clone()).unwrap_or_default())
+            .collect();
+        if let Some(f) = self.forms.get_mut(2) {
+            f.units = line;
+        }
+        for idx in [1usize, 6, 7, 8] {
+            if let Some(f) = self.forms.get_mut(idx) {
+                f.units = f.units.iter().filter(|id| is_alive(id.as_str())).cloned().collect();
+            }
+        }
+        // 预备营 = 没编进作战建制的活步兵连（不含侦察连/炮兵）
+        let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for idx in [1usize, 2, 3, 4, 5, 6, 7, 8] {
+            if let Some(f) = self.forms.get(idx) {
+                for id in &f.units {
+                    used.insert(id.clone());
+                }
+            }
+        }
+        for id in &self.scouts {
+            used.insert(id.clone());
+        }
+        for id in &self.guns {
+            used.insert(id.clone());
+        }
+        let rest: Vec<String> = w
+            .units
+            .iter()
+            .filter(|u| u.faction == me && u.strength > 0.0 && u.kind == UnitKind::Infantry && !used.contains(&u.id))
+            .map(|u| u.id.clone())
+            .collect();
+        if let Some(f) = self.forms.get_mut(9) {
+            f.units = rest;
+        }
+    }
+
+    /// 状态的中文名（指挥链面板显示用）
+    pub fn state_cn(st: State) -> &'static str {
+        match st {
+            State::Command => "指挥",
+            State::AllOut => "总攻",
+            State::Garrison => "守备",
+            State::Hold => "固守",
+            State::Engage => "接敌",
+            State::Refit => "整补",
+            State::CounterPush => "反击",
+            State::Flank => "迂回",
+            State::Stage => "集结",
+            State::Assault => "强攻",
+            State::Regroup => "重整",
+            State::Reserve => "预备",
+            State::Reinforce => "增援",
+            State::Counter => "反冲击",
+            State::FirePrep => "炮火准备",
+            State::Support => "炮火支援",
+        }
+    }
+
+    /// 指挥链快照（调试/展示用）：每行一个建制单位，带层级缩进、中文状态、
+    /// 包含的全部连里「活着/编制」的步兵与炮兵数。
+    pub fn chain_report(&self, w: &World) -> String {
+        fn tally(f: &Formation, forms: &[Formation], w: &World, acc: &mut [i32; 4]) {
+            for id in &f.units {
+                if let Some(u) = w.units.iter().find(|u| &u.id == id) {
+                    let base = match u.kind {
+                        UnitKind::Infantry => 0,
+                        UnitKind::Artillery => 2,
+                    };
+                    acc[base + 1] += 1;
+                    if u.strength > 0.0 {
+                        acc[base] += 1;
+                    }
+                }
+            }
+            for &c in &f.children {
+                if c < forms.len() {
+                    tally(&forms[c], forms, w, acc);
+                }
+            }
+        }
+        fn walk(forms: &[Formation], i: usize, depth: usize, w: &World, out: &mut String) {
             let f = &forms[i];
+            let mut acc = [0i32; 4]; // 步活, 步编, 炮活, 炮编
+            tally(f, forms, w, &mut acc);
             out.push_str(&format!(
-                "{}{} (L{},上级{:?}) [{:?}] x{} 锚点({},{})\n",
+                "{}{} (L{},上级{:?}) [{}] 步{}/{} 炮{}/{} 锚点({},{})\n",
                 "  ".repeat(depth),
                 f.name,
                 f.level,
                 f.parent,
-                f.state,
-                f.units.len(),
+                Ai::state_cn(f.state),
+                acc[0], acc[1], acc[2], acc[3],
                 axial_to_offset(f.anchor).0,
                 axial_to_offset(f.anchor).1
             ));
             for &c in &f.children {
                 if c < forms.len() {
-                    walk(forms, c, depth + 1, out);
+                    walk(forms, c, depth + 1, w, out);
                 }
             }
         }
+        let mut out = String::new();
         if !self.forms.is_empty() {
-            walk(&self.forms, 0, 0, &mut out);
+            walk(&self.forms, 0, 0, w, &mut out);
         }
         out
     }
