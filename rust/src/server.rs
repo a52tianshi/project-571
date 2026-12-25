@@ -609,7 +609,7 @@ impl SideView {
         let events: Vec<_> = full.events.iter().filter(|e| seen(e.at)).map(|e| crate::arena::EventView { from: e.from.iter().copied().filter(|&f| seen(f)).collect(), ..e.clone() }).collect();
         if full.tick != self.last_tick {
             for e in &events {
-                self.logs.push_front(format!("[T+{:02}] {}", full.tick, e.summary));
+                self.logs.push_front(format!("[{}] {}", crate::engine::battle_clock(full.tick), e.summary));
             }
             self.logs.truncate(40);
         }

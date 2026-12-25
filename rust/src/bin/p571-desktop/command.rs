@@ -48,7 +48,7 @@ impl CommandSeat {
                         if !o.rejected.is_empty() {
                             let mut q = rj.lock().unwrap();
                             for r in o.rejected {
-                                q.push_back(format!("[T+{}] {r}", o.tick));
+                                q.push_back(format!("[{}] {r}", battle_clock(o.tick)));
                             }
                             while q.len() > 8 {
                                 q.pop_front();

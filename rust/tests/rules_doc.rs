@@ -6,6 +6,8 @@ fn rules_doc_matches_constants() {
     let doc = include_str!("../../docs/rules.md");
     let body = doc.split("<!-- consts:begin -->").nth(1).and_then(|s| s.split("<!-- consts:end -->").next()).expect("rules.md 缺少常量对照表标记");
     let actual: Vec<(&str, f64)> = vec![
+        ("SECONDS_PER_TICK", SECONDS_PER_TICK as f64),
+        ("BATTLE_START_HOUR", BATTLE_START_HOUR as f64),
         ("INFANTRY.max_strength", INFANTRY.max_strength),
         ("INFANTRY.attack", INFANTRY.attack),
         ("INFANTRY.defense", INFANTRY.defense),
@@ -42,6 +44,9 @@ fn rules_doc_matches_constants() {
         seen += 1;
     }
     assert_eq!(seen, actual.len(), "常量对照表应列出全部 {} 项", actual.len());
+    // 战场时钟
+    assert_eq!(battle_clock(199), "第1天 18:26");
+    assert_eq!(battle_elapsed(199), "12小时26分");
     // 堆叠效率表
     assert_eq!(stack_attack_efficiency(5), 0.28);
     assert_eq!(stack_attack_efficiency(6), 0.20);

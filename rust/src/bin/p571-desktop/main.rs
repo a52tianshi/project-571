@@ -745,7 +745,7 @@ impl App {
                     rs += u.strength;
                 }
             }
-            ui.heading(format!("T+{}  ·  {}", w.tick, w.title.trim_start_matches("571号")));
+            ui.heading(format!("{}（开战 {}）  ·  {}", battle_clock(w.tick), battle_elapsed(w.tick), w.title.trim_start_matches("571号")));
             // 对战服务器比赛中只收到一方视野内的敌军：敌方数字只是“看得见的”
             let fog_side = if self.room.is_some() && self.lobby.room(self.room.as_deref().unwrap_or("")).is_some_and(|r| r.state == "playing") { self.link.as_ref().map(|l| l.side) } else { None };
             let tag = |f: Faction| if fog_side.is_some_and(|s| s != f) { "看得见 " } else { "" };

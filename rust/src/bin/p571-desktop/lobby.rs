@@ -305,7 +305,7 @@ impl App {
                             ui.weak("vs");
                             ui.colored_label(RED_EDGE, seat_text(&r.red, &r.red_seat));
                         });
-                        ui.label(if r.state == "playing" { format!("第 {} 回合", r.tick) } else { format!("每方 {} 连", r.size) });
+                        ui.label(if r.state == "playing" { format!("开战 {}", project571_rs::engine::battle_elapsed(r.tick)) } else { format!("每方 {} 连", r.size) });
                         ui.label(speed_label(r.tick_ms));
                         ui.label(r.watchers.to_string());
                         if ui.button(if mine { "进入" } else { "观战" }).clicked() {

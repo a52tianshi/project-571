@@ -205,6 +205,26 @@ pub fn all_doctrines() -> Vec<DoctrineSpec> {
 
 pub const HEX_MOVE_COST: i32 = 6;
 
+/// 一回合的战场时间（秒）：步兵每小时行军 4 km、一格 500 m，走一格 7.5 分钟；步兵 2 回合走一格，所以一回合 3 分 45 秒。
+pub const SECONDS_PER_TICK: i32 = 225;
+/// 开战时刻：第 1 天 06:00。
+pub const BATTLE_START_HOUR: i32 = 6;
+
+/// 第 `tick` 回合的战场时钟，如 `第1天 18:26`。
+pub fn battle_clock(tick: i32) -> String {
+    let mins = BATTLE_START_HOUR * 60 + tick.max(0) * SECONDS_PER_TICK / 60;
+    format!("第{}天 {:02}:{:02}", mins / 1440 + 1, mins % 1440 / 60, mins % 60)
+}
+
+/// 开战到第 `tick` 回合过了多久，如 `12小时26分`。
+pub fn battle_elapsed(tick: i32) -> String {
+    let mins = tick.max(0) * SECONDS_PER_TICK / 60;
+    match (mins / 60, mins % 60) {
+        (0, m) => format!("{m}分"),
+        (h, m) => format!("{h}小时{m}分"),
+    }
+}
+
 /// 步兵远程火力相对其近战攻击力的折扣。
 pub const INFANTRY_FIRE_FACTOR: f64 = 0.5;
 
@@ -301,7 +321,7 @@ pub struct Unit {
     pub dug_ticks: i32,
 }
 
-/// 战壕是一个数值 0..=ENTRENCH_MAX（每个方向一个）：有部队停着就每回合 +1，满值 240 回合（一回合约 5 分钟，约 20 小时挖成完整阵地）。
+/// 战壕是一个数值 0..=ENTRENCH_MAX（每个方向一个）：有部队停着就每回合 +1，满值 240 回合（一回合 3 分 45 秒，15 小时挖成完整阵地）。
 pub const ENTRENCH_MAX: i32 = 240;
 /// 工事满值时减免的伤害比例，按伤害类型不同；数值不满时按比例线性折算：
 /// - 近战突击：满值减 45%（冲进壕沟肉搏，守方有利但挡不住）；
@@ -1007,7 +1027,7 @@ impl World {
             per_side: lay.per_side,
             scenario_title: format!("571号{}会战 · {} vs {} 攻占大本营或全歼", echelon_name(lay.per_side), lay.per_side, lay.per_side),
             scenario_desc: format!(
-                "{}×{} 战场，每个牌子为 1 个连（格宽约 500 m，一回合约 5 分钟）。双方各 {} 个步兵连 + {} 个炮兵连（共 {} 个连）。堆叠仅降攻击、防御不变；攻占敌方大本营或全歼对手获胜。",
+                "{}×{} 战场，每个牌子为 1 个连（格宽约 500 m，一回合 3 分 45 秒）。双方各 {} 个步兵连 + {} 个炮兵连（共 {} 个连）。堆叠仅降攻击、防御不变；攻占敌方大本营或全歼对手获胜。",
                 cols, rows, lay.inf, lay.art, lay.per_side * 2
             ),
             cols,
@@ -1082,12 +1102,12 @@ impl World {
         let total = lay.per_side * 2;
         if mode == GameMode::Eve {
             w.logs = vec![format!(
-                "[T+00] {} vs {} {}推演就绪（共 {} 个连）：蓝方【{}】 vs 红方【{}】。",
+                "[第1天 06:00] {} vs {} {}推演就绪（共 {} 个连）：蓝方【{}】 vs 红方【{}】。",
                 lay.per_side, lay.per_side, echelon_name(lay.per_side), total, blue_ai.name(), red_ai.name()
             )];
         } else {
             w.logs = vec![format!(
-                "[T+00] {} vs {} {}会战就绪：对手红方为【{}】。",
+                "[第1天 06:00] {} vs {} {}会战就绪：对手红方为【{}】。",
                 lay.per_side, lay.per_side, echelon_name(lay.per_side), red_ai.name()
             )];
         }
@@ -1229,7 +1249,7 @@ impl World {
     }
 
     fn add_log(&mut self, msg: String) {
-        let entry = format!("[T+{:02}] {}", self.tick, msg);
+        let entry = format!("[{}] {}", battle_clock(self.tick), msg);
         self.logs.insert(0, entry);
         if self.logs.len() > 60 {
             self.logs.truncate(60);
