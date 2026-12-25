@@ -270,6 +270,8 @@ pub struct Ai {
     guns: Vec<String>,
     intel: HashMap<String, Rec>,
     all_out: bool,
+    /// 最后一次看见敌军的回合
+    last_contact: i32,
     /// 指挥链：forms[0] 是师部，往下是旅/团/营，叶子节点挂着连。
     forms: Vec<Formation>,
 }
@@ -719,10 +721,20 @@ impl Ai {
         let own_str_total: f64 = w.units.iter().filter(|u| u.faction == me && u.strength > 0.0).map(|u| u.strength).sum();
         let vis_foe_units = w.units.iter().filter(|u| u.faction != me && u.strength > 0.0).count();
         let vis_foe_str: f64 = w.units.iter().filter(|u| u.faction != me && u.strength > 0.0).map(|u| u.strength).sum();
+        if vis_foe_units > 0 {
+            self.last_contact = w.tick;
+        }
+        // 只有兵力绝对优势且战场已清空/敌人少到个位数时才总攻（太松会在 800 回合被反杀）
+        let own_inf_n = w
+            .units
+            .iter()
+            .filter(|u| u.faction == me && u.strength > 0.0 && u.kind == UnitKind::Infantry)
+            .count();
         if !self.all_out
             && w.tick >= 1200
             && vis_foe_units <= 4
-            && own_str_total >= 3000.0
+            && own_str_total >= 1100.0
+            && own_inf_n >= 8
             && own_str_total >= 5.0 * vis_foe_str
         {
             self.all_out = true;
@@ -750,6 +762,8 @@ impl Ai {
             for &i in &squad {
                 decided[i] = true;
             }
+            // 修 bug：第 3 节已经给这批单位下过 hold/路径，必须清掉，否则两套命令逐回合互相覆盖 → move_progress 清零、原地不动
+            orders.retain(|o| !squad.iter().any(|&i| w.units[i].id == o.unit));
             if !squad.is_empty() {
                 let targets: Vec<Axial> = foe_cells
                     .iter()
@@ -882,7 +896,8 @@ impl Ai {
             .map(|r| (axial_to_offset(r.pos).0 - self.line_col).abs())
             .min()
             .unwrap_or(i32::MAX);
-        let gun_back = if foe_gap >= 6 { 4 } else { 8 };
+        let _ = foe_gap;
+        let gun_back = 9;
         let art_c = (hq_col + fwd * (self.line_col_distance().max(6) - gun_back)).clamp(2, w.cols - 3);
         let mut sum_r = 0.0;
         let mut sum_w = 0.0;
@@ -953,7 +968,7 @@ impl Ai {
                 if total <= 0.0 {
                     continue;
                 }
-                let mut sc = total * if has_art { 4.0 } else { 1.0 } + kills * if has_art { 15.0 } else { 8.0 };
+                let mut sc = total * if has_art { 12.0 } else { 1.0 } + kills * if has_art { 30.0 } else { 8.0 };
                 let d_hq = hex_distance(epos, my_hq);
                 if d_hq <= 13 {
                     sc += (14 - d_hq) as f64 * 8.0;
