@@ -1657,9 +1657,9 @@ fn load_chain(path: &std::path::Path) -> Option<std::collections::BTreeMap<i32, 
 
 fn state_color(st: &str) -> egui::Color32 {
     match st {
-        "接敌" | "反击" | "强攻" | "总攻" => egui::Color32::from_rgb(235, 130, 80),
+        "接敌" | "反击" | "强攻" | "总攻" | "出击" => egui::Color32::from_rgb(235, 130, 80),
         "迂回" | "集结" | "重整" => egui::Color32::from_rgb(160, 130, 230),
-        "整补" | "增援" | "反冲击" => egui::Color32::from_rgb(110, 200, 150),
+        "整补" | "休整" | "增援" | "反冲击" => egui::Color32::from_rgb(110, 200, 150),
         "守备" | "固守" | "预备" => egui::Color32::from_rgb(120, 170, 220),
         _ => egui::Color32::from_rgb(150, 165, 180),
     }
