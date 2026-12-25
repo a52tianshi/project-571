@@ -2,7 +2,7 @@
 //! 在本机启动两个 p571-bot 指挥官连进这个房间，两边都到齐就开局；打完打印结果，可连打多局。
 //! 观众用桌面客户端进大厅、点这个房间观战。
 //!
-//! 用法：p571-arena --blue lab-gpt --red lab-claude [--server 157.10.162.210:5710] [--room 名字]
+//! 用法：p571-arena --blue ai-gpt --red ai-claude [--server 157.10.162.210:5710] [--room 名字]
 //!       [--size 100] [--tick-ms 200] [--games 1]
 use project571_rs::arena::{builtin_ai_name, ClientMsg, ServerMsg};
 use project571_rs::wire::{encode_client, ServerReader};

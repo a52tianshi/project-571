@@ -1,4 +1,4 @@
-//! AI 擂台选手「Hermes」（id: `lab-hermes`）第二轮：纵深防御 + 双翼极边钳击 + 机动预备队。
+//! AI 擂台选手「Hermes」（id: `ai-hermes`（旧名 `lab-hermes`））第二轮：纵深防御 + 双翼极边钳击 + 机动预备队。
 //!
 //! 结构：
 //! 1. **大本营刺猬阵**：2 个连叠在大本营格上 + 6 个连占满大本营 6 个邻格（隔一格一个展开连的空间留给自己人
@@ -22,8 +22,10 @@ use crate::engine::*;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 
-pub const ID: &str = "lab-hermes";
-pub const NAME: &str = "Hermes";
+pub const ID: &str = "ai-hermes";
+/// 写这个 AI 的模型。
+pub const MODEL: &str = "DeepSeek V4.1 Flash";
+pub const NAME: &str = "ai-hermes（DeepSeek V4.1 Flash）";
 
 /// 情报（记忆）保留回合数。
 const INTEL_TTL: i32 = 70;

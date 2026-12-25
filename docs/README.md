@@ -11,4 +11,5 @@
 5. [程序架构](./architecture-and-storage.md)：本体 / 指挥官 / 桌面客户端三类进程。
 6. [对战协议](./protocol.md)：TCP + protobuf，命令语义、坐标换算、迷雾与示例指挥官。
 7. [对战服务器](./server.md)：房间、大厅、防作弊、监控后台与部署。
-8. [复盘与战报](./replay.md)：客户端导出 / 打开复盘、拖动进度，`p571-match --replay` 批量录，Markdown 战报。
+8. [AI 目录](../rust/src/ai/README.md)：全部 AI（内置初级 / 中级 / 高级与各流派、四个大模型写的擂台选手）一个 AI 一个文件夹，谁写的、怎么打、最新成绩。
+9. [复盘与战报](./replay.md)：客户端导出 / 打开复盘、拖动进度，`p571-match --replay` 批量录，Markdown 战报。

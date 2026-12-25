@@ -1,4 +1,4 @@
-//! AI 擂台选手「Gemini」（id: `lab-gemini`）—— 第二轮进化版。
+//! AI 擂台选手「Gemini」（id: `ai-gemini`（旧名 `lab-gemini`））—— 第二轮进化版。
 //!
 //! 核心架构：「全域展开控制网 + 纵深侦察哨 + 步炮双机动预备队 + 引擎克隆多回合前瞻推演 + 匈牙利最优分配」
 //! 1. 全幅视野与隔格展开控制区防线（ZOC Screen & Recon Net）：
@@ -26,8 +26,10 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
-pub const ID: &str = "lab-gemini";
-pub const NAME: &str = "Gemini";
+pub const ID: &str = "ai-gemini";
+/// 写这个 AI 的模型。
+pub const MODEL: &str = "Gemini 4 Carbon";
+pub const NAME: &str = "ai-gemini（Gemini 4 Carbon）";
 
 // ---- 战略与兵力编组常量
 const SCOUT_KEEP_DIST: i32 = 7;

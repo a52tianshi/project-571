@@ -1,6 +1,6 @@
 # 可选战术 AI 流派与决策逻辑
 
-对应源码：`rust/src/engine.rs`（`doctrine_weights`、`run_faction_ai`）；作为独立进程出招见 `rust/src/bin/p571-bot.rs`。
+所有 AI 都在 [`rust/src/ai/`](../rust/src/ai/)，一个 AI 一个文件夹，每个文件夹有 README（谁写的、怎么打、成绩），总表见 [AI 目录](../rust/src/ai/README.md)。内置五个流派在 `ai-doctrines/`（`doctrine_weights`、`run_faction_ai`）；作为独立进程出招见 `rust/src/bin/p571-bot.rs`。
 
 蓝方、红方可以各自指定任意一个自带 AI（列表见 [规则总览](./rules.md) 第 10 节），用来测试流派克制与阵型演化。
 
@@ -60,7 +60,7 @@ $$\text{Score}(u \to e) = 140 - w_{\text{dist}} \cdot d(u, e) + w_{\text{wound}}
 
 ## 新 AI：合围歼灭（`encircle`）
 
-独立实现于 `rust/src/encircle.rs`，只读局面、输出命令，与上面五个流派的代码互不依赖。桌面程序和 `p571-bot --doctrine encircle` 都可以选它。
+独立实现于 `rust/src/ai/ai-encircle/`，只读局面、输出命令，与上面五个流派的代码互不依赖。桌面程序和 `p571-bot --doctrine encircle` 都可以选它。
 
 ### 依据的规则事实
 
@@ -150,7 +150,7 @@ $$\text{Score}(u \to e) = 140 - w_{\text{dist}} \cdot d(u, e) + w_{\text{wound}}
 
 ## 新 AI：侦察集中（`recon`）
 
-代码在 `rust/src/recon.rs`。它在合围歼灭外面加一层战略决策，接敌后的战术（列阵、冲击、包围、步炮协同、守军、偷袭小队）全部沿用合围歼灭。
+代码在 `rust/src/ai/ai-recon/`。它在合围歼灭外面加一层战略决策，接敌后的战术（列阵、冲击、包围、步炮协同、守军、偷袭小队）全部沿用合围歼灭。
 
 - **侦察**：开局从前排抽步兵连数的 1/15（3～10 个连）当侦察兵，分到地图上均匀分布的几条航道向敌方推进。侦察兵与敌军保持 7 格（在 10 格视野内、在近战外），敌人逼近到 5 格内就后退。看到的敌军记进情报，记忆 120 回合。
 - **选主攻地段**：满足任一条件就选点：见过敌军总数的一半；敌军进入主力 14 格内；到第 70 回合。
@@ -196,7 +196,7 @@ $$\text{Score}(u \to e) = 140 - w_{\text{dist}} \cdot d(u, e) + w_{\text{wound}}
 
 ## cq战线（`cqline`，用户设计）
 
-正面一条连续战线死守，两翼绕到敌后夺大本营。代码在 `rust/src/frontline.rs`。
+正面一条连续战线死守，两翼绕到敌后夺大本营。代码在 `rust/src/ai/ai-cqline/`。
 
 **编制（三三制，只在 AI 内部用）**：4 个连一个营，3 个营一个团，2 个团一个旅。100 档 80 个步兵连 = 20 个营 = 6 个团 + 2 个独立营；20 个炮兵连 = 5 个炮兵营。
 

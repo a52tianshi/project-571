@@ -208,8 +208,12 @@ A > D：  损失 = max(1.5, 0.14·D + 0.38·(A−D)) × 0.15
 | `dispersed` | 严禁堆叠·扇形包抄 | 避免同格拥挤，两翼散开多路夹击 |
 | `attrition` | 稳扎护炮·集火残血 | 步兵贴着己方炮阵防守反击，优先收割残血 |
 | `counter` | 机动防御·集火反击 | 敌军逼近前原地待命，炮兵专轰扎堆的格子 |
+| `ai-claude` | ai-claude（Claude Opus 5.5） | 擂台选手：隔一行一连的展开防线 + 三群机动预备队，安静到 700 回合再出击 |
+| `ai-gpt` | ai-gpt（gpt-6.2-sol） | 擂台选手：警戒线掩护机动兵团，每 4 回合重新分配任务 |
+| `ai-gemini` | ai-gemini（Gemini 4 Carbon） | 擂台选手：隔格控制网 + 侦察哨 + 双机动预备队，克隆局面推演 8 回合选方案 |
+| `ai-hermes` | ai-hermes（DeepSeek V4.1 Flash） | 擂台选手：大本营刺猬阵 + 隔行控制区战线 + 双翼极边钳击 |
 
-各 AI 的做法和对战数据见 [AI](./ai-opponent.md)。
+每个 AI 一个文件夹（`rust/src/ai/ai-*/`，各有 README），总表和最新成绩见 [AI 目录](../rust/src/ai/README.md)；更早的设计与实测见 [AI](./ai-opponent.md)。
 
 ---
 

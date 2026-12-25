@@ -1384,13 +1384,13 @@ pub struct BotSummary {
 /// 自带 AI 的“大脑”：内置五个流派之一，或独立实现的新 AI。
 pub enum Brain {
     Doctrine(Doctrine),
-    Encircle(crate::encircle::Encircle),
-    Recon(Box<crate::recon::Recon>),
-    Frontline(Box<crate::frontline::Frontline>),
-    LabClaude(Box<crate::lab::claude::Ai>),
-    LabGpt(Box<crate::lab::gpt::Ai>),
-    LabGemini(Box<crate::lab::gemini::Ai>),
-    LabHermes(Box<crate::lab::hermes::Ai>),
+    Encircle(crate::ai::encircle::Encircle),
+    Recon(Box<crate::ai::recon::Recon>),
+    Frontline(Box<crate::ai::frontline::Frontline>),
+    AiClaude(Box<crate::ai::claude::Ai>),
+    AiGpt(Box<crate::ai::gpt::Ai>),
+    AiGemini(Box<crate::ai::gemini::Ai>),
+    AiHermes(Box<crate::ai::hermes::Ai>),
 }
 
 impl Brain {
@@ -1401,10 +1401,10 @@ impl Brain {
             Brain::Encircle(e) => e.plan(local, me),
             Brain::Recon(r) => r.plan(local, me),
             Brain::Frontline(f) => f.plan(local, me),
-            Brain::LabClaude(a) => a.plan(local, me),
-            Brain::LabGpt(a) => a.plan(local, me),
-            Brain::LabGemini(a) => a.plan(local, me),
-            Brain::LabHermes(a) => a.plan(local, me),
+            Brain::AiClaude(a) => a.plan(local, me),
+            Brain::AiGpt(a) => a.plan(local, me),
+            Brain::AiGemini(a) => a.plan(local, me),
+            Brain::AiHermes(a) => a.plan(local, me),
         }
     }
 }
@@ -1421,7 +1421,7 @@ impl From<Doctrine> for Brain {
 pub const DIFFICULTY_TIERS: [(&str, &str, &str); 3] = [
     ("easy", "初级 AI", "attrition"),
     ("medium", "中级 AI", "counter"),
-    ("hard", "高级 AI", crate::encircle::ID),
+    ("hard", "高级 AI", crate::ai::encircle::ID),
 ];
 
 /// 界面下拉框列出的自带 AI：只有三档难度。
@@ -1432,39 +1432,40 @@ pub fn builtin_ais() -> Vec<(&'static str, &'static str)> {
 /// 全部自带 AI（三档难度 + 具体实现：合围歼灭、侦察集中、内置五个流派）。命令行 `--doctrine` 都认。
 pub fn all_builtin_ais() -> Vec<(&'static str, &'static str)> {
     let mut v = builtin_ais();
-    v.push((crate::encircle::ID, crate::encircle::NAME));
-    v.push((crate::recon::ID, crate::recon::NAME));
-    v.push((crate::frontline::ID, crate::frontline::NAME));
-    v.push((crate::lab::claude::ID, crate::lab::claude::NAME));
-    v.push((crate::lab::gpt::ID, crate::lab::gpt::NAME));
-    v.push((crate::lab::gemini::ID, crate::lab::gemini::NAME));
-    v.push((crate::lab::hermes::ID, crate::lab::hermes::NAME));
+    v.push((crate::ai::encircle::ID, crate::ai::encircle::NAME));
+    v.push((crate::ai::recon::ID, crate::ai::recon::NAME));
+    v.push((crate::ai::frontline::ID, crate::ai::frontline::NAME));
+    v.push((crate::ai::claude::ID, crate::ai::claude::NAME));
+    v.push((crate::ai::gpt::ID, crate::ai::gpt::NAME));
+    v.push((crate::ai::gemini::ID, crate::ai::gemini::NAME));
+    v.push((crate::ai::hermes::ID, crate::ai::hermes::NAME));
     v.extend(Doctrine::ALL.iter().map(|d| (d.id(), d.name())));
     v
 }
 
 /// 难度档 ID 换成它背后的具体 AI ID；其它 ID 原样返回。
 pub fn resolve_ai(id: &str) -> &str {
+    let id = crate::ai::canonical_id(id);
     DIFFICULTY_TIERS.iter().find(|t| t.0 == id).map(|t| t.2).unwrap_or(id)
 }
 
 /// 按 ID 取自带 AI 的大脑；未知 ID 返回 None。
 pub fn brain_by_id(id: &str) -> Option<Brain> {
     let id = resolve_ai(id);
-    if id == crate::encircle::ID {
-        return Some(Brain::Encircle(crate::encircle::Encircle::new()));
+    if id == crate::ai::encircle::ID {
+        return Some(Brain::Encircle(crate::ai::encircle::Encircle::new()));
     }
-    if id == crate::recon::ID {
-        return Some(Brain::Recon(Box::new(crate::recon::Recon::new())));
+    if id == crate::ai::recon::ID {
+        return Some(Brain::Recon(Box::new(crate::ai::recon::Recon::new())));
     }
-    if id == crate::frontline::ID {
-        return Some(Brain::Frontline(Box::new(crate::frontline::Frontline::new())));
+    if id == crate::ai::frontline::ID {
+        return Some(Brain::Frontline(Box::new(crate::ai::frontline::Frontline::new())));
     }
     match id {
-        crate::lab::claude::ID => return Some(Brain::LabClaude(Box::default())),
-        crate::lab::gpt::ID => return Some(Brain::LabGpt(Box::default())),
-        crate::lab::gemini::ID => return Some(Brain::LabGemini(Box::default())),
-        crate::lab::hermes::ID => return Some(Brain::LabHermes(Box::default())),
+        crate::ai::claude::ID => return Some(Brain::AiClaude(Box::default())),
+        crate::ai::gpt::ID => return Some(Brain::AiGpt(Box::default())),
+        crate::ai::gemini::ID => return Some(Brain::AiGemini(Box::default())),
+        crate::ai::hermes::ID => return Some(Brain::AiHermes(Box::default())),
         _ => {}
     }
     Doctrine::parse(id).map(Brain::Doctrine)
@@ -1472,6 +1473,7 @@ pub fn brain_by_id(id: &str) -> Option<Brain> {
 
 /// 自带 AI 的显示名称（含具体实现的 ID）。
 pub fn builtin_ai_name(id: &str) -> Option<&'static str> {
+    let id = crate::ai::canonical_id(id);
     all_builtin_ais().into_iter().find(|(i, _)| *i == id).map(|(_, n)| n)
 }
 

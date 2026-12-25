@@ -4,8 +4,10 @@ use crate::engine::*;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 
-pub const ID: &str = "lab-gpt";
-pub const NAME: &str = "GPT";
+pub const ID: &str = "ai-gpt";
+/// 写这个 AI 的模型。
+pub const MODEL: &str = "gpt-6.2-sol";
+pub const NAME: &str = "ai-gpt（gpt-6.2-sol）";
 
 #[derive(Default)]
 pub struct Ai {

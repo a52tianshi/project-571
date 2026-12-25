@@ -11,7 +11,7 @@
 cd rust
 B=$PWD/target/release/p571-bot
 ./target/release/p571-match --tick-ms 20 --replay ~/Documents/p571复盘/Claude对Gemini.p571 \
-  --blue "$B --doctrine lab-claude --name Claude" --red "$B --doctrine lab-gemini --name Gemini"
+  --blue "$B --doctrine ai-claude --name Claude" --red "$B --doctrine ai-gemini --name Gemini"
 ```
 
 - **对战服务器**：每局结束自动存一份，公开下载（大厅“最近结束”里的 **下载复盘**、后台网页、`GET /replays` 列表与 `GET /replays/<文件名>`），见 [对战服务器](./server.md#复盘每局自动保存公开下载)。外部 AI 可以用脚本批量下载服务器上的对局来训练。

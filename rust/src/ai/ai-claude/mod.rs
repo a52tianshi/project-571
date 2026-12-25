@@ -1,4 +1,4 @@
-//! AI 擂台选手「Claude」（id: `lab-claude`）。会战部分沿用「合围歼灭」（encircle.rs）的战术层，外面加了一层战略：
+//! AI 擂台选手「Claude」（id: `ai-claude`（旧名 `lab-claude`））。会战部分沿用「合围歼灭」（encircle.rs）的战术层，外面加了一层战略：
 //!
 //! 1. 突击队（胜负手）：开局抽 1/7 步兵（11 个连）沿己方左手边的地图边缘（离边 6 行，在敌军主力视野外）绕到
 //!    敌方大本营侧后，在 12 行外集结，到齐后各占大本营的一个相邻格同时夹击（6 路夹击每回合能打掉守军约 30 兵力）。
@@ -18,8 +18,10 @@ use crate::engine::*;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 
-pub const ID: &str = "lab-claude";
-pub const NAME: &str = "Claude";
+pub const ID: &str = "ai-claude";
+/// 写这个 AI 的模型。
+pub const MODEL: &str = "Claude Opus 5.5";
+pub const NAME: &str = "ai-claude（Claude Opus 5.5）";
 
 /// 列阵距离：离最近敌军这么远时停下等主力（敌步兵射程 2，留一格余量）。
 const STAGE_DIST: i32 = 4;
