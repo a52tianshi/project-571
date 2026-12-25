@@ -1,6 +1,7 @@
 pub mod arena;
 pub mod encircle;
 pub mod recon;
+pub mod replay;
 pub mod frontline;
 pub mod lab;
 pub mod server;

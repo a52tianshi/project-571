@@ -26,6 +26,7 @@
 //!   --connect 127.0.0.1:5800：不启动本体，连接一个已在运行的 `p571-match --host`
 //!   --server 地址:端口：大厅默认连的对战服务器（默认 571 官方服务器）
 //!   --watch 房间名：启动后直接进对战服务器的这个房间观战（配合 --view red 以红方视角）
+//!   --replay 文件.p571：打开复盘（对局中点“导出复盘”存下的文件，默认在 ~/Documents/p571复盘）
 //!   --rules：启动时打开规则窗口（规则页编译在程序里，不联网也能看）
 //!   --local：跳过大厅，直接本机对战（给了 --play / --demo / --record / --connect / --blue-cmd 等本机参数时也是）
 
@@ -41,6 +42,7 @@ use std::time::Instant;
 
 mod command;
 mod lobby;
+mod replay;
 mod rules;
 mod view3d;
 use lobby::{speed_label, LobbyUi, SPEEDS};
@@ -291,7 +293,12 @@ fn spawn_host(o: &Opts) -> io::Result<(Child, String)> {
 /// 观众连接：读线程把最新局面放进 `latest`，界面线程取用；控制命令直接写 socket。
 struct Link {
     addr: String,
-    writer: TcpStream,
+    /// 连游戏本体 / 服务器时是 socket；放复盘时为 None，控制命令改发给复盘线程
+    writer: Option<TcpStream>,
+    /// 录下收到的每一帧，用来导出复盘和战报
+    tape: Arc<Mutex<replay::Tape>>,
+    /// 放复盘：控制通道与进度
+    replay: Option<(std::sync::mpsc::Sender<replay::Cmd>, Arc<Mutex<replay::Progress>>)>,
     latest: Arc<Mutex<Option<Arc<WatchFrame>>>>,
     lost: Arc<Mutex<Option<String>>>,
     child: Option<Child>,
@@ -327,17 +334,21 @@ impl Link {
         let latest = Arc::new(Mutex::new(None));
         let lost = Arc::new(Mutex::new(None));
         let owner = Arc::new(AtomicBool::new(false));
-        let (latest_r, lost_r, owner_r) = (latest.clone(), lost.clone(), owner.clone());
+        let tape = Arc::new(Mutex::new(replay::Tape::default()));
+        let (latest_r, lost_r, owner_r, tape_r) = (latest.clone(), lost.clone(), owner.clone(), tape.clone());
         std::thread::spawn(move || {
             let mut reader = project571_rs::wire::ServerReader::new(BufReader::with_capacity(1 << 20, stream));
             loop {
-                match reader.next() {
-                    Ok(Some(ServerMsg::Frame(f))) => {
+                match reader.next_raw().map(|o| o.map(|(body, m)| (Some(body), m))) {
+                    Ok(Some((body, ServerMsg::Frame(f)))) => {
+                        if let Some(body) = body {
+                            tape_r.lock().unwrap().push(body, f.tick);
+                        }
                         *latest_r.lock().unwrap() = Some(Arc::new(f));
                         ctx.request_repaint();
                     }
-                    Ok(Some(ServerMsg::WatchRole { owner, .. })) => owner_r.store(owner, Ordering::Relaxed),
-                    Ok(Some(ServerMsg::End { reason, .. })) => *lost_r.lock().unwrap() = Some(reason),
+                    Ok(Some((_, ServerMsg::WatchRole { owner, .. }))) => owner_r.store(owner, Ordering::Relaxed),
+                    Ok(Some((_, ServerMsg::End { reason, .. }))) => *lost_r.lock().unwrap() = Some(reason),
                     Ok(Some(_)) => {}
                     Ok(None) => break,
                     Err(e) => {
@@ -357,17 +368,72 @@ impl Link {
             ClientMsg::Watch { side: Some(f), .. } => *f,
             _ => Faction::Blue,
         };
-        Ok(Link { addr: addr.to_string(), writer, latest, lost, child, owner, side })
+        Ok(Link { addr: addr.to_string(), writer: Some(writer), tape, replay: None, latest, lost, child, owner, side })
+    }
+
+    /// 打开一个复盘文件来放。
+    fn replay(path: &std::path::Path, ctx: egui::Context) -> io::Result<Link> {
+        let (bodies, start) = replay::decode(&std::fs::read(path)?)?;
+        let latest = Arc::new(Mutex::new(None));
+        let progress = Arc::new(Mutex::new(replay::Progress::default()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tape = Arc::new(Mutex::new(replay::Tape::default()));
+        {
+            let mut t = tape.lock().unwrap();
+            t.bodies = bodies.clone();
+            t.start = start;
+        }
+        replay::spawn_player(replay::Player::new(bodies, start), latest.clone(), progress.clone(), rx, ctx);
+        Ok(Link {
+            addr: path.display().to_string(),
+            writer: None,
+            tape,
+            replay: Some((tx, progress)),
+            latest,
+            lost: Arc::new(Mutex::new(None)),
+            child: None,
+            owner: Arc::new(AtomicBool::new(true)),
+            side: Faction::Blue,
+        })
+    }
+
+    fn is_replay(&self) -> bool {
+        self.replay.is_some()
     }
 
     fn send(&mut self, cmd: Control) {
-        let _ = self.writer.write_all(&project571_rs::wire::encode_client(&ClientMsg::Control { cmd }));
+        if let Some((tx, _)) = &self.replay {
+            let c = match cmd {
+                Control::Pause => replay::Cmd::Pause,
+                Control::Resume => replay::Cmd::Resume,
+                Control::Speed { tick_ms } => replay::Cmd::Speed(tick_ms),
+                Control::Step { n } => replay::Cmd::Step(n),
+                Control::Reset { .. } => replay::Cmd::Seek(0),
+                _ => return,
+            };
+            let _ = tx.send(c);
+            return;
+        }
+        if let Some(w) = self.writer.as_mut() {
+            let _ = w.write_all(&project571_rs::wire::encode_client(&ClientMsg::Control { cmd }));
+        }
+    }
+
+    /// 导出最近一局的复盘和战报。
+    fn export(&self) -> io::Result<(std::path::PathBuf, std::path::PathBuf)> {
+        let t = self.tape.lock().unwrap();
+        if t.frames() == 0 {
+            return Err(io::Error::other("还没有录到画面"));
+        }
+        replay::export(&t.bodies, t.start)
     }
 }
 
 impl Drop for Link {
     fn drop(&mut self) {
-        let _ = self.writer.shutdown(std::net::Shutdown::Both);
+        if let Some(w) = self.writer.as_ref() {
+            let _ = w.shutdown(std::net::Shutdown::Both);
+        }
         if let Some(mut c) = self.child.take() {
             let _ = c.kill(); // 本体关闭时会一并关掉它启动的指挥官进程
             let _ = c.wait();
@@ -395,6 +461,8 @@ struct App {
     frame: Option<Arc<WatchFrame>>,
     anim: Anim,
     error: Option<String>,
+    /// 一般提示（如导出复盘成功，文件在哪）
+    notice: Option<String>,
     size: i32,
     cam: Camera,
     fit_pending: bool,
@@ -464,8 +532,13 @@ impl App {
         install_cjk_font(&cc.egui_ctx);
         apply_theme(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
-        let local = opts.local_mode();
-        let (link, error) = if local {
+        let local = opts.local_mode() || opts.replay.is_some();
+        let (link, error) = if let Some(path) = &opts.replay {
+            match Link::replay(std::path::Path::new(path), ctx.clone()) {
+                Ok(l) => (Some(l), None),
+                Err(e) => (None, Some(format!("打不开复盘 {path}：{e}"))),
+            }
+        } else if local {
             let link = match &opts.connect {
                 Some(addr) => Link::connect(addr, None, ctx.clone()),
                 None => spawn_host(opts).and_then(|(child, addr)| Link::connect(&addr, Some(child), ctx.clone())),
@@ -491,6 +564,7 @@ impl App {
             frame: None,
             anim: Anim::default(),
             error,
+            notice: None,
             size: opts.size,
             cam: Camera { center: Vec2::ZERO, zoom: 1.0 },
             fit_pending: true,
@@ -551,6 +625,21 @@ impl App {
         self.ctrl_tick = 0;
     }
 
+    /// 打开一个复盘文件来看。
+    fn open_replay(&mut self, path: &std::path::Path, ctx: &egui::Context) {
+        self.reset_view();
+        self.cmd = command::Command::default();
+        match Link::replay(path, ctx.clone()) {
+            Ok(l) => {
+                self.link = Some(l);
+                self.room = None;
+                self.perspective = None;
+                self.screen = Screen::Game;
+            }
+            Err(e) => self.error = Some(format!("打不开复盘 {}：{e}", path.display())),
+        }
+    }
+
     /// 大厅里点“本机对战”：在本机启动游戏本体。
     fn start_local(&mut self, ctx: &egui::Context) {
         self.reset_view();
@@ -584,6 +673,9 @@ impl App {
         let playing = !online || self.room.as_deref().and_then(|r| self.lobby.room(r)).is_some_and(|r| r.state == "playing");
         let mut back = false;
         let mut switch_side: Option<Faction> = None;
+        let replaying = self.link.as_ref().is_some_and(|l| l.is_replay());
+        let mut seek: Option<usize> = None;
+        let mut export = false;
         ui.horizontal_wrapped(|ui| {
             if ui.button("← 大厅").clicked() {
                 back = true;
@@ -617,7 +709,27 @@ impl App {
                 cmds.push(Control::Step { n: 1 });
             }
             ui.separator();
-            if !online {
+            if replaying {
+                // 复盘进度条：拖动跳到任意时刻
+                let p = self.link.as_ref().and_then(|l| l.replay.as_ref()).map(|(_, p)| *p.lock().unwrap()).unwrap_or_default();
+                let mut pos = p.pos;
+                ui.label("复盘");
+                let max = p.total.saturating_sub(1).max(1);
+                if ui.add(egui::Slider::new(&mut pos, 0..=max).show_value(false)).changed() {
+                    seek = Some(pos);
+                }
+                ui.weak(format!("{} / {}", battle_clock(p.tick), battle_clock(p.last_tick)));
+                if ui.button("⏮ 从头").clicked() {
+                    seek = Some(0);
+                }
+                if ui.button("导出战报").on_hover_text("把这个复盘生成 Markdown 战报，存在复盘文件旁边").clicked() {
+                    export = true;
+                }
+            } else if ui.button("导出复盘").on_hover_text(format!("把这一局存成复盘文件和 Markdown 战报，放在 {}", replay::replay_dir().display())).clicked() {
+                export = true;
+            }
+            ui.separator();
+            if !online && !replaying {
             ui.label("规模");
             egui::ComboBox::from_id_salt("size").selected_text(format!("{0} vs {0}", self.size)).show_ui(ui, |ui| {
                 for n in [50, 100, 250, 500, 1000, 2500] {
@@ -668,6 +780,24 @@ impl App {
         for c in cmds {
             self.send(c);
         }
+        if let Some(k) = seek {
+            if let Some((tx, _)) = self.link.as_ref().and_then(|l| l.replay.as_ref()) {
+                let _ = tx.send(replay::Cmd::Seek(k));
+            }
+        }
+        if export {
+            if let Some(l) = self.link.as_ref() {
+                let r = if l.is_replay() {
+                    replay::export_report_for(std::path::Path::new(&l.addr)).map(|p| format!("战报已导出：{}", p.display()))
+                } else {
+                    l.export().map(|(a, b)| format!("复盘已导出：{}\n战报：{}", a.display(), b.display()))
+                };
+                match r {
+                    Ok(msg) => self.notice = Some(msg),
+                    Err(e) => self.error = Some(format!("导出失败：{e}")),
+                }
+            }
+        }
         if back {
             let ctx = ui.ctx().clone();
             self.back_to_lobby(&ctx);
@@ -683,6 +813,15 @@ impl App {
         egui::ScrollArea::vertical().show(ui, |ui| {
             if let Some(err) = &self.error {
                 ui.colored_label(ERROR, err);
+                ui.separator();
+            }
+            if let Some(n) = self.notice.clone() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(Color32::from_rgb(120, 200, 140), n);
+                    if ui.small_button("✕").clicked() {
+                        self.notice = None;
+                    }
+                });
                 ui.separator();
             }
             if let Some(room) = self.room.clone() {
@@ -770,7 +909,11 @@ impl App {
                 ui.label(format!("大本营：蓝 ({bc},{br}) / 红 ({rc},{rr})；视野 {} 格（{} km）", w.vision_range, w.vision_range as f32 * 0.5));
             }
             if let Some(l) = &self.link {
-                ui.weak(format!("游戏本体 {}{}", l.addr, if l.child.is_some() { "（由本程序启动）" } else { "" }));
+                if l.is_replay() {
+                    ui.weak(format!("复盘文件 {}", l.addr));
+                } else {
+                    ui.weak(format!("游戏本体 {}{}", l.addr, if l.child.is_some() { "（由本程序启动）" } else { "" }));
+                }
             }
             if let Some(f) = w.winner {
                 ui.colored_label(SELECT, format!("{} 胜：{}", if f == Faction::Blue { "蓝方" } else { "红方" }, w.win_reason));
@@ -1551,6 +1694,8 @@ struct Opts {
     local: bool,
     /// 启动后直接进这个房间观战
     watch: Option<String>,
+    /// 启动即打开这个复盘文件
+    replay: Option<String>,
 }
 
 impl Opts {
@@ -1561,7 +1706,7 @@ impl Opts {
 }
 
 fn parse_opts() -> Opts {
-    let mut o = Opts { size: 100, blue: "hard".into(), red: "medium".into(), speed_ms: 1000.0, play: false, blue_cmd: None, red_cmd: None, connect: None, flat: false, view: None, demo: false, record: None, record_size: None, record_until_end: false, window: None, cam_zoom: 1.0, cam_yaw: 0.0, cam_hq: false, screenshot: None, server: None, local: false, watch: None, rules: false };
+    let mut o = Opts { size: 100, blue: "hard".into(), red: "medium".into(), speed_ms: 1000.0, play: false, blue_cmd: None, red_cmd: None, connect: None, flat: false, view: None, demo: false, record: None, record_size: None, record_until_end: false, window: None, cam_zoom: 1.0, cam_yaw: 0.0, cam_hq: false, screenshot: None, server: None, local: false, watch: None, replay: None, rules: false };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -1576,6 +1721,7 @@ fn parse_opts() -> Opts {
             "--connect" => o.connect = Some(v),
             "--server" => o.server = Some(v),
             "--watch" => o.watch = Some(v),
+            "--replay" => o.replay = Some(v),
             "--rules" => {
                 o.rules = true;
                 i += 1;

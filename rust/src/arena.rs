@@ -836,11 +836,13 @@ pub struct MatchConfig {
     /// 等待两名指挥官连入的时限。
     pub connect_timeout: Duration,
     pub seed: Option<(u64, u64)>,
+    /// 给了就把整局录成复盘文件（旁边再生成一份 Markdown 战报）。
+    pub replay: Option<std::path::PathBuf>,
 }
 
 impl Default for MatchConfig {
     fn default() -> Self {
-        MatchConfig { units_per_side: DEFAULT_UNITS_PER_SIDE, max_ticks: 2000, tick_ms: 100, connect_timeout: Duration::from_secs(60), seed: None }
+        MatchConfig { units_per_side: DEFAULT_UNITS_PER_SIDE, max_ticks: 2000, tick_ms: 100, connect_timeout: Duration::from_secs(60), seed: None, replay: None }
     }
 }
 
@@ -1334,6 +1336,18 @@ pub fn run_match(listener: TcpListener, cfg: &MatchConfig) -> io::Result<MatchSu
     sess.start();
     let interval = Duration::from_millis(cfg.tick_ms);
     let mut next = Instant::now() + interval;
+    // 录复盘：每回合按观众看到的画面编码一帧（和桌面客户端“导出复盘”的格式一样）
+    let mut tape = cfg.replay.as_ref().map(|_| (crate::wire::ServerEncoder::new(), crate::replay::Tape::default()));
+    let mut record = |sess: &Session| {
+        if let Some((enc, t)) = tape.as_mut() {
+            let f = sess.watch_frame();
+            let mut bytes = enc.encode_frame(&f);
+            if let Ok(Some(body)) = crate::wire::take_frame(&mut bytes) {
+                t.push(body, f.tick);
+            }
+        }
+    };
+    record(&sess);
     while !sess.is_over() {
         let now = Instant::now();
         if next > now {
@@ -1341,8 +1355,13 @@ pub fn run_match(listener: TcpListener, cfg: &MatchConfig) -> io::Result<MatchSu
         }
         next += interval;
         sess.round();
+        record(&sess);
     }
     sess.finish();
+    record(&sess);
+    if let (Some(path), Some((_, t))) = (cfg.replay.as_ref(), tape.as_ref()) {
+        crate::replay::save(&t.bodies, t.start, path)?;
+    }
     let summary = sess.summary();
     sess.wait_children();
     Ok(summary)

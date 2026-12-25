@@ -609,7 +609,8 @@ impl ServerEncoder {
 }
 
 /// 客户端侧解码器（每条连接一个）：把增量合并成完整的局面 / 画面。
-#[derive(Default)]
+/// 可以 clone：复盘拖动进度时从最近的存档点接着解码。
+#[derive(Default, Clone)]
 pub struct ServerDecoder {
     obs_ids: HashMap<u32, String>,
     obs_units: BTreeMap<u32, UnitView>,
@@ -862,10 +863,16 @@ impl<R: io::Read> ServerReader<R> {
     }
 
     pub fn next(&mut self) -> io::Result<Option<ServerMsg>> {
+        Ok(self.next_raw()?.map(|(_, m)| m))
+    }
+
+    /// 同 `next`，另外返回这条消息的原始字节（不含长度前缀），录复盘用。
+    pub fn next_raw(&mut self) -> io::Result<Option<(Vec<u8>, ServerMsg)>> {
         let mut chunk = [0u8; 65536];
         loop {
             if let Some(f) = take_frame(&mut self.buf)? {
-                return self.dec.decode(&f).map(Some);
+                let m = self.dec.decode(&f)?;
+                return Ok(Some((f, m)));
             }
             let n = self.inner.read(&mut chunk)?;
             if n == 0 {

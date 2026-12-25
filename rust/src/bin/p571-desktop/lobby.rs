@@ -272,6 +272,19 @@ impl App {
                 if ui.button("本机对战（不联网）").on_hover_text("在本机启动游戏本体，双方由本机的自带 AI 或你的程序指挥").clicked() {
                     self.start_local(&ctx);
                 }
+                ui.menu_button("打开复盘", |ui| {
+                    let files = super::replay::recent_replays(20);
+                    if files.is_empty() {
+                        ui.weak(format!("还没有复盘。对局中点“导出复盘”，文件会存在 {}", super::replay::replay_dir().display()));
+                    }
+                    for f in files {
+                        let name = f.file_stem().and_then(|s| s.to_str()).unwrap_or("?").to_string();
+                        if ui.button(name).clicked() {
+                            self.open_replay(&f, &ctx);
+                            ui.close();
+                        }
+                    }
+                });
             });
             if let Some(e) = &lobby_err {
                 ui.colored_label(ERROR, e);

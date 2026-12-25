@@ -1,7 +1,7 @@
 //! 游戏本体：开一个 TCP 端口等两名指挥官连入，按固定节奏实时推进一场对战。
 //!
 //! 用法：
-//!   p571-match [--port 5800] [--size 100] [--max-ticks 2000] [--tick-ms 100] [--seed A,B]
+//!   p571-match [--port 5800] [--size 100] [--max-ticks 2000] [--tick-ms 100] [--seed A,B] [--replay 文件.p571]
 //!              [--blue "<启动蓝方指挥官的命令>"] [--red "<启动红方指挥官的命令>"]
 //!
 //! 实时结算：每 --tick-ms 毫秒推进一回合，不等任何一方。每回合只执行已经送到的命令，
@@ -54,6 +54,7 @@ fn main() {
                 let p: Vec<u64> = v.split(',').map(|x| x.trim().parse().expect("--seed A,B")).collect();
                 cfg.seed = Some((p[0], *p.get(1).unwrap_or(&571)));
             }
+            "--replay" => cfg.replay = Some(v.into()),
             "--blue" => cmds.push(("blue".into(), v)),
             "--red" => cmds.push(("red".into(), v)),
             "-h" | "--help" => {
@@ -109,6 +110,9 @@ fn main() {
     };
     println!("[p571-match] 结束：第 {} 回合，胜方 {}，{}", summary.tick, who(summary.winner), summary.reason);
     println!("[p571-match] 剩余：蓝 {} 连 / 红 {} 连；耗时 {:.1}s", summary.blue_left, summary.red_left, started.elapsed().as_secs_f64());
+    if let Some(p) = &cfg.replay {
+        println!("[p571-match] 复盘：{}（战报在旁边的 _战报.md；桌面客户端 --replay 打开）", p.display());
+    }
     let tm = &summary.timing;
     if tm.rounds > 0 {
         let per = |ns: u128| ns as f64 / tm.rounds as f64 / 1e6;

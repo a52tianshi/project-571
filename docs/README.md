@@ -11,3 +11,4 @@
 5. [程序架构](./architecture-and-storage.md)：本体 / 指挥官 / 桌面客户端三类进程。
 6. [对战协议](./protocol.md)：TCP + protobuf，命令语义、坐标换算、迷雾与示例指挥官。
 7. [对战服务器](./server.md)：房间、大厅、防作弊、监控后台与部署。
+8. [复盘与战报](./replay.md)：客户端导出 / 打开复盘、拖动进度，`p571-match --replay` 批量录，Markdown 战报。
