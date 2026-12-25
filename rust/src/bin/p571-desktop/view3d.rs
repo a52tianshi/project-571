@@ -1,8 +1,8 @@
 //! 3D 战场视图：自写透视相机，把地图、兵牌、弹道投影成三角形网格交给 egui 绘制（GPU 渲染，无需额外依赖）。
 //!
 //! 兵牌风格参考《钢铁雄心 3》：兵牌正面朝上平躺在地图上，像一块有厚度的棋子（侧面露出厚度、地面有投影）；
-//! 正面左侧为北约兵种符号（步兵 ╳、炮兵 ●，上方 I 表示连级），右侧为竖向兵力条与兵力数字；
-//! 同格多个连像筹码一样叠成一摞。兵牌朝向跟随镜头，旋转后字不会倒。镜头拉远时退化为平面小牌、再远为色点。
+//! 正面左侧为北约兵种符号（步兵 ╳、炮兵 ●，上方 ••• 表示排级），右侧为竖向兵力条与兵力数字；
+//! 同格多个排像筹码一样叠成一摞。兵牌朝向跟随镜头，旋转后字不会倒。镜头拉远时退化为平面小牌、再远为色点。
 //!
 //! 操作：左键拖动平移，右键 / 中键拖动旋转与俯仰，滚轮缩放；Q / E 旋转，R 复位视角，F 适配全图。
 
@@ -355,7 +355,7 @@ fn counter(m: &mut Mesh, pr: &Proj, ax: &CounterAxes, base: V3, u: &WatchUnit, f
     if !front_visible || hpx < 8.0 || !top {
         return;
     }
-    // 整块牌面就是一个北约兵种符号：内框 + 步兵 ╳ / 炮兵实心圆点，上方一道竖线表示连级。不显示兵力。
+    // 整块牌面就是一个北约兵种符号：内框 + 步兵 ╳ / 炮兵实心圆点，上方三个圆点表示排级（•••）。不显示兵力。
     let lw = (hpx * 0.05).clamp(0.8, 2.6);
     let ink = mix(SYMBOL_LINE, HAZE, fog);
     let (x0, x1, y0, y1) = (CW * 0.16, CW * 0.84, CH * 0.14, CH * 0.72);
@@ -374,9 +374,15 @@ fn counter(m: &mut Mesh, pr: &Proj, ax: &CounterAxes, base: V3, u: &WatchUnit, f
             }).collect();
             fan(m, &ring, ink);
         }
-        // 连级标记：符号框上方一道竖线
-        if let (Some(p), Some(q)) = (s((x0 + x1) * 0.5, y1 + CH * 0.06), s((x0 + x1) * 0.5, CH * 0.93)) {
-            seg(m, p, q, lw, ink);
+        // 排级标记（北约符号 •••）：符号框外三个实心小圆点
+        let (dy, dr) = ((y1 + CH * 0.93) * 0.5 + CH * 0.03, CH * 0.075);
+        for k in -1..=1 {
+            let dx = (x0 + x1) * 0.5 + k as f32 * dr * 2.8;
+            let dot: Vec<Pos2> = (0..10).filter_map(|j| {
+                let t = j as f32 / 10.0 * std::f32::consts::TAU;
+                s(dx + dr * t.cos(), dy + dr * t.sin())
+            }).collect();
+            fan(m, &dot, ink);
         }
     }
     let _ = (c0, labels);
@@ -911,13 +917,13 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
                     }
                     continue;
                 }
-                // 阵亡的连在这一段过渡里淡出
+                // 阵亡的排在这一段过渡里淡出
                 let fog = ((depth - dist * 0.9) / (dist * 2.5)).clamp(0.0, 0.5).max(1.0 - fade);
                 let mut m = Mesh::default();
                 let mut labels = Vec::new();
                 let dug = (v.iter().map(|d| d.u.entrench).max().unwrap_or(0) + 79) / 80; // 0～240 折成 0～3 档画沙袋
                 trench(&mut m, &pr, ground(*hex), dug, v[0].u.faction, fog);
-                // 像筹码一样往上叠：兵力最强的连在最上面，每层略微错开露出下面的边
+                // 像筹码一样往上叠：兵力最强的排在最上面，每层略微错开露出下面的边
                 let shown = v.len().min(3);
                 for level in 0..shown {
                     let k = shown - 1 - level;

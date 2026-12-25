@@ -305,7 +305,7 @@ impl App {
                             ui.weak("vs");
                             ui.colored_label(RED_EDGE, seat_text(&r.red, &r.red_seat));
                         });
-                        ui.label(if r.state == "playing" { format!("开战 {}", project571_rs::engine::battle_elapsed(r.tick)) } else { format!("每方 {} 连", r.size) });
+                        ui.label(if r.state == "playing" { format!("开战 {}", project571_rs::engine::battle_elapsed(r.tick)) } else { format!("每方 {} 排", r.size) });
                         ui.label(speed_label(r.tick_ms));
                         ui.label(r.watchers.to_string());
                         if ui.button(if mine { "进入" } else { "观战" }).clicked() {
@@ -344,7 +344,7 @@ impl App {
                 if ui.add_enabled(connected, egui::Button::new("新建房间")).clicked() {
                     self.error = None;
                     let name = self.lobby.new_name.trim().to_string();
-                    self.lobby.send(ClientMsg::CreateRoom { room: (!name.is_empty()).then_some(name), size: Some(100), tick_ms: Some(self.lobby.new_speed), blue: None, red: None });
+                    self.lobby.send(ClientMsg::CreateRoom { room: (!name.is_empty()).then_some(name), size: Some(project571_rs::engine::DEFAULT_UNITS_PER_SIDE), tick_ms: Some(self.lobby.new_speed), blue: None, red: None });
                 }
             });
         });
@@ -382,7 +382,7 @@ impl App {
             return;
         };
         ui.weak(format!(
-            "{}每方 {} 连 · {} · 观众 {}",
+            "{}每方 {} 排 · {} · 观众 {}",
             if info.owner.is_empty() { String::new() } else { format!("房主 {} · ", info.owner) },
             info.size,
             speed_label(info.tick_ms),
@@ -476,8 +476,9 @@ impl App {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label("规模");
-                for n in [50, 100, 250] {
-                    if ui.selectable_label(info.size == n, format!("{n} vs {n}")).clicked() && info.size != n {
+                // 按排计：150 / 300 / 750 个排 = 50 / 100 / 250 个连
+                for n in [150, 300, 750] {
+                    if ui.selectable_label(info.size == n, format!("{n} vs {n} 排")).clicked() && info.size != n {
                         self.lobby.send(ClientMsg::ConfigRoom { room: room.to_string(), key: key.clone(), size: Some(n) });
                     }
                 }

@@ -3,7 +3,7 @@
 //! 观众用桌面客户端进大厅、点这个房间观战。
 //!
 //! 用法：p571-arena --blue lab-gpt --red lab-claude [--server 157.10.162.210:5710] [--room 名字]
-//!       [--size 100] [--tick-ms 200] [--games 1]
+//!       [--size 300] [--tick-ms 200] [--games 1]
 use project571_rs::arena::{builtin_ai_name, ClientMsg, ServerMsg};
 use project571_rs::wire::{encode_client, ServerReader};
 use std::io::{BufReader, Write};
@@ -18,7 +18,7 @@ fn main() {
     let server = get("--server").unwrap_or_else(|| "157.10.162.210:5710".into());
     let blue = get("--blue").expect("--blue <AI ID>");
     let red = get("--red").expect("--red <AI ID>");
-    let size: i32 = get("--size").and_then(|v| v.parse().ok()).unwrap_or(100);
+    let size: i32 = get("--size").and_then(|v| v.parse().ok()).unwrap_or(project571_rs::engine::DEFAULT_UNITS_PER_SIDE);
     let tick_ms: u64 = get("--tick-ms").and_then(|v| v.parse().ok()).unwrap_or(200);
     let games: u32 = get("--games").and_then(|v| v.parse().ok()).unwrap_or(1);
     let name = |id: &str| builtin_ai_name(id).unwrap_or(id).to_string();

@@ -29,6 +29,8 @@ fn rules_doc_matches_constants() {
         ("BOMBARD_DIG_LOSS", BOMBARD_DIG_LOSS as f64),
         ("SUPPRESSED_RETURN_FIRE", SUPPRESSED_RETURN_FIRE),
         ("HQ_HOLD_TICKS", HQ_HOLD_TICKS as f64),
+        ("PLATOONS_PER_COMPANY", PLATOONS_PER_COMPANY as f64),
+        ("GROUP_SLOT_CAP", GROUP_SLOT_CAP as f64),
         ("DEFAULT_UNITS_PER_SIDE", DEFAULT_UNITS_PER_SIDE as f64),
         ("MAX_UNITS_PER_SIDE", MAX_UNITS_PER_SIDE as f64),
     ];
@@ -49,10 +51,14 @@ fn rules_doc_matches_constants() {
     assert_eq!(battle_clock(199), "第1天 18:26");
     assert_eq!(battle_elapsed(199), "12小时26分");
     // 堆叠效率表
-    assert_eq!(stack_attack_efficiency(5), 0.28);
-    assert_eq!(stack_attack_efficiency(6), 0.20);
-    // 大本营位置（默认规模）
-    let w = World::new_scaled_seeded(GameMode::Ext, Doctrine::Balanced, Doctrine::Balanced, 100, 1, 2);
+    assert_eq!(stack_attack_efficiency(3), 1.0);
+    assert_eq!(stack_attack_efficiency(4), 0.94);
+    assert_eq!(stack_attack_efficiency(6), 0.82);
+    assert_eq!(stack_attack_efficiency(15), 0.28);
+    assert_eq!(stack_attack_efficiency(17), 0.20);
+    assert_eq!(PLATOONS_PER_COMPANY, 3);
+    // 大本营位置（默认规模：300 个排，地图和以前 100 个连一样大）
+    let w = World::new_scaled_seeded(GameMode::Ext, Doctrine::Balanced, Doctrine::Balanced, DEFAULT_UNITS_PER_SIDE, 1, 2);
     assert_eq!((w.cols, w.rows), (92, 64));
     assert_eq!(axial_to_offset(headquarters(w.cols, w.rows, Faction::Blue)), (6, 32));
     assert_eq!(axial_to_offset(headquarters(w.cols, w.rows, Faction::Red)), (85, 31));

@@ -32,7 +32,7 @@ pub enum ClientMsg {
         /// 仅对战服务器使用：新开房间时请服务器派自带 AI 当对手（`easy` / `medium` / `hard` 或具体 AI ID）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         vs: Option<String>,
-        /// 仅对战服务器使用：新开房间时的每方连数（服务器会限制在允许范围内）。
+        /// 仅对战服务器使用：新开房间时的每方排数（服务器会限制在允许范围内）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         size: Option<i32>,
     },
@@ -82,7 +82,7 @@ pub enum ClientMsg {
     },
     /// 大厅（房主）：关闭房间（对局中关闭则对局作废）。
     CloseRoom { room: String, key: String },
-    /// 大厅（房主）：开局前改房间设置（每方连数）。
+    /// 大厅（房主）：开局前改房间设置（每方排数）。
     ConfigRoom {
         room: String,
         key: String,
@@ -274,7 +274,7 @@ pub struct Rules {
     /// 战争迷雾：每个单位的视野（格）。局面里只包含己方任一单位视野内的敌军。
     #[serde(default = "default_vision")]
     pub vision_range: i32,
-    /// 双方大本营（位置公开）。任何一个连开进敌方大本营即获胜。
+    /// 双方大本营（位置公开）。开进敌方大本营并守住 6 小时即获胜。
     #[serde(default)]
     pub hq_blue: Axial,
     #[serde(default)]
