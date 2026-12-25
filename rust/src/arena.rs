@@ -37,7 +37,13 @@ pub enum ClientMsg {
         size: Option<i32>,
     },
     /// 对第 `tick` 回合局面的应答（可以是空列表）。
-    Orders { tick: i32, orders: Vec<Order> },
+    /// `think_us`：指挥官算出这批命令用了多少微秒（自报，0 = 未报告）。
+    Orders {
+        tick: i32,
+        orders: Vec<Order>,
+        #[serde(default)]
+        think_us: u32,
+    },
     /// 观众连上后的第一条（代替 hello）：只看不指挥。主机模式下每回合收到一份完整局面 `frame`。
     /// 连对战服务器时用 `room` 指定看哪个房间；带上建房时拿到的 `key` 就是房主，可以调速 / 暂停。
     Watch {
@@ -237,6 +243,21 @@ pub struct WatchFrame {
     pub hq_red: Axial,
     #[serde(default)]
     pub vision_range: i32,
+    /// 双方指挥官的计算时间：[蓝, 红]。
+    #[serde(default)]
+    pub ai: [AiClock; 2],
+}
+
+/// 一方指挥官的计算时间（指挥官自报，毫秒）与命令晚到的回合数。
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq)]
+pub struct AiClock {
+    pub last_ms: f64,
+    pub avg_ms: f64,
+    pub max_ms: f64,
+    /// 最近一批命令比它依据的局面晚了几回合。
+    pub lag: i32,
+    /// 指挥官有没有自报计算时间。
+    pub reported: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -836,11 +857,27 @@ pub struct SideStats {
     pub lag_max: i32,
     /// 因对方还没读完上一份而被替换掉、没发出去的局面数。
     pub skipped_observations: usize,
+    /// 指挥官自报的计算时间（微秒）：最近一批、合计、批次数、最慢；最近一批命令晚到的回合数。
+    pub think_last_us: u32,
+    pub think_sum_us: u64,
+    pub think_n: u64,
+    pub think_max_us: u32,
+    pub lag_last: i32,
 }
 
 impl SideStats {
     pub fn lag_avg(&self) -> f64 {
         if self.batches == 0 { 0.0 } else { self.lag_sum as f64 / self.batches as f64 }
+    }
+
+    pub fn ai_clock(&self) -> AiClock {
+        AiClock {
+            last_ms: self.think_last_us as f64 / 1000.0,
+            avg_ms: if self.think_n == 0 { 0.0 } else { self.think_sum_us as f64 / self.think_n as f64 / 1000.0 },
+            max_ms: self.think_max_us as f64 / 1000.0,
+            lag: self.lag_last,
+            reported: self.think_n > 0,
+        }
     }
 }
 
@@ -1080,6 +1117,7 @@ impl Session {
             hq_blue: headquarters(w.cols, w.rows, Faction::Blue),
             hq_red: headquarters(w.cols, w.rows, Faction::Red),
             vision_range: VISION_RANGE,
+            ai: [self.sides[0].stats.ai_clock(), self.sides[1].stats.ai_clock()],
             ..Default::default()
         }
     }
@@ -1136,12 +1174,12 @@ impl Session {
         self.start();
         let sides = [Faction::Blue, Faction::Red];
         let t0 = Instant::now();
-        let mut batches: [Vec<(i32, Vec<Order>)>; 2] = [Vec::new(), Vec::new()];
+        let mut batches: [Vec<(i32, Vec<Order>, u32)>; 2] = [Vec::new(), Vec::new()];
         for k in 0..2 {
             if let Some(r) = self.sides[k].remote.as_ref() {
                 for m in r.drain() {
-                    if let ClientMsg::Orders { tick, orders } = m {
-                        batches[k].push((tick, orders));
+                    if let ClientMsg::Orders { tick, orders, think_us } = m {
+                        batches[k].push((tick, orders, think_us));
                     }
                 }
                 if batches[k].is_empty() {
@@ -1151,10 +1189,17 @@ impl Session {
         }
         let t1 = Instant::now();
         for k in 0..2 {
-            for (tick, orders) in std::mem::take(&mut batches[k]) {
+            for (tick, orders, think_us) in std::mem::take(&mut batches[k]) {
                 let lag = (self.world.tick - tick).max(0);
                 let rej = self.world.apply_orders(sides[k], &orders);
                 let slot = &mut self.sides[k];
+                slot.stats.lag_last = lag;
+                if think_us > 0 {
+                    slot.stats.think_last_us = think_us;
+                    slot.stats.think_sum_us += think_us as u64;
+                    slot.stats.think_n += 1;
+                    slot.stats.think_max_us = slot.stats.think_max_us.max(think_us);
+                }
                 slot.stats.batches += 1;
                 slot.stats.lag_sum += lag as i64;
                 slot.stats.lag_max = slot.stats.lag_max.max(lag);
@@ -1445,10 +1490,13 @@ pub fn run_bot(addr: &str, name: &str, side: Option<Faction>, brain: impl Into<B
         }
         match msg {
             Ok(ServerMsg::Observe(obs)) => {
+                // 计时从拿到局面开始：还原局面 + 出招，就是这一方 AI 每回合的计算时间
+                let t0 = Instant::now();
                 let mut local = world_from_observation(&obs, cols, rows, per_side, seed);
                 let orders = brain.plan(&mut local, me);
+                let think_us = t0.elapsed().as_micros().clamp(1, u32::MAX as u128) as u32;
                 sent += orders.len();
-                conn.send_client(&ClientMsg::Orders { tick: obs.tick, orders })?;
+                conn.send_client(&ClientMsg::Orders { tick: obs.tick, orders, think_us })?;
             }
             Ok(ServerMsg::End { tick, winner, reason }) => {
                 return Ok(BotSummary { side: me, ticks: tick, winner, reason, orders_sent: sent });

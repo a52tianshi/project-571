@@ -895,7 +895,7 @@ pub const FLANK_ROWS: i32 = 6;
 pub const REAR_MARGIN_COLS: i32 = 6;
 /// 基础地图长宽各放大的倍数。
 pub const MAP_SCALE: i32 = 2;
-pub const MAX_UNITS_PER_SIDE: i32 = 2500;
+pub const MAX_UNITS_PER_SIDE: i32 = 10000;
 
 /// 战争迷雾：每个单位能看到周围这么多格（10 格 ≈ 5 km）内的敌军。
 pub const VISION_RANGE: i32 = 10;

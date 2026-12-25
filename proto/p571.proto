@@ -79,6 +79,7 @@ message Order {
 message Orders {
   int32 tick = 1;
   repeated Order orders = 2;
+  uint32 think_us = 3;  // 指挥官算出这批命令用了多少微秒（自报，0 = 未报告）
 }
 
 // 观众连上后的第一条。连对战服务器时 room 指定房间，带上建房得到的 key 就是房主（可调速 / 暂停）。
@@ -297,6 +298,16 @@ message Frame {
   Hex hq_red = 25;
   int32 vision_range = 26;
   repeated uint64 trench = 27;       // 工事有变化的格子，格式同 Observe.trench
+  repeated AiClock ai = 28;          // 双方指挥官的计算时间：[蓝, 红]
+}
+
+// 一方指挥官的计算时间（指挥官自报，毫秒）与命令晚到的回合数。
+message AiClock {
+  double last_ms = 1;
+  double avg_ms = 2;
+  double max_ms = 3;
+  int32 lag = 4;     // 最近一批命令比它依据的局面晚了几回合
+  bool reported = 5; // 指挥官有没有自报计算时间（自己写的指挥官可能不报）
 }
 
 // 对战服务器上一个房间的概况。

@@ -6,7 +6,7 @@
 //!   读得慢被跳过的回合不影响正确性，因为增量总是相对“上次发出去的”。
 //! - `ServerDecoder`（每条连接一个）把收到的增量合并成完整的 `Observation` / `WatchFrame`。
 
-use crate::arena::{ClientMsg, Control, EventView, Observation, RoomInfo, Rules, ServerMsg, TemplateView, UnitView, WatchFrame, WatchUnit};
+use crate::arena::{AiClock, ClientMsg, Control, EventView, Observation, RoomInfo, Rules, ServerMsg, TemplateView, UnitView, WatchFrame, WatchUnit};
 use crate::engine::*;
 use crate::pb;
 use prost::Message;
@@ -196,8 +196,9 @@ pub fn encode_client(m: &ClientMsg) -> Vec<u8> {
     use pb::client_msg::Msg;
     let msg = match m.clone() {
         ClientMsg::Hello { name, side: s, room, vs, size } => Msg::Hello(pb::Hello { name, side: side_opt(s), room, vs, size }),
-        ClientMsg::Orders { tick, orders } => Msg::Orders(pb::Orders {
+        ClientMsg::Orders { tick, orders, think_us } => Msg::Orders(pb::Orders {
             tick,
+            think_us,
             orders: orders
                 .iter()
                 .map(|o| pb::Order { unit: o.unit.clone(), hold: o.hold, bombard: o.bombard.map(hex), path: o.path.as_deref().map(hexes), move_to: o.move_to.map(hex) })
@@ -233,6 +234,7 @@ pub fn decode_client(body: &[u8]) -> io::Result<ClientMsg> {
         Msg::Hello(h) => ClientMsg::Hello { name: h.name, side: faction(h.side), room: h.room, vs: h.vs, size: h.size },
         Msg::Orders(o) => ClientMsg::Orders {
             tick: o.tick,
+            think_us: o.think_us,
             orders: o
                 .orders
                 .into_iter()
@@ -489,6 +491,7 @@ impl ServerEncoder {
             red_destroyed: f.red_destroyed,
             events: f.events.iter().map(event).collect(),
             engine_ms: f.engine_ms,
+            ai: f.ai.iter().map(|c| pb::AiClock { last_ms: c.last_ms, avg_ms: c.avg_ms, max_ms: c.max_ms, lag: c.lag, reported: c.reported }).collect(),
             error: pick(6),
             hq_blue: Some(hex(f.hq_blue)),
             hq_red: Some(hex(f.hq_red)),
@@ -813,6 +816,9 @@ impl ServerDecoder {
         w.blue_lost = f.blue_lost;
         w.red_destroyed = f.red_destroyed;
         w.engine_ms = f.engine_ms;
+        for (k, c) in f.ai.iter().take(2).enumerate() {
+            w.ai[k] = AiClock { last_ms: c.last_ms, avg_ms: c.avg_ms, max_ms: c.max_ms, lag: c.lag, reported: c.reported };
+        }
         w.hq_blue = axial_or(&f.hq_blue);
         w.hq_red = axial_or(&f.hq_red);
         w.vision_range = f.vision_range;

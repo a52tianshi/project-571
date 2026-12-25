@@ -129,7 +129,7 @@ P571_ADDR=157.10.162.210:5710 python3 ../bots/python/charge_bot.py --vs hard
 
 ### Orders（指挥官 → 本体）
 
-`tick` 写你依据的局面回合号。每条 `Order` 用 `unit`（部队 ID 字符串）指定部队，只取一种命令（优先级 `hold` > `bombard` > `path` > `move_to`）：
+`tick` 写你依据的局面回合号。`think_us`（可选）自报这批命令算了多少微秒（从收到局面到出招），观战画面会显示双方 AI 的计算时间（当前 / 平均 / 最慢）和命令晚到几回合；不填显示“未报告”。自带 AI（`p571-bot`）都会报。每条 `Order` 用 `unit`（部队 ID 字符串）指定部队，只取一种命令（优先级 `hold` > `bombard` > `path` > `move_to`）：
 
 | 命令 | 含义 | 何时被拒 |
 |---|---|---|

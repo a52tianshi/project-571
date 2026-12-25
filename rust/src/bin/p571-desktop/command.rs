@@ -71,7 +71,7 @@ impl CommandSeat {
             return;
         }
         let tick = self.tick.load(Ordering::Relaxed);
-        let _ = self.writer.write_all(&project571_rs::wire::encode_client(&ClientMsg::Orders { tick, orders }));
+        let _ = self.writer.write_all(&project571_rs::wire::encode_client(&ClientMsg::Orders { tick, orders, think_us: 0 }));
     }
 
     pub fn is_over(&self) -> bool {

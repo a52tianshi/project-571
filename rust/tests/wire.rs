@@ -125,7 +125,7 @@ fn client_messages_roundtrip() {
     use project571_rs::wire::{decode_client, encode_client};
     let msgs = vec![
         ClientMsg::Hello { name: "甲".into(), side: Some(Faction::Red), room: Some("r1".into()), vs: Some("hard".into()), size: Some(250) },
-        ClientMsg::Orders { tick: 7, orders: vec![Order { unit: "b-inf-001".into(), path: Some(vec![Axial { q: 1, r: -2 }, Axial { q: 2, r: -2 }]), ..Default::default() }, Order { unit: "b-art-01".into(), bombard: Some(Axial { q: -3, r: 4 }), ..Default::default() }, Order { unit: "x".into(), hold: true, ..Default::default() }] },
+        ClientMsg::Orders { tick: 7, think_us: 1234, orders: vec![Order { unit: "b-inf-001".into(), path: Some(vec![Axial { q: 1, r: -2 }, Axial { q: 2, r: -2 }]), ..Default::default() }, Order { unit: "b-art-01".into(), bombard: Some(Axial { q: -3, r: 4 }), ..Default::default() }, Order { unit: "x".into(), hold: true, ..Default::default() }] },
         ClientMsg::Control { cmd: Control::Speed { tick_ms: 33 } },
         ClientMsg::SetSeat { room: "r".into(), key: "k".into(), side: Faction::Blue, ai: None },
     ];

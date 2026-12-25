@@ -90,6 +90,9 @@ pub struct Orders {
     pub tick: i32,
     #[prost(message, repeated, tag = "2")]
     pub orders: ::prost::alloc::vec::Vec<Order>,
+    /// 指挥官算出这批命令用了多少微秒（自报，0 = 未报告）
+    #[prost(uint32, tag = "3")]
+    pub think_us: u32,
 }
 /// 观众连上后的第一条。连对战服务器时 room 指定房间，带上建房得到的 key 就是房主（可调速 / 暂停）。
 /// side：对战服务器上比赛进行中只能以一方视角观战（服务器按这一方的视野过滤后再发，防止开全图作弊），
@@ -479,6 +482,23 @@ pub struct Frame {
     /// 工事有变化的格子，格式同 Observe.trench
     #[prost(uint64, repeated, tag = "27")]
     pub trench: ::prost::alloc::vec::Vec<u64>,
+    /// 双方指挥官的计算时间：\[蓝, 红\]
+    #[prost(message, repeated, tag = "28")]
+    pub ai: ::prost::alloc::vec::Vec<AiClock>,
+}
+/// 一方指挥官的计算时间（指挥官自报，毫秒）与命令晚到的回合数。
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct AiClock {
+    #[prost(double, tag = "1")]
+    pub last_ms: f64,
+    #[prost(double, tag = "2")]
+    pub avg_ms: f64,
+    #[prost(double, tag = "3")]
+    pub max_ms: f64,
+    #[prost(int32, tag = "4")]
+    pub lag: i32,
+    #[prost(bool, tag = "5")]
+    pub reported: bool,
 }
 /// 对战服务器上一个房间的概况。
 #[derive(Clone, PartialEq, ::prost::Message)]

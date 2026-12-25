@@ -753,6 +753,16 @@ impl App {
             ui.colored_label(RED_EDGE, format!("红方 {}{ru} 连（兵力 {rs:.0}）· 战损 {}", tag(Faction::Red), w.red_destroyed));
             ui.label(format!("指挥官：{} / {}", w.blue_name, w.red_name));
             ui.label(format!("地图 {} × {}，每回合本体耗时 {:.2} ms", w.cols, w.rows, w.engine_ms));
+            // 双方指挥官每回合的计算时间（指挥官自报：还原局面 + 出招）；命令晚到 = 比它依据的局面晚了几回合生效
+            for (k, (color, side)) in [(BLUE_EDGE, "蓝方"), (RED_EDGE, "红方")].into_iter().enumerate() {
+                let c = w.ai[k];
+                let late = if c.lag > 0 { format!("，命令晚 {} 回合生效", c.lag) } else { String::new() };
+                if c.reported {
+                    ui.colored_label(color, format!("{side} AI 计算 {:.1} ms（平均 {:.1}，最慢 {:.1}）{late}", c.last_ms, c.avg_ms, c.max_ms));
+                } else if w.tick > 0 {
+                    ui.colored_label(color, format!("{side} AI 计算时间：未报告{late}"));
+                }
+            }
             ui.weak(format!("画面 {:.0} 帧/秒（{:.1} ms/帧）", 1000.0 / self.frame_ms.max(0.1), self.frame_ms));
             {
                 let (bc, br) = axial_to_offset(w.hq_blue);

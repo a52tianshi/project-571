@@ -67,7 +67,7 @@ fn hand_written_client_gets_rejections_for_illegal_orders() {
                     Order { unit: enemy_id.into(), hold: true, ..Default::default() },
                     Order { unit: my_inf.id.clone(), bombard: Some(my_inf.pos.neighbors()[0]), ..Default::default() },
                 ];
-                w.write_all(&encode_client(&ClientMsg::Orders { tick: obs.tick, orders })).unwrap();
+                w.write_all(&encode_client(&ClientMsg::Orders { tick: obs.tick, orders, think_us: 0 })).unwrap();
             }
             ServerMsg::Frame(_) => panic!("指挥官不应收到观众局面"),
             ServerMsg::End { tick, .. } => {
@@ -100,7 +100,7 @@ fn realtime_engine_is_not_slowed_by_a_slow_controller() {
             match msg {
                 ServerMsg::Observe(obs) => {
                     thread::sleep(Duration::from_millis(150));
-                    let _ = w.write_all(&encode_client(&ClientMsg::Orders { tick: obs.tick, orders: vec![] }));
+                    let _ = w.write_all(&encode_client(&ClientMsg::Orders { tick: obs.tick, orders: vec![], think_us: 0 }));
                 }
                 ServerMsg::End { .. } => break,
                 _ => {}
