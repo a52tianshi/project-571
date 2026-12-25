@@ -1311,6 +1311,10 @@ pub enum Brain {
     Encircle(crate::encircle::Encircle),
     Recon(Box<crate::recon::Recon>),
     Frontline(Box<crate::frontline::Frontline>),
+    LabClaude(Box<crate::lab::claude::Ai>),
+    LabGpt(Box<crate::lab::gpt::Ai>),
+    LabGemini(Box<crate::lab::gemini::Ai>),
+    LabHermes(Box<crate::lab::hermes::Ai>),
 }
 
 impl Brain {
@@ -1321,6 +1325,10 @@ impl Brain {
             Brain::Encircle(e) => e.plan(local, me),
             Brain::Recon(r) => r.plan(local, me),
             Brain::Frontline(f) => f.plan(local, me),
+            Brain::LabClaude(a) => a.plan(local, me),
+            Brain::LabGpt(a) => a.plan(local, me),
+            Brain::LabGemini(a) => a.plan(local, me),
+            Brain::LabHermes(a) => a.plan(local, me),
         }
     }
 }
@@ -1351,6 +1359,10 @@ pub fn all_builtin_ais() -> Vec<(&'static str, &'static str)> {
     v.push((crate::encircle::ID, crate::encircle::NAME));
     v.push((crate::recon::ID, crate::recon::NAME));
     v.push((crate::frontline::ID, crate::frontline::NAME));
+    v.push((crate::lab::claude::ID, crate::lab::claude::NAME));
+    v.push((crate::lab::gpt::ID, crate::lab::gpt::NAME));
+    v.push((crate::lab::gemini::ID, crate::lab::gemini::NAME));
+    v.push((crate::lab::hermes::ID, crate::lab::hermes::NAME));
     v.extend(Doctrine::ALL.iter().map(|d| (d.id(), d.name())));
     v
 }
@@ -1371,6 +1383,13 @@ pub fn brain_by_id(id: &str) -> Option<Brain> {
     }
     if id == crate::frontline::ID {
         return Some(Brain::Frontline(Box::new(crate::frontline::Frontline::new())));
+    }
+    match id {
+        crate::lab::claude::ID => return Some(Brain::LabClaude(Box::default())),
+        crate::lab::gpt::ID => return Some(Brain::LabGpt(Box::default())),
+        crate::lab::gemini::ID => return Some(Brain::LabGemini(Box::default())),
+        crate::lab::hermes::ID => return Some(Brain::LabHermes(Box::default())),
+        _ => {}
     }
     Doctrine::parse(id).map(Brain::Doctrine)
 }

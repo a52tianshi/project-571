@@ -1,0 +1,180 @@
+//! AI 擂台循环赛：每对 AI 各执蓝红打若干局（同一组种子，双方迷雾），多线程并行。
+//! 用法：cargo run --release --example lab_tournament -- [--games 3] [--size 100] [--max-ticks 1500]
+//!       [--players lab-claude,lab-gpt,lab-gemini,lab-hermes,hard,cqline,medium] [--focus lab-gpt]
+//! --focus X：只打 X 参与的对局（自测用，快）。积分：胜 1、平 0.5、负 0。
+//! 输出：积分榜、两两胜负矩阵、每个 AI 每回合出招的平均耗时（预算 20 ms）。
+use project571_rs::arena::{brain_by_id, fogged_world};
+use project571_rs::engine::*;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+struct Game {
+    blue: String,
+    red: String,
+    seed: u64,
+}
+
+struct Outcome {
+    blue: String,
+    red: String,
+    winner: Option<Faction>,
+    hq: bool,
+    ticks: i32,
+    left: (usize, usize),
+    ms: (f64, f64), // 每回合平均出招耗时（蓝, 红）
+}
+
+fn play(g: &Game, size: i32, max_ticks: i32) -> Outcome {
+    let mut w = World::new_scaled_seeded(GameMode::Ext, Doctrine::Balanced, Doctrine::Balanced, size, 1000 + g.seed, 7 * g.seed + 3);
+    w.ai_external = true;
+    let mut b = brain_by_id(&g.blue).unwrap_or_else(|| panic!("未知 AI {}", g.blue));
+    let mut r = brain_by_id(&g.red).unwrap_or_else(|| panic!("未知 AI {}", g.red));
+    let (mut tb, mut tr) = (0.0, 0.0);
+    while w.winner.is_none() && w.tick < max_ticks {
+        let t0 = Instant::now();
+        let ob = b.plan(&mut fogged_world(&w, Faction::Blue, 11 + g.seed), Faction::Blue);
+        let t1 = Instant::now();
+        let or = r.plan(&mut fogged_world(&w, Faction::Red, 29 + g.seed), Faction::Red);
+        let t2 = Instant::now();
+        tb += (t1 - t0).as_secs_f64();
+        tr += (t2 - t1).as_secs_f64();
+        w.apply_orders(Faction::Blue, &ob);
+        w.apply_orders(Faction::Red, &or);
+        w.advance();
+    }
+    let n = w.tick.max(1) as f64;
+    Outcome {
+        blue: g.blue.clone(),
+        red: g.red.clone(),
+        winner: w.winner,
+        hq: w.win_reason.contains("大本营"),
+        ticks: w.tick,
+        left: (w.units.iter().filter(|u| u.faction == Faction::Blue).count(), w.units.iter().filter(|u| u.faction == Faction::Red).count()),
+        ms: (tb * 1000.0 / n, tr * 1000.0 / n),
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let get = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
+    let games: u64 = get("--games").and_then(|v| v.parse().ok()).unwrap_or(3);
+    let size: i32 = get("--size").and_then(|v| v.parse().ok()).unwrap_or(100);
+    let max_ticks: i32 = get("--max-ticks").and_then(|v| v.parse().ok()).unwrap_or(1500);
+    let players: Vec<String> = get("--players")
+        .unwrap_or_else(|| "lab-claude,lab-gpt,lab-gemini,lab-hermes,hard,cqline,medium".into())
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .collect();
+    let focus = get("--focus");
+    let mut queue = Vec::new();
+    for (i, a) in players.iter().enumerate() {
+        for b in players.iter().skip(i + 1) {
+            if let Some(f) = &focus {
+                if a != f && b != f {
+                    continue;
+                }
+            }
+            for s in 0..games {
+                queue.push(Game { blue: a.clone(), red: b.clone(), seed: s });
+                queue.push(Game { blue: b.clone(), red: a.clone(), seed: s });
+            }
+        }
+    }
+    let total = queue.len();
+    eprintln!("{} 局（每对每边 {} 局，{} 档，上限 {} 回合）", total, games, size, max_ticks);
+    let queue = Arc::new(Mutex::new(queue));
+    let results = Arc::new(Mutex::new(Vec::new()));
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let start = Instant::now();
+    let handles: Vec<_> = (0..threads)
+        .map(|_| {
+            let (q, res) = (queue.clone(), results.clone());
+            std::thread::spawn(move || loop {
+                let Some(g) = q.lock().unwrap().pop() else { break };
+                let o = play(&g, size, max_ticks);
+                let mut r = res.lock().unwrap();
+                r.push(o);
+                if r.len() % 10 == 0 {
+                    eprintln!("  {}/{}", r.len(), total);
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    let results = results.lock().unwrap();
+
+    // 积分与矩阵
+    let mut score: HashMap<&str, (f64, usize, usize, usize, usize)> = HashMap::new(); // 积分, 胜, 负, 平, 攻占大本营胜
+    let mut cell: HashMap<(&str, &str), (usize, usize, usize)> = HashMap::new();
+    let mut ms: HashMap<&str, (f64, usize)> = HashMap::new();
+    let mut ticks = 0i64;
+    for o in results.iter() {
+        ticks += o.ticks as i64;
+        for (me, foe, side, t) in [(&o.blue, &o.red, Faction::Blue, o.ms.0), (&o.red, &o.blue, Faction::Red, o.ms.1)] {
+            let e = score.entry(me).or_default();
+            let c = cell.entry((me, foe)).or_default();
+            match o.winner {
+                Some(x) if x == side => {
+                    e.0 += 1.0;
+                    e.1 += 1;
+                    c.0 += 1;
+                    if o.hq {
+                        e.4 += 1;
+                    }
+                }
+                None => {
+                    e.0 += 0.5;
+                    e.3 += 1;
+                    c.2 += 1;
+                }
+                _ => {
+                    e.2 += 1;
+                    c.1 += 1;
+                }
+            }
+            let m = ms.entry(me).or_default();
+            m.0 += t;
+            m.1 += 1;
+        }
+        let _ = o.left;
+    }
+    let mut rank: Vec<&str> = players.iter().map(|s| s.as_str()).filter(|p| score.contains_key(p)).collect();
+    rank.sort_by(|a, b| {
+        let (sa, sb) = (score[a], score[b]);
+        let (ga, gb) = ((sa.1 + sa.2 + sa.3) as f64, (sb.1 + sb.2 + sb.3) as f64);
+        (sb.0 / gb).partial_cmp(&(sa.0 / ga)).unwrap()
+    });
+    println!("\n积分榜（{} 档，{} 局，平均 {:.0} 回合，用时 {:.0} 秒）", size, total, ticks as f64 / total.max(1) as f64, start.elapsed().as_secs_f64());
+    println!("| 名次 | AI | 得分率 | 胜 | 负 | 平 | 其中攻占大本营 | 出招耗时 ms/回合 |");
+    println!("|---:|---|---:|---:|---:|---:|---:|---:|");
+    for (k, p) in rank.iter().enumerate() {
+        let s = score[p];
+        let g = (s.1 + s.2 + s.3) as f64;
+        let m = ms[p];
+        println!("| {} | {} | {:.0}% | {} | {} | {} | {} | {:.2} |", k + 1, p, 100.0 * s.0 / g, s.1, s.2, s.3, s.4, m.0 / m.1 as f64);
+    }
+    println!("\n两两战绩（行对列：胜-负-平）");
+    print!("| |");
+    for p in &rank {
+        print!(" {} |", p);
+    }
+    println!();
+    print!("|---|");
+    for _ in &rank {
+        print!("---|");
+    }
+    println!();
+    for a in &rank {
+        print!("| {} |", a);
+        for b in &rank {
+            match cell.get(&(*a, *b)) {
+                Some(c) if a != b => print!(" {}-{}-{} |", c.0, c.1, c.2),
+                _ => print!(" · |"),
+            }
+        }
+        println!();
+    }
+}
