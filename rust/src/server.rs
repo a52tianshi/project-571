@@ -1252,6 +1252,8 @@ fn status_json(s: &Shared, since: Option<u64>) -> Vec<u8> {
 
 const INDEX_HTML: &str = include_str!("../../web/admin/index.html");
 const APP_JS: &str = include_str!("../../web/admin/dist/app.js");
+const RULES_HTML: &str = include_str!("../../web/admin/rules.html");
+const RULES_MD: &str = include_str!("../../docs/rules.md");
 
 fn base64(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -1323,6 +1325,8 @@ fn serve_http(s: &Shared, mut stream: TcpStream, expected_auth: Option<&str>) ->
     match path {
         "/" | "/index.html" => respond(&mut stream, "200 OK", "text/html; charset=utf-8", "", INDEX_HTML.as_bytes()),
         "/app.js" => respond(&mut stream, "200 OK", "application/javascript; charset=utf-8", "", APP_JS.as_bytes()),
+        "/rules" | "/rules.html" => respond(&mut stream, "200 OK", "text/html; charset=utf-8", "", RULES_HTML.as_bytes()),
+        "/rules.md" => respond(&mut stream, "200 OK", "text/markdown; charset=utf-8", "", RULES_MD.as_bytes()),
         "/api/status" => respond(&mut stream, "200 OK", "application/json; charset=utf-8", "", &status_json(s, since)),
         "/healthz" => respond(&mut stream, "200 OK", "text/plain", "", b"ok"),
         _ => respond(&mut stream, "404 Not Found", "text/plain; charset=utf-8", "", b"not found"),

@@ -2,7 +2,7 @@
 
 对应源码：`rust/src/engine.rs`（`doctrine_weights`、`run_faction_ai`）；作为独立进程出招见 `rust/src/bin/p571-bot.rs`。
 
-在 **人打 AI (`pve`)** 模式（已停用）下可自由指定红方 AI 流派；在 **AI 打 AI (`eve`)** 模式下可分别为**蓝方 AI** 与 **红方 AI** 指定不同（或相同）的战术流派，测试流派克制与阵型演化。
+蓝方、红方可以各自指定任意一个自带 AI（列表见 [规则总览](./rules.md) 第 10 节），用来测试流派克制与阵型演化。
 
 ---
 

@@ -1,0 +1,53 @@
+//! docs/rules.md 末尾的「常量对照表」必须和源码一致：改了数值没改文档，这里就会失败。
+use project571_rs::engine::*;
+
+#[test]
+fn rules_doc_matches_constants() {
+    let doc = include_str!("../../docs/rules.md");
+    let body = doc.split("<!-- consts:begin -->").nth(1).and_then(|s| s.split("<!-- consts:end -->").next()).expect("rules.md 缺少常量对照表标记");
+    let actual: Vec<(&str, f64)> = vec![
+        ("INFANTRY.max_strength", INFANTRY.max_strength),
+        ("INFANTRY.attack", INFANTRY.attack),
+        ("INFANTRY.defense", INFANTRY.defense),
+        ("INFANTRY.range", INFANTRY.range as f64),
+        ("INFANTRY.speed", INFANTRY.speed as f64),
+        ("ARTILLERY.max_strength", ARTILLERY.max_strength),
+        ("ARTILLERY.attack", ARTILLERY.attack),
+        ("ARTILLERY.defense", ARTILLERY.defense),
+        ("ARTILLERY.range", ARTILLERY.range as f64),
+        ("ARTILLERY.speed", ARTILLERY.speed as f64),
+        ("HEX_MOVE_COST", HEX_MOVE_COST as f64),
+        ("INFANTRY_FIRE_FACTOR", INFANTRY_FIRE_FACTOR),
+        ("LETHALITY_FACTOR", LETHALITY_FACTOR),
+        ("VISION_RANGE", VISION_RANGE as f64),
+        ("ENTRENCH_MAX", ENTRENCH_MAX as f64),
+        ("ENTRENCH_REDUCTION", ENTRENCH_REDUCTION),
+        ("ENTRENCH_REDUCTION_FIRE", ENTRENCH_REDUCTION_FIRE),
+        ("ENTRENCH_REDUCTION_ART", ENTRENCH_REDUCTION_ART),
+        ("BOMBARD_DIG_LOSS", BOMBARD_DIG_LOSS as f64),
+        ("SUPPRESSED_RETURN_FIRE", SUPPRESSED_RETURN_FIRE),
+        ("DEFAULT_UNITS_PER_SIDE", DEFAULT_UNITS_PER_SIDE as f64),
+        ("MAX_UNITS_PER_SIDE", MAX_UNITS_PER_SIDE as f64),
+    ];
+    let mut seen = 0;
+    for line in body.lines() {
+        let cells: Vec<&str> = line.split('|').map(|c| c.trim()).collect();
+        if cells.len() < 4 || !cells[1].starts_with('`') {
+            continue;
+        }
+        let name = cells[1].trim_matches('`');
+        let v: f64 = cells[2].parse().unwrap_or_else(|_| panic!("{name} 的值不是数字：{}", cells[2]));
+        let (_, a) = actual.iter().find(|(n, _)| *n == name).unwrap_or_else(|| panic!("表里的 {name} 测试里没有对应常量"));
+        assert!((v - a).abs() < 1e-9, "docs/rules.md 写 {name} = {v}，源码是 {a}");
+        seen += 1;
+    }
+    assert_eq!(seen, actual.len(), "常量对照表应列出全部 {} 项", actual.len());
+    // 堆叠效率表
+    assert_eq!(stack_attack_efficiency(5), 0.28);
+    assert_eq!(stack_attack_efficiency(6), 0.20);
+    // 大本营位置（默认规模）
+    let w = World::new_scaled_seeded(GameMode::Ext, Doctrine::Balanced, Doctrine::Balanced, 100, 1, 2);
+    assert_eq!((w.cols, w.rows), (92, 64));
+    assert_eq!(axial_to_offset(headquarters(w.cols, w.rows, Faction::Blue)), (6, 32));
+    assert_eq!(axial_to_offset(headquarters(w.cols, w.rows, Faction::Red)), (85, 31));
+}
