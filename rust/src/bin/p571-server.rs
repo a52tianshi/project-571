@@ -1,7 +1,7 @@
 //! 对战服务器：部署在公网服务器上的匹配器 + 监控后台（见 `server.rs` 与 `docs/server.md`）。
 //!
 //! 用法：
-//!   p571-server [--game 0.0.0.0:5710] [--admin 0.0.0.0:571] [--tick-ms 200] [--max-ticks 3000]
+//!   p571-server [--game 0.0.0.0:5710] [--admin 0.0.0.0:5711] [--tick-ms 200] [--max-ticks 3000]
 //!               [--size 100] [--max-size 250] [--max-rooms 6] [--wait 300] [--password-file 路径]
 //!
 //! --wait：房间多久没动静自动关闭（秒）：没人开局 / 没人操作，或对局中双方都没下命令。

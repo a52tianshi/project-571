@@ -7,7 +7,7 @@
 //!   房主建的房间要房主点“开始”才开打，开局时定速度。
 //! - 观众 `watch`（带 `room`）：每回合收到完整局面；带房主密钥的观众可以调速、暂停。
 //!
-//! 后台端口（默认 571）：HTTP。`/` 是监控页面（TypeScript 写的单页，编译产物嵌在程序里），
+//! 后台端口（默认 5711）：HTTP。`/` 是监控页面（TypeScript 写的单页，编译产物嵌在程序里），
 //! `/api/status` 返回 JSON：本机 CPU / 内存 / 网络、对战服务器每帧耗时与可靠性统计、各房间概况。
 //!
 //! 只用标准库实现网络与 HTTP，不引入额外依赖；本机指标读 Linux 的 /proc，其他系统上显示为 0。
@@ -63,7 +63,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         ServerConfig {
             game_addr: "0.0.0.0:5710".into(),
-            admin_addr: "0.0.0.0:571".into(),
+            admin_addr: "0.0.0.0:5711".into(),
             tick_ms: 200,
             max_ticks: 3000,
             default_size: 100,

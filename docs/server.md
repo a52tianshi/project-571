@@ -5,7 +5,7 @@
 | 端口 | 用途 |
 |---|---|
 | **5710**（TCP） | 对战端口。指挥官按 [protocol.md](./protocol.md) 的协议连入。服务器负责配对、开房间、实时推进对局。 |
-| **571**（HTTP） | 监控后台，见下文；`/rules` 是 [规则总览](./rules.md) 的网页版（内容编译进程序，跟着部署更新）。 |
+| **5711**（HTTP） | 监控后台，见下文；`/rules` 是 [规则总览](./rules.md) 的网页版（内容编译进程序，跟着部署更新）。 |
 
 ## 桌面客户端（大厅）
 
@@ -53,7 +53,7 @@
 - **断线**：对局中一方断线超过 30 秒判负；双方都断线超过 5 秒，对局作废。
 - **上限**：默认同时最多 6 个房间，每方 50～250 连，单局最多 3000 回合（约 10 分钟）。
 
-## 后台（HTTP，默认 571 端口）
+## 后台（HTTP，5711 端口）
 
 后台公开、不需要登录（内容只是运行状态和对局概况，没有需要保密的东西）。如果以后要加密码：设环境变量 `P571_ADMIN_PASSWORD`，或用 `--password-file` 指定文件，就会启用 HTTP Basic 认证，用户名 `admin`。
 
@@ -81,14 +81,10 @@ cd web/admin && npm install && npm run build
 
 # 服务器（无图形界面，不编译桌面程序）
 cd rust && cargo build --release --no-default-features --bin p571-server --bin p571-bot
-./target/release/p571-server --game 0.0.0.0:5710 --admin 0.0.0.0:571
+./target/release/p571-server --game 0.0.0.0:5710 --admin 0.0.0.0:5711
 ```
 
-更多参数见 `p571-server --help`。普通用户绑定 1024 以下的端口（571）需要先放开一次：
-
-```bash
-echo 'net.ipv4.ip_unprivileged_port_start=571' | sudo tee /etc/sysctl.d/60-p571.conf && sudo sysctl --system
-```
+更多参数见 `p571-server --help`。后台固定用 5711 端口（1024 以上，普通用户就能绑定，不用 sudo）。
 
 部署脚本是 `deploy/bd.sh`，做以下几件事：
 1. 在本机交叉编译出静态 Linux 程序（`x86_64-unknown-linux-musl`，用 Rust 自带的 `rust-lld` 链接）。服务器上不需要编译器。
