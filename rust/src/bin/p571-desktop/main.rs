@@ -494,6 +494,8 @@ struct App {
     ctrl_tick: i32,
     /// 亲手指挥（坐在对战服务器房间的一个座位上）
     cmd: command::Command,
+    /// 回放侧车指挥链：tick -> 该回合的指挥链树文本行（读 `<复盘>.chain.txt`）
+    chain_blocks: Option<std::collections::BTreeMap<i32, Vec<String>>>,
 }
 
 impl App {
@@ -595,6 +597,7 @@ impl App {
             ctrl_memory: [Vec::new(), Vec::new()],
             ctrl_tick: 0,
             cmd: command::Command::default(),
+            chain_blocks: opts.replay.as_deref().and_then(|p| load_chain(std::path::Path::new(p))),
         };
         if let (false, Some(room)) = (local, opts.watch.clone()) {
             app.enter_room_as(&room, opts.view.unwrap_or(Faction::Blue), &ctx);
@@ -629,6 +632,7 @@ impl App {
     fn open_replay(&mut self, path: &std::path::Path, ctx: &egui::Context) {
         self.reset_view();
         self.cmd = command::Command::default();
+        self.chain_blocks = load_chain(path);
         match Link::replay(path, ctx.clone()) {
             Ok(l) => {
                 self.link = Some(l);
@@ -810,6 +814,31 @@ impl App {
 
     fn side_panel(&mut self, ui: &mut egui::Ui) {
         let mut change: Option<(Faction, &'static str)> = None;
+        // 指挥链（回放时读同名 .chain.txt 侧车文件，放最上面，不用滚到战报后面找）
+        if self.chain_blocks.is_some() {
+            ui.separator();
+            let tick = self.frame.as_ref().map(|f| f.tick).unwrap_or(0);
+            ui.heading(format!("指挥链 · 回合 {tick}"));
+            let lines = self.chain_lines_at(tick);
+            egui::ScrollArea::vertical().id_salt("chainscroll").max_height(340.0).show(ui, |ui| {
+                for line in &lines {
+                    let depth = line.chars().take_while(|c| *c == ' ').count() / 2;
+                    let body = line.trim_start();
+                    let parts: Vec<&str> = body.splitn(2, " (L").collect();
+                    let (name, rest) = if parts.len() == 2 { (parts[0], parts[1]) } else { (body, "") };
+                    // rest: "0,上级None) [固守] 步15/15 炮0/0 锚点(69,19)"
+                    let st = rest.split('[').nth(1).and_then(|x| x.split(']').next()).unwrap_or("");
+                    let cnt = rest.split(']').nth(1).unwrap_or("").split("锚点").next().unwrap_or("").trim();
+                    let color = state_color(st);
+                    ui.horizontal(|ui| {
+                        ui.add_space(depth as f32 * 14.0);
+                        ui.label(egui::RichText::new(name).size(12.0).strong());
+                        ui.label(egui::RichText::new(st).size(11.0).color(color));
+                        ui.label(egui::RichText::new(cnt).size(11.0).color(egui::Color32::from_rgb(150, 165, 180)));
+                    });
+                }
+            });
+        }
         egui::ScrollArea::vertical().show(ui, |ui| {
             if let Some(err) = &self.error {
                 ui.colored_label(ERROR, err);
@@ -985,6 +1014,12 @@ impl App {
         if let Some((side, d)) = change {
             self.send(Control::Doctrine { side, doctrine: d.to_string() });
         }
+    }
+
+    fn chain_lines_at(&self, tick: i32) -> Vec<String> {
+        let Some(map) = &self.chain_blocks else { return Vec::new() };
+        let key = map.range(..=tick + 4).next_back().map(|(k, _)| *k);
+        key.and_then(|k| map.get(&k)).cloned().unwrap_or_default()
     }
 
     fn board(&mut self, ui: &mut egui::Ui) {
@@ -1596,6 +1631,40 @@ fn encode_png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
 
 /// 加载系统里的中文字体（egui 自带字体不含中文）。按平台依次尝试常见字体文件。
 /// 界面主题：军事地图风格——深橄榄灰面板、米白文字、黄铜色强调。
+fn load_chain(path: &std::path::Path) -> Option<std::collections::BTreeMap<i32, Vec<String>>> {
+    let side = format!("{}.chain.txt", path.display());
+    let text = std::fs::read_to_string(side).ok()?;
+    let mut map: std::collections::BTreeMap<i32, Vec<String>> = std::collections::BTreeMap::new();
+    let mut cur: Option<i32> = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("=== ") {
+            if let Some(num) = rest.strip_suffix(" ===") {
+                if let Ok(t) = num.trim().parse::<i32>() {
+                    cur = Some(t);
+                    map.insert(t, Vec::new());
+                    continue;
+                }
+            }
+        }
+        if let Some(t) = cur {
+            if !line.trim().is_empty() {
+                map.entry(t).or_default().push(line.to_string());
+            }
+        }
+    }
+    if map.is_empty() { None } else { Some(map) }
+}
+
+fn state_color(st: &str) -> egui::Color32 {
+    match st {
+        "接敌" | "反击" | "强攻" | "总攻" => egui::Color32::from_rgb(235, 130, 80),
+        "迂回" | "集结" | "重整" => egui::Color32::from_rgb(160, 130, 230),
+        "整补" | "增援" | "反冲击" => egui::Color32::from_rgb(110, 200, 150),
+        "守备" | "固守" | "预备" => egui::Color32::from_rgb(120, 170, 220),
+        _ => egui::Color32::from_rgb(150, 165, 180),
+    }
+}
+
 fn apply_theme(ctx: &egui::Context) {
     let mut v = egui::Visuals::dark();
     let cream = Color32::from_rgb(228, 220, 196);

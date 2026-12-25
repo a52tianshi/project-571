@@ -1390,6 +1390,7 @@ pub enum Brain {
     AiGpt(Box<crate::ai::gpt::Ai>),
     AiGemini(Box<crate::ai::gemini::Ai>),
     AiHermes(Box<crate::ai::hermes::Ai>),
+    AiDeepseek1214(Box<crate::ai::deepseek1214::Ai>),
 }
 
 impl Brain {
@@ -1403,6 +1404,7 @@ impl Brain {
             Brain::AiGpt(a) => a.plan(local, me),
             Brain::AiGemini(a) => a.plan(local, me),
             Brain::AiHermes(a) => a.plan(local, me),
+            Brain::AiDeepseek1214(a) => a.plan(local, me),
         }
     }
 }
@@ -1436,6 +1438,7 @@ pub fn all_builtin_ais() -> Vec<(&'static str, &'static str)> {
     v.push((crate::ai::gpt::ID, crate::ai::gpt::NAME));
     v.push((crate::ai::gemini::ID, crate::ai::gemini::NAME));
     v.push((crate::ai::hermes::ID, crate::ai::hermes::NAME));
+    v.push((crate::ai::deepseek1214::ID, crate::ai::deepseek1214::NAME));
     v.extend(Doctrine::ALL.iter().map(|d| (d.id(), d.name())));
     v
 }
@@ -1460,6 +1463,7 @@ pub fn brain_by_id(id: &str) -> Option<Brain> {
         crate::ai::gpt::ID => return Some(Brain::AiGpt(Box::default())),
         crate::ai::gemini::ID => return Some(Brain::AiGemini(Box::default())),
         crate::ai::hermes::ID => return Some(Brain::AiHermes(Box::default())),
+        crate::ai::deepseek1214::ID => return Some(Brain::AiDeepseek1214(Box::default())),
         _ => {}
     }
     Doctrine::parse(id).map(Brain::Doctrine)
