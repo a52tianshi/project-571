@@ -190,6 +190,7 @@ struct Wing {
     wp_since: i32,
     phase: Phase,
     phase_since: i32,
+    regroups: u8,
 }
 
 struct Slot {
@@ -210,12 +211,18 @@ enum State {
     Hold,
     /// 一线团/营：接敌（贴线敌军）
     Engage,
+    /// 一线团/营：整补（有缺编，从预备营补）
+    Refit,
+    /// 一线团/营：反击（接敌久了，主动打出去）
+    CounterPush,
     /// 突击旅/营：绕后行军
     Flank,
     /// 突击旅/营：集结点待机
     Stage,
     /// 突击旅/营：围城强攻敌方大本营
     Assault,
+    /// 突击旅/营：打不动了，撤回集结点整队再攻
+    Regroup,
     /// 预备营：待命
     Reserve,
     /// 预备营：增援补线
@@ -235,6 +242,8 @@ struct Formation {
     parent: Option<usize>,
     children: Vec<usize>,
     units: Vec<String>,
+    /// 编制满员时的连数（判断缺编）
+    full: usize,
     state: State,
     since: i32,
     anchor: Axial,
@@ -342,6 +351,7 @@ impl Ai {
                 wp_since: w.tick,
                 phase: Phase::March,
                 phase_since: w.tick,
+                regroups: 0,
             });
         }
 
@@ -393,15 +403,9 @@ impl Ai {
         }
 
         // ---- 指挥链：师 → 守备营 / 一线团(3 营) / 突击旅(2 营) / 预备营 / 炮兵群
-        let mk = |name: &'static str, level: u8, parent: Option<usize>, children: Vec<usize>, units: Vec<String>, anchor: Axial| Formation {
-            name,
-            level,
-            parent,
-            children,
-            units,
-            state: State::Command,
-            since: w.tick,
-            anchor,
+        let mk = |name: &'static str, level: u8, parent: Option<usize>, children: Vec<usize>, units: Vec<String>, anchor: Axial| {
+            let full = units.len();
+            Formation { name, level, parent, children, units, full, state: State::Command, since: w.tick, anchor }
         };
         let gar_units: Vec<String> = self.garrison.iter().chain(self.ring.iter().map(|(_, id)| id)).cloned().collect();
         let (mut b3, mut b4, mut b5) = (Vec::new(), Vec::new(), Vec::new());
@@ -601,6 +605,15 @@ impl Ai {
                 }
                 Phase::Fight => {}
             }
+            if self.wings[k].phase == Phase::Fight
+                && w.tick - self.wings[k].phase_since > 90
+                && self.wings[k].regroups < 2
+                && !g.cell(foe_hq).is_some_and(|c| own_cnt[c] > 0)
+            {
+                self.wings[k].phase = Phase::Stage;
+                self.wings[k].phase_since = w.tick;
+                self.wings[k].regroups += 1;
+            }
             match self.wings[k].phase {
                 Phase::March | Phase::Stage => {
                     let goal = if self.wings[k].phase == Phase::March {
@@ -645,7 +658,7 @@ impl Ai {
             }
             let cell = self.slots[k].pos;
             let urgent = w.units.iter().any(|e| e.faction != me && e.strength > 0.0 && hex_distance(e.pos, cell) <= 6);
-            if !urgent && self.reserve.len() <= 6 {
+            if !urgent && self.reserve.len() <= 2 {
                 continue;
             }
             let j = (0..self.reserve.len())
@@ -679,7 +692,8 @@ impl Ai {
                     let eu = &foe_units[&nc];
                     let lead = eu.iter().map(|&k| w.units[k].strength).fold(0.0f64, f64::max);
                     let art = eu.iter().any(|&j| w.units[j].kind == UnitKind::Artillery);
-                    let worthy = art || nb == my_hq || lead < 24.0;
+                    let counter_push = self.forms.get(2).is_some_and(|f| f.state == State::CounterPush);
+                    let worthy = art || nb == my_hq || lead < 24.0 || (counter_push && lead < 60.0);
                     if worthy {
                         let sc2 = if art { 1000.0 } else if nb == my_hq { 900.0 } else { -lead };
                         if pick.is_none_or(|(b, _)| sc2 > b) {
@@ -950,6 +964,9 @@ impl Ai {
                 if bombarded.contains_key(&epos) {
                     sc *= 1.25;
                 }
+                if self.all_out && hex_distance(epos, foe_hq) <= 3 {
+                    sc += 40.0;
+                }
                 if best.is_none_or(|(b, _)| sc > b) {
                     best = Some((sc, epos));
                 }
@@ -1037,7 +1054,11 @@ impl Ai {
         self.set_state(1, if hq_threat { State::Engage } else { State::Garrison }, tick);
         for idx in [3usize, 4, 5] {
             let mut contact = false;
+            let mut cur = State::Hold;
+            let mut since = tick;
             if let Some(f) = self.forms.get(idx) {
+                cur = f.state;
+                since = f.since;
                 for id in &f.units {
                     if let Some(&ui) = own_idx.get(id.as_str()) {
                         let p = w.units[ui].pos;
@@ -1048,10 +1069,33 @@ impl Ai {
                     }
                 }
             }
-            self.set_state(idx, if contact { State::Engage } else { State::Hold }, tick);
+            let under_force = self.forms.get(idx).is_some_and(|f| f.units.len() < f.full);
+            let next = if contact {
+                if cur == State::Engage && tick - since >= 20 {
+                    State::CounterPush
+                } else if cur == State::CounterPush {
+                    State::CounterPush
+                } else {
+                    State::Engage
+                }
+            } else if under_force {
+                State::Refit
+            } else {
+                State::Hold
+            };
+            self.set_state(idx, next, tick);
         }
-        let any_engage = [3usize, 4, 5].iter().any(|&i| self.forms.get(i).is_some_and(|f| f.state == State::Engage));
-        self.set_state(2, if any_engage { State::Engage } else { State::Hold }, tick);
+        let batt = |i: usize, want: State| self.forms.get(i).is_some_and(|f| f.state == want);
+        let reg_state = if [3usize, 4, 5].iter().any(|&i| batt(i, State::CounterPush)) {
+            State::CounterPush
+        } else if [3usize, 4, 5].iter().any(|&i| batt(i, State::Engage)) {
+            State::Engage
+        } else if [3usize, 4, 5].iter().any(|&i| batt(i, State::Refit)) {
+            State::Refit
+        } else {
+            State::Hold
+        };
+        self.set_state(2, reg_state, tick);
         for (wi, fi) in [(0usize, 7usize), (1, 8)] {
             let st = match self.wings.get(wi).map(|wg| wg.phase) {
                 Some(Phase::March) => State::Flank,
