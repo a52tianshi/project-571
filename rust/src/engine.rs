@@ -272,10 +272,10 @@ pub struct Tile {
     pub col: i32,
     pub row: i32,
     pub controller: Faction,
-    /// 这一格的工事：哪一方挖的、累计挖了多少回合。工事属于格子，同格的连共享、换防上来的连立刻享有；
-    /// 部队离开后工事还在；被敌方占领就清零（朝向反了，不能直接用）。
-    pub dug: i32,
-    pub dug_side: Faction,
+    /// 这一格的工事：是地图属性，有朝向，跟谁占着无关。`dug[d]` = 朝第 d 个方向（AXIAL_DIRS 顺序）
+    /// 累计挖了多少回合。朝 d 的工事护住从 d 及左右相邻两个方向（正面 120°）来的攻击，背后不护。
+    /// 谁停在这格谁就能用；格子易手工事照样在——缴获的阵地正面朝着原主人的敌人，原主人反攻多半从背面来。
+    pub dug: [i32; 6],
 }
 
 #[derive(Clone, Serialize)]
@@ -341,6 +341,26 @@ pub fn entrench_factor_fire(level: i32) -> f64 {
 /// 该战壕等级下炮击实际承受的伤害倍率。
 pub fn entrench_factor_art(level: i32) -> f64 {
     1.0 - ENTRENCH_REDUCTION_ART * level.clamp(0, ENTRENCH_MAX) as f64
+}
+
+/// 从 `from` 看 `to` 落在哪个方向（0..6，AXIAL_DIRS 顺序；同格返回 None）。
+pub fn hex_dir_toward(from: Axial, to: Axial) -> Option<usize> {
+    if from == to {
+        return None;
+    }
+    let nb = from.neighbors();
+    (0..6).min_by_key(|&d| (hex_distance(nb[d], to), d))
+}
+
+/// 一格工事对从方向 `d` 来的攻击有几级：取朝 d、d±1 的工事中最深的。
+pub fn trench_level_from(dug: &[i32; 6], d: usize) -> i32 {
+    let best = dug[d].max(dug[(d + 1) % 6]).max(dug[(d + 5) % 6]);
+    entrench_level(best)
+}
+
+/// 一格工事的最深一级（炮弹从天上来，不分正反面；也用于显示）。
+pub fn trench_level_max(dug: &[i32; 6]) -> i32 {
+    entrench_level(*dug.iter().max().unwrap_or(&0))
 }
 
 #[derive(Clone, Serialize)]
@@ -971,8 +991,7 @@ impl World {
                     col: c,
                     row: r,
                     controller: if c < cols / 2 { Faction::Blue } else { Faction::Red },
-                    dug: 0,
-                    dug_side: if c < cols / 2 { Faction::Blue } else { Faction::Red },
+                    dug: [0; 6],
                 });
             }
         }
@@ -1520,8 +1539,7 @@ impl World {
                     col: c,
                     row: r,
                     controller: if c < cols / 2 { Faction::Blue } else { Faction::Red },
-                    dug: 0,
-                    dug_side: if c < cols / 2 { Faction::Blue } else { Faction::Red },
+                    dug: [0; 6],
                 });
             }
         }
@@ -1713,32 +1731,36 @@ impl World {
         self.check_victory();
     }
 
-    /// 战壕（属于格子）：格子里有己方部队停着不动（没有行军路线），这一格的工事就继续往上挖；
-    /// 格子被敌方占领（归属变了）工事清零。停着的连享有所在格的工事等级，要动了（有路线）就离开战壕。
+    /// 战壕（地图属性、有朝向）：格子里有部队停着不动（没有行军路线），就朝最近的敌军方向
+    /// （看不到敌军就朝敌方大本营）往深里挖，每回合每格 +1。跟谁占着无关，易手不清零。
     fn update_entrenchment(&mut self) {
+        let cap = ENTRENCH_LEVELS[ENTRENCH_LEVELS.len() - 1];
         let mut digging: Vec<Option<Faction>> = vec![None; self.tiles.len()];
         for u in self.units.iter().filter(|u| u.strength > 0.0 && u.path.is_empty()) {
             if let Some(ti) = self.tile_idx(u.pos) {
                 digging[ti] = Some(u.faction);
             }
         }
-        for (ti, t) in self.tiles.iter_mut().enumerate() {
-            if t.controller != t.dug_side {
-                t.dug = 0;
-                t.dug_side = t.controller;
-            }
-            if let Some(f) = digging[ti] {
-                if f != t.dug_side {
-                    t.dug = 0;
-                    t.dug_side = f;
-                }
-                t.dug = (t.dug + 1).min(ENTRENCH_LEVELS[ENTRENCH_LEVELS.len() - 1]);
+        for ti in 0..self.tiles.len() {
+            let Some(f) = digging[ti] else { continue };
+            let pos = self.tiles[ti].pos;
+            let foe = self
+                .units
+                .iter()
+                .filter(|e| e.faction != f && e.strength > 0.0)
+                .min_by_key(|e| (hex_distance(e.pos, pos), e.pos.q, e.pos.r))
+                .map(|e| e.pos)
+                .unwrap_or_else(|| headquarters(self.cols, self.rows, f.enemy()));
+            if let Some(d) = hex_dir_toward(pos, foe) {
+                let t = &mut self.tiles[ti];
+                t.dug[d] = (t.dug[d] + 1).min(cap);
             }
         }
         self.refresh_unit_entrench();
     }
 
-    /// 每个连的战壕等级 = 所在格的工事等级（停着、且是自己这一方的工事才算）。
+    /// 每个连的战壕等级（显示、AI 估算用）= 所在格工事最深的一级（停着才算）。
+    /// 实际结算按来袭方向：近战、步兵直射看攻击方从哪面来，炮击不分方向。
     fn refresh_unit_entrench(&mut self) {
         let cols = self.cols;
         let rows = self.rows;
@@ -1749,9 +1771,9 @@ impl World {
             let (c, r) = axial_to_offset(u.pos);
             let t = (c >= 0 && r >= 0 && c < cols && r < rows).then(|| &self.tiles[(r * cols + c) as usize]);
             match t {
-                Some(t) if u.path.is_empty() && t.dug_side == u.faction => {
-                    u.dug_ticks = t.dug;
-                    u.entrench = entrench_level(t.dug);
+                Some(t) if u.path.is_empty() => {
+                    u.dug_ticks = *t.dug.iter().max().unwrap_or(&0);
+                    u.entrench = trench_level_max(&t.dug);
                 }
                 _ => {
                     u.dug_ticks = 0;
@@ -1761,11 +1783,31 @@ impl World {
         }
     }
 
-    /// 直接设定某一格的工事（测试与工具用）。
-    pub fn fortify(&mut self, pos: Axial, side: Faction, ticks: i32) {
+    /// 守在 `pos` 的连（停着）对从 `from` 来的攻击有几级工事。
+    fn trench_vs(&self, unit: usize, from: Axial) -> i32 {
+        let u = &self.units[unit];
+        if !u.path.is_empty() {
+            return 0;
+        }
+        match (self.tile_idx(u.pos), hex_dir_toward(u.pos, from)) {
+            (Some(ti), Some(d)) => trench_level_from(&self.tiles[ti].dug, d),
+            _ => 0,
+        }
+    }
+
+    /// 直接设定某一格的工事，四面都挖（测试与工具用）。
+    pub fn fortify(&mut self, pos: Axial, ticks: i32) {
         if let Some(ti) = self.tile_idx(pos) {
-            self.tiles[ti].dug = ticks;
-            self.tiles[ti].dug_side = side;
+            self.tiles[ti].dug = [ticks; 6];
+        }
+        self.refresh_unit_entrench();
+    }
+
+    /// 直接设定某一格朝某个方向的工事（测试与工具用）。
+    pub fn fortify_dir(&mut self, pos: Axial, dir: usize, ticks: i32) {
+        if let Some(ti) = self.tile_idx(pos) {
+            self.tiles[ti].dug = [0; 6];
+            self.tiles[ti].dug[dir % 6] = ticks;
         }
         self.refresh_unit_entrench();
     }
@@ -1938,10 +1980,11 @@ impl World {
             let mut dmg = 0.0;
             if g.fire {
                 let mut sum = 0.0;
-                for &a in &shot_atk {
-                    sum += compute_casualties(a, eff_def);
+                for (k, &a) in shot_atk.iter().enumerate() {
+                    let lvl = self.trench_vs(lead, self.units[g.shooters[k]].pos);
+                    sum += compute_casualties(a, eff_def) * entrench_factor_fire(lvl);
                 }
-                let d = sum * self.roll_damage_factor() * entrench_factor_fire(self.units[lead].entrench);
+                let d = sum * self.roll_damage_factor();
                 hits.push((lead, d));
                 dmg = d;
             } else {
@@ -1979,7 +2022,9 @@ impl World {
             // 炮击破坏工事：每轮炮击使这一格的挖掘进度倒退 BOMBARD_DIG_LOSS 回合
             if !v.fire {
                 if let Some(ti) = self.tile_idx(v.target) {
-                    self.tiles[ti].dug = (self.tiles[ti].dug - BOMBARD_DIG_LOSS).max(0);
+                    for x in self.tiles[ti].dug.iter_mut() {
+                        *x = (*x - BOMBARD_DIG_LOSS).max(0);
+                    }
                 }
             }
             for &(idx, d) in &v.hits {
@@ -2120,9 +2165,10 @@ impl World {
             let lead_def_ratio = f64::max(0.25, self.units[lead].strength / f64::max(1.0, lead_tpl.max_strength));
             let eff_def = lead_tpl.defense * lead_def_ratio;
 
-            let dmg_to_def = compute_casualties(total_atk_power, eff_def)
-                * self.roll_damage_factor()
-                * entrench_factor(self.units[lead].entrench);
+            // 工事按来袭方向算：每路攻击方各看自己那一面的工事，取平均（从背面、侧后打进来的那一路不吃工事）
+            let trench_mult = from_positions.iter().map(|&p| entrench_factor(self.trench_vs(lead, p))).sum::<f64>()
+                / from_positions.len() as f64;
+            let dmg_to_def = compute_casualties(total_atk_power, eff_def) * self.roll_damage_factor() * trench_mult;
             let dmg_to_att = compute_casualties(total_def_fire, total_att_def) * self.roll_damage_factor();
             results.push(ClashResult {
                 target_pos: c.target_pos,
@@ -2188,7 +2234,7 @@ impl World {
                     destroyed: r.destroyed_def,
                 });
             } else {
-                let lvl = self.units[r.lead].entrench;
+                let lvl = r.from_positions.iter().map(|&p| self.trench_vs(r.lead, p)).max().unwrap_or(0);
                 let mut trench = if lvl > 0 { format!("，守军据壕 {} 级固守", lvl) } else { String::new() };
                 if r.pinned {
                     trench.push_str("，守军被炮火压制、反击减半");

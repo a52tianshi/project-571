@@ -1,4 +1,4 @@
-//! 战壕（属于格子）：有己方部队停着就逐级挖壕；同格共享、换防的连立刻享有；离开的连不再享有；被敌方占领清零。
+//! 战壕（地图属性、有朝向）：有部队停着就朝敌方向逐级挖壕；同格共享、换防的连立刻享有；易手不清零；只护正面。
 use project571_rs::engine::*;
 
 fn unit(id: &str, f: Faction, kind: UnitKind, pos: Axial) -> Unit {
@@ -59,7 +59,7 @@ fn trench_reduces_damage() {
             units.push(a);
         }
         let mut w = world(units);
-        w.fortify(c, Faction::Red, (entrench_ticks_for(level) - 1).max(0)); // 本回合 +1 后恰为 level 级
+        w.fortify(c, entrench_ticks_for(level)); // 四面都挖到 level 级
         w.advance();
         let r = w.units.iter().find(|u| u.id == "r1").unwrap();
         assert_eq!(r.entrench, level);
@@ -95,4 +95,37 @@ fn trench_belongs_to_the_hex_and_relief_inherits_it() {
     let b2 = w.units.iter().find(|u| u.id == "b2").unwrap();
     assert_eq!(b2.pos, a, "b2 应已进入阵地");
     assert_eq!(b2.entrench, 2, "换防上来的连应立刻享有阵地的工事");
+}
+
+#[test]
+fn trench_only_covers_its_front() {
+    // 工事朝东（方向 0）：从东面打吃满工事，从西面（背后）打不吃
+    let loss = |attack_dir: usize| {
+        let c = offset_to_axial(30, 20);
+        let mut units = vec![unit("r1", Faction::Red, UnitKind::Infantry, c)];
+        let mut a = unit("b0", Faction::Blue, UnitKind::Infantry, c.neighbors()[attack_dir]);
+        a.path = vec![c];
+        a.move_required = HEX_MOVE_COST;
+        units.push(a);
+        let mut w = world(units);
+        w.fortify_dir(c, 0, ENTRENCH_LEVELS[2]);
+        w.advance();
+        INFANTRY.max_strength - w.units.iter().find(|u| u.id == "r1").unwrap().strength
+    };
+    let front = loss(0);
+    let side = loss(1);
+    let rear = loss(3);
+    assert!((front - side).abs() < 1e-6, "相邻方向也在正面 120° 内：{front} vs {side}");
+    assert!((front - rear * entrench_factor(ENTRENCH_MAX)).abs() < 1e-6, "front {front} rear {rear}");
+}
+
+#[test]
+fn captured_trench_stays_and_faces_the_old_way() {
+    let c = offset_to_axial(30, 20);
+    let mut w = world(vec![unit("b1", Faction::Blue, UnitKind::Infantry, c)]);
+    w.fortify_dir(c, 0, ENTRENCH_LEVELS[2]);
+    // 换成红方停在这一格：工事还在（不清零）
+    w.units[0].faction = Faction::Red;
+    w.advance();
+    assert_eq!(w.units[0].entrench, ENTRENCH_MAX, "易手后工事仍在");
 }
