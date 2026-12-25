@@ -2163,7 +2163,9 @@ impl World {
             from_positions: Vec<Axial>,
             lead: usize,
             dmg_to_def: f64,
+            /// 反击总杀伤（战报用）与每个攻方连各自挨的反击（与 valid_att 一一对应）
             dmg_to_att: f64,
+            att_hits: Vec<f64>,
             destroyed_def: i32,
             /// 守军本回合挨了炮击（被压制，反击减半）
             pinned: bool,
@@ -2203,35 +2205,39 @@ impl World {
             }
             let lead_tpl = tpl(self.units[lead].kind);
 
-            let mut total_atk_power = 0.0;
-            let mut total_att_def = 0.0;
-            for &idx in &valid_att {
-                let att = &self.units[idx];
-                let at = tpl(att.kind);
-                let str_ratio = f64::max(0.25, att.strength / f64::max(1.0, at.max_strength));
-                total_atk_power += at.attack * str_ratio * att.attack_penalty * flank_bonus;
-                total_att_def += at.defense * str_ratio;
-            }
-
-            let mut total_def_fire = 0.0;
+            // 每个连用自己的攻防结算，不先把攻击或防御加总再套公式（同炮击逐门、直射逐连）：
+            // ① 每个攻方连各自的攻击（乘自己的堆叠效率与夹击加成）对守方主守军的防御算一份杀伤，相加；
+            //    工事按这个连自己来袭的方向算。
+            // ② 守方每个连的反击分别打每一个冲上来的攻方连，各自对它自己的防御算。挤上来的连越多，挨打的也越多。
+            let mut def_fire: Vec<f64> = Vec::with_capacity(def_indices.len());
             for &d_idx in &def_indices {
                 engaged[d_idx] = true;
                 let d = &self.units[d_idx];
                 let dt = tpl(d.kind);
                 let d_ratio = f64::max(0.25, d.strength / f64::max(1.0, dt.max_strength));
                 let pinned = if suppressed.get(d_idx).copied().unwrap_or(false) { SUPPRESSED_RETURN_FIRE } else { 1.0 };
-                total_def_fire += dt.attack * d_ratio * d.attack_penalty * pinned;
+                def_fire.push(dt.attack * d_ratio * d.attack_penalty * pinned);
             }
             let pinned_def = def_indices.iter().any(|&d| suppressed.get(d).copied().unwrap_or(false));
 
             let lead_def_ratio = f64::max(0.25, self.units[lead].strength / f64::max(1.0, lead_tpl.max_strength));
             let eff_def = lead_tpl.defense * lead_def_ratio;
 
-            // 工事按来袭方向算：每路攻击方各看自己那一面的工事，取平均（从背面、侧后打进来的那一路不吃工事）
-            let trench_mult = from_positions.iter().map(|&p| entrench_factor(self.trench_vs(lead, p))).sum::<f64>()
-                / from_positions.len() as f64;
-            let dmg_to_def = compute_casualties(total_atk_power, eff_def) * self.roll_damage_factor() * trench_mult;
-            let dmg_to_att = compute_casualties(total_def_fire, total_att_def) * self.roll_damage_factor();
+            let mut raw_to_def = 0.0;
+            let mut raw_to_att: Vec<f64> = Vec::with_capacity(valid_att.len());
+            for &idx in &valid_att {
+                let att = &self.units[idx];
+                let at = tpl(att.kind);
+                let str_ratio = f64::max(0.25, att.strength / f64::max(1.0, at.max_strength));
+                let atk = at.attack * str_ratio * att.attack_penalty * flank_bonus;
+                raw_to_def += compute_casualties(atk, eff_def) * entrench_factor(self.trench_vs(lead, att.pos));
+                let my_def = at.defense * str_ratio;
+                raw_to_att.push(def_fire.iter().map(|&f| compute_casualties(f, my_def)).sum::<f64>());
+            }
+            let dmg_to_def = raw_to_def * self.roll_damage_factor();
+            let back = self.roll_damage_factor();
+            let att_hits: Vec<f64> = raw_to_att.iter().map(|x| x * back).collect();
+            let dmg_to_att: f64 = att_hits.iter().sum();
             results.push(ClashResult {
                 target_pos: c.target_pos,
                 attacker_faction: c.attacker_faction,
@@ -2241,6 +2247,7 @@ impl World {
                 lead,
                 dmg_to_def,
                 dmg_to_att,
+                att_hits,
                 destroyed_def: 0,
                 pinned: pinned_def,
             });
@@ -2252,10 +2259,9 @@ impl World {
             if prev > 0.0 && self.units[r.lead].strength <= 0.0 {
                 r.destroyed_def = 1;
             }
-            let per_att_hit = r.dmg_to_att / r.valid_att.len() as f64;
-            for &a_idx in &r.valid_att {
+            for (k, &a_idx) in r.valid_att.iter().enumerate() {
                 let att = &mut self.units[a_idx];
-                att.strength = f64::max(0.0, att.strength - per_att_hit * entrench_factor(att.entrench));
+                att.strength = f64::max(0.0, att.strength - r.att_hits[k] * entrench_factor(att.entrench));
             }
         }
 

@@ -5,20 +5,27 @@ use project571_rs::replay::{decode, encode, Player, Report, Tape};
 use project571_rs::wire::{take_frame, ServerEncoder};
 
 /// 跑一局（引擎内置 AI），每回合编码一帧观战画面；第 `reset_at` 回合时“重开新局”（回合倒退）。
-fn record(reset_at: i32) -> (Tape, Vec<(i32, usize, usize)>) {
+fn record(reset_at: i32) -> (Tape, Vec<(i32, usize, usize)>, usize) {
     let mut enc = ServerEncoder::new();
     let mut tape = Tape::default();
     let mut truth = Vec::new(); // 每帧（回合、单位数、战报条数）
     let mut logs: Vec<String> = Vec::new();
+    let mut pushed = 0;
     let mut w = World::new_scaled_seeded(GameMode::Eve, Doctrine::Spearhead, Doctrine::Counter, 30, 3, 9);
     for k in 0..260 {
         if k == reset_at {
             w = World::new_scaled_seeded(GameMode::Eve, Doctrine::Balanced, Doctrine::Counter, 30, 5, 7);
             logs.clear();
+            pushed = 0;
         }
+        let before = w.tick;
         w.advance();
-        logs.insert(0, format!("[{}] 战报 {}", battle_clock(w.tick), w.tick));
-        logs.truncate(40);
+        if w.tick != before {
+            // 打完以后回合不再前进，就不再加战报（每回合一条，好核对不丢不重）
+            logs.insert(0, format!("[{}] 战报 {}", battle_clock(w.tick), w.tick));
+            logs.truncate(40);
+            pushed += 1;
+        }
         let frame = WatchFrame {
             tick: w.tick,
             cols: w.cols,
@@ -40,12 +47,12 @@ fn record(reset_at: i32) -> (Tape, Vec<(i32, usize, usize)>) {
         tape.push(body, w.tick);
         truth.push((w.tick, frame.units.len(), frame.logs.len()));
     }
-    (tape, truth)
+    (tape, truth, pushed)
 }
 
 #[test]
 fn replay_file_roundtrip_and_seek() {
-    let (tape, truth) = record(100);
+    let (tape, truth, _) = record(100);
     assert_eq!(tape.start, 100, "回合倒退处记为最近一局的开头");
     let file = encode(&tape.bodies, tape.start).unwrap();
     let raw: usize = tape.bodies.iter().map(|b| b.len()).sum();
@@ -75,19 +82,18 @@ fn replay_file_roundtrip_and_seek() {
 
 #[test]
 fn battle_report_has_result_strength_table_and_full_log() {
-    let (tape, truth) = record(-1);
+    let (tape, truth, pushed) = record(-1);
     let md = Report::build(&tape.bodies, tape.start).unwrap().markdown();
     assert!(md.starts_with("# 战报：复盘测试"));
     assert!(md.contains("## 兵力变化"));
     // 每回合一条战报，跨帧去重后一条不少（每帧只带最近 40 条）
-    let n = truth.len();
-    assert_eq!(md.matches("战报 ").count(), n, "全部 {n} 条战报都在且不重复");
-    assert!(md.contains(&format!("战报 {}\n", truth[n - 1].0)));
+    assert_eq!(md.matches("战报 ").count(), pushed, "全部 {pushed} 条战报都在且不重复");
+    assert!(md.contains(&format!("战报 {}\n", truth[truth.len() - 1].0)));
 }
 
 #[test]
 fn replay_header_and_old_v1_files() {
-    let (tape, _) = record(-1);
+    let (tape, _, _) = record(-1);
     let file = encode(&tape.bodies, tape.start).unwrap();
     let dir = std::env::temp_dir().join(format!("p571-replay-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

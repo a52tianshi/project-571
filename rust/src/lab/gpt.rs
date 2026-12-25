@@ -1,4 +1,4 @@
-//! GPT 的双翼进攻与大本营防御。规划只使用传入的迷雾局面。
+//! 以警戒线掩护机动兵团。态势评估只使用指挥官收到的局面。
 
 use crate::engine::*;
 use std::cmp::Reverse;
@@ -7,33 +7,21 @@ use std::collections::{BinaryHeap, HashMap};
 pub const ID: &str = "lab-gpt";
 pub const NAME: &str = "GPT";
 
-const GARRISON_DIVISOR: usize = 8;
-const RESERVE_DIVISOR: usize = 6;
-const FIELD_PERIOD: i32 = 6;
-
-#[derive(Clone, Copy)]
-enum Role {
-    Garrison,
-    Reserve(Axial),
-    Gun(Axial),
-    Wing { lane: usize, committed: bool },
-}
-
 #[derive(Default)]
 pub struct Ai {
-    roles: HashMap<String, Role>,
     board: Board,
-    gates: [Axial; 2],
-    routes: [Vec<i32>; 3],
-    siege: Option<Siege>,
-    last_home_threat: i32,
+    goals: HashMap<String, usize>,
+    contacts: HashMap<String, Contact>,
+    guard: Vec<String>,
+    reserve: Vec<(String, usize)>,
+    alert_until: i32,
+    rear_strength: f64,
+    sentries: Vec<(String, usize)>,
 }
 
-#[derive(Default)]
-struct Siege {
-    batteries: Vec<Axial>,
-    advancing: bool,
-    assault: bool,
+struct Contact {
+    cell: usize,
+    tick: i32,
 }
 
 #[derive(Default)]
@@ -42,21 +30,42 @@ struct Board {
     rows: i32,
     positions: Vec<Axial>,
     neighbors: Vec<[Option<usize>; 6]>,
+    depth: Vec<i32>,
+    row: Vec<i32>,
+    home: usize,
+    blue: bool,
+    objective: usize,
 }
 
 impl Board {
     fn new(w: &World, me: Faction) -> Self {
         let mut board = Self {
             cols: w.cols,
+            blue: me == Faction::Blue,
             rows: w.rows,
+            positions: w.tiles.iter().map(|t| t.pos).collect(),
             ..Self::default()
         };
-        board.positions = w.tiles.iter().map(|t| t.pos).collect();
-        board.neighbors = board
-            .positions
-            .iter()
-            .map(|&p| neighbors_for(p, me).map(|n| board.cell(n)))
-            .collect();
+        board.home = board.cell(headquarters(w.cols, w.rows, me)).unwrap();
+        board.objective = board
+            .cell(headquarters(w.cols, w.rows, me.enemy()))
+            .unwrap();
+        for &p in &board.positions {
+            let (c, r) = axial_to_offset(p);
+            board
+                .neighbors
+                .push(neighbors_for(p, me).map(|n| board.cell(n)));
+            board.depth.push(if me == Faction::Blue {
+                c
+            } else {
+                w.cols - 1 - c
+            });
+            board.row.push(if me == Faction::Blue {
+                r
+            } else {
+                w.rows - 1 - r
+            });
+        }
         board
     }
 
@@ -65,34 +74,66 @@ impl Board {
         (c >= 0 && c < self.cols && r >= 0 && r < self.rows).then_some((r * self.cols + c) as usize)
     }
 
-    fn field(&self, goal: Axial, cost: &[i32]) -> Vec<i32> {
-        let mut distance = vec![i32::MAX; self.positions.len()];
-        let g = self.cell(goal).unwrap();
-        distance[g] = 0;
-        let mut queue = BinaryHeap::from([Reverse((0, g))]);
-        while let Some(Reverse((d, c))) = queue.pop() {
-            if d != distance[c] {
-                continue;
-            }
-            let next = d + cost[c];
-            for &n in self.neighbors[c].iter().flatten() {
-                if next < distance[n] {
-                    distance[n] = next;
-                    queue.push(Reverse((next, n)));
+    fn at(&self, depth: i32, row: i32) -> usize {
+        let c = depth.clamp(0, self.cols - 1);
+        let r = row.clamp(0, self.rows - 1);
+        if self.blue {
+            (r * self.cols + c) as usize
+        } else {
+            ((self.rows - 1 - r) * self.cols + self.cols - 1 - c) as usize
+        }
+    }
+
+    fn distance(&self, a: usize, b: usize) -> i32 {
+        hex_distance(self.positions[a], self.positions[b])
+    }
+
+    fn disk(&self, c: usize, radius: i32, mut visit: impl FnMut(usize, i32)) {
+        let p = self.positions[c];
+        for dq in -radius..=radius {
+            for dr in (-radius).max(-radius - dq)..=radius.min(radius - dq) {
+                if let Some(n) = self.cell(Axial {
+                    q: p.q + dq,
+                    r: p.r + dr,
+                }) {
+                    visit(n, dq.abs().max(dr.abs()).max((dq + dr).abs()));
                 }
             }
         }
-        distance
     }
 }
 
 #[derive(Default)]
 struct Cell {
     friends: i32,
-    enemies: Vec<usize>,
+    foes: Vec<usize>,
+    enemy_inf: f64,
+    enemy_guns: f64,
+    enemy_near: f64,
+    shell: f64,
+    cover: f64,
+    zoc: bool,
+    seen: bool,
     claimed: i32,
-    danger: i32,
-    pinned: bool,
+}
+
+struct Front<'a> {
+    w: &'a World,
+    board: &'a Board,
+    cells: Vec<Cell>,
+    location: Vec<usize>,
+    infantry: Vec<usize>,
+    guns: Vec<usize>,
+    hostile: Vec<usize>,
+    damage: Vec<f64>,
+    shot_count: Vec<u16>,
+    order: Vec<Option<usize>>,
+    priority: Vec<f64>,
+    path_budget: usize,
+    search_cost: Vec<i32>,
+    search_parent: Vec<usize>,
+    search_stamp: Vec<u32>,
+    search_id: u32,
 }
 
 fn move_one(out: &mut Vec<Order>, u: &Unit, next: Axial) {
@@ -116,21 +157,336 @@ fn hold(out: &mut Vec<Order>, u: &Unit) {
 }
 
 fn damage(atk: f64, def: f64) -> f64 {
-    let normal = atk.min(def) * 0.14;
-    let excess = (atk - def).max(0.0) * 0.38;
-    (normal + excess).max(1.5) * LETHALITY_FACTOR
+    (atk.min(def) * 0.14 + (atk - def).max(0.0) * 0.38).max(1.5) * LETHALITY_FACTOR
 }
 
 fn ratio(u: &Unit) -> f64 {
     (u.strength / tpl(u.kind).max_strength).max(0.25)
 }
 
-fn battery_distance(p: Axial, batteries: &[Axial]) -> i32 {
-    batteries
-        .iter()
-        .map(|&b| hex_distance(p, b))
-        .min()
-        .unwrap_or(i32::MAX)
+fn trench(u: &Unit, dug: &[i32; 6], from: Axial) -> i32 {
+    if u.entrench > 0 {
+        hex_dir_toward(u.pos, from).map_or(0, |d| trench_from(dug, d))
+    } else {
+        0
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Slot {
+    cell: usize,
+    target: usize,
+    value: f64,
+}
+
+impl<'a> Front<'a> {
+    fn new(w: &'a World, me: Faction, board: &'a Board) -> Self {
+        let n = board.positions.len();
+        let count = w.units.len();
+        let mut f = Self {
+            w,
+            board,
+            cells: (0..n).map(|_| Cell::default()).collect(),
+            location: w.units.iter().map(|u| board.cell(u.pos).unwrap()).collect(),
+            infantry: Vec::new(),
+            guns: Vec::new(),
+            hostile: Vec::new(),
+            damage: vec![0.0; count],
+            shot_count: vec![0; n],
+            order: vec![None; count],
+            priority: vec![0.0; n],
+            path_budget: 24_000,
+            search_cost: vec![0; n],
+            search_parent: vec![0; n],
+            search_stamp: vec![0; n],
+            search_id: 0,
+        };
+        for (i, u) in w.units.iter().enumerate().filter(|(_, u)| u.strength > 0.0) {
+            let c = f.location[i];
+            if u.faction == me {
+                f.cells[c].friends += 1;
+                if u.kind == UnitKind::Infantry {
+                    f.infantry.push(i);
+                } else {
+                    f.guns.push(i);
+                }
+            } else {
+                if f.cells[c].foes.is_empty() {
+                    f.hostile.push(c);
+                }
+                f.cells[c].foes.push(i);
+                if u.kind == UnitKind::Artillery {
+                    f.cells[c].enemy_guns += ratio(u);
+                } else {
+                    f.cells[c].enemy_inf += ratio(u);
+                    if u.deployed() {
+                        for &n in board.neighbors[c].iter().flatten() {
+                            f.cells[n].zoc = true;
+                        }
+                    }
+                }
+            }
+        }
+        for &c in &f.hostile {
+            let guns = f.cells[c].enemy_guns;
+            let inf = f.cells[c].enemy_inf;
+            if guns > 0.0 {
+                let salvo = guns * stack_attack_efficiency(f.cells[c].foes.len() as i32);
+                board.disk(c, 10, |n, d| {
+                    if d >= 2 {
+                        f.cells[n].shell += salvo;
+                    }
+                });
+            }
+            if inf > 0.0 {
+                board.disk(c, 4, |n, d| {
+                    f.cells[n].enemy_near += inf * [1.5, 1.0, 0.65, 0.32, 0.15][d as usize];
+                });
+            }
+            let home = board.distance(c, board.home);
+            let depth = board.depth[c] - board.depth[board.home];
+            f.priority[c] = if c == board.home {
+                52.0
+            } else if home <= 13 {
+                28.0 - f64::from(home) * 0.8
+            } else if depth <= 25 && (home <= 22 || inf >= 2.0) {
+                10.0
+            } else {
+                0.0
+            };
+        }
+        for &i in &f.infantry {
+            let c = f.location[i];
+            let strength = ratio(&w.units[i]);
+            board.disk(c, 4, |n, d| {
+                f.cells[n].cover += strength * [1.0, 1.0, 0.7, 0.42, 0.22][d as usize];
+            });
+        }
+        f
+    }
+
+    fn reserve_step(&mut self, i: usize, n: usize) {
+        self.order[i] = Some(n);
+        if n != self.location[i] {
+            self.cells[n].claimed += 1;
+        }
+    }
+
+    fn route_cost(&self, i: usize, c: usize, n: usize, goal: usize) -> i32 {
+        let unit = &self.w.units[i];
+        let cell = &self.cells[n];
+        let gun = unit.kind == UnitKind::Artillery;
+        let shell = (cell.shell * if gun { 8.0 } else { 1.35 }) as i32;
+        let threat = (cell.enemy_near * if gun { 24.0 } else { 2.5 }) as i32;
+        let congestion = (cell.friends + cell.claimed - 1).max(0).min(6);
+        let slow = if cell.zoc && self.cells[c].zoc { 9 } else { 0 };
+        let extra = if n == goal {
+            0
+        } else {
+            congestion * if gun { 5 } else { 3 }
+        };
+        10 + shell + threat + slow + extra
+    }
+
+    fn go(&mut self, i: usize, goal: usize) {
+        let from = self.location[i];
+        if from == goal {
+            self.reserve_step(i, from);
+            return;
+        }
+        let old_step = self.w.units[i]
+            .path
+            .first()
+            .and_then(|&p| self.board.cell(p));
+        let gun = self.w.units[i].kind == UnitKind::Artillery;
+        let local = self.board.neighbors[from]
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|&n| self.cells[n].foes.is_empty())
+            .min_by_key(|&n| {
+                self.board.distance(n, goal) * 12 + self.route_cost(i, from, n, goal)
+                    - if Some(n) == old_step { 8 } else { 0 }
+            });
+        let Some(local) = local else {
+            self.reserve_step(i, from);
+            return;
+        };
+        let distance = self.board.distance(from, goal);
+        if (self.board.distance(local, goal) < distance
+            && self.route_cost(i, from, local, goal) <= if gun { 16 } else { 17 })
+            || self.path_budget == 0
+        {
+            self.reserve_step(i, local);
+            return;
+        }
+
+        // 限长搜索绕开已知敌占格。远距离只求下一步，避免为每个连重算全图。
+        self.search_id += 1;
+        let stamp = self.search_id;
+        self.search_stamp[from] = stamp;
+        self.search_cost[from] = 0;
+        let mut queue = BinaryHeap::from([Reverse((distance * 14, 0, from))]);
+        let mut best = from;
+        let mut best_score = distance * 17 + 22;
+        let limit = self.path_budget.min(if gun { 180 } else { 115 });
+        for _ in 0..limit {
+            let Some(Reverse((_, cost, c))) = queue.pop() else {
+                break;
+            };
+            self.path_budget -= 1;
+            if cost != self.search_cost[c] {
+                continue;
+            }
+            let d = self.board.distance(c, goal);
+            let score = cost + 17 * d;
+            if (c != from && score < best_score) || c == goal {
+                best_score = score;
+                best = c;
+            }
+            if c == goal {
+                break;
+            }
+            for &n in self.board.neighbors[c].iter().flatten() {
+                if !self.cells[n].foes.is_empty() {
+                    continue;
+                }
+                let step = self.route_cost(i, c, n, goal);
+                let next = cost + step
+                    - if c == from && Some(n) == old_step {
+                        8
+                    } else {
+                        0
+                    };
+                if self.search_stamp[n] != stamp || next < self.search_cost[n] {
+                    self.search_stamp[n] = stamp;
+                    self.search_cost[n] = next;
+                    self.search_parent[n] = c;
+                    queue.push(Reverse((next + self.board.distance(n, goal) * 14, next, n)));
+                }
+            }
+        }
+        if best != from {
+            while self.search_parent[best] != from {
+                best = self.search_parent[best];
+            }
+            self.reserve_step(i, best);
+        } else {
+            self.reserve_step(i, local);
+        }
+    }
+
+    fn mark_vision(&mut self) {
+        let mut observers = self
+            .infantry
+            .iter()
+            .chain(&self.guns)
+            .map(|&i| self.location[i])
+            .collect::<Vec<_>>();
+        observers.sort_unstable();
+        observers.dedup();
+        for c in observers {
+            self.board
+                .disk(c, VISION_RANGE, |n, _| self.cells[n].seen = true);
+        }
+    }
+
+    fn volley(&self, target: usize, attack: f64) -> f64 {
+        let mut value = 0.0;
+        for &j in &self.cells[target].foes {
+            let e = &self.w.units[j];
+            let amount = damage(attack, tpl(e.kind).defense * ratio(e))
+                * entrench_factor_art(e.entrench)
+                * if e.deployed() {
+                    DEPLOYED_ART_FACTOR
+                } else {
+                    1.0
+                };
+            let left = e.strength - self.damage[j];
+            if left <= 0.0 {
+                continue;
+            }
+            let (weight, horizon) = if e.kind == UnitKind::Artillery {
+                (5.2, 16.0)
+            } else {
+                (1.0, 13.0)
+            };
+            let projected = amount * horizon;
+            let completion = (self.damage[j] * horizon / e.strength).min(1.0);
+            value += weight
+                * (amount.min(left) * (1.0 + 0.8 * completion)
+                    + 0.27 * amount * (projected / left.max(0.2)).min(2.0));
+        }
+        value
+    }
+
+    fn record_volley(&mut self, target: usize, attack: f64) {
+        self.shot_count[target] += 1;
+        for &j in &self.cells[target].foes {
+            let e = &self.w.units[j];
+            self.damage[j] += damage(attack, tpl(e.kind).defense * ratio(e))
+                * entrench_factor_art(e.entrench)
+                * if e.deployed() {
+                    DEPLOYED_ART_FACTOR
+                } else {
+                    1.0
+                };
+        }
+    }
+
+    fn melee(&self, target: usize, units: &[usize]) -> (f64, f64) {
+        let defenders = &self.cells[target].foes;
+        let Some(lead) = defenders.iter().copied().max_by(|&a, &b| {
+            (self.w.units[a].strength - self.damage[a])
+                .total_cmp(&(self.w.units[b].strength - self.damage[b]))
+        }) else {
+            return (0.0, 0.0);
+        };
+        let enemy = &self.w.units[lead];
+        let mut directions = [false; 6];
+        let mut cover = 0.0;
+        let mut attack = 0.0;
+        let mut defense = 0.0;
+        let mut count = 0;
+        let dug = &self.w.tiles[target].dug;
+        for &i in units {
+            let u = &self.w.units[i];
+            let c = self.location[i];
+            let r = ratio(u);
+            attack += INFANTRY.attack * r * stack_attack_efficiency(self.cells[c].friends);
+            defense += INFANTRY.defense * r;
+            let dir = hex_dir_toward(enemy.pos, u.pos).unwrap();
+            if !directions[dir] {
+                directions[dir] = true;
+                count += 1;
+                cover += entrench_factor(trench(enemy, dug, u.pos));
+            }
+        }
+        let counter: f64 = defenders
+            .iter()
+            .map(|&j| {
+                let u = &self.w.units[j];
+                if u.strength <= self.damage[j] {
+                    0.0
+                } else {
+                    tpl(u.kind).attack * ratio(u)
+                }
+            })
+            .sum::<f64>()
+            * stack_attack_efficiency(defenders.len() as i32)
+            * if self.shot_count[target] > 0 {
+                SUPPRESSED_RETURN_FIRE
+            } else {
+                1.0
+            };
+        let incoming = damage(counter, defense);
+        let dealt = damage(
+            attack * (1.0 + 0.2 * f64::from(count - 1)),
+            tpl(enemy.kind).defense * ratio(enemy),
+        ) * cover
+            / f64::from(count);
+        (dealt, incoming)
+    }
 }
 
 impl Ai {
@@ -139,640 +495,767 @@ impl Ai {
     }
 
     fn form(&mut self, w: &World, me: Faction) {
+        self.alert_until = -1;
         self.board = Board::new(w, me);
-        let hq = headquarters(w.cols, w.rows, me);
-        let enemy = headquarters(w.cols, w.rows, me.enemy());
-        let (x, y) = axial_to_offset(hq);
-        let (ex, _) = axial_to_offset(enemy);
-        let forward = (ex - x).signum();
-        let pos = |c: i32, r: i32| offset_to_axial(c.clamp(0, w.cols - 1), r.clamp(0, w.rows - 1));
-        self.gates = [pos(ex - 9 * forward, 5), pos(ex - 9 * forward, w.rows - 6)];
-        let mut inf = Vec::new();
-        let mut guns = Vec::new();
-        for u in w
+        let board = &self.board;
+        let mut infantry: Vec<_> = w
             .units
             .iter()
-            .filter(|u| u.faction == me && u.strength > 0.0)
-        {
-            match u.kind {
-                UnitKind::Infantry => inf.push(u),
-                UnitKind::Artillery => guns.push(u),
+            .filter(|u| u.faction == me && u.kind == UnitKind::Infantry && u.strength > 0.0)
+            .collect();
+        infantry.sort_by_key(|u| hex_distance(u.pos, board.positions[board.home]));
+        let guard = if infantry.len() >= 35 { 3 } else { 1 };
+        for u in infantry.iter().take(guard) {
+            self.guard.push(u.id.clone());
+        }
+        infantry.drain(..guard.min(infantry.len()));
+        let watch = (infantry.len() / 12).min((w.rows / 8) as usize).min(10);
+        for k in 0..watch {
+            let row = if k == 0 {
+                3
+            } else if k + 1 == watch {
+                w.rows - 4
+            } else {
+                ((2 * k + 1) as i32 * w.rows / (2 * watch) as i32).clamp(2, w.rows - 3)
+            };
+            let depth = board.depth[board.home] + if k == 0 || k + 1 == watch { 24 } else { 17 };
+            let post = board.at(depth, row);
+            if let Some((n, _)) = infantry
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, u)| hex_distance(u.pos, board.positions[post]))
+            {
+                self.sentries
+                    .push((infantry.swap_remove(n).id.clone(), post));
             }
         }
+        let reserve = (infantry.len() / 8).min(14);
+        for k in 0..reserve {
+            let row = board.row[board.home] + (k as i32 - reserve as i32 / 2) * 4;
+            let post = board.at(board.depth[board.home] + 11 + (k % 2) as i32 * 4, row);
+            if let Some((n, _)) = infantry
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, u)| hex_distance(u.pos, board.positions[post]))
+            {
+                self.reserve
+                    .push((infantry.swap_remove(n).id.clone(), post));
+            }
+        }
+    }
 
-        let guard = (inf.len() / GARRISON_DIVISOR).clamp(2, 18).min(inf.len());
-        let reserve = (inf.len() / RESERVE_DIVISOR)
-            .clamp(2, 44)
-            .min(inf.len() - guard);
-        inf.sort_by_key(|u| hex_distance(u.pos, hq));
-        for u in inf.drain(..guard) {
-            self.roles.insert(u.id.clone(), Role::Garrison);
+    fn home_alert(f: &mut Front<'_>, alert_until: &mut i32, rear_strength: &mut f64) -> f64 {
+        let tick = f.w.tick;
+        let mut strength = 0.0;
+        let mut close = false;
+        let b = f.board;
+        for &c in &f.hostile {
+            let distance = b.distance(b.home, c);
+            let behind = b.depth[c] <= b.depth[b.home] + 25;
+            let flank = (b.row[c] - b.row[b.home]).abs() >= b.rows / 4;
+            if distance <= 20 || behind && flank && distance <= 38 {
+                strength += f.cells[c].enemy_inf + 0.8 * f.cells[c].enemy_guns;
+                f.priority[c] = f.priority[c].max(12.0 + f64::from((26 - distance).max(0)) * 0.78);
+                close |= distance <= 13;
+            }
         }
-        let mut defenders: Vec<_> = inf.drain(..reserve).collect();
-        defenders.sort_by_key(|u| axial_to_offset(u.pos).1);
-        for (i, u) in defenders.into_iter().enumerate() {
-            let r = y + i as i32 - reserve as i32 / 2;
-            let depth = if (r - y).abs() < 3 { 4 } else { 2 };
-            self.roles
-                .insert(u.id.clone(), Role::Reserve(pos(x + depth * forward, r)));
+        if strength >= 1.2 || close {
+            *alert_until = tick + if close { 32 } else { 20 };
+            *rear_strength = strength;
+        } else if tick > *alert_until {
+            *rear_strength = 0.0;
         }
-        inf.sort_by_key(|u| axial_to_offset(u.pos).1);
-        let split = inf.len().div_ceil(2);
-        for (i, u) in inf.into_iter().enumerate() {
-            self.roles.insert(
-                u.id.clone(),
-                Role::Wing {
-                    lane: usize::from(i >= split),
-                    committed: false,
-                },
-            );
-        }
-
-        guns.sort_by_key(|u| axial_to_offset(u.pos).1);
-        let gun_count = guns.len() as i32;
-        for (i, u) in guns.into_iter().enumerate() {
-            let i = i as i32;
-            let r = y + i / 2 - gun_count / 4 + i % 2;
-            let depth = if i % 2 == 0 {
-                3
-            } else if r == y {
-                -1
-            } else {
-                0
-            };
-            self.roles
-                .insert(u.id.clone(), Role::Gun(pos(x + depth * forward, r)));
-        }
+        *rear_strength
     }
 
     pub fn plan(&mut self, w: &World, me: Faction) -> Vec<Order> {
         if self.board.positions.is_empty() {
             self.form(w, me);
         }
-        let hq = headquarters(w.cols, w.rows, me);
-        let enemy_hq = headquarters(w.cols, w.rows, me.enemy());
-        let enemy_cell = self.board.cell(enemy_hq).unwrap();
-        let mut cells: Vec<Cell> = (0..self.board.positions.len())
-            .map(|_| Cell::default())
-            .collect();
-        let mut hostile = Vec::new();
-        let mut wings = Vec::new();
-        let mut guns = Vec::new();
-        let mut reserve = Vec::new();
-        let mut guard = Vec::new();
-        for (i, u) in w.units.iter().enumerate().filter(|(_, u)| u.strength > 0.0) {
-            let c = self.board.cell(u.pos).unwrap();
-            if u.faction != me {
-                if cells[c].enemies.is_empty() {
-                    hostile.push(c);
+        let mut f = Front::new(w, me, &self.board);
+        let rear = Self::home_alert(&mut f, &mut self.alert_until, &mut self.rear_strength);
+        let mut out = Vec::new();
+        let home = f.board.home;
+        let objective = f.board.objective;
+        let regroup = self.goals.is_empty() || w.tick % 4 == 0;
+        if regroup {
+            f.mark_vision();
+            self.contacts
+                .retain(|_, rec| w.tick - rec.tick <= 48 && !f.cells[rec.cell].seen);
+            for &c in &f.hostile {
+                for &i in &f.cells[c].foes {
+                    self.contacts.insert(
+                        w.units[i].id.clone(),
+                        Contact {
+                            cell: c,
+                            tick: w.tick,
+                        },
+                    );
                 }
-                cells[c].enemies.push(i);
-                continue;
-            }
-            cells[c].friends += 1;
-            let role = self.roles.get_mut(&u.id).unwrap();
-            match *role {
-                Role::Garrison => guard.push(i),
-                Role::Reserve(post) => reserve.push((i, post)),
-                Role::Gun(post) => guns.push((i, post)),
-                Role::Wing { lane, committed } => {
-                    let committed = committed
-                        || hex_distance(u.pos, self.gates[lane]) <= 5
-                        || hex_distance(u.pos, enemy_hq) <= 15;
-                    *role = Role::Wing { lane, committed };
-                    wings.push((i, if committed { 2 } else { lane }));
-                }
-            }
-        }
-        let board = &self.board;
-        let home_threat: usize = hostile
-            .iter()
-            .filter(|&&c| hex_distance(board.positions[c], hq) <= 15)
-            .map(|&c| cells[c].enemies.len())
-            .sum();
-        if home_threat >= 4 {
-            self.last_home_threat = w.tick;
-        }
-        let enemy_batteries: Vec<_> = hostile
-            .iter()
-            .copied()
-            .filter(|&c| hex_distance(board.positions[c], enemy_hq) <= 14)
-            .filter(|&c| {
-                cells[c]
-                    .enemies
-                    .iter()
-                    .any(|&i| w.units[i].kind == UnitKind::Artillery)
-            })
-            .map(|c| board.positions[c])
-            .collect();
-        let garrison_size = cells[enemy_cell].enemies.len();
-        let can_grab = garrison_size == 0
-            && wings
-                .iter()
-                .any(|&(i, _)| hex_distance(w.units[i].pos, enemy_hq) <= VISION_RANGE);
-        if self.siege.is_none()
-            && (garrison_size >= 13
-                || garrison_size >= 5 && enemy_batteries.len() >= 6
-                || garrison_size > 0 && enemy_batteries.len() >= 10)
-        {
-            self.siege = Some(Siege::default());
-        }
-        if let Some(siege) = &mut self.siege {
-            // Positions that leave vision remain relevant for staging. Drop them
-            // as soon as a friendly observer confirms the battery has moved.
-            siege.batteries.retain(|&p| {
-                !w.units.iter().any(|u| {
-                    u.faction == me && u.strength > 0.0 && hex_distance(u.pos, p) <= VISION_RANGE
-                })
-            });
-            siege.batteries.extend(enemy_batteries);
-            siege.batteries.sort_unstable_by_key(|&p| (p.q, p.r));
-            siege.batteries.dedup();
-        }
-        for &c in &hostile {
-            for &n in board.neighbors[c].iter().flatten() {
-                cells[n].danger += 1;
-            }
-        }
-        if self.routes[0].is_empty() || w.tick % FIELD_PERIOD == 0 {
-            let mut cost: Vec<i32> = cells
-                .iter()
-                .map(|c| 10 + 16 * c.danger + if c.enemies.is_empty() { 0 } else { 115 })
-                .collect();
-            // Avoid taking a whole column of infantry through a visible battery's range.
-            for &c in &hostile {
-                if !cells[c]
-                    .enemies
-                    .iter()
-                    .any(|&i| w.units[i].kind == UnitKind::Artillery)
-                {
-                    continue;
-                }
-                let a = board.positions[c];
-                for dq in -10i32..=10 {
-                    for dr in (-10).max(-10 - dq)..=10.min(10 - dq) {
-                        if let Some(n) = board.cell(Axial {
-                            q: a.q + dq,
-                            r: a.r + dr,
-                        }) {
-                            cost[n] += 2;
-                        }
-                    }
-                }
-            }
-            for (f, goal) in self
-                .routes
-                .iter_mut()
-                .zip([self.gates[0], self.gates[1], enemy_hq])
-            {
-                *f = board.field(goal, &cost);
             }
         }
 
-        let mut out = Vec::new();
-        let mut remaining: Vec<_> = w.units.iter().map(|u| u.strength).collect();
-        let can_redeploy = w.tick - self.last_home_threat > 20;
-        let mut gun_posts = vec![None; w.units.len()];
-        let mut expedition = vec![false; w.units.len()];
-        if let Some(siege) = &mut self.siege {
-            guns.sort_by_key(|&(i, post)| (hex_distance(post, hq), i));
-            let home_battery = guns.len().div_ceil(5);
-            let expeditionary = guns
-                .iter()
-                .skip(home_battery)
-                .filter(|&&(i, _)| can_redeploy || hex_distance(w.units[i].pos, hq) > 20);
-            let mut slots: Vec<(usize, i32)> = Vec::new();
-            for &(i, _) in expeditionary.clone() {
-                expedition[i] = true;
-            }
-            if !siege.advancing && !siege.batteries.is_empty() {
-                for (c, &p) in board.positions.iter().enumerate() {
-                    let d = hex_distance(p, enemy_hq);
-                    if d <= 18
-                        && cells[c].enemies.is_empty()
-                        && battery_distance(p, &siege.batteries) == 11
-                    {
-                        slots.push((c, d));
-                    }
-                }
-                let staged = expeditionary
-                    .clone()
-                    .filter(|&&(i, _)| battery_distance(w.units[i].pos, &siege.batteries) <= 11)
-                    .count();
-                let deployed = expeditionary.clone().count();
-                if deployed > 0 && staged * 4 >= deployed * 3 {
-                    siege.advancing = true;
-                } else {
-                    let mut chosen = vec![false; cells.len()];
-                    for &(i, _) in expeditionary {
-                        let u = &w.units[i];
-                        let target = slots
-                            .iter()
-                            .copied()
-                            .filter(|&(c, _)| !chosen[c])
-                            .min_by_key(|&(c, d)| {
-                                hex_distance(u.pos, board.positions[c]) * 5 + d * 2
-                            });
-                        if let Some((c, _)) = target {
-                            chosen[c] = true;
-                            gun_posts[i] = Some(board.positions[c]);
-                        }
-                    }
-                }
-            }
-            let supporting = guns
-                .iter()
-                .filter(|&&(i, _)| {
-                    expedition[i] && battery_distance(w.units[i].pos, &siege.batteries) <= 10
-                })
-                .count();
-            let infantry = wings
-                .iter()
-                .filter(|&&(i, _)| hex_distance(w.units[i].pos, enemy_hq) <= 19)
-                .count();
-            if supporting >= 8 && infantry >= 24 {
-                siege.assault = true;
-            }
-        }
-        let batteries = self
-            .siege
-            .as_ref()
-            .map_or(&[][..], |siege| siege.batteries.as_slice());
-        for &(i, post) in &guns {
-            let u = &w.units[i];
-            let from = board.cell(u.pos).unwrap();
-            let under_counterfire = battery_distance(u.pos, batteries) <= 10;
-            let assembling = gun_posts[i].is_some_and(|p| p != u.pos);
-            let atk =
-                ARTILLERY.attack * ratio(u).max(0.3) * stack_attack_efficiency(cells[from].friends);
-            let shot = |e: &Unit| {
-                damage(atk, tpl(e.kind).defense * ratio(e)) * entrench_factor_art(e.entrench)
-            };
-            let target = hostile
+        let mut locked = vec![false; w.units.len()];
+        self.guard
+            .retain(|id| f.infantry.iter().any(|&i| w.units[i].id == *id));
+        let guard_size = if f.infantry.len() >= 25 {
+            3
+        } else {
+            usize::from(f.infantry.len() >= 5)
+        };
+        if self.guard.len() < guard_size {
+            let nearest = f
+                .infantry
                 .iter()
                 .copied()
-                .filter(|&c| (2..=10).contains(&hex_distance(u.pos, board.positions[c])))
-                .filter(|&c| {
-                    !expedition[i]
-                        || !under_counterfire
-                            && (!assembling || c == enemy_cell && garrison_size >= 13)
-                        || cells[c]
-                            .enemies
-                            .iter()
-                            .any(|&j| w.units[j].kind == UnitKind::Artillery)
-                })
-                .map(|c| {
-                    let d = hex_distance(hq, board.positions[c]);
-                    let urgency = 1.0 + f64::from((10 - d).max(0)) * 0.085;
-                    let mut value = 0.0;
-                    for &j in &cells[c].enemies {
-                        let e = &w.units[j];
-                        if remaining[j] <= 0.0 {
-                            continue;
-                        }
-                        let hit = shot(e);
-                        let fragility = 1.0 + 0.8 * (1.0 - ratio(e));
-                        let weight = if e.kind == UnitKind::Artillery {
-                            4.5
-                        } else {
-                            1.0
-                        };
-                        let kill = if hit >= remaining[j] { 0.6 } else { 0.0 };
-                        value += weight * (hit.min(remaining[j]) * fragility + kill);
-                    }
-                    (c, value * urgency)
-                })
-                .filter(|&(_, value)| value > 0.0)
-                .max_by(|&(a, va), &(b, vb)| va.total_cmp(&vb).then(b.cmp(&a)));
-            if let Some((c, _)) = target {
-                for &j in &cells[c].enemies {
-                    remaining[j] -= shot(&w.units[j]) * 0.96;
-                }
-                cells[c].pinned = true;
-                let p = board.positions[c];
-                if u.bombard_target != Some(p) {
-                    out.push(Order {
-                        unit: u.id.clone(),
-                        bombard: Some(p),
-                        ..Order::default()
-                    });
-                }
-            } else if expedition[i] {
-                let goal = gun_posts[i]
-                    .or_else(|| {
-                        batteries
-                            .iter()
-                            .copied()
-                            .min_by_key(|&p| hex_distance(u.pos, p))
-                    })
-                    .unwrap_or(enemy_hq);
-                Self::approach(board, &mut cells, &mut out, u, goal, false);
-            } else {
-                Self::approach(board, &mut cells, &mut out, u, post, false);
+                .filter(|&i| !self.guard.contains(&w.units[i].id))
+                .min_by_key(|&i| {
+                    f.board.distance(home, f.location[i])
+                        + ((100.0 - w.units[i].strength) / 10.0) as i32
+                });
+            if let Some(i) = nearest {
+                self.guard.push(w.units[i].id.clone());
             }
         }
 
-        // Bring fresh bodies onto the objective before artillery can finish
-        // every member of a depleted garrison in the same salvo.
-        let healthy = guard
-            .iter()
-            .filter(|&&i| w.units[i].strength >= 35.0)
-            .count();
-        let needed = if home_threat > 0 { 3 } else { 1 };
-        for _ in healthy..needed {
-            let Some((k, _)) = reserve
-                .iter()
-                .enumerate()
-                .filter(|&(_, &(i, _))| w.units[i].strength >= 35.0 || guard.is_empty())
-                .min_by_key(|&(_, &(i, _))| {
-                    let u = &w.units[i];
-                    (hex_distance(u.pos, hq), Reverse(u.strength as i32))
-                })
-            else {
-                break;
-            };
-            let i = reserve.swap_remove(k).0;
-            self.roles.insert(w.units[i].id.clone(), Role::Garrison);
-            guard.push(i);
-        }
-        for i in guard {
-            Self::approach(board, &mut cells, &mut out, &w.units[i], hq, false);
-        }
-
-        self.intercept(w, &mut cells, &mut out, reserve, &hostile, hq);
-
-        let siege_slots = board.neighbors[enemy_cell];
-        let mut support_slots = Vec::new();
-        if garrison_size > 0 {
-            for &c in siege_slots.iter().flatten() {
-                for &n in board.neighbors[c].iter().flatten() {
-                    if hex_distance(board.positions[n], enemy_hq) == 2
-                        && cells[n].enemies.is_empty()
-                    {
-                        support_slots.push((n, 0));
-                    }
-                }
-            }
-            support_slots.sort_unstable();
-            support_slots.dedup();
-        }
-        let assault = self.siege.as_ref().is_some_and(|siege| siege.assault);
-        wings.sort_by_key(|&(i, route)| {
-            let u = &w.units[i];
-            (
-                u8::from(garrison_size == 0 || hex_distance(u.pos, enemy_hq) != 1),
-                self.routes[route][board.cell(u.pos).unwrap()],
-                Reverse(u.strength as i32),
-                i,
-            )
-        });
-        let mut siege_load = [0; 6];
-        for (i, route) in wings {
-            let u = &w.units[i];
-            let from = board.cell(u.pos).unwrap();
-            let distance = hex_distance(u.pos, enemy_hq);
-            if !can_grab && !assault && route == 2 && distance <= 20 && batteries.len() >= 5 {
-                // Keep the wings within supporting distance, but outside the
-                // overlapping arcs until the expeditionary guns reduce them.
-                let exposure = |p: Axial| {
-                    batteries
-                        .iter()
-                        .filter(|&&b| hex_distance(p, b) <= 10)
-                        .count()
-                };
-                let current = exposure(u.pos);
-                if current <= 1 && battery_distance(u.pos, batteries) <= 11 {
-                    hold(&mut out, u);
-                    continue;
-                }
-                if current > 1
-                    && let Some(&n) = board.neighbors[from]
-                        .iter()
-                        .flatten()
-                        .filter(|&&c| cells[c].enemies.is_empty())
-                        .filter(|&&c| exposure(board.positions[c]) < current)
-                        .min_by_key(|&&c| {
-                            (
-                                exposure(board.positions[c]),
-                                cells[c].danger,
-                                hex_distance(board.positions[c], enemy_hq),
-                                cells[c].friends + cells[c].claimed,
-                            )
-                        })
-                {
-                    cells[n].claimed += 1;
-                    move_one(&mut out, u, board.positions[n]);
-                    continue;
-                }
-            }
-            if !cells[enemy_cell].enemies.is_empty() && distance <= 7 {
-                let slot = siege_slots
+        let in_danger = rear > 0.0;
+        let keep_watch = f.infantry.len() >= 18
+            && (w.tick < 450
+                || f.hostile
                     .iter()
-                    .enumerate()
-                    .filter_map(|(k, &c)| c.map(|c| (k, c)))
-                    .filter(|&(k, c)| cells[c].enemies.is_empty() && siege_load[k] < 3)
-                    .min_by_key(|&(k, c)| {
-                        let d = hex_distance(u.pos, board.positions[c]);
-                        6 * d + siege_load[k] * 11 + cells[c].danger * 4
-                    });
-                if let Some((k, c)) = slot {
-                    siege_load[k] += 1;
-                    if c == from {
-                        move_one(&mut out, u, enemy_hq);
-                    } else {
-                        Self::approach(board, &mut cells, &mut out, u, board.positions[c], true);
-                    }
+                    .any(|&e| f.board.depth[e] < f.board.cols / 2));
+        if regroup && keep_watch && !in_danger {
+            for k in 0..self.sentries.len() {
+                let (id, post) = &self.sentries[k];
+                if f.infantry.iter().any(|&i| w.units[i].id == *id) {
                     continue;
                 }
-                if let Some((c, load)) = support_slots.iter_mut().min_by_key(|(c, load)| {
-                    6 * hex_distance(u.pos, board.positions[*c]) + 12 * *load + 4 * cells[*c].danger
-                }) {
-                    *load += 1;
-                    Self::approach(board, &mut cells, &mut out, u, board.positions[*c], true);
-                    continue;
+                let next = f
+                    .infantry
+                    .iter()
+                    .copied()
+                    .filter(|&i| f.cells[f.location[i]].enemy_near < 0.5)
+                    .filter(|&i| {
+                        !self.guard.contains(&w.units[i].id)
+                            && !self.sentries.iter().any(|(id, _)| w.units[i].id == *id)
+                    })
+                    .min_by_key(|&i| {
+                        f.board.distance(f.location[i], *post)
+                            + ((100.0 - w.units[i].strength) / 8.0) as i32
+                    });
+                if let Some(i) = next {
+                    self.sentries[k].0.clone_from(&w.units[i].id);
                 }
             }
-            let field = &self.routes[route];
-            let score = |c: usize| {
-                let p = board.positions[c];
-                let blocked = if cells[c].enemies.is_empty() { 0 } else { 115 };
-                field[c]
-                    + 10
-                    + blocked
-                    + 16 * cells[c].danger
-                    + 4 * cells[c].friends
-                    + 5 * cells[c].claimed
-                    - if u.path.first() == Some(&p) { 12 } else { 0 }
-            };
-            if distance == 1 && cells[enemy_cell].enemies.is_empty() {
-                move_one(&mut out, u, enemy_hq);
-            } else if let Some(&n) = board.neighbors[from]
-                .iter()
-                .flatten()
-                .min_by_key(|&&c| score(c))
+        }
+
+        let mut occupiers: Vec<_> = f
+            .infantry
+            .iter()
+            .copied()
+            .filter(|&i| f.location[i] == objective)
+            .collect();
+        let defense = if f.cells[objective].enemy_near > 1.5 || f.cells[objective].shell > 5.0 {
+            4
+        } else {
+            2
+        };
+        occupiers.sort_by_key(|&i| Reverse(w.units[i].strength as i32));
+        occupiers.truncate(defense);
+        for i in f.infantry.clone() {
+            let u = &w.units[i];
+            let c = f.location[i];
+            if self.guard.contains(&u.id) && f.cells[home].foes.is_empty() {
+                locked[i] = true;
+                f.go(i, home);
+            } else if occupiers.contains(&i) {
+                locked[i] = true;
+                f.reserve_step(i, c);
+            } else if keep_watch
+                && !in_danger
+                && let Some(&(_, post)) = self.sentries.iter().find(|(id, _)| *id == u.id)
+                && f.cells[post].enemy_near < 0.65
             {
-                cells[n].claimed += 1;
-                move_one(&mut out, u, board.positions[n]);
+                locked[i] = true;
+                f.go(i, post);
+            } else if !in_danger
+                && w.tick < 320
+                && f.infantry.len() >= 24
+                && let Some(&(_, post)) = self.reserve.iter().find(|(id, _)| *id == u.id)
+                && f.cells[c].enemy_near < 0.5
+            {
+                locked[i] = true;
+                f.go(i, post);
+            }
+        }
+
+        if regroup {
+            Self::infantry_goals(&f, &locked, rear, &self.contacts, &mut self.goals);
+            Self::gun_goals(&f, rear, &self.contacts, &mut self.goals);
+        }
+        Self::fire(&mut f, &self.goals, &mut out);
+        Self::assaults(&mut f, &locked, &self.goals);
+        for i in f.infantry.clone() {
+            if f.order[i].is_none() {
+                let from = f.location[i];
+                let goal = self.goals.get(&w.units[i].id).copied().unwrap_or(from);
+                f.go(i, goal);
+            }
+        }
+        for (i, next) in f.order.into_iter().enumerate() {
+            if let Some(next) = next {
+                if next == f.location[i] {
+                    hold(&mut out, &w.units[i]);
+                } else {
+                    move_one(&mut out, &w.units[i], f.board.positions[next]);
+                }
             }
         }
         out
     }
 
-    fn approach(
-        board: &Board,
-        cells: &mut [Cell],
-        out: &mut Vec<Order>,
-        u: &Unit,
-        goal: Axial,
-        fight: bool,
+    fn infantry_goals(
+        f: &Front<'_>,
+        locked: &[bool],
+        rear: f64,
+        contacts: &HashMap<String, Contact>,
+        goals: &mut HashMap<String, usize>,
     ) {
-        if u.pos == goal {
-            hold(out, u);
+        let b = f.board;
+        let mobile: Vec<_> = f.infantry.iter().copied().filter(|&i| !locked[i]).collect();
+        if mobile.is_empty() {
             return;
         }
-        let from = board.cell(u.pos).unwrap();
-        let distance = hex_distance(u.pos, goal);
-        let step = board.neighbors[from]
+        let mut slots = Vec::new();
+        let mut load = vec![0; b.positions.len()];
+        let mut enemies = f.hostile.clone();
+        enemies.sort_by_key(|&c| {
+            Reverse((f.priority[c] * 10.0 + f.cells[c].enemy_guns * 35.0) as i32)
+        });
+        let mut support = Vec::new();
+        for target in enemies {
+            let e = &f.cells[target];
+            let close = e.cover >= 0.65;
+            let importance = f.priority[target]
+                + 6.0 * e.enemy_guns.min(2.0)
+                + if target == b.objective { 18.0 } else { 0.0 };
+            let exposed = (e.enemy_near - 1.5 * e.enemy_inf).max(0.0);
+            for &n in b.neighbors[target].iter().flatten() {
+                if !f.cells[n].foes.is_empty() || n == b.home {
+                    continue;
+                }
+                let danger = f.cells[n].enemy_near - e.enemy_inf;
+                let base =
+                    22.0 + importance - 2.4 * danger - 0.7 * e.shell - 2.5 * f64::from(load[n]);
+                slots.push(Slot {
+                    cell: n,
+                    target,
+                    value: base,
+                });
+                load[n] += 1;
+                if close || e.foes.len() >= 2 || importance >= 16.0 {
+                    support.push(Slot {
+                        cell: n,
+                        target,
+                        value: base - 6.0 - exposed.min(5.0),
+                    });
+                }
+            }
+            if e.foes.len() >= 5 || target == b.objective || target == b.home {
+                b.disk(target, 2, |n, d| {
+                    if d == 2 && f.cells[n].foes.is_empty() && n != b.home {
+                        support.push(Slot {
+                            cell: n,
+                            target,
+                            value: 8.0 + importance - f.cells[n].enemy_near,
+                        });
+                    }
+                });
+            }
+        }
+        slots.extend(support);
+        let urgent = f
+            .hostile
             .iter()
-            .flatten()
-            .copied()
-            .filter(|&c| cells[c].enemies.is_empty() || fight)
-            .filter(|&c| hex_distance(board.positions[c], goal) < distance)
-            .min_by_key(|&c| {
-                let p = board.positions[c];
-                let blocked = if cells[c].enemies.is_empty() { 0 } else { 90 };
-                2 * cells[c].friends + 3 * cells[c].claimed + 4 * cells[c].danger + blocked
-                    - if u.path.first() == Some(&p) { 12 } else { 0 }
-            });
-        if let Some(c) = step {
-            cells[c].claimed += 1;
-            move_one(out, u, board.positions[c]);
+            .filter(|&&c| b.distance(c, b.home) <= 12)
+            .map(|&c| f.cells[c].enemy_inf)
+            .sum::<f64>();
+        if rear >= 2.0 && f.cells[b.home].foes.is_empty() {
+            // 内圈必须先站住。外圈拦截槽仍按抵达距离和局部兵力分配。
+            let drill = if urgent > 0.0 { 41.0 } else { 25.0 };
+            for _ in 0..(rear.ceil() as usize / 3).clamp(2, 6) {
+                slots.push(Slot {
+                    cell: b.home,
+                    target: b.home,
+                    value: drill + 3.0,
+                });
+            }
+            for &n in b.neighbors[b.home].iter().flatten() {
+                if f.cells[n].foes.is_empty() {
+                    slots.push(Slot {
+                        cell: n,
+                        target: n,
+                        value: drill,
+                    });
+                    if urgent >= 7.0 {
+                        slots.push(Slot {
+                            cell: n,
+                            target: n,
+                            value: drill - 5.5,
+                        });
+                    }
+                }
+            }
+        }
+        let median_depth = {
+            let mut depths: Vec<_> = mobile.iter().map(|&i| b.depth[f.location[i]]).collect();
+            let middle = depths.len() / 2;
+            *depths.select_nth_unstable(middle).1
+        };
+        let row = b.row[b.objective];
+        let opening = f.w.tick < 58 && f.hostile.is_empty();
+        if opening {
+            // 每隔两行占一格，先展开屏护炮兵，再逐段推进。
+            let depth = (b.cols / 2 - 6)
+                .max(b.depth[b.home] + 8)
+                .min(b.depth[b.objective]);
+            let span = ((mobile.len() as i32 / 2).max(6)).min(b.rows - 1);
+            for r in (row - span / 2..=row + span / 2).step_by(2) {
+                let c = b.at(depth, r);
+                slots.push(Slot {
+                    cell: c,
+                    target: c,
+                    value: 20.0,
+                });
+            }
+            for r in (row - span / 2 - 6..=row + span / 2 + 6).step_by(2) {
+                for back in [3, 6, 9] {
+                    let c = b.at(depth - back, r);
+                    slots.push(Slot {
+                        cell: c,
+                        target: c,
+                        value: 13.0 - f64::from(back),
+                    });
+                }
+            }
         } else {
-            hold(out, u);
+            let hq_threat = f.hostile.iter().any(|&c| b.distance(c, b.home) <= 11);
+            if f.cells[b.objective].foes.is_empty() && !hq_threat {
+                let grab = if f.cells[b.objective].seen { 23.0 } else { 8.0 };
+                for _ in 0..if f.cells[b.objective].friends > 0 {
+                    1
+                } else {
+                    4
+                } {
+                    slots.push(Slot {
+                        cell: b.objective,
+                        target: b.objective,
+                        value: grab,
+                    });
+                }
+            }
+            for &c in f
+                .hostile
+                .iter()
+                .filter(|&&c| b.distance(c, b.home) <= 17)
+                .take(12)
+            {
+                b.disk(c, 3, |n, d| {
+                    if (2..=3).contains(&d)
+                        && f.cells[n].foes.is_empty()
+                        && load[n] == 0
+                        && n != b.home
+                    {
+                        load[n] += 1;
+                        slots.push(Slot {
+                            cell: n,
+                            target: c,
+                            value: 9.0 + 0.65 * f.priority[c],
+                        });
+                    }
+                });
+            }
+            let mut ghosts: Vec<_> = contacts.values().map(|rec| rec.cell).collect();
+            ghosts.sort_unstable();
+            ghosts.dedup();
+            for c in ghosts {
+                if b.distance(c, b.home) <= 25 {
+                    slots.push(Slot {
+                        cell: c,
+                        target: c,
+                        value: 13.0,
+                    });
+                }
+            }
+            if !hq_threat {
+                let mut approach = Vec::new();
+                b.disk(b.objective, 6, |n, d| {
+                    if (3..=6).contains(&d) && f.cells[n].foes.is_empty() {
+                        let v = 17.0 + f64::from(6 - d) * 1.2 - f.cells[n].enemy_near;
+                        approach.push(Slot {
+                            cell: n,
+                            target: n,
+                            value: v,
+                        });
+                    }
+                });
+                approach.sort_by_key(|s| Reverse((s.value * 100.0) as i32));
+                let pressure = f.hostile.iter().map(|&c| f.cells[c].enemy_inf).sum::<f64>();
+                let n = if pressure < 13.0 && f.w.tick >= 120 {
+                    28
+                } else {
+                    14
+                };
+                slots.extend(approach.into_iter().take(n));
+            }
+            let advance =
+                (median_depth + if f.w.tick >= 480 { 15 } else { 9 }).min(b.depth[b.objective]);
+            for r in (1..b.rows - 1).step_by(2) {
+                for depth in [advance, advance - 3, advance - 6, advance - 9] {
+                    let n = b.at(depth, r);
+                    if f.cells[n].foes.is_empty() && load[n] == 0 && n != b.home {
+                        let bias = (r - row).abs() as f64 * 0.19;
+                        let value = 2.0 - bias - f.cells[n].enemy_near * 2.6
+                            + f64::from(depth - advance) * 0.2;
+                        slots.push(Slot {
+                            cell: n,
+                            target: n,
+                            value,
+                        });
+                    }
+                }
+            }
+            for r in [2, b.rows - 3] {
+                let n = b.at((advance + 3).min(b.depth[b.objective]), r);
+                if f.cells[n].foes.is_empty() {
+                    slots.push(Slot {
+                        cell: n,
+                        target: n,
+                        value: 13.0,
+                    });
+                }
+            }
+        }
+
+        // 竞价时加入旧任务和当前格的价值，让阵地成员在没有更急任务时继续展开。
+        let total = mobile.len().min(320);
+        let mut candidates = Vec::with_capacity(total * slots.len().min(512));
+        for (k, &i) in mobile.iter().take(total).enumerate() {
+            let c = f.location[i];
+            let old = goals.get(&f.w.units[i].id).copied();
+            for (s, slot) in slots.iter().enumerate() {
+                let d = b.distance(c, slot.cell);
+                if d > 39
+                    && !opening
+                    && f.priority[slot.target] == 0.0
+                    && b.distance(slot.cell, b.objective) > 6
+                {
+                    continue;
+                }
+                let combat = slot.target != slot.cell;
+                let station = f.w.units[i].deployed() && c == slot.cell;
+                let previous = old == Some(slot.cell);
+                let mut value = slot.value - f64::from(d) * if opening { 1.18 } else { 1.48 };
+                if station {
+                    value += 2.4;
+                }
+                if previous {
+                    value += 1.7;
+                }
+                if slot.cell == b.home && c == b.home {
+                    value += 7.0;
+                }
+                if slot.target == b.home && combat {
+                    value += 15.0;
+                }
+                if combat {
+                    value += 5.0 * ratio(&f.w.units[i]) - 0.6 * f.cells[slot.cell].shell;
+                }
+                candidates.push(((100.0 * value) as i32, Reverse(k), Reverse(s)));
+            }
+        }
+        let mut candidates = BinaryHeap::from(candidates);
+        let mut claimed = vec![false; slots.len()];
+        let mut chosen = vec![false; total];
+        let mut assigned = 0;
+        while let Some((_, Reverse(k), Reverse(s))) = candidates.pop() {
+            if chosen[k] || claimed[s] {
+                continue;
+            }
+            chosen[k] = true;
+            claimed[s] = true;
+            let i = mobile[k];
+            goals.insert(f.w.units[i].id.clone(), slots[s].cell);
+            assigned += 1;
+            if assigned == total {
+                break;
+            }
+        }
+        for (k, &i) in mobile.iter().enumerate() {
+            if !chosen.get(k).copied().unwrap_or(false) {
+                let c = f.location[i];
+                let r = b.row[c].clamp(1, b.rows - 2);
+                let depth = (b.depth[c] + 7).min(b.depth[b.objective]);
+                goals.insert(f.w.units[i].id.clone(), b.at(depth, r));
+            }
         }
     }
 
-    fn intercept(
-        &self,
-        w: &World,
-        cells: &mut [Cell],
-        out: &mut Vec<Order>,
-        mut reserve: Vec<(usize, Axial)>,
-        hostile: &[usize],
-        hq: Axial,
+    fn gun_goals(
+        f: &Front<'_>,
+        rear: f64,
+        contacts: &HashMap<String, Contact>,
+        goals: &mut HashMap<String, usize>,
     ) {
-        let board = &self.board;
-        let intruders: Vec<_> = hostile
-            .iter()
-            .copied()
-            .filter(|&c| hex_distance(board.positions[c], hq) <= 14)
-            .collect();
-        let mut slots = Vec::new();
-        for &c in &intruders {
-            for &n in board.neighbors[c].iter().flatten() {
-                if cells[n].enemies.is_empty() && board.positions[n] != hq {
-                    slots.push((n, c));
+        let b = f.board;
+        let mut value = vec![0.0; b.positions.len()];
+        let mut guns_in_range = vec![0.0; b.positions.len()];
+        let mut best_range = vec![11; b.positions.len()];
+        for &c in &f.hostile {
+            let e = &f.cells[c];
+            let weight = (e.foes.len() as f64).sqrt()
+                + 5.0 * e.enemy_guns.min(2.0)
+                + f.priority[c] * 0.16
+                + if c == b.objective { 4.0 } else { 0.0 };
+            b.disk(c, 10, |n, d| {
+                if d >= 2 {
+                    value[n] = f64::max(value[n], weight) + weight * 0.08;
+                    guns_in_range[n] += e.enemy_guns;
+                    best_range[n] = best_range[n].min(d);
                 }
-            }
+            });
         }
-
-        // Resolve immediate attacks in groups so the first company to arrive can wait
-        // for a crossfire instead of trading blows alone.
-        let mut assigned = vec![false; w.units.len()];
-        let mut struck = vec![false; cells.len()];
-        for _ in 0..reserve.len() {
-            let best = intruders
-                .iter()
-                .copied()
-                .filter(|&c| !struck[c])
-                .filter_map(|c| {
-                    let p = board.positions[c];
-                    let mut dirs = [false; 6];
-                    let mut power = 0.0;
-                    let mut defense = 0.0;
-                    let mut trench = 0;
-                    for &(i, _) in &reserve {
-                        let u = &w.units[i];
-                        if assigned[i] || hex_distance(u.pos, p) != 1 {
-                            continue;
-                        }
-                        let dir = hex_dir_toward(p, u.pos).unwrap();
-                        dirs[dir] = true;
-                        trench = trench.max(trench_from(&w.tiles[c].dug, dir));
-                        let from = board.cell(u.pos).unwrap();
-                        power += INFANTRY.attack
-                            * ratio(u)
-                            * stack_attack_efficiency(cells[from].friends);
-                        defense += INFANTRY.defense * ratio(u);
+        let mut ghost_cells: Vec<_> = contacts.values().map(|c| c.cell).collect();
+        ghost_cells.sort_unstable();
+        ghost_cells.dedup();
+        let mut claimed = vec![false; b.positions.len()];
+        let mut batteries = f.guns.clone();
+        batteries.sort_by_key(|&i| b.distance(f.location[i], b.home));
+        let rear_guns = if f.guns.len() < 6 {
+            0
+        } else if rear >= 2.0 {
+            ((rear * 0.42).ceil() as usize + 2).min(f.guns.len() * 3 / 4)
+        } else if f.w.tick < 315 {
+            (f.guns.len() / 5).min(7)
+        } else {
+            0
+        };
+        for (rank, i) in batteries.into_iter().enumerate() {
+            if rank < rear_guns {
+                let c = f.location[i];
+                let mut best = None;
+                b.disk(b.home, 9, |n, d| {
+                    if !(3..=9).contains(&d) || claimed[n] || !f.cells[n].foes.is_empty() {
+                        return;
                     }
-                    if power == 0.0 {
-                        return None;
-                    }
-                    let targets = &cells[c].enemies;
-                    let lead = targets
-                        .iter()
-                        .map(|&j| &w.units[j])
-                        .max_by(|a, b| a.strength.total_cmp(&b.strength))
-                        .unwrap();
-                    let counter: f64 = targets
-                        .iter()
-                        .map(|&j| tpl(w.units[j].kind).attack * ratio(&w.units[j]))
-                        .sum();
-                    let pin = if cells[c].pinned {
-                        SUPPRESSED_RETURN_FIRE
+                    let side = b.depth[n] - b.depth[b.home];
+                    let x = if rear >= 2.0 {
+                        side.max(-2) * 2
                     } else {
-                        1.0
+                        -(side - 6).abs() * 2
                     };
-                    let flank = 1.0 + 0.2 * (dirs.iter().filter(|&&d| d).count() - 1) as f64;
-                    let dealt = damage(power * flank, tpl(lead.kind).defense * ratio(lead))
-                        * entrench_factor(trench);
-                    let received = damage(
-                        counter * pin * stack_attack_efficiency(targets.len() as i32),
-                        defense,
-                    );
-                    let urgency = if hex_distance(hq, p) <= 3 { 1.8 } else { 1.0 };
-                    Some((
-                        c,
-                        urgency * dealt - 0.8 * received
-                            + if dealt >= lead.strength { 7.0 } else { 0.0 },
-                    ))
-                })
-                .max_by(|&(_, a), &(_, b)| a.total_cmp(&b));
-            let Some((c, value)) = best else { break };
-            if value < 0.1 {
-                break;
-            }
-            struck[c] = true;
-            let p = board.positions[c];
-            for &(i, _) in &reserve {
-                let u = &w.units[i];
-                if !assigned[i] && hex_distance(u.pos, p) == 1 {
-                    assigned[i] = true;
-                    move_one(out, u, p);
+                    let score = x as f64 + value[n].min(10.0) * 2.7 + f.cells[n].cover.min(3.0)
+                        - 0.56 * b.distance(c, n) as f64
+                        - 8.0 * f.cells[n].enemy_near
+                        - 2.0 * f.cells[n].shell
+                        - 1.7 * f.cells[n].friends as f64
+                        + if n == c { 2.0 } else { 0.0 };
+                    if best.is_none_or(|(_, prev)| score > prev) {
+                        best = Some((n, score));
+                    }
+                });
+                if let Some((n, _)) = best {
+                    claimed[n] = true;
+                    goals.insert(f.w.units[i].id.clone(), n);
+                    continue;
                 }
             }
+            let c = f.location[i];
+            let u = &f.w.units[i];
+            let old = goals.get(&u.id).copied();
+            let mut best = c;
+            let mut best_value = f64::NEG_INFINITY;
+            b.disk(c, 14, |n, d| {
+                let cell = &f.cells[n];
+                if claimed[n] || !cell.foes.is_empty() || n == b.home || cell.cover < 0.21 {
+                    return;
+                }
+                let contact = value[n] > 0.0;
+                let depth = b.depth[n];
+                let r = b.row[n];
+                let mut score = 1.5 * value[n].min(21.0) + cell.cover.min(4.0) * 0.8
+                    - cell.enemy_near * 9.0
+                    - cell.shell * 1.4
+                    - d as f64 * 1.07
+                    - f64::from(cell.friends - i32::from(n == c)) * 2.5;
+                if contact {
+                    score += (best_range[n] as f64 - 9.0) * 0.95 + guns_in_range[n].min(2.0);
+                } else {
+                    score += f64::from(depth - b.depth[c]) * 1.95;
+                    score -= (r - b.row[b.home]).abs() as f64 * 0.23;
+                    if ghost_cells.iter().any(|&p| b.distance(n, p) <= 10) {
+                        score += 2.6;
+                    }
+                }
+                if old == Some(n) || n == c {
+                    score += 1.2;
+                }
+                if score > best_value {
+                    best = n;
+                    best_value = score;
+                }
+            });
+            if best_value.is_infinite() {
+                best = f
+                    .infantry
+                    .iter()
+                    .map(|&j| f.location[j])
+                    .min_by_key(|&n| b.distance(c, n) + (f.cells[n].enemy_near * 6.0) as i32)
+                    .unwrap_or_else(|| b.at((b.depth[c] + 6).min(b.depth[b.objective]), b.row[c]));
+            }
+            claimed[best] = true;
+            goals.insert(u.id.clone(), best);
         }
+    }
 
-        let mut posts = vec![0; cells.len()];
-        reserve.sort_by_key(|&(i, _)| hex_distance(w.units[i].pos, hq));
-        for (i, post) in reserve {
-            if assigned[i] {
+    fn fire(f: &mut Front<'_>, goals: &HashMap<String, usize>, out: &mut Vec<Order>) {
+        let b = f.board;
+        let mut guns = f.guns.clone();
+        guns.sort_by_key(|&i| {
+            let c = f.location[i];
+            let options = f
+                .hostile
+                .iter()
+                .filter(|&&n| (2..=10).contains(&b.distance(c, n)))
+                .count();
+            (options, Reverse(f.w.units[i].strength as i32))
+        });
+        for i in guns {
+            let c = f.location[i];
+            let u = &f.w.units[i];
+            let goal = goals.get(&u.id).copied().unwrap_or(c);
+            let atk =
+                ARTILLERY.attack * ratio(u).max(0.30) * stack_attack_efficiency(f.cells[c].friends);
+            let mut target = None;
+            let mut best = 0.0;
+            for &n in &f.hostile {
+                let d = b.distance(c, n);
+                if !(2..=10).contains(&d) {
+                    continue;
+                }
+                let e = &f.cells[n];
+                let suppress = if f.shot_count[n] == 0 {
+                    (e.cover.min(4.0) * 0.14 + f.priority[n] * 0.028)
+                        * (e.enemy_inf + e.enemy_guns).min(1.0)
+                } else {
+                    0.0
+                };
+                let threat = if e.enemy_guns > 0.0 {
+                    1.0 + 0.08 * (10 - d) as f64
+                } else {
+                    1.0
+                };
+                let score = f.volley(n, atk) * threat
+                    + suppress
+                    + if f.shot_count[n] > 0 { 0.10 } else { 0.0 };
+                if score > best {
+                    best = score;
+                    target = Some(n);
+                }
+            }
+            let unsafe_here = f.cells[c].enemy_near > 0.90 || f.cells[c].friends > 1;
+            let safer = f.cells[goal].enemy_near + 0.45 < f.cells[c].enemy_near
+                || (f.cells[c].friends > 1 && f.cells[goal].friends == 0);
+            let redeploy = b.distance(goal, b.home) <= 9 && b.distance(c, b.home) > 15;
+            let shift = goal != c
+                && (redeploy
+                    || (unsafe_here && safer && best < 3.5)
+                    || best < 0.80
+                        && f.cells[goal].shell + 5.0 >= f.cells[c].shell
+                        && f.hostile.iter().any(|&n| {
+                            b.distance(goal, n) <= 10
+                                && f.cells[n].enemy_guns > 0.0
+                                && b.distance(c, n) > 10
+                        }));
+            if let Some(n) = target.filter(|_| !shift) {
+                f.record_volley(n, atk);
+                if u.bombard_target != Some(b.positions[n]) {
+                    out.push(Order {
+                        unit: u.id.clone(),
+                        bombard: Some(b.positions[n]),
+                        ..Order::default()
+                    });
+                }
+            } else {
+                f.go(i, goal);
+            }
+        }
+    }
+
+    fn assaults(f: &mut Front<'_>, locked: &[bool], goals: &HashMap<String, usize>) {
+        let mut adjacent = vec![Vec::new(); f.hostile.len()];
+        let mut choices = Vec::new();
+        for (k, &c) in f.hostile.iter().enumerate() {
+            for &i in &f.infantry {
+                if !locked[i] && f.board.distance(c, f.location[i]) == 1 {
+                    adjacent[k].push(i);
+                }
+            }
+            if adjacent[k].is_empty() {
                 continue;
             }
-            let u = &w.units[i];
-            let target = slots.iter().copied().min_by_key(|&(n, c)| {
-                let enemy_dist = hex_distance(board.positions[c], hq);
-                hex_distance(board.positions[n], u.pos) * 8
-                    + enemy_dist * 6
-                    + posts[n] * 26
-                    + cells[n].danger * 4
-                    - if struck[c] { 8 } else { 0 }
-            });
-            if let Some((n, _)) = target {
-                posts[n] += 1;
-                Self::approach(board, cells, out, u, board.positions[n], false);
-            } else {
-                Self::approach(board, cells, out, u, post, false);
+            let (dealt, received) = f.melee(c, &adjacent[k]);
+            let score = dealt - 1.6 * received
+                + f.priority[c] * 0.07
+                + f.cells[c].enemy_guns.min(1.0) * 0.6;
+            choices.push((score, k));
+        }
+        choices.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (_, k) in choices {
+            let c = f.hostile[k];
+            adjacent[k].retain(|&i| f.order[i].is_none());
+            if adjacent[k].is_empty() {
+                continue;
+            }
+            let (dealt, received) = f.melee(c, &adjacent[k]);
+            let foe = &f.cells[c];
+            let mut strength = 0.0;
+            let mut weakest = f64::INFINITY;
+            for &j in &foe.foes {
+                let left = (f.w.units[j].strength - f.damage[j]).max(0.0);
+                strength += left;
+                weakest = weakest.min(left);
+            }
+            let committed = adjacent[k]
+                .iter()
+                .filter(|&&i| {
+                    let u = &f.w.units[i];
+                    u.path.first() == Some(&f.board.positions[c])
+                        || goals.get(&u.id).is_some_and(|&g| g == f.location[i])
+                })
+                .count();
+            let isolated = foe.enemy_near - foe.enemy_inf * 1.5 < 1.10;
+            let exposed = adjacent[k]
+                .iter()
+                .map(|&i| f.cells[f.location[i]].shell)
+                .sum::<f64>()
+                / adjacent[k].len() as f64;
+            if dealt >= strength * 0.83
+                || c == f.board.home
+                || foe.enemy_inf == 0.0 && (received < 0.75 || dealt * 3.0 >= weakest)
+                || dealt >= 0.78
+                    && dealt > received * 1.75
+                    && (committed > 0 || isolated || f.priority[c] > 0.0)
+                    && (exposed < 8.5 || dealt > 2.0)
+                || isolated
+                    && foe.foes.len() == 1
+                    && weakest <= 46.0
+                    && dealt > received * 1.25
+                    && committed > 0
+            {
+                for &i in &adjacent[k] {
+                    f.reserve_step(i, c);
+                }
             }
         }
     }
