@@ -66,7 +66,41 @@ fn entering_enemy_hq_wins() {
     let units = vec![raider, unit("r1", Faction::Red, UnitKind::Infantry, offset_to_axial(40, 30))];
     let mut w = World::from_units(GameMode::Ext, cols, rows, 0, 1, units, 1, 2);
     w.ai_external = true;
+    // 开进去还不算赢：要连续守满 HQ_HOLD_TICKS 回合（6 小时）
+    w.advance();
+    assert_eq!(w.units[0].pos, hq_red, "应已开进红方大本营");
+    assert_eq!(w.winner, None);
+    for _ in 1..HQ_HOLD_TICKS - 1 {
+        w.advance();
+    }
+    assert_eq!(w.winner, None, "还差 1 回合");
     w.advance();
     assert_eq!(w.winner, Some(Faction::Blue));
+    assert_eq!(w.tick, HQ_HOLD_TICKS);
     assert!(w.win_reason.contains("大本营"), "{}", w.win_reason);
+}
+
+#[test]
+fn leaving_enemy_hq_resets_the_hold() {
+    let (cols, rows) = (92, 64);
+    let hq_red = headquarters(cols, rows, Faction::Red);
+    let units = vec![unit("b1", Faction::Blue, UnitKind::Infantry, hq_red), unit("r1", Faction::Red, UnitKind::Infantry, offset_to_axial(40, 30))];
+    let mut w = World::from_units(GameMode::Ext, cols, rows, 0, 1, units, 1, 2);
+    w.ai_external = true;
+    for _ in 0..HQ_HOLD_TICKS - 10 {
+        w.advance();
+    }
+    // 撤出一回合：计时清零
+    w.units[0].path = vec![hq_red.neighbors()[3]];
+    w.units[0].move_required = HEX_MOVE_COST;
+    w.units[0].move_progress = HEX_MOVE_COST - 1;
+    w.advance();
+    assert_eq!(w.hq_hold[0], 0);
+    w.units[0].path = vec![hq_red];
+    w.units[0].move_progress = HEX_MOVE_COST - 1;
+    w.advance();
+    for _ in 0..20 {
+        w.advance();
+    }
+    assert_eq!(w.winner, None, "重新开进去要从头再守 6 小时");
 }

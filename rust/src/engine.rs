@@ -750,6 +750,8 @@ pub struct World {
     pub settled: bool,
     pub blue_lost: i32,
     pub red_destroyed: i32,
+    /// 双方各自已连续占住敌方大本营多少回合（蓝, 红）；守满 HQ_HOLD_TICKS 才算攻占。
+    pub hq_hold: [i32; 2],
     pub started_at: String,
     pub tiles: Vec<Tile>,
     pub units: Vec<Unit>,
@@ -879,6 +881,9 @@ pub const MAX_UNITS_PER_SIDE: i32 = 2500;
 
 /// 战争迷雾：每个单位能看到周围这么多格（10 格 ≈ 5 km）内的敌军。
 pub const VISION_RANGE: i32 = 10;
+
+/// 攻占大本营要连续守住这么多回合才算赢：96 回合 = 6 小时。中途被赶走（格上没有己方部队）就从头算。
+pub const HQ_HOLD_TICKS: i32 = 96;
 
 /// 大本营位置：己方后方正中（与地图中心点对称）。任何一个连开进敌方大本营即获胜。
 pub fn headquarters(cols: i32, rows: i32, f: Faction) -> Axial {
@@ -1038,6 +1043,7 @@ impl World {
             settled: false,
             blue_lost: 0,
             red_destroyed: 0,
+            hq_hold: [0, 0],
             started_at: now_rfc3339(),
             tiles,
             units: Vec::with_capacity((lay.per_side * 2) as usize),
@@ -1583,6 +1589,7 @@ impl World {
             settled: false,
             blue_lost: 0,
             red_destroyed: 0,
+            hq_hold: [0, 0],
             started_at: String::new(),
             tiles,
             units,
@@ -2370,16 +2377,27 @@ impl World {
     }
 
     fn check_victory(&mut self) {
-        // 攻占大本营：本回合结束时有部队站在敌方大本营上（守军被清空后才能开进去）
+        // 攻占大本营：有部队站在敌方大本营上（守军被清空后才能开进去），并连续守满 HQ_HOLD_TICKS 回合
         let hq_b = headquarters(self.cols, self.rows, Faction::Blue);
         let hq_r = headquarters(self.cols, self.rows, Faction::Red);
-        let blue_took = self.units.iter().any(|u| u.faction == Faction::Blue && u.pos == hq_r);
-        let red_took = self.units.iter().any(|u| u.faction == Faction::Red && u.pos == hq_b);
+        let blue_on = self.units.iter().any(|u| u.faction == Faction::Blue && u.pos == hq_r);
+        let red_on = self.units.iter().any(|u| u.faction == Faction::Red && u.pos == hq_b);
+        for (k, on, who, whose) in [(0usize, blue_on, "蓝方", "红方"), (1, red_on, "红方", "蓝方")] {
+            let before = self.hq_hold[k];
+            self.hq_hold[k] = if on { before + 1 } else { 0 };
+            if on && before == 0 {
+                self.add_log(format!("【大本营告急】{who}部队开进{whose}大本营，再守 {} 即获胜！", battle_elapsed(HQ_HOLD_TICKS)));
+            } else if !on && before > 0 {
+                self.add_log(format!("【大本营收复】{whose}夺回大本营（{who}守了 {}）", battle_elapsed(before)));
+            }
+        }
+        let blue_took = self.hq_hold[0] >= HQ_HOLD_TICKS;
+        let red_took = self.hq_hold[1] >= HQ_HOLD_TICKS;
         if blue_took != red_took {
             let f = if blue_took { Faction::Blue } else { Faction::Red };
             let (who, whose) = if blue_took { ("蓝方", "红方") } else { ("红方", "蓝方") };
             self.winner = Some(f);
-            self.win_reason = format!("{who}攻占{whose}大本营，赢得会战！");
+            self.win_reason = format!("{who}攻占{whose}大本营并守住 {}，赢得会战！", battle_elapsed(HQ_HOLD_TICKS));
             self.add_log(self.win_reason.clone());
             return;
         }
