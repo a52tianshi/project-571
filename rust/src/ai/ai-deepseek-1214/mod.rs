@@ -563,6 +563,15 @@ impl Ai {
 
         // ---- 指挥链状态刷新（师 → 旅/团/营）
         self.update_states(w, &foe_units, &own_idx, my_hq, w.tick);
+        // 指挥链快照（调试/回放用）：设了 DS_CHAIN_FILE 就每 8 回合把整棵树写进文件
+        if w.tick % 8 == 0 {
+            if let Ok(path) = std::env::var("DS_CHAIN_FILE") {
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                    use std::io::Write;
+                    let _ = writeln!(f, "=== {} ===\n{}", w.tick, self.chain_report());
+                }
+            }
+        }
 
         // =============== 1. 守备营 ===============
         for id in self.garrison.clone() {
