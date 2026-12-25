@@ -236,7 +236,12 @@ impl App {
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.add_space(8.0);
-            ui.heading("PROJECT 571 · 对战大厅");
+            ui.horizontal(|ui| {
+                ui.heading("PROJECT 571 · 对战大厅");
+                if ui.selectable_label(self.rules.open, "规则").clicked() {
+                    self.rules.open = !self.rules.open;
+                }
+            });
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label("服务器");

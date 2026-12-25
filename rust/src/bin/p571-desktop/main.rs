@@ -26,6 +26,7 @@
 //!   --connect 127.0.0.1:5800：不启动本体，连接一个已在运行的 `p571-match --host`
 //!   --server 地址:端口：大厅默认连的对战服务器（默认 571 官方服务器）
 //!   --watch 房间名：启动后直接进对战服务器的这个房间观战（配合 --view red 以红方视角）
+//!   --rules：启动时打开规则窗口（规则页编译在程序里，不联网也能看）
 //!   --local：跳过大厅，直接本机对战（给了 --play / --demo / --record / --connect / --blue-cmd 等本机参数时也是）
 
 use eframe::egui::{self, epaint::Mesh, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2};
@@ -40,6 +41,7 @@ use std::time::Instant;
 
 mod command;
 mod lobby;
+mod rules;
 mod view3d;
 use lobby::{speed_label, LobbyUi, SPEEDS};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -383,6 +385,8 @@ enum Screen {
 
 struct App {
     screen: Screen,
+    /// 客户端自带的规则窗口
+    rules: rules::RulesView,
     lobby: LobbyUi,
     /// 正在看的对战服务器房间；None = 本机对战
     room: Option<String>,
@@ -478,6 +482,7 @@ impl App {
             lobby.connect(&ctx);
         }
         let mut app = App {
+            rules: { let mut r = rules::RulesView::new(); r.open = opts.rules; r },
             screen: if local { Screen::Game } else { Screen::Lobby },
             lobby,
             room: None,
@@ -582,6 +587,9 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             if ui.button("← 大厅").clicked() {
                 back = true;
+            }
+            if ui.selectable_label(self.rules.open, "规则").clicked() {
+                self.rules.open = !self.rules.open;
             }
             ui.heading("PROJECT 571");
             if let Some(r) = &self.room {
@@ -1155,6 +1163,7 @@ impl eframe::App for App {
             ui.ctx().request_repaint();
         }
 
+        self.rules.show(ui.ctx());
         if self.screen == Screen::Lobby {
             egui::CentralPanel::default().show(ui, |ui| self.lobby_screen(ui));
             // 房间列表每秒更新一次
@@ -1499,6 +1508,8 @@ struct Opts {
     blue: String,
     red: String,
     speed_ms: f64,
+    /// 启动时打开规则窗口
+    rules: bool,
     play: bool,
     blue_cmd: Option<String>,
     red_cmd: Option<String>,
@@ -1532,7 +1543,7 @@ impl Opts {
 }
 
 fn parse_opts() -> Opts {
-    let mut o = Opts { size: 100, blue: "hard".into(), red: "medium".into(), speed_ms: 1000.0, play: false, blue_cmd: None, red_cmd: None, connect: None, flat: false, view: None, demo: false, record: None, record_size: None, record_until_end: false, window: None, cam_zoom: 1.0, cam_yaw: 0.0, cam_hq: false, screenshot: None, server: None, local: false, watch: None };
+    let mut o = Opts { size: 100, blue: "hard".into(), red: "medium".into(), speed_ms: 1000.0, play: false, blue_cmd: None, red_cmd: None, connect: None, flat: false, view: None, demo: false, record: None, record_size: None, record_until_end: false, window: None, cam_zoom: 1.0, cam_yaw: 0.0, cam_hq: false, screenshot: None, server: None, local: false, watch: None, rules: false };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -1547,6 +1558,11 @@ fn parse_opts() -> Opts {
             "--connect" => o.connect = Some(v),
             "--server" => o.server = Some(v),
             "--watch" => o.watch = Some(v),
+            "--rules" => {
+                o.rules = true;
+                i += 1;
+                continue;
+            }
             "--local" => {
                 o.local = true;
                 i += 1;
