@@ -20,6 +20,28 @@
 | **预备营** | 余下步兵 | 待命在战线后 4 列；补线、侧击贴线之敌、回援大本营 |
 | **师属炮兵群** | 20 门 | 战线下 4~8 列错列，一格一炮，逐门核算杀伤（优先敌炮兵、大本营附近、贴线之敌） |
 
+## 指挥链与状态
+
+每回合维护一棵编制树（`Ai::forms`，节点 `Formation { name, level, parent, children, units, state, since, anchor }`），
+`plan()` 开头先刷状态、再按状态出招；`Ai::chain_report()` 可以打印整条链的当前快照：
+
+```
+师 (L0) [Command] x0
+  守备营 (L2) [Garrison] x8        大本营 8 格内有敌 → Engage（反击）
+  一线团 (L1) [Hold]              任一营 Engage → Engage
+    一线团·北营 (L2) [Hold] x14   贴线 2 格内有敌 → Engage
+    一线团·中营 (L2) [Hold] x17
+    一线团·南营 (L2) [Hold] x14
+  突击旅 (L1) [Assault]           Flank → Stage → Assault（任一营到 Assault 即旅到）
+    突击旅·北营 (L2) [Assault] x10
+    突击旅·南营 (L2) [Assault] x10
+  预备营 (L2) [Reserve] x7        Reserve（待命）→ Reinforce（补线/侧击）→ Counter（大本营告急）
+  炮兵群 (L1) [Support] x20       有目标在打 → Support，否则 FirePrep（转移/就位）
+```
+
+师部自己的状态是 `Command` / `AllOut`（总攻条件满足后整师切 `AllOut`，哨位取消、全军压向敌方大本营）。
+状态是「指挥链上报/下发」的显式字段：旅/团/营的状态由其下属营/连的接地情况汇总，连的执行逻辑读的是自己所在营/团的状态。
+
 执行细节：
 
 - **寻路**：每个目标格算一张反向 Dijkstra 距离场（每回合缓存复用）。敌方占格不可通行；

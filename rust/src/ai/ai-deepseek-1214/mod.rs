@@ -197,6 +197,49 @@ struct Slot {
     owner: Option<String>,
 }
 
+/// 编制状态（每个建制单位一个，指挥链自上而下）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum State {
+    /// 师部：正常指挥
+    Command,
+    /// 全师：总攻
+    AllOut,
+    /// 守备营：守卫大本营刺猬阵
+    Garrison,
+    /// 一线团/营：固守阵地
+    Hold,
+    /// 一线团/营：接敌（贴线敌军）
+    Engage,
+    /// 突击旅/营：绕后行军
+    Flank,
+    /// 突击旅/营：集结点待机
+    Stage,
+    /// 突击旅/营：围城强攻敌方大本营
+    Assault,
+    /// 预备营：待命
+    Reserve,
+    /// 预备营：增援补线
+    Reinforce,
+    /// 预备营：反冲击（大本营告急）
+    Counter,
+    /// 炮兵群：转移/就位
+    FirePrep,
+    /// 炮兵群：火力支援
+    Support,
+}
+
+/// 编队（指挥链上的一个节点）：师 → 旅/团/营 → 连（units 是叶子节点的连队 id）。
+struct Formation {
+    name: &'static str,
+    level: u8,
+    parent: Option<usize>,
+    children: Vec<usize>,
+    units: Vec<String>,
+    state: State,
+    since: i32,
+    anchor: Axial,
+}
+
 #[derive(Clone, Copy)]
 struct Rec {
     pos: Axial,
@@ -218,6 +261,8 @@ pub struct Ai {
     guns: Vec<String>,
     intel: HashMap<String, Rec>,
     all_out: bool,
+    /// 指挥链：forms[0] 是师部，往下是旅/团/营，叶子节点挂着连。
+    forms: Vec<Formation>,
 }
 
 impl Ai {
@@ -346,6 +391,51 @@ impl Ai {
         for i in gs {
             self.guns.push(w.units[i].id.clone());
         }
+
+        // ---- 指挥链：师 → 守备营 / 一线团(3 营) / 突击旅(2 营) / 预备营 / 炮兵群
+        let mk = |name: &'static str, level: u8, parent: Option<usize>, children: Vec<usize>, units: Vec<String>, anchor: Axial| Formation {
+            name,
+            level,
+            parent,
+            children,
+            units,
+            state: State::Command,
+            since: w.tick,
+            anchor,
+        };
+        let gar_units: Vec<String> = self.garrison.iter().chain(self.ring.iter().map(|(_, id)| id)).cloned().collect();
+        let (mut b3, mut b4, mut b5) = (Vec::new(), Vec::new(), Vec::new());
+        for sl in &self.slots {
+            if let Some(id) = &sl.owner {
+                let r = axial_to_offset(sl.pos).1;
+                if r < hq_row - 7 {
+                    b3.push(id.clone());
+                } else if r > hq_row + 7 {
+                    b5.push(id.clone());
+                } else {
+                    b4.push(id.clone());
+                }
+            }
+        }
+        let w_n = self.wings.first().map(|wg| wg.ids.clone()).unwrap_or_default();
+        let w_s = self.wings.get(1).map(|wg| wg.ids.clone()).unwrap_or_default();
+        let stage_n = self.wings.first().and_then(|wg| wg.wp.last().copied()).unwrap_or(self.foe_hq);
+        let stage_s = self.wings.get(1).and_then(|wg| wg.wp.last().copied()).unwrap_or(self.foe_hq);
+        let res_units = self.reserve.clone();
+        let gun_units = self.guns.clone();
+        let mut forms: Vec<Formation> = Vec::new();
+        forms.push(mk("师", 0, None, vec![1, 2, 6, 9, 10], vec![], self.my_hq));
+        forms.push(mk("守备营", 2, Some(0), vec![], gar_units, self.my_hq));
+        forms.push(mk("一线团", 1, Some(0), vec![3, 4, 5], vec![], offset_to_axial(self.line_col, hq_row)));
+        forms.push(mk("一线团·北营", 2, Some(2), vec![], b3, offset_to_axial(self.line_col, (hq_row - 12).max(1))));
+        forms.push(mk("一线团·中营", 2, Some(2), vec![], b4, offset_to_axial(self.line_col, hq_row)));
+        forms.push(mk("一线团·南营", 2, Some(2), vec![], b5, offset_to_axial(self.line_col, (hq_row + 12).min(w.rows - 2))));
+        forms.push(mk("突击旅", 1, Some(0), vec![7, 8], vec![], stage_n));
+        forms.push(mk("突击旅·北营", 2, Some(6), vec![], w_n, stage_n));
+        forms.push(mk("突击旅·南营", 2, Some(6), vec![], w_s, stage_s));
+        forms.push(mk("预备营", 2, Some(0), vec![], res_units, offset_to_axial((self.line_col - fwd * 4).clamp(2, w.cols - 3), hq_row)));
+        forms.push(mk("炮兵群", 1, Some(0), vec![], gun_units, offset_to_axial((hq_col + fwd * 8).clamp(2, w.cols - 3), hq_row)));
+        self.forms = forms;
     }
 
     pub fn plan(&mut self, w: &World, me: Faction) -> Vec<Order> {
@@ -435,6 +525,9 @@ impl Ai {
 
         let mut foe_cells: Vec<usize> = foe_units.keys().copied().collect();
         foe_cells.sort_unstable();
+
+        // ---- 指挥链状态刷新（师 → 旅/团/营）
+        self.update_states(w, &foe_units, &own_idx, my_hq, w.tick);
 
         // =============== 1. 守备营 ===============
         for id in self.garrison.clone() {
@@ -686,6 +779,13 @@ impl Ai {
             }
         }
         front_foes.sort_by_key(|a| (a.q, a.r));
+        if !threats.is_empty() {
+            self.set_state(9, State::Counter, w.tick);
+        } else if !front_foes.is_empty() {
+            self.set_state(9, State::Reinforce, w.tick);
+        } else {
+            self.set_state(9, State::Reserve, w.tick);
+        }
         if !free_res.is_empty() {
             let targets: Vec<Axial> = if !threats.is_empty() {
                 threats.iter().take(3).map(|t| t.1).collect()
@@ -781,6 +881,7 @@ impl Ai {
         let gun_n = self.guns.len() as i32;
         let mut remaining: HashMap<usize, f64> = HashMap::new();
         let mut bombarded: HashMap<Axial, i32> = HashMap::new();
+        let mut any_bombard = false;
         for (gk, id) in self.guns.clone().iter().enumerate() {
             let Some(&gi) = own_idx.get(id.as_str()) else { continue };
             decided[gi] = true;
@@ -867,6 +968,7 @@ impl Ai {
                 if u.bombard_target != Some(target) {
                     orders.push(Order { unit: u.id.clone(), bombard: Some(target), ..Default::default() });
                 }
+                any_bombard = true;
             } else {
                 let prow = (focus_row - gun_n / 2 + gk as i32).clamp(1, w.rows - 2);
                 let pcol = if gk % 2 == 0 { art_c } else { (art_c + fwd).clamp(2, w.cols - 3) };
@@ -881,7 +983,91 @@ impl Ai {
             }
         }
 
+        self.set_state(10, if any_bombard { State::Support } else { State::FirePrep }, w.tick);
+
         orders
+    }
+
+    /// 指挥链快照（调试/展示用）：每行一个建制单位，带层级缩进和当前状态。
+    pub fn chain_report(&self) -> String {
+        let mut out = String::new();
+        fn walk(forms: &[Formation], i: usize, depth: usize, out: &mut String) {
+            let f = &forms[i];
+            out.push_str(&format!(
+                "{}{} (L{},上级{:?}) [{:?}] x{} 锚点({},{})\n",
+                "  ".repeat(depth),
+                f.name,
+                f.level,
+                f.parent,
+                f.state,
+                f.units.len(),
+                axial_to_offset(f.anchor).0,
+                axial_to_offset(f.anchor).1
+            ));
+            for &c in &f.children {
+                if c < forms.len() {
+                    walk(forms, c, depth + 1, out);
+                }
+            }
+        }
+        if !self.forms.is_empty() {
+            walk(&self.forms, 0, 0, &mut out);
+        }
+        out
+    }
+
+    fn set_state(&mut self, idx: usize, st: State, tick: i32) {
+        if let Some(f) = self.forms.get_mut(idx) {
+            if f.state != st {
+                f.state = st;
+                f.since = tick;
+            }
+        }
+    }
+
+    /// 每回合刷新指挥链状态（师、守备营、一线团三营、突击旅两营）。
+    fn update_states(&mut self, w: &World, foe_units: &HashMap<usize, Vec<usize>>, own_idx: &HashMap<&str, usize>, my_hq: Axial, tick: i32) {
+        let g = Grid::of(w);
+        for f in self.forms.iter_mut() {
+            f.units.retain(|id| own_idx.contains_key(id.as_str()));
+        }
+        self.set_state(0, if self.all_out { State::AllOut } else { State::Command }, tick);
+        let foe_pos: Vec<Axial> = foe_units.keys().map(|&c| g.pos(c)).collect();
+        let hq_threat = foe_pos.iter().any(|&p| hex_distance(p, my_hq) <= 8);
+        self.set_state(1, if hq_threat { State::Engage } else { State::Garrison }, tick);
+        for idx in [3usize, 4, 5] {
+            let mut contact = false;
+            if let Some(f) = self.forms.get(idx) {
+                for id in &f.units {
+                    if let Some(&ui) = own_idx.get(id.as_str()) {
+                        let p = w.units[ui].pos;
+                        if foe_pos.iter().any(|&e| hex_distance(e, p) <= 2) {
+                            contact = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            self.set_state(idx, if contact { State::Engage } else { State::Hold }, tick);
+        }
+        let any_engage = [3usize, 4, 5].iter().any(|&i| self.forms.get(i).is_some_and(|f| f.state == State::Engage));
+        self.set_state(2, if any_engage { State::Engage } else { State::Hold }, tick);
+        for (wi, fi) in [(0usize, 7usize), (1, 8)] {
+            let st = match self.wings.get(wi).map(|wg| wg.phase) {
+                Some(Phase::March) => State::Flank,
+                Some(Phase::Stage) => State::Stage,
+                _ => State::Assault,
+            };
+            self.set_state(fi, st, tick);
+        }
+        let bde = if [7usize, 8].iter().any(|&i| self.forms.get(i).is_some_and(|f| f.state == State::Assault)) {
+            State::Assault
+        } else if [7usize, 8].iter().any(|&i| self.forms.get(i).is_some_and(|f| f.state == State::Stage)) {
+            State::Stage
+        } else {
+            State::Flank
+        };
+        self.set_state(6, bde, tick);
     }
 
     fn line_col_distance(&self) -> i32 {
