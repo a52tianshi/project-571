@@ -1288,6 +1288,7 @@ pub enum Brain {
     Doctrine(Doctrine),
     Encircle(crate::encircle::Encircle),
     Recon(Box<crate::recon::Recon>),
+    Frontline(Box<crate::frontline::Frontline>),
 }
 
 impl Brain {
@@ -1297,6 +1298,7 @@ impl Brain {
             Brain::Doctrine(d) => plan_doctrine(local, me, *d),
             Brain::Encircle(e) => e.plan(local, me),
             Brain::Recon(r) => r.plan(local, me),
+            Brain::Frontline(f) => f.plan(local, me),
         }
     }
 }
@@ -1326,6 +1328,7 @@ pub fn all_builtin_ais() -> Vec<(&'static str, &'static str)> {
     let mut v = builtin_ais();
     v.push((crate::encircle::ID, crate::encircle::NAME));
     v.push((crate::recon::ID, crate::recon::NAME));
+    v.push((crate::frontline::ID, crate::frontline::NAME));
     v.extend(Doctrine::ALL.iter().map(|d| (d.id(), d.name())));
     v
 }
@@ -1343,6 +1346,9 @@ pub fn brain_by_id(id: &str) -> Option<Brain> {
     }
     if id == crate::recon::ID {
         return Some(Brain::Recon(Box::new(crate::recon::Recon::new())));
+    }
+    if id == crate::frontline::ID {
+        return Some(Brain::Frontline(Box::new(crate::frontline::Frontline::new())));
     }
     Doctrine::parse(id).map(Brain::Doctrine)
 }
