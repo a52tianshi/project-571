@@ -66,7 +66,7 @@ const ERROR: Color32 = Color32::from_rgb(255, 120, 120);
 
 // ---------------------------------------------------------------- 补间动画
 
-/// 一个排的显示状态：插值后的位置（世界坐标）与兵力、透明度（阵亡淡出）。
+/// 一个连的显示状态：插值后的位置（世界坐标）与兵力、透明度（阵亡淡出）。
 pub(crate) struct Disp {
     pub u: WatchUnit,
     pub at: Vec2,
@@ -190,7 +190,7 @@ fn seen_at(mask: &Option<Vec<bool>>, cols: i32, rows: i32, a: Axial) -> bool {
     }
 }
 
-/// 某个排在当前视角下是否显示：己方总显示，敌方只在视野内显示。
+/// 某个连在当前视角下是否显示：己方总显示，敌方只在视野内显示。
 fn unit_shown(mask: &Option<Vec<bool>>, persp: Option<Faction>, cols: i32, rows: i32, u: &WatchUnit) -> bool {
     persp.is_none_or(|f| u.faction == f) || seen_at(mask, cols, rows, u.pos)
 }
@@ -698,7 +698,7 @@ impl App {
                         if u.kind == UnitKind::Infantry { inf += 1 } else { art += 1 }
                     }
                 }
-                ui.label(format!("选中 {} 个排（步兵 {inf}，炮兵 {art}）", inf + art));
+                ui.label(format!("选中 {} 个连（步兵 {inf}，炮兵 {art}）", inf + art));
                 if !self.cmd.active() {
                     ui.weak(if seat.is_over() { "本局已结束，等房主开下一局" } else { "已就位，等房主开局" });
                 }
@@ -749,8 +749,8 @@ impl App {
             // 对战服务器比赛中只收到一方视野内的敌军：敌方数字只是“看得见的”
             let fog_side = if self.room.is_some() && self.lobby.room(self.room.as_deref().unwrap_or("")).is_some_and(|r| r.state == "playing") { self.link.as_ref().map(|l| l.side) } else { None };
             let tag = |f: Faction| if fog_side.is_some_and(|s| s != f) { "看得见 " } else { "" };
-            ui.colored_label(BLUE_EDGE, format!("蓝方 {}{bu} 排（兵力 {bs:.0}）· 战损 {}", tag(Faction::Blue), w.blue_lost));
-            ui.colored_label(RED_EDGE, format!("红方 {}{ru} 排（兵力 {rs:.0}）· 战损 {}", tag(Faction::Red), w.red_destroyed));
+            ui.colored_label(BLUE_EDGE, format!("蓝方 {}{bu} 连（兵力 {bs:.0}）· 战损 {}", tag(Faction::Blue), w.blue_lost));
+            ui.colored_label(RED_EDGE, format!("红方 {}{ru} 连（兵力 {rs:.0}）· 战损 {}", tag(Faction::Red), w.red_destroyed));
             ui.label(format!("指挥官：{} / {}", w.blue_name, w.red_name));
             ui.label(format!("地图 {} × {}，每回合本体耗时 {:.2} ms", w.cols, w.rows, w.engine_ms));
             ui.weak(format!("画面 {:.0} 帧/秒（{:.1} ms/帧）", 1000.0 / self.frame_ms.max(0.1), self.frame_ms));
@@ -778,7 +778,7 @@ impl App {
                     let mask = sight_mask(&w, self.perspective);
                     let here: Vec<&WatchUnit> = w.units.iter().filter(|u| u.pos == a && unit_shown(&mask, self.perspective, w.cols, w.rows, u)).collect();
                     let (c, r) = axial_to_offset(a);
-                    ui.label(format!("格子 ({c}, {r})，驻军 {} 个排", here.len()));
+                    ui.label(format!("格子 ({c}, {r})，驻军 {} 个连", here.len()));
                     // 工事（地图属性、有朝向）
                     let code = w.tile_trench.get((r * w.cols + c) as usize).copied().unwrap_or(0);
                     const DIR_NAMES: [&str; 6] = ["东", "东北", "西北", "西", "西南", "东南"];

@@ -81,11 +81,11 @@ fn main() {
         println!("P571_HOST {addr}");
         use std::io::Write;
         let _ = std::io::stdout().flush();
-        eprintln!("[p571-match] 主机模式：每方 {} 排，观众请连接 {addr}", hcfg.units_per_side);
+        eprintln!("[p571-match] 主机模式：每方 {} 连，观众请连接 {addr}", hcfg.units_per_side);
         run_host(listener, hcfg).expect("主机模式出错");
         return;
     }
-    println!("[p571-match] 每方 {} 排，每回合 {} ms，等待两名指挥官连入 {addr} …", cfg.units_per_side, cfg.tick_ms);
+    println!("[p571-match] 每方 {} 连，每回合 {} ms，等待两名指挥官连入 {addr} …", cfg.units_per_side, cfg.tick_ms);
 
     for (side, cmd) in &cmds {
         let child = Command::new("sh")
@@ -108,7 +108,7 @@ fn main() {
         None => "无".to_string(),
     };
     println!("[p571-match] 结束：第 {} 回合，胜方 {}，{}", summary.tick, who(summary.winner), summary.reason);
-    println!("[p571-match] 剩余：蓝 {} 排 / 红 {} 排；耗时 {:.1}s", summary.blue_left, summary.red_left, started.elapsed().as_secs_f64());
+    println!("[p571-match] 剩余：蓝 {} 连 / 红 {} 连；耗时 {:.1}s", summary.blue_left, summary.red_left, started.elapsed().as_secs_f64());
     let tm = &summary.timing;
     if tm.rounds > 0 {
         let per = |ns: u128| ns as f64 / tm.rounds as f64 / 1e6;

@@ -145,7 +145,7 @@ impl Command {
                 self.dest.insert(u.id.clone(), target);
             }
         } else {
-            // 开进：目标周围一圈圈铺开，每格一个连（3 个排）；离目标近的格子先分给离得近的排
+            // 开进：目标周围一圈圈铺开，每格一个连；离目标近的格子先分给离得近的连
             let inside = |a: Axial| {
                 let (c, r) = axial_to_offset(a);
                 c >= 0 && r >= 0 && c < w.cols && r < w.rows
@@ -153,9 +153,7 @@ impl Command {
             let enemy: HashSet<Axial> = w.units.iter().filter(|u| u.faction != side).map(|u| u.pos).collect();
             let mut cells: Vec<Axial> = Vec::new();
             let mut radius = 0;
-            let per_cell = project571_rs::engine::PLATOONS_PER_COMPANY as usize;
-            let need = mine.len().div_ceil(per_cell);
-            while cells.len() < need && radius < 30 {
+            while cells.len() < mine.len() && radius < 30 {
                 for dq in -radius..=radius {
                     for dr in -radius..=radius {
                         let a = Axial { q: target.q + dq, r: target.r + dr };
@@ -167,13 +165,11 @@ impl Command {
                 radius += 1;
             }
             cells.sort_by_key(|&a| (hex_distance(a, target), a.q, a.r));
-            cells.truncate(need);
-            let mut slots: Vec<Axial> = cells.iter().flat_map(|&c| std::iter::repeat_n(c, per_cell)).collect();
-            slots.truncate(mine.len());
-            // 外圈的格子先挑最近的排，减少交叉
+            cells.truncate(mine.len());
+            // 外圈的格子先挑最近的连，减少交叉
             mine.sort_by_key(|u| (hex_distance(u.pos, target), u.id.clone()));
             let mut free: Vec<&WatchUnit> = mine.clone();
-            for &cell in slots.iter().rev() {
+            for &cell in cells.iter().rev() {
                 let Some(k) = (0..free.len()).min_by_key(|&k| (hex_distance(free[k].pos, cell), k)) else { break };
                 let u = free.remove(k);
                 orders.push(Order { unit: u.id.clone(), move_to: Some(cell), ..Default::default() });

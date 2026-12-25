@@ -66,8 +66,8 @@ impl Default for ServerConfig {
             admin_addr: "0.0.0.0:5711".into(),
             tick_ms: 200,
             max_ticks: 3000,
-            default_size: 300,
-            max_size: 750,
+            default_size: 100,
+            max_size: 250,
             max_rooms: 6,
             wait_secs: 300,
             admin_password: None,
@@ -983,7 +983,7 @@ fn run_room(s: Arc<Shared>, name: String, info: Arc<Mutex<RoomInfo>>, rx: mpsc::
         i.tick_ms = sess.tick_ms;
         i.paused = false;
         i.watchers = watchers.len();
-        // 比赛中不公开双方剩余排数（会暴露对方兵力），打完再写
+        // 比赛中不公开双方剩余连数（会暴露对方兵力），打完再写
         let _ = w;
         i.blue_left = 0;
         i.red_left = 0;

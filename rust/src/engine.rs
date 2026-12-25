@@ -278,18 +278,11 @@ pub fn tpl(kind: UnitKind) -> &'static UnitTemplate {
     }
 }
 
-/// 一个连 = 3 个排。一个牌子是一个排，兵力 / 攻防数值是“满编排”的百分制，结算时每个排按 1/3 个连计。
-pub const PLATOONS_PER_COMPANY: i32 = 3;
-/// 一个排在结算里占一个连的比重。
-pub const PLATOON_WEIGHT: f64 = 1.0 / PLATOONS_PER_COMPANY as f64;
-
-/// 同格己方排数为 `friendly` 时每个排的攻击效率：一格放一个连（3 个排）不吃亏，
-/// 再多每多一个排降 6%（= 每多一个连降 18%），最低 20%。
 pub fn stack_attack_efficiency(friendly: i32) -> f64 {
-    if friendly <= PLATOONS_PER_COMPANY {
+    if friendly <= 1 {
         return 1.0;
     }
-    let raw = f64::max(0.20, 1.0 - 0.06 * (friendly - PLATOONS_PER_COMPANY) as f64);
+    let raw = f64::max(0.20, 1.0 - 0.18 * (friendly - 1) as f64);
     (raw * 100.0).round() / 100.0
 }
 
@@ -851,24 +844,20 @@ fn doctrine_weights(d: Doctrine) -> DoctrineWeights {
 /// 全局杀伤系数：所有伤害统一乘以它。
 pub const LETHALITY_FACTOR: f64 = 0.15;
 
-/// 伤亡公式。攻防与结果都按“连”计（一个满编连的兵力 = 100）；`scale` 是这次交火有多少个连在开火 / 挨打
-/// （一个排 = 1/3），只用来缩放保底伤亡 1.5。
-fn compute_casualties(attack_power: f64, defense_power: f64, scale: f64) -> f64 {
+fn compute_casualties(attack_power: f64, defense_power: f64) -> f64 {
     if attack_power <= 0.0 {
         return 0.0;
     }
-    let floor = 1.5 * scale;
     if attack_power <= defense_power {
-        return f64::max(floor, attack_power * 0.14) * LETHALITY_FACTOR;
+        return f64::max(1.5, attack_power * 0.14) * LETHALITY_FACTOR;
     }
-    f64::max(floor, defense_power * 0.14 + (attack_power - defense_power) * 0.38) * LETHALITY_FACTOR
+    f64::max(1.5, defense_power * 0.14 + (attack_power - defense_power) * 0.38) * LETHALITY_FACTOR
 }
 
-/// 每方的排数（100 个连 = 300 个排，地图与 100 连时一样大）。
-pub const DEFAULT_UNITS_PER_SIDE: i32 = 300;
+pub const DEFAULT_UNITS_PER_SIDE: i32 = 100;
 
-/// 一组步兵下同一命令时，每个目标格最多分配的排数（两个连）。
-pub const GROUP_SLOT_CAP: i32 = 6;
+/// 一组步兵下同一命令时，每个目标格最多分配的连数。
+pub const GROUP_SLOT_CAP: i32 = 2;
 /// 右键敌占格时整组进攻的敌军范围。
 pub const GROUP_ASSAULT_RADIUS: i32 = 3;
 
@@ -896,7 +885,7 @@ pub const VISION_RANGE: i32 = 10;
 /// 攻占大本营要连续守住这么多回合才算赢：96 回合 = 6 小时。中途被赶走（格上没有己方部队）就从头算。
 pub const HQ_HOLD_TICKS: i32 = 96;
 
-/// 大本营位置：己方后方正中（与地图中心点对称）。开进敌方大本营并守住 6 小时即获胜。
+/// 大本营位置：己方后方正中（与地图中心点对称）。任何一个连开进敌方大本营即获胜。
 pub fn headquarters(cols: i32, rows: i32, f: Faction) -> Axial {
     let col = REAR_MARGIN_COLS * MAP_SCALE / 2;
     match f {
@@ -953,9 +942,9 @@ fn now_rfc3339() -> String {
     )
 }
 
-/// 按每方排数给出相当的建制层级（按折合的连数算）。
+/// 按每方连数给出相当的建制层级。
 pub fn echelon_name(per_side: i32) -> &'static str {
-    match per_side / PLATOONS_PER_COMPANY {
+    match per_side {
         n if n <= 40 => "团级",
         n if n <= 150 => "师级",
         n if n <= 500 => "军级",
@@ -965,12 +954,8 @@ pub fn echelon_name(per_side: i32) -> &'static str {
 
 struct ScenarioLayout {
     per_side: i32,
-    /// 步兵 / 炮兵排数
     inf: i32,
     art: i32,
-    /// 步兵 / 炮兵连数（部署时每个连一格，一格 3 个排）
-    inf_co: i32,
-    art_co: i32,
     dep_rows: i32,
     inf_cols: i32,
     art_cols: i32,
@@ -982,13 +967,9 @@ struct ScenarioLayout {
 
 fn scenario_layout(per_side: i32) -> ScenarioLayout {
     let per_side = per_side.clamp(10, MAX_UNITS_PER_SIDE);
-    // 五分之一是炮兵；按连排兵布阵，一个连（3 个排）一格，不足一个连的零头也占一格
     let art = per_side / 5;
     let inf = per_side - art;
-    let art_co = (art + PLATOONS_PER_COMPANY - 1) / PLATOONS_PER_COMPANY;
-    let inf_co = (inf + PLATOONS_PER_COMPANY - 1) / PLATOONS_PER_COMPANY;
-    let companies = art_co + inf_co;
-    let mut dep_rows = (20.0 * (companies as f64 / (DEFAULT_UNITS_PER_SIDE / PLATOONS_PER_COMPANY) as f64).sqrt()).round() as i32;
+    let mut dep_rows = (20.0 * (per_side as f64 / DEFAULT_UNITS_PER_SIDE as f64).sqrt()).round() as i32;
     if dep_rows < 4 {
         dep_rows = 4;
     }
@@ -996,14 +977,12 @@ fn scenario_layout(per_side: i32) -> ScenarioLayout {
     if dep_rows % 2 == 1 {
         dep_rows += 1;
     }
-    let inf_cols = go_round_div(inf_co, dep_rows);
-    let art_cols = go_round_div(art_co, dep_rows);
+    let inf_cols = go_round_div(inf, dep_rows);
+    let art_cols = go_round_div(art, dep_rows);
     ScenarioLayout {
         per_side,
         inf,
         art,
-        inf_co,
-        art_co,
         dep_rows,
         inf_cols,
         art_cols,
@@ -1051,10 +1030,10 @@ impl World {
             blue_ai,
             red_ai,
             per_side: lay.per_side,
-            scenario_title: format!("571号{}会战 · {} vs {} 个排 攻占大本营或全歼", echelon_name(lay.per_side), lay.per_side, lay.per_side),
+            scenario_title: format!("571号{}会战 · {} vs {} 攻占大本营或全歼", echelon_name(lay.per_side), lay.per_side, lay.per_side),
             scenario_desc: format!(
-                "{}×{} 战场，每个牌子为 1 个排（3 个排 = 1 个连，开局一个连一格；格宽约 500 m，一回合 3 分 45 秒）。双方各 {} 个步兵排 + {} 个炮兵排（共 {} 个排，折合 {} 个连）。一格超过 3 个排才降攻击、防御不变；攻占敌方大本营或全歼对手获胜。",
-                cols, rows, lay.inf, lay.art, lay.per_side * 2, lay.inf_co + lay.art_co
+                "{}×{} 战场，每个牌子为 1 个连（格宽约 500 m，一回合 3 分 45 秒）。双方各 {} 个步兵连 + {} 个炮兵连（共 {} 个连）。堆叠仅降攻击、防御不变；攻占敌方大本营或全歼对手获胜。",
+                cols, rows, lay.inf, lay.art, lay.per_side * 2
             ),
             cols,
             rows,
@@ -1084,51 +1063,43 @@ impl World {
         let front_col = lay.rear_cols + lay.art_cols + lay.inf_cols - 1;
         let id_width = (lay.inf.to_string().len()).max(3);
         let art_width = (lay.art.to_string().len()).max(2);
-        let ppc = PLATOONS_PER_COMPANY;
         for (faction, tag, id_prefix, mirror) in
             [(Faction::Blue, "蓝", "b", false), (Faction::Red, "红", "r", true)]
         {
             let col_of = |c: i32| if mirror { cols - 1 - c } else { c };
             let row_of = |r: i32| if mirror { rows - 1 - r } else { r };
-            // 一个连一格：同一格里放这个连的 3 个排
             let mut inf_no = 1;
             'inf: for c in ((front_col - lay.inf_cols + 1)..=front_col).rev() {
                 for row in lay.flank_rows..(lay.flank_rows + lay.dep_rows) {
-                    for _ in 0..ppc {
-                        if inf_no > lay.inf {
-                            break 'inf;
-                        }
-                        let (co, pl) = ((inf_no - 1) / ppc + 1, (inf_no - 1) % ppc + 1);
-                        w.spawn(
-                            format!("{}-inf-{:0width$}", id_prefix, inf_no, width = id_width),
-                            format!("{}步兵{}连{}排", tag, co, pl),
-                            faction,
-                            UnitKind::Infantry,
-                            col_of(c),
-                            row_of(row),
-                        );
-                        inf_no += 1;
+                    if inf_no > lay.inf {
+                        break 'inf;
                     }
+                    w.spawn(
+                        format!("{}-inf-{:0width$}", id_prefix, inf_no, width = id_width),
+                        format!("{}步兵连 #{:0width$}", tag, inf_no, width = id_width),
+                        faction,
+                        UnitKind::Infantry,
+                        col_of(c),
+                        row_of(row),
+                    );
+                    inf_no += 1;
                 }
             }
             let mut art_no = 1;
             'art: for c in (lay.rear_cols..(lay.rear_cols + lay.art_cols)).rev() {
                 for row in lay.flank_rows..(lay.flank_rows + lay.dep_rows) {
-                    for _ in 0..ppc {
-                        if art_no > lay.art {
-                            break 'art;
-                        }
-                        let (co, pl) = ((art_no - 1) / ppc + 1, (art_no - 1) % ppc + 1);
-                        w.spawn(
-                            format!("{}-art-{:0width$}", id_prefix, art_no, width = art_width),
-                            format!("{}炮兵{}连{}排", tag, co, pl),
-                            faction,
-                            UnitKind::Artillery,
-                            col_of(c),
-                            row_of(row),
-                        );
-                        art_no += 1;
+                    if art_no > lay.art {
+                        break 'art;
                     }
+                    w.spawn(
+                        format!("{}-art-{:0width$}", id_prefix, art_no, width = art_width),
+                        format!("{}炮兵连 #{:0width$}", tag, art_no, width = art_width),
+                        faction,
+                        UnitKind::Artillery,
+                        col_of(c),
+                        row_of(row),
+                    );
+                    art_no += 1;
                 }
             }
         }
@@ -1137,7 +1108,7 @@ impl World {
         let total = lay.per_side * 2;
         if mode == GameMode::Eve {
             w.logs = vec![format!(
-                "[第1天 06:00] {} vs {} {}推演就绪（共 {} 个排）：蓝方【{}】 vs 红方【{}】。",
+                "[第1天 06:00] {} vs {} {}推演就绪（共 {} 个连）：蓝方【{}】 vs 红方【{}】。",
                 lay.per_side, lay.per_side, echelon_name(lay.per_side), total, blue_ai.name(), red_ai.name()
             )];
         } else {
@@ -1927,34 +1898,6 @@ impl World {
     }
 
     /// 被炮击命中的部队记入 suppressed（压制：本回合行军速度 -1），而不是 engaged（原地不动）。
-    /// 一格守军的第一线：兵力最强的至多 3 个排（一个连的正面）。`defs` 不能为空。
-    fn front_line(&self, defs: &[usize]) -> Vec<usize> {
-        let mut v = defs.to_vec();
-        v.sort_by(|&a, &b| self.units[b].strength.total_cmp(&self.units[a].strength).then(a.cmp(&b)));
-        v.truncate(PLATOONS_PER_COMPANY as usize);
-        v
-    }
-
-    /// 第一线合计防御（按连计）。
-    fn front_defense(&self, front: &[usize]) -> f64 {
-        front
-            .iter()
-            .map(|&i| {
-                let t = tpl(self.units[i].kind);
-                t.defense * f64::max(0.25, self.units[i].strength / f64::max(1.0, t.max_strength)) * PLATOON_WEIGHT
-            })
-            .sum()
-    }
-
-    /// 把按连计的杀伤 `dmg` 按兵力摊给第一线各排，返回每个排各自（百分制）要扣的兵力。
-    fn spread_damage(&self, front: &[usize], dmg: f64) -> Vec<(usize, f64)> {
-        let total: f64 = front.iter().map(|&i| self.units[i].strength * PLATOON_WEIGHT).sum();
-        if total <= 0.0 {
-            return Vec::new();
-        }
-        front.iter().map(|&i| (i, dmg * self.units[i].strength / total)).collect()
-    }
-
     fn resolve_ranged_bombardments(&mut self, engaged: &mut [bool], suppressed: &mut [bool]) {
         struct Group {
             target: Axial,
@@ -2036,8 +1979,13 @@ impl World {
                 continue;
             }
             let def_tile = self.tile_idx(g.target).map(|ti| (self.tiles[ti].col, self.tiles[ti].row));
-            let front = self.front_line(&alive_defs);
-            let lead = front[0];
+            let mut lead = alive_defs[0];
+            for &idx in &alive_defs[1..] {
+                if self.units[idx].strength > self.units[lead].strength {
+                    lead = idx;
+                }
+            }
+            let lead_tpl = tpl(self.units[lead].kind);
 
             // 远程火力逐门结算：每门炮单独与目标防御比、各算一份伤害再相加。
             let mut shot_atk: Vec<f64> = Vec::with_capacity(g.shooters.len());
@@ -2048,9 +1996,8 @@ impl World {
                 let sh_tpl = tpl(sh.kind);
                 let str_ratio = f64::max(0.30, sh.strength / f64::max(1.0, sh_tpl.max_strength));
                 if g.fire {
-                    shot_atk.push(sh_tpl.attack * str_ratio * sh.attack_penalty * INFANTRY_FIRE_FACTOR * PLATOON_WEIGHT);
+                    shot_atk.push(sh_tpl.attack * str_ratio * sh.attack_penalty * INFANTRY_FIRE_FACTOR);
                 } else {
-                    // 炮击按“一门炮打一个目标”的旧口径算，结果再乘 1/3（见下）
                     shot_atk.push(sh_tpl.attack * str_ratio * sh.attack_penalty);
                 }
                 if from_set.insert(sh.pos) {
@@ -2058,18 +2005,18 @@ impl World {
                 }
             }
 
+            let def_str_ratio = f64::max(0.25, self.units[lead].strength / f64::max(1.0, lead_tpl.max_strength));
+            let eff_def = lead_tpl.defense * def_str_ratio;
             let mut hits: Vec<(usize, f64)> = Vec::new();
             let mut dmg = 0.0;
             if g.fire {
-                // 步兵直射打这一格的第一线（最多 3 个排 = 一个连），防御按第一线合计，杀伤按兵力摊到第一线各排
-                let eff_def = self.front_defense(&front);
                 let mut sum = 0.0;
                 for (k, &a) in shot_atk.iter().enumerate() {
                     let lvl = self.trench_vs(lead, self.units[g.shooters[k]].pos);
-                    sum += compute_casualties(a, eff_def, PLATOON_WEIGHT) * entrench_factor_fire(lvl);
+                    sum += compute_casualties(a, eff_def) * entrench_factor_fire(lvl);
                 }
                 let d = sum * self.roll_damage_factor();
-                hits = self.spread_damage(&front, d);
+                hits.push((lead, d));
                 dmg = d;
             } else {
                 let factor = self.roll_damage_factor(); // 一次齐射只抽一次随机浮动，整格共用
@@ -2080,13 +2027,11 @@ impl World {
                     let eff = dt.defense * ratio;
                     let mut sum = 0.0;
                     for &a in &shot_atk {
-                        sum += compute_casualties(a, eff, 1.0);
+                        sum += compute_casualties(a, eff);
                     }
-                    // 炮击是面杀伤：格里每个排都挨。一个炮兵排只有一个炮兵连 1/3 的炮，一个步兵排只占一格的 1/3，
-                    // 所以按“一门炮打一个目标”算出的杀伤（目标自身的百分制）再乘 1/3。
-                    let d = sum * factor * entrench_factor_art(du.entrench) * PLATOON_WEIGHT;
+                    let d = sum * factor * entrench_factor_art(du.entrench);
                     hits.push((d_idx, d));
-                    dmg += d * PLATOON_WEIGHT;
+                    dmg += d;
                 }
             }
             let (col, row) = def_tile.unwrap_or((0, 0));
@@ -2127,9 +2072,9 @@ impl World {
             let side = if v.faction == Faction::Red { "红方" } else { "蓝方" };
             let (dc, dr, dmg) = (v.col, v.row, v.dmg);
             let mut msg = if v.fire {
-                format!("【{}火力】{} 个排齐射 ({},{})，杀伤 {:.0}", side, v.shooters, dc, dr, dmg)
+                format!("【{}火力】{} 个连齐射 ({},{})，杀伤 {:.0}", side, v.shooters, dc, dr, dmg)
             } else {
-                format!("【{}炮击】{} 个炮兵排轰击 ({},{})，杀伤 {:.0}", side, v.shooters, dc, dr, dmg)
+                format!("【{}炮击】{} 门炮轰击 ({},{})，杀伤 {:.0}", side, v.shooters, dc, dr, dmg)
             };
             if destroyed_now > 0 {
                 msg.push_str(&format!("（歼灭 {} 队！）", destroyed_now));
@@ -2183,7 +2128,6 @@ impl World {
             target_pos: Axial,
             attacker_faction: Faction,
             def_indices: Vec<usize>,
-            front: Vec<usize>,
             valid_att: Vec<usize>,
             from_positions: Vec<Axial>,
             lead: usize,
@@ -2220,8 +2164,13 @@ impl World {
 
             let flank_bonus = 1.0 + 0.20 * (from_positions.len() as f64 - 1.0);
 
-            let front = self.front_line(&def_indices);
-            let lead = front[0];
+            let mut lead = def_indices[0];
+            for &idx in &def_indices[1..] {
+                if self.units[idx].strength > self.units[lead].strength {
+                    lead = idx;
+                }
+            }
+            let lead_tpl = tpl(self.units[lead].kind);
 
             let mut total_atk_power = 0.0;
             let mut total_att_def = 0.0;
@@ -2229,8 +2178,8 @@ impl World {
                 let att = &self.units[idx];
                 let at = tpl(att.kind);
                 let str_ratio = f64::max(0.25, att.strength / f64::max(1.0, at.max_strength));
-                total_atk_power += at.attack * str_ratio * att.attack_penalty * flank_bonus * PLATOON_WEIGHT;
-                total_att_def += at.defense * str_ratio * PLATOON_WEIGHT;
+                total_atk_power += at.attack * str_ratio * att.attack_penalty * flank_bonus;
+                total_att_def += at.defense * str_ratio;
             }
 
             let mut total_def_fire = 0.0;
@@ -2240,25 +2189,22 @@ impl World {
                 let dt = tpl(d.kind);
                 let d_ratio = f64::max(0.25, d.strength / f64::max(1.0, dt.max_strength));
                 let pinned = if suppressed.get(d_idx).copied().unwrap_or(false) { SUPPRESSED_RETURN_FIRE } else { 1.0 };
-                total_def_fire += dt.attack * d_ratio * d.attack_penalty * pinned * PLATOON_WEIGHT;
+                total_def_fire += dt.attack * d_ratio * d.attack_penalty * pinned;
             }
             let pinned_def = def_indices.iter().any(|&d| suppressed.get(d).copied().unwrap_or(false));
 
-            // 守方防御按第一线（兵力最强的 3 个排 = 一个连的正面）合计；多出来的排是预备队，只帮着还手
-            let eff_def = self.front_defense(&front);
-            // 保底伤亡按这场近战的规模缩放：双方较小的一边有几个连（一个排 1/3，最多按一个连算）
-            let scale = (valid_att.len().min(front.len()) as f64 * PLATOON_WEIGHT).min(1.0);
+            let lead_def_ratio = f64::max(0.25, self.units[lead].strength / f64::max(1.0, lead_tpl.max_strength));
+            let eff_def = lead_tpl.defense * lead_def_ratio;
 
             // 工事按来袭方向算：每路攻击方各看自己那一面的工事，取平均（从背面、侧后打进来的那一路不吃工事）
             let trench_mult = from_positions.iter().map(|&p| entrench_factor(self.trench_vs(lead, p))).sum::<f64>()
                 / from_positions.len() as f64;
-            let dmg_to_def = compute_casualties(total_atk_power, eff_def, scale) * self.roll_damage_factor() * trench_mult;
-            let dmg_to_att = compute_casualties(total_def_fire, total_att_def, scale) * self.roll_damage_factor();
+            let dmg_to_def = compute_casualties(total_atk_power, eff_def) * self.roll_damage_factor() * trench_mult;
+            let dmg_to_att = compute_casualties(total_def_fire, total_att_def) * self.roll_damage_factor();
             results.push(ClashResult {
                 target_pos: c.target_pos,
                 attacker_faction: c.attacker_faction,
                 def_indices,
-                front,
                 valid_att,
                 from_positions,
                 lead,
@@ -2270,15 +2216,12 @@ impl World {
         }
 
         for r in results.iter_mut() {
-            for (idx, d) in self.spread_damage(&r.front, r.dmg_to_def) {
-                let prev = self.units[idx].strength;
-                self.units[idx].strength = f64::max(0.0, prev - d);
-                if prev > 0.0 && self.units[idx].strength <= 0.0 {
-                    r.destroyed_def += 1;
-                }
+            let prev = self.units[r.lead].strength;
+            self.units[r.lead].strength = f64::max(0.0, self.units[r.lead].strength - r.dmg_to_def);
+            if prev > 0.0 && self.units[r.lead].strength <= 0.0 {
+                r.destroyed_def = 1;
             }
-            // 攻方挨的反击平摊到每个参战的排（按连计的杀伤折回各排自己的百分制）
-            let per_att_hit = r.dmg_to_att / (r.valid_att.len() as f64 * PLATOON_WEIGHT);
+            let per_att_hit = r.dmg_to_att / r.valid_att.len() as f64;
             for &a_idx in &r.valid_att {
                 let att = &mut self.units[a_idx];
                 att.strength = f64::max(0.0, att.strength - per_att_hit * entrench_factor(att.entrench));
@@ -2475,9 +2418,9 @@ impl World {
         }
         if red_alive == 0 {
             self.winner = Some(Faction::Blue);
-            self.win_reason = format!("蓝方【{}】全歼红方全部 {} 个排，赢得会战！", self.blue_ai.name(), n);
+            self.win_reason = format!("蓝方【{}】全歼红方全部 {} 个连，赢得会战！", self.blue_ai.name(), n);
             if self.mode == GameMode::Pve || self.mode == GameMode::Ext {
-                self.win_reason = format!("蓝方全歼红方全部 {} 个排，赢得会战胜利！", n);
+                self.win_reason = format!("蓝方全歼红方全部 {} 个连，赢得会战胜利！", n);
             }
             self.add_log(self.win_reason.clone());
             return;
@@ -2485,9 +2428,9 @@ impl World {
         if blue_alive == 0 {
             self.winner = Some(Faction::Red);
             self.win_reason = if self.mode == GameMode::Ext {
-                format!("红方全歼蓝方全部 {} 个排，赢得会战！", n)
+                format!("红方全歼蓝方全部 {} 个连，赢得会战！", n)
             } else {
-                format!("红方【{}】全歼蓝方全部 {} 个排，赢得会战！", self.red_ai.name(), n)
+                format!("红方【{}】全歼蓝方全部 {} 个连，赢得会战！", self.red_ai.name(), n)
             };
             self.add_log(self.win_reason.clone());
         }

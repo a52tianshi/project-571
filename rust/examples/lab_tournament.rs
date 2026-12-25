@@ -59,7 +59,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let get = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
     let games: u64 = get("--games").and_then(|v| v.parse().ok()).unwrap_or(3);
-    let size: i32 = get("--size").and_then(|v| v.parse().ok()).unwrap_or(project571_rs::engine::DEFAULT_UNITS_PER_SIDE);
+    let size: i32 = get("--size").and_then(|v| v.parse().ok()).unwrap_or(100);
     let max_ticks: i32 = get("--max-ticks").and_then(|v| v.parse().ok()).unwrap_or(1500);
     let players: Vec<String> = get("--players")
         .unwrap_or_else(|| "lab-claude,lab-gpt,lab-gemini,lab-hermes,hard,cqline,medium".into())

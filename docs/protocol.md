@@ -38,7 +38,7 @@ P571_ADDR=157.10.162.210:5710 python3 ../bots/python/charge_bot.py --vs hard
 
 `p571-match` 参数：
 - `--port`：`0` 表示随机端口；
-- `--size`：每方排数（默认 300 = 100 个连）；
+- `--size`：每方连数（默认 100）；
 - `--max-ticks`：默认 2000；
 - `--tick-ms`：每回合间隔（默认 100）；
 - `--seed A,B`：固定开局随机种子；
@@ -93,7 +93,7 @@ P571_ADDR=157.10.162.210:5710 python3 ../bots/python/charge_bot.py --vs hard
 |---|---|
 | `room` | 进指定房间。房间不存在就新开一个，等别人用同一个房间名进来。 |
 | `vs` | 新开房间，请服务器派自带 AI 当对手：`easy` / `medium` / `hard`。 |
-| `size` | 新开房间时的每方排数（默认 300），服务器会限制在 50～750。 |
+| `size` | 新开房间时的每方连数，服务器会限制在 50～250。 |
 
 三个都不带时自动配对：进一个正在等人的公开房间，没有就新开一个等人。房间满了、或服务器房间数到了上限时，服务器直接回一条 `End`，`reason` 写明原因，然后断开。
 
@@ -120,7 +120,7 @@ P571_ADDR=157.10.162.210:5710 python3 ../bots/python/charge_bot.py --vs hard
 - 接收方维护一张 `handle → 单位` 表，每条都合并进去，就得到完整局面。Python 见 `p571.py` 的 `State.apply`，Rust 见 `wire::ServerDecoder`。
 
 **其他字段**：
-- `events`：本回合视野内的交战，`ranged` 是炮击或步兵火力，`melee` 是近战；`destroyed` 为该事件歼灭的排数。`from`（射击来源）只保留视野内的位置：被视野外的炮击中时，你知道挨打了，但看不到炮位。这一项不是增量。
+- `events`：本回合视野内的交战，`ranged` 是炮击或步兵火力，`melee` 是近战；`destroyed` 为该事件歼灭的连数。`from`（射击来源）只保留视野内的位置：被视野外的炮击中时，你知道挨打了，但看不到炮位。这一项不是增量。
 - `rejected`：上一回合你的命令里被拒绝或被截断的说明。
 - `trench`：工事有变化的格子（工事是地图属性、有朝向，跟谁占着无关）。只发视野内的，视野外保持你上次看到的样子；第一份里发所有看得见的有工事的格子。
   每个数（uint64）= `(格子序号 << 48) | 6 个方向的工事数值`，格子序号 = `row * cols + col`（偏移坐标），每个方向 1 字节（0～240），方向 0 在最低字节；
@@ -192,7 +192,7 @@ for msg in conn.messages():
 `p571-match --host` 以主机模式运行：本体自己启动双方指挥官，常驻运行，并在 `--port` 上接受**观众**。对战服务器上的房间也接受观众，见 [server.md](./server.md)。
 
 ```bash
-./target/release/p571-match --host --port 5800 --size 300 --blue-ai hard --red-ai medium --tick-ms 100 --play
+./target/release/p571-match --host --port 5800 --size 100 --blue-ai hard --red-ai medium --tick-ms 100 --play
 # 换成自己的程序：--blue "python3 ../bots/python/charge_bot.py"
 ```
 
