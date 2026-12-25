@@ -329,9 +329,9 @@ pub const ENTRENCH_MAX: i32 = 240;
 /// - 炮击：满值减 15%（炮击是对付壕沟的手段，壕沟对炮弹帮助有限）。
 pub const ENTRENCH_REDUCTION: f64 = 0.45;
 pub const ENTRENCH_REDUCTION_FIRE: f64 = 0.75;
-pub const ENTRENCH_REDUCTION_ART: f64 = 0.15;
+pub const ENTRENCH_REDUCTION_ART: f64 = 0.65;
 /// 炮击破坏工事：每轮炮击使目标格各个方向的工事数值减少这么多。
-pub const BOMBARD_DIG_LOSS: i32 = 12;
+pub const BOMBARD_DIG_LOSS: i32 = 3;
 
 /// 步炮协同：本回合挨了炮击的守军（被压制）在近战中的反击倍率——挨着炮的人抬不起头还手。
 pub const SUPPRESSED_RETURN_FIRE: f64 = 0.5;
@@ -840,7 +840,7 @@ fn doctrine_weights(d: Doctrine) -> DoctrineWeights {
 }
 
 /// 全局杀伤系数：所有伤害统一乘以它。
-pub const LETHALITY_FACTOR: f64 = 0.4;
+pub const LETHALITY_FACTOR: f64 = 0.15;
 
 fn compute_casualties(attack_power: f64, defense_power: f64) -> f64 {
     if attack_power <= 0.0 {
