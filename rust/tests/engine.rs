@@ -19,6 +19,7 @@ fn unit(id: &str, faction: Faction, kind: UnitKind, pos: Axial, strength: f64) -
         attack_penalty: 1.0,
         entrench: 0,
         dug_ticks: 0,
+        still: 0,
     }
 }
 

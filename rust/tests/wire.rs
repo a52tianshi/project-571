@@ -93,7 +93,7 @@ fn watch_frame_deltas_roundtrip() {
             blue_name: "蓝".into(),
             red_name: if w.tick > 100 { "红（换人）".into() } else { "红".into() },
             winner: w.winner,
-            units: w.units.iter().filter(|u| u.strength > 0.0).map(|u| WatchUnit { id: u.id.clone(), name: u.name.clone(), faction: u.faction, kind: u.kind, pos: u.pos, strength: u.strength, next: u.path.first().copied(), path_len: u.path.len(), bombard_target: u.bombard_target, move_progress: u.move_progress, entrench: u.entrench }).collect(),
+            units: w.units.iter().filter(|u| u.strength > 0.0).map(|u| WatchUnit { id: u.id.clone(), name: u.name.clone(), faction: u.faction, kind: u.kind, pos: u.pos, strength: u.strength, next: u.path.first().copied(), path_len: u.path.len(), bombard_target: u.bombard_target, move_progress: u.move_progress, entrench: u.entrench, deployed: u.deployed() }).collect(),
             tile_ctrl: w.tiles.iter().map(|t| if t.controller == Faction::Blue { 'b' } else { 'r' }).collect(),
             tile_trench: w.tiles.iter().map(|t| trench_code(&t.dug)).collect(),
             logs: logs.clone(),

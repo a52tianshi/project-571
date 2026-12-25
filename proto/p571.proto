@@ -218,6 +218,7 @@ message UnitDelta {
   optional int32 move_progress = 10;
   optional int32 entrench = 11;    // 所在格工事数值（0～240，取最深的一面）
   uint32 path_pop = 12;            // 路线从头去掉这么多格（走完了几步；有 path 字段时不用）
+  optional bool deployed = 13;     // 已展开（停满 4 回合）：有控制区、直射使目标减速、挨炮伤害 ×0.7
 }
 
 message Event {
@@ -264,6 +265,7 @@ message WatchUnitDelta {
   bool clear_bombard = 12;
   optional int32 move_progress = 13;
   optional int32 entrench = 14;    // 同上
+  optional bool deployed = 15;     // 同上
 }
 
 // 观众看到的完整局面（增量）。optional 的文字字段只在变化时发。

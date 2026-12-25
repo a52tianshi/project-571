@@ -260,6 +260,9 @@ pub struct WatchUnit {
     /// 战壕等级（0..=3）。
     #[serde(default)]
     pub entrench: i32,
+    /// 已展开（停满 DEPLOY_TICKS 回合）。
+    #[serde(default)]
+    pub deployed: bool,
 }
 
 /// 固定规则参数，开局发一次，方便指挥官自己估算。
@@ -373,6 +376,9 @@ pub struct UnitView {
     /// 战壕等级（0..=3）。
     #[serde(default)]
     pub entrench: i32,
+    /// 已展开（停满 DEPLOY_TICKS 回合）。
+    #[serde(default)]
+    pub deployed: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -413,6 +419,7 @@ pub fn world_from_observation(obs: &Observation, cols: i32, rows: i32, per_side:
             attack_penalty: 1.0,
             entrench: v.entrench,
             dug_ticks: v.entrench,
+            still: if v.deployed { DEPLOY_TICKS } else { 0 },
         })
         .collect();
     let mut w = World::from_units(GameMode::Ext, cols, rows, obs.tick, per_side, units, seed ^ obs.tick as u64, seed.rotate_left(13));
@@ -581,6 +588,7 @@ impl Frame {
                     bombard_target: u.bombard_target,
                     move_progress: u.move_progress,
                     entrench: u.entrench,
+                    deployed: u.deployed(),
                 })
                 .collect(),
             events: w
@@ -1060,6 +1068,7 @@ impl Session {
                     bombard_target: u.bombard_target,
                     move_progress: u.move_progress,
                     entrench: u.entrench,
+                    deployed: u.deployed(),
                 })
                 .collect(),
             tile_ctrl: w.tiles.iter().map(|t| if t.controller == Faction::Blue { 'b' } else { 'r' }).collect(),

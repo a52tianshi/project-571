@@ -779,6 +779,14 @@ impl App {
                     let here: Vec<&WatchUnit> = w.units.iter().filter(|u| u.pos == a && unit_shown(&mask, self.perspective, w.cols, w.rows, u)).collect();
                     let (c, r) = axial_to_offset(a);
                     ui.label(format!("格子 ({c}, {r})，驻军 {} 个连", here.len()));
+                    if !here.is_empty() {
+                        let dep = here.iter().filter(|u| u.deployed).count();
+                        if dep > 0 {
+                            ui.colored_label(Color32::from_rgb(150, 200, 150), format!("已展开 {dep} 个：相邻 6 格是控制区，直射使敌减速，挨炮 ×{DEPLOYED_ART_FACTOR}"));
+                        } else {
+                            ui.weak(format!("行军队形（停满 {DEPLOY_TICKS} 回合 = 15 分钟自动展开）"));
+                        }
+                    }
                     // 工事（地图属性、有朝向）
                     let code = w.tile_trench.get((r * w.cols + c) as usize).copied().unwrap_or(0);
                     const DIR_NAMES: [&str; 6] = ["东", "东北", "西北", "西", "西南", "东南"];

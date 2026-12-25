@@ -330,6 +330,9 @@ pub struct UnitDelta {
     /// 路线从头去掉这么多格（走完了几步；有 path 字段时不用）
     #[prost(uint32, tag = "12")]
     pub path_pop: u32,
+    /// 已展开（停满 4 回合）：有控制区、直射使目标减速、挨炮伤害 ×0.7
+    #[prost(bool, optional, tag = "13")]
+    pub deployed: ::core::option::Option<bool>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Event {
@@ -409,6 +412,9 @@ pub struct WatchUnitDelta {
     /// 同上
     #[prost(int32, optional, tag = "14")]
     pub entrench: ::core::option::Option<i32>,
+    /// 同上
+    #[prost(bool, optional, tag = "15")]
+    pub deployed: ::core::option::Option<bool>,
 }
 /// 观众看到的完整局面（增量）。optional 的文字字段只在变化时发。
 #[derive(Clone, PartialEq, ::prost::Message)]

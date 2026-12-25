@@ -406,6 +406,9 @@ impl ServerEncoder {
                     if u.entrench != 0 {
                         d.entrench = Some(u.entrench);
                     }
+                    if u.deployed {
+                        d.deployed = Some(true);
+                    }
                     deltas.push(d);
                 }
                 Some(p) => {
@@ -441,6 +444,10 @@ impl ServerEncoder {
                     }
                     if p.entrench != u.entrench {
                         d.entrench = Some(u.entrench);
+                        changed = true;
+                    }
+                    if p.deployed != u.deployed {
+                        d.deployed = Some(u.deployed);
                         changed = true;
                     }
                     if changed {
@@ -513,6 +520,9 @@ impl ServerEncoder {
                     if u.entrench != 0 {
                         d.entrench = Some(u.entrench);
                     }
+                    if u.deployed {
+                        d.deployed = Some(true);
+                    }
                     out.units.push(d);
                 }
                 Some(p) => {
@@ -549,6 +559,10 @@ impl ServerEncoder {
                     }
                     if p.entrench != u.entrench {
                         d.entrench = Some(u.entrench);
+                        changed = true;
+                    }
+                    if p.deployed != u.deployed {
+                        d.deployed = Some(u.deployed);
                         changed = true;
                     }
                     if p.name != u.name {
@@ -665,7 +679,7 @@ impl ServerDecoder {
                 Some(u) => u,
                 None => {
                     let id = self.obs_ids.get(&d.handle).cloned().ok_or_else(|| bad(format!("未知单位编号 {}", d.handle)))?;
-                    self.obs_units.entry(d.handle).or_insert(UnitView { id, faction: Faction::Blue, kind: UnitKind::Infantry, pos: Axial::default(), strength: 0.0, path: Vec::new(), bombard_target: None, move_progress: 0, entrench: 0 })
+                    self.obs_units.entry(d.handle).or_insert(UnitView { id, faction: Faction::Blue, kind: UnitKind::Infantry, pos: Axial::default(), strength: 0.0, path: Vec::new(), bombard_target: None, move_progress: 0, entrench: 0, deployed: false })
                 }
             };
             if let Some(f) = d.faction.and_then(faction) {
@@ -698,6 +712,9 @@ impl ServerDecoder {
             if let Some(e) = d.entrench {
                 u.entrench = e;
             }
+            if let Some(dp) = d.deployed {
+                u.deployed = dp;
+            }
         }
         Ok(Observation {
             tick: o.tick,
@@ -721,7 +738,7 @@ impl ServerDecoder {
                 Some(u) => u,
                 None => {
                     let id = self.frame_ids.get(&d.handle).cloned().ok_or_else(|| bad(format!("未知单位编号 {}", d.handle)))?;
-                    self.frame_units.entry(d.handle).or_insert(WatchUnit { id, name: String::new(), faction: Faction::Blue, kind: UnitKind::Infantry, pos: Axial::default(), strength: 0.0, next: None, path_len: 0, bombard_target: None, move_progress: 0, entrench: 0 })
+                    self.frame_units.entry(d.handle).or_insert(WatchUnit { id, name: String::new(), faction: Faction::Blue, kind: UnitKind::Infantry, pos: Axial::default(), strength: 0.0, next: None, path_len: 0, bombard_target: None, move_progress: 0, entrench: 0, deployed: false })
                 }
             };
             if let Some(n) = d.name {
@@ -759,6 +776,9 @@ impl ServerDecoder {
             }
             if let Some(e) = d.entrench {
                 u.entrench = e;
+            }
+            if let Some(dp) = d.deployed {
+                u.deployed = dp;
             }
         }
         let w = &mut self.frame;

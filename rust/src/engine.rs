@@ -319,7 +319,25 @@ pub struct Unit {
     /// 同 `entrench`（旧字段，保留兼容）。
     #[serde(default)]
     pub dug_ticks: i32,
+    /// 连续停着（没有行军路线）的回合数；满 `DEPLOY_TICKS` 就算展开。一动就清零。
+    #[serde(default)]
+    pub still: i32,
 }
+
+impl Unit {
+    /// 是否已展开成战斗队形（停满 `DEPLOY_TICKS` 回合）。
+    pub fn deployed(&self) -> bool {
+        self.path.is_empty() && self.still >= DEPLOY_TICKS
+    }
+}
+
+/// 展开：停着满这么多回合（4 回合 = 15 分钟）自动由行军纵队展开成战斗队形，一动就变回行军。
+pub const DEPLOY_TICKS: i32 = 4;
+/// 展开的步兵连用火力控制相邻 6 格（控制区）：从一个敌方控制区格走到另一个敌方控制区格，
+/// 行军进度要这么多倍（2 倍 = 12 点）。
+pub const ZOC_MOVE_MULT: i32 = 2;
+/// 展开后挨炮击的伤害倍率：人散开、卧倒、躲进弹坑（与工事减伤相乘）。
+pub const DEPLOYED_ART_FACTOR: f64 = 0.7;
 
 /// 战壕是一个数值 0..=ENTRENCH_MAX（每个方向一个）：有部队停着就每回合 +1，满值 240 回合（一回合 3 分 45 秒，15 小时挖成完整阵地）。
 pub const ENTRENCH_MAX: i32 = 240;
@@ -1137,6 +1155,7 @@ impl World {
             attack_penalty: 1.0,
             entrench: 0,
             dug_ticks: 0,
+            still: 0,
         });
     }
 
@@ -1752,12 +1771,13 @@ impl World {
 
         let mut engaged = vec![false; self.units.len()];
         let mut suppressed = vec![false; self.units.len()];
-        self.resolve_ranged_bombardments(&mut engaged, &mut suppressed);
+        let mut slowed = vec![false; self.units.len()];
+        self.resolve_ranged_bombardments(&mut engaged, &mut suppressed, &mut slowed);
         self.refresh_unit_entrench(); // 炮击拆掉的工事本回合近战就生效
         self.resolve_melee_combats(&mut engaged, &suppressed);
-        self.prune_destroyed_units(&mut engaged, &mut suppressed);
+        self.prune_destroyed_units(&mut engaged, &mut suppressed, &mut slowed);
         self.rebuild_occupancy();
-        self.resolve_movement(&engaged, &suppressed);
+        self.resolve_movement(&engaged, &suppressed, &slowed);
         self.rebuild_occupancy();
         self.check_victory();
     }
@@ -1765,6 +1785,9 @@ impl World {
     /// 战壕（地图属性、有朝向）：格子里有部队停着不动（没有行军路线），就朝最近的敌军方向
     /// （看不到敌军就朝敌方大本营）往深里挖，每回合每格 +1。跟谁占着无关，易手不清零。
     fn update_entrenchment(&mut self) {
+        for u in self.units.iter_mut() {
+            u.still = if u.path.is_empty() { (u.still + 1).min(1_000_000) } else { 0 };
+        }
         let cap = ENTRENCH_MAX;
         let mut digging: Vec<Option<Faction>> = vec![None; self.tiles.len()];
         for u in self.units.iter().filter(|u| u.strength > 0.0 && u.path.is_empty()) {
@@ -1898,7 +1921,7 @@ impl World {
     }
 
     /// 被炮击命中的部队记入 suppressed（压制：本回合行军速度 -1），而不是 engaged（原地不动）。
-    fn resolve_ranged_bombardments(&mut self, engaged: &mut [bool], suppressed: &mut [bool]) {
+    fn resolve_ranged_bombardments(&mut self, engaged: &mut [bool], suppressed: &mut [bool], slowed: &mut [bool]) {
         struct Group {
             target: Axial,
             shooters: Vec<usize>,
@@ -1963,6 +1986,8 @@ impl World {
             faction: Faction,
             fire: bool,
             hits: Vec<(usize, f64)>, // 炮击：格内每个存活的连各吃一份；步兵火力：只打兵力最高的连
+            /// 步兵火力里有展开的射手：目标本回合减速 1（不影响近战反击）
+            slowing: bool,
             dmg: f64,
             from_list: Vec<Axial>,
             col: i32,
@@ -2029,17 +2054,20 @@ impl World {
                     for &a in &shot_atk {
                         sum += compute_casualties(a, eff);
                     }
-                    let d = sum * factor * entrench_factor_art(du.entrench);
+                    let spread = if du.deployed() { DEPLOYED_ART_FACTOR } else { 1.0 };
+                    let d = sum * factor * entrench_factor_art(du.entrench) * spread;
                     hits.push((d_idx, d));
                     dmg += d;
                 }
             }
             let (col, row) = def_tile.unwrap_or((0, 0));
+            let slowing = g.fire && g.shooters.iter().any(|&k| self.units[k].deployed());
             volleys.push(Volley {
                 target: g.target,
                 shooters: g.shooters.len(),
                 faction: g.shooter_faction,
                 fire: g.fire,
+                slowing,
                 hits,
                 dmg,
                 from_list,
@@ -2061,6 +2089,9 @@ impl World {
             for &(idx, d) in &v.hits {
                 if !v.fire {
                     suppressed[idx] = true;
+                }
+                if v.slowing {
+                    slowed[idx] = true;
                 }
                 let prev = self.units[idx].strength;
                 self.units[idx].strength = f64::max(0.0, self.units[idx].strength - d);
@@ -2282,16 +2313,18 @@ impl World {
         }
     }
 
-    fn prune_destroyed_units(&mut self, engaged: &mut Vec<bool>, suppressed: &mut Vec<bool>) {
+    fn prune_destroyed_units(&mut self, engaged: &mut Vec<bool>, suppressed: &mut Vec<bool>, slowed: &mut Vec<bool>) {
         let old_units = std::mem::take(&mut self.units);
         let old_engaged = std::mem::take(engaged);
         let old_suppressed = std::mem::take(suppressed);
+        let old_slowed = std::mem::take(slowed);
         let mut alive: Vec<Unit> = Vec::with_capacity(old_units.len());
         for (i, u) in old_units.into_iter().enumerate() {
             if u.strength > 0.0 {
                 alive.push(u);
                 engaged.push(old_engaged[i]);
                 suppressed.push(old_suppressed[i]);
+                slowed.push(old_slowed[i]);
                 continue;
             }
             let (col, row) = match self.tile_idx(u.pos) {
@@ -2311,7 +2344,19 @@ impl World {
 
     /// 同时移动：敌方占用判断与重新寻路都基于本阶段开始时的占位；
     /// 同一回合敌我双方都要进入的同一空格，双方都不进。
-    fn resolve_movement(&mut self, engaged: &[bool], suppressed: &[bool]) {
+    fn resolve_movement(&mut self, engaged: &[bool], suppressed: &[bool], slowed: &[bool]) {
+        // 控制区：展开的步兵连相邻 6 格（本格不算，本格有它就是敌占格），按阵营记
+        let n = (self.cols * self.rows) as usize;
+        let mut zoc = [vec![false; n], vec![false; n]];
+        for u in self.units.iter().filter(|u| u.strength > 0.0 && u.kind == UnitKind::Infantry && u.deployed()) {
+            let side = if u.faction == Faction::Blue { 0 } else { 1 };
+            for d in AXIAL_DIRS.iter() {
+                let c = grid_cell(Axial { q: u.pos.q + d.q, r: u.pos.r + d.r }, self.cols, self.rows);
+                if c >= 0 {
+                    zoc[side][c as usize] = true;
+                }
+            }
+        }
         let mut moves: Vec<(usize, Axial, i32)> = Vec::new();
         for i in 0..self.units.len() {
             if self.units[i].strength <= 0.0 || engaged[i] || self.units[i].path.is_empty() {
@@ -2335,11 +2380,18 @@ impl World {
                 continue;
             }
             let t = tpl(kind);
+            // 在敌方控制区里挪到另一个敌方控制区格：要挤过去，行军进度翻倍
+            let foe = if faction == Faction::Blue { 1 } else { 0 };
+            let in_zoc = |a: Axial| {
+                let c = grid_cell(a, self.cols, self.rows);
+                c >= 0 && zoc[foe][c as usize]
+            };
+            let cost = if in_zoc(pos) && in_zoc(next) { HEX_MOVE_COST * ZOC_MOVE_MULT } else { HEX_MOVE_COST };
             let u = &mut self.units[i];
-            u.move_required = HEX_MOVE_COST;
-            // 炮火压制：减速而不钉死（步兵 3→2，炮兵 2→1）
-            u.move_progress += if suppressed[i] { t.speed - 1 } else { t.speed };
-            if u.move_progress >= HEX_MOVE_COST {
+            u.move_required = cost;
+            // 炮火压制、展开步兵的火力：减速而不钉死（步兵 3→2，炮兵 2→1）
+            u.move_progress += if suppressed[i] || slowed[i] { t.speed - 1 } else { t.speed };
+            if u.move_progress >= cost {
                 moves.push((i, next, grid_cell(next, self.cols, self.rows)));
             }
         }
@@ -2353,13 +2405,13 @@ impl World {
             let faction = self.units[i].faction;
             if claim.get(&cell).copied() == Some(3) {
                 let speed = tpl(self.units[i].kind).speed;
-                self.units[i].move_progress = HEX_MOVE_COST - speed;
+                self.units[i].move_progress = self.units[i].move_required - speed;
                 continue;
             }
             {
                 let u = &mut self.units[i];
                 u.pos = next;
-                u.move_progress -= HEX_MOVE_COST;
+                u.move_progress -= u.move_required;
                 u.path.remove(0);
                 if !u.path.is_empty() {
                     u.move_required = HEX_MOVE_COST;

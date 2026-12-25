@@ -8,7 +8,7 @@ fn duel(n_inf: usize, n_art: usize, dist: i32, verbose: bool) {
     for k in 0..n_art {
         w.units.push(Unit { id: format!("r-art-{k}"), name: "红炮".into(), faction: Faction::Red, kind: UnitKind::Artillery,
             pos: offset_to_axial(art_col, 4 + k as i32), strength: 20.0, morale: 100.0, path: vec![], bombard_target: None,
-            move_progress: 0, move_required: 0, attack_penalty: 1.0, entrench: 0, dug_ticks: 0 });
+            move_progress: 0, move_required: 0, attack_penalty: 1.0, entrench: 0, dug_ticks: 0, still: 0 });
     }
     let mut ids = vec![];
     for k in 0..n_inf {
@@ -16,7 +16,7 @@ fn duel(n_inf: usize, n_art: usize, dist: i32, verbose: bool) {
         ids.push(id.clone());
         w.units.push(Unit { id, name: "蓝步".into(), faction: Faction::Blue, kind: UnitKind::Infantry,
             pos: offset_to_axial(art_col - dist, 4 + k as i32), strength: 100.0, morale: 100.0, path: vec![], bombard_target: None,
-            move_progress: 0, move_required: 0, attack_penalty: 1.0, entrench: 0, dug_ticks: 0 });
+            move_progress: 0, move_required: 0, attack_penalty: 1.0, entrench: 0, dug_ticks: 0, still: 0 });
     }
     w.rebuild_occupancy();
     let mut reached = false;
