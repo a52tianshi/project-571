@@ -105,7 +105,7 @@ P571_ADDR=157.10.162.210:5710 python3 ../bots/python/charge_bot.py --vs hard
 - `max_ticks`、`tick_ms`；
 - `vision_range`：战争迷雾的视野半径（格）；
 - `hq_blue` / `hq_red`：双方大本营位置（公开）；
-- `entrench_levels` / `entrench_max` / `entrench_reduction`：战壕规则。连续原地不动 `entrench_levels[k]` 回合达到 k+1 级，默认 6 / 24 / 72 回合，即 30 分钟 / 2 小时 / 6 小时。最高 `entrench_max` 级，每级减免 `entrench_reduction` 的伤害，见 combat-and-stacking.md 第 8 节。
+- `entrench_max` / `entrench_reduction` / `entrench_reduction_fire` / `entrench_reduction_art`：战壕规则。工事是数值 0～`entrench_max`（240），有部队停着每回合 +1；满值时近战 / 步兵直射 / 炮击分别减免这么多伤害，不满按比例。`entrench_levels` 已不用（空）。见 combat-and-stacking.md 第 8 节。单位的 `entrench` 是所在格工事最深一面的数值。
 
 ### Observe（本体 → 指挥官，每回合一条，增量）
 
