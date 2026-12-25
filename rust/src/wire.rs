@@ -282,6 +282,7 @@ struct FrameEnc {
     units: HashMap<u32, WatchUnit>,
     strings: Option<[String; 7]>,
     tiles: Vec<u8>,
+    trench: Vec<u16>,
     logs: Vec<String>,
 }
 
@@ -290,7 +291,36 @@ struct FrameEnc {
 pub struct ServerEncoder {
     obs_handles: Handles,
     obs_units: HashMap<u32, UnitView>,
+    obs_trench: Vec<u16>,
     frame: FrameEnc,
+}
+
+/// 工事增量：`now` 里与上次发过的不同、且不是 TRENCH_UNKNOWN 的格子。
+fn trench_delta(prev: &mut Vec<u16>, now: &[u16]) -> Vec<u32> {
+    if prev.len() != now.len() {
+        *prev = vec![0; now.len()];
+    }
+    let mut out = Vec::new();
+    for (i, &c) in now.iter().enumerate() {
+        if c != TRENCH_UNKNOWN && c != prev[i] {
+            out.push(((i as u32) << 12) | c as u32);
+            prev[i] = c;
+        }
+    }
+    out
+}
+
+/// 把工事增量合并进记忆。
+fn trench_apply(state: &mut Vec<u16>, n: usize, delta: &[u32]) {
+    if state.len() != n {
+        *state = vec![0; n];
+    }
+    for &v in delta {
+        let i = (v >> 12) as usize;
+        if i < n {
+            state[i] = (v & 0xFFF) as u16;
+        }
+    }
 }
 
 fn f32_ne(a: f64, b: f64) -> bool {
@@ -423,7 +453,8 @@ impl ServerEncoder {
         let mut removed: Vec<u32> = self.obs_units.keys().filter(|h| !now.contains_key(h)).copied().collect();
         removed.sort_unstable();
         self.obs_units = now;
-        pb::Observe { tick: o.tick, you: side(o.you), units: deltas, removed, events: o.events.iter().map(event).collect(), rejected: o.rejected.clone() }
+        let trench = trench_delta(&mut self.obs_trench, &o.trench);
+        pb::Observe { tick: o.tick, you: side(o.you), units: deltas, removed, events: o.events.iter().map(event).collect(), rejected: o.rejected.clone(), trench }
     }
 
     fn frame(&mut self, f: &WatchFrame) -> pb::Frame {
@@ -548,6 +579,7 @@ impl ServerEncoder {
             out.tile_flips = tiles.iter().zip(&st.tiles).enumerate().filter(|(_, (a, b))| a != b).map(|(i, _)| i as u32).collect();
         }
         st.tiles = tiles.to_vec();
+        out.trench = trench_delta(&mut st.trench, &f.tile_trench);
         // 战报：只发新增的（最新的在前）
         let fresh = match st.logs.first() {
             None => f.logs.len(),
@@ -564,6 +596,9 @@ impl ServerEncoder {
 pub struct ServerDecoder {
     obs_ids: HashMap<u32, String>,
     obs_units: BTreeMap<u32, UnitView>,
+    obs_trench: Vec<u16>,
+    /// 地图格子数（Welcome 里给出）
+    obs_n: usize,
     frame_ids: HashMap<u32, String>,
     frame_units: BTreeMap<u32, WatchUnit>,
     frame: WatchFrame,
@@ -579,6 +614,7 @@ impl ServerDecoder {
         let m = pb::ServerMsg::decode(body).map_err(|e| bad(format!("无法解析的消息：{e}")))?;
         Ok(match m.msg.ok_or_else(|| bad("空消息"))? {
             Msg::Welcome(w) => {
+                self.obs_n = (w.cols * w.rows).max(0) as usize;
                 let r = w.rules.unwrap_or_default();
                 ServerMsg::Welcome {
                     protocol: w.protocol,
@@ -616,6 +652,8 @@ impl ServerDecoder {
     }
 
     fn observe(&mut self, o: pb::Observe) -> io::Result<Observation> {
+        let n = self.obs_n.max(self.obs_trench.len()).max(o.trench.iter().map(|&v| (v >> 12) as usize + 1).max().unwrap_or(0));
+        trench_apply(&mut self.obs_trench, n, &o.trench);
         for h in &o.removed {
             self.obs_units.remove(h);
         }
@@ -667,6 +705,7 @@ impl ServerDecoder {
             units: self.obs_units.values().cloned().collect(),
             events: o.events.iter().map(event_view).collect(),
             rejected: o.rejected,
+            trench: self.obs_trench.clone(),
         })
     }
 
@@ -772,6 +811,7 @@ impl ServerDecoder {
             }
             w.tile_ctrl = String::from_utf8(t).unwrap_or_default();
         }
+        trench_apply(&mut w.tile_trench, n, &f.trench);
         // 战报：新增的放在最前，最多留 40 条
         if !f.new_logs.is_empty() {
             let mut logs = f.new_logs;

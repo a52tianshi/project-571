@@ -236,6 +236,10 @@ message Observe {
   repeated uint32 removed = 4;
   repeated Event events = 5;       // 本回合视野内发生的交战（不是增量）
   repeated string rejected = 6;    // 上一回合被拒绝或被截断的命令说明
+  // 工事有变化的格子（只发视野内的；视野外保持上次看到的）：每个数 = (格子序号 << 12) | 6 个方向的等级，
+  // 每个方向 2 位（0～3 级），方向 0 在最低位。方向顺序同 Hex 邻格：(+1,0) (+1,-1) (0,-1) (-1,0) (-1,+1) (0,+1)。
+  // 格子序号按行优先（row * cols + col，偏移坐标）。第一份里发所有有工事的格子。
+  repeated uint32 trench = 7;
 }
 
 message End {
@@ -290,6 +294,7 @@ message Frame {
   Hex hq_blue = 24;
   Hex hq_red = 25;
   int32 vision_range = 26;
+  repeated uint32 trench = 27;       // 工事有变化的格子，格式同 Observe.trench
 }
 
 // 对战服务器上一个房间的概况。

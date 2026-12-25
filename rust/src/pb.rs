@@ -358,6 +358,11 @@ pub struct Observe {
     /// 上一回合被拒绝或被截断的命令说明
     #[prost(string, repeated, tag = "6")]
     pub rejected: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// 工事有变化的格子（只发视野内的；视野外保持上次看到的）：每个数 = (格子序号 << 12) | 6 个方向的等级，
+    /// 每个方向 2 位（0～3 级），方向 0 在最低位。方向顺序同 Hex 邻格：(+1,0) (+1,-1) (0,-1) (-1,0) (-1,+1) (0,+1)。
+    /// 格子序号按行优先（row * cols + col，偏移坐标）。第一份里发所有有工事的格子。
+    #[prost(uint32, repeated, tag = "7")]
+    pub trench: ::prost::alloc::vec::Vec<u32>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct End {
@@ -461,6 +466,9 @@ pub struct Frame {
     pub hq_red: ::core::option::Option<Hex>,
     #[prost(int32, tag = "26")]
     pub vision_range: i32,
+    /// 工事有变化的格子，格式同 Observe.trench
+    #[prost(uint32, repeated, tag = "27")]
+    pub trench: ::prost::alloc::vec::Vec<u32>,
 }
 /// 对战服务器上一个房间的概况。
 #[derive(Clone, PartialEq, ::prost::Message)]

@@ -559,6 +559,8 @@ struct SideView {
     side: Faction,
     /// 这一方记得的地图归属：视野内实时更新，视野外保持最后看到的样子
     ctrl: Vec<u8>,
+    /// 这一方记得的每格工事（同上）
+    trench: Vec<u16>,
     /// 这一方看得见的交战（最新的在前）
     logs: VecDeque<String>,
     last_tick: i32,
@@ -567,7 +569,7 @@ struct SideView {
 
 impl SideView {
     fn new(side: Faction) -> SideView {
-        SideView { side, ctrl: Vec::new(), logs: VecDeque::new(), last_tick: -1, frame: None }
+        SideView { side, ctrl: Vec::new(), trench: Vec::new(), logs: VecDeque::new(), last_tick: -1, frame: None }
     }
 
     /// 由完整画面生成这一方视角的画面。同一回合重复调用不会重复记战报。
@@ -595,6 +597,15 @@ impl SideView {
                 self.ctrl[i] = t;
             }
         }
+        // 工事：只更新视野内的格子，视野外是上次看到的样子（开局都没有工事）
+        if self.trench.len() != full.tile_trench.len() {
+            self.trench = vec![0; full.tile_trench.len()];
+        }
+        for (i, &t) in full.tile_trench.iter().enumerate() {
+            if mask.get(i).copied().unwrap_or(false) {
+                self.trench[i] = t;
+            }
+        }
         let events: Vec<_> = full.events.iter().filter(|e| seen(e.at)).map(|e| crate::arena::EventView { from: e.from.iter().copied().filter(|&f| seen(f)).collect(), ..e.clone() }).collect();
         if full.tick != self.last_tick {
             for e in &events {
@@ -613,6 +624,7 @@ impl SideView {
             units,
             events,
             tile_ctrl: String::from_utf8_lossy(&self.ctrl).into_owned(),
+            tile_trench: self.trench.clone(),
             logs: self.logs.iter().cloned().collect(),
             ..full.clone()
         });

@@ -358,6 +358,19 @@ pub fn trench_level_from(dug: &[i32; 6], d: usize) -> i32 {
     entrench_level(best)
 }
 
+/// 一格工事的 6 个方向等级打包成 12 位（每个方向 2 位，方向 0 在最低位），协议与显示用。
+pub fn trench_code(dug: &[i32; 6]) -> u16 {
+    (0..6).fold(0u16, |acc, d| acc | ((entrench_level(dug[d]).clamp(0, 3) as u16) << (2 * d)))
+}
+
+/// `trench_code` 的反过程：第 d 个方向的等级。
+pub fn trench_code_level(code: u16, d: usize) -> i32 {
+    ((code >> (2 * d)) & 3) as i32
+}
+
+/// 迷雾里看不到的格子（协议内部用，不会发出去）。
+pub const TRENCH_UNKNOWN: u16 = u16::MAX;
+
 /// 一格工事的最深一级（炮弹从天上来，不分正反面；也用于显示）。
 pub fn trench_level_max(dug: &[i32; 6]) -> i32 {
     entrench_level(*dug.iter().max().unwrap_or(&0))

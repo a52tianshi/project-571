@@ -219,6 +219,9 @@ pub struct WatchFrame {
     pub units: Vec<WatchUnit>,
     /// 每格归属，按行优先，`b` 蓝 / `r` 红。
     pub tile_ctrl: String,
+    /// 每格工事（按行优先，`trench_code` 打包的 6 个方向等级）。
+    #[serde(default)]
+    pub tile_trench: Vec<u16>,
     pub events: Vec<EventView>,
     /// 最新的在前。
     pub logs: Vec<String>,
@@ -348,6 +351,10 @@ pub struct Observation {
     pub events: Vec<EventView>,
     /// 上一回合你的命令中被拒绝或被截断的说明。
     pub rejected: Vec<String>,
+    /// 每格工事（按行优先，`trench_code` 打包的 6 个方向等级）。发送方：视野外为 `TRENCH_UNKNOWN`；
+    /// 接收方解码后是记忆中的最新情况（没见过的格子为 0）。
+    #[serde(default)]
+    pub trench: Vec<u16>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -408,7 +415,17 @@ pub fn world_from_observation(obs: &Observation, cols: i32, rows: i32, per_side:
             dug_ticks: entrench_ticks_for(v.entrench),
         })
         .collect();
-    World::from_units(GameMode::Ext, cols, rows, obs.tick, per_side, units, seed ^ obs.tick as u64, seed.rotate_left(13))
+    let mut w = World::from_units(GameMode::Ext, cols, rows, obs.tick, per_side, units, seed ^ obs.tick as u64, seed.rotate_left(13));
+    if obs.trench.len() == w.tiles.len() {
+        for (t, &code) in w.tiles.iter_mut().zip(&obs.trench) {
+            if code != TRENCH_UNKNOWN {
+                for d in 0..6 {
+                    t.dug[d] = entrench_ticks_for(trench_code_level(code, d));
+                }
+            }
+        }
+    }
+    w
 }
 
 /// `me` 一方在迷雾下看到的世界（评估工具用；与真实对局中指挥官看到的一致）。
@@ -540,11 +557,13 @@ struct Frame {
     rows: i32,
     units: Vec<UnitView>,
     events: Vec<EventView>,
+    trench: Vec<u16>,
 }
 
 impl Frame {
     fn from_world(w: &World) -> Frame {
         Frame {
+            trench: w.tiles.iter().map(|t| trench_code(&t.dug)).collect(),
             tick: w.tick,
             cols: w.cols,
             rows: w.rows,
@@ -580,7 +599,9 @@ impl Frame {
             let (c, r) = axial_to_offset(a);
             c >= 0 && r >= 0 && c < self.cols && r < self.rows && seen[(r * self.cols + c) as usize]
         };
+        let trench = self.trench.iter().enumerate().map(|(i, &c)| if seen.get(i).copied().unwrap_or(false) { c } else { TRENCH_UNKNOWN }).collect();
         Observation {
+            trench,
             tick: self.tick,
             you,
             units: self
@@ -1042,6 +1063,7 @@ impl Session {
                 })
                 .collect(),
             tile_ctrl: w.tiles.iter().map(|t| if t.controller == Faction::Blue { 'b' } else { 'r' }).collect(),
+            tile_trench: w.tiles.iter().map(|t| trench_code(&t.dug)).collect(),
             events: w.events.iter().map(|e| EventView { kind: e.kind.to_string(), at: e.at, from: e.from.clone(), summary: e.summary.clone(), destroyed: e.destroyed }).collect(),
             logs: w.logs.iter().take(40).cloned().collect(),
             engine_ms: self.timing.engine_ns.last().map(|&n| n as f64 / 1e6).unwrap_or(0.0),

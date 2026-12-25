@@ -61,10 +61,16 @@ class State:
         self.units = {}  # handle -> Unit
         self.tick = 0
         self.you = None
+        # 工事（地图属性、有朝向）：{格子序号: [6 个方向的等级]}，只记看见过的；
+        # 格子序号 = row * cols + col（偏移坐标），方向顺序同 Hex 邻格 (+1,0) (+1,-1) (0,-1) (-1,0) (-1,+1) (0,+1)
+        self.trench = {}
 
     def apply(self, obs):
         self.tick = obs.tick
         self.you = SIDES.get(obs.you)
+        for v in obs.trench:
+            code = v & 0xFFF
+            self.trench[v >> 12] = [(code >> (2 * d)) & 3 for d in range(6)]
         for h in obs.removed:
             self.units.pop(h, None)
         for d in obs.units:

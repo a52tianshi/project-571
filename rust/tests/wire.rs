@@ -36,6 +36,8 @@ fn observation_deltas_roundtrip_even_when_ticks_are_skipped() {
     let (mut enc, mut dec) = (ServerEncoder::new(), ServerDecoder::new());
     let (mut full_bytes, mut delta_bytes) = (0usize, 0usize);
     let mut sent = 0;
+    let mut mem = vec![0u16; w.tiles.len()];
+    let mut dug_seen = 0;
     while w.winner.is_none() && w.tick < 400 {
         w.advance();
         // 模拟读得慢：每 7 回合里跳过 3 回合
@@ -47,12 +49,25 @@ fn observation_deltas_roundtrip_even_when_ticks_are_skipped() {
         delta_bytes += bytes.len();
         full_bytes += ServerEncoder::new().encode_observe(&obs).len();
         match decode_one(&mut dec, bytes) {
-            ServerMsg::Observe(got) => same_obs(&obs, &got),
+            ServerMsg::Observe(got) => {
+                same_obs(&obs, &got);
+                // 工事：视野内的实时更新，视野外保持上次看到的
+                for (m, &c) in mem.iter_mut().zip(&obs.trench) {
+                    if c != TRENCH_UNKNOWN {
+                        *m = c;
+                    }
+                }
+                for (i, &m) in mem.iter().enumerate() {
+                    assert_eq!(got.trench.get(i).copied().unwrap_or(0), m, "第 {} 回合格子 {i} 工事", w.tick);
+                }
+                dug_seen = dug_seen.max(mem.iter().filter(|&&m| m != 0).count());
+            }
             other => panic!("{other:?}"),
         }
         sent += 1;
     }
     assert!(sent > 100);
+    assert!(dug_seen > 0, "应该看到过工事");
     // 只发变化应明显更小
     assert!(delta_bytes * 3 < full_bytes, "增量 {delta_bytes} 字节，全量 {full_bytes} 字节");
 }
@@ -80,6 +95,7 @@ fn watch_frame_deltas_roundtrip() {
             winner: w.winner,
             units: w.units.iter().filter(|u| u.strength > 0.0).map(|u| WatchUnit { id: u.id.clone(), name: u.name.clone(), faction: u.faction, kind: u.kind, pos: u.pos, strength: u.strength, next: u.path.first().copied(), path_len: u.path.len(), bombard_target: u.bombard_target, move_progress: u.move_progress, entrench: u.entrench }).collect(),
             tile_ctrl: w.tiles.iter().map(|t| if t.controller == Faction::Blue { 'b' } else { 'r' }).collect(),
+            tile_trench: w.tiles.iter().map(|t| trench_code(&t.dug)).collect(),
             logs: logs.clone(),
             error: (w.tick % 50 < 10).then(|| "提示".to_string()),
             ..Default::default()
@@ -89,6 +105,7 @@ fn watch_frame_deltas_roundtrip() {
             other => panic!("{other:?}"),
         };
         assert_eq!(got.tile_ctrl, frame.tile_ctrl, "第 {} 回合地图归属", w.tick);
+        assert_eq!(got.tile_trench, frame.tile_trench, "第 {} 回合工事", w.tick);
         assert_eq!(got.logs, frame.logs);
         assert_eq!((got.red_name.as_str(), &got.error), (frame.red_name.as_str(), &frame.error));
         assert_eq!(got.units.len(), frame.units.len());

@@ -31,7 +31,7 @@
 use eframe::egui::{self, epaint::Mesh, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2};
 use project571_rs::arena::{builtin_ai_name, builtin_ais, ClientMsg, Control, ServerMsg, WatchFrame, WatchUnit};
 use project571_rs::engine::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
@@ -947,6 +947,35 @@ impl App {
             }
         }
 
+        // ---- 工事（地图属性、有朝向）：朝哪个方向挖的，就在那条边上画沙袋墙，等级越高越粗；
+        //      有部队守着的亮一些，空阵地暗一些
+        if w.tile_trench.len() == (cols * rows) as usize && px > 3.0 {
+            const AXIAL: [(i32, i32); 6] = [(1, 0), (1, -1), (0, -1), (-1, 0), (-1, 1), (0, 1)];
+            let held: HashSet<Axial> = w.units.iter().map(|u| u.pos).collect();
+            for r in row_lo..=row_hi {
+                for c in col_lo..=col_hi {
+                    let code = w.tile_trench[(r * cols + c) as usize];
+                    if code == 0 {
+                        continue;
+                    }
+                    let pos = offset_to_axial(c, r);
+                    let center = cam.to_screen(rect, hex_center(pos));
+                    let alpha = if held.contains(&pos) { 1.0 } else { 0.55 };
+                    for (d, dir) in AXIAL.iter().enumerate() {
+                        let lvl = trench_code_level(code, d);
+                        if lvl == 0 {
+                            continue;
+                        }
+                        let Some(k) = EDGE_DIRS.iter().position(|e| e == dir) else { continue };
+                        let rr = px * 0.86;
+                        let (a, b) = (center + corner(k) * rr, center + corner((k + 1) % 6) * rr);
+                        let st = Stroke::new((px * 0.07 * lvl as f32).max(1.0), Color32::from_rgb(214, 186, 120).gamma_multiply(alpha));
+                        painter.line_segment([a, b], st);
+                    }
+                }
+            }
+        }
+
         // ---- 战线：蓝格与红格之间的边
         let front_w = (1.2 + px * 0.08).min(3.0);
         for r in row_lo..=row_hi {
@@ -1044,21 +1073,6 @@ impl App {
                 let st = Stroke::new(1.0, Color32::from_rgb(226, 232, 240));
                 painter.line_segment([o + Vec2::new(-dx, -dy), o + Vec2::new(dx, dy)], st);
                 painter.line_segment([o + Vec2::new(dx, -dy), o + Vec2::new(-dx, dy)], st);
-            }
-            // 战壕：格子边上画沙袋墙，等级越高越粗（1 级半圈朝敌，2/3 级整圈）
-            let dug = stack.iter().map(|d| d.u.entrench).max().unwrap_or(0);
-            if dug > 0 {
-                let r = px * 0.93;
-                let facing: f32 = if blue { 0.0 } else { 180.0 };
-                let st = Stroke::new((px * 0.07 * dug as f32).max(1.0), Color32::from_rgb(214, 186, 120).gamma_multiply(fade));
-                for k in 0..6usize {
-                    let x = (60.0 * k as f32 - facing).rem_euclid(360.0);
-                    if dug == 1 && x.min(360.0 - x) > 60.0 {
-                        continue;
-                    }
-                    let (a, b) = (c + corner(k) * r, c + corner((k + 1) % 6) * r);
-                    painter.line_segment([a, b], st);
-                }
             }
             if stack.len() > 1 && px > 10.0 {
                 painter.text(Pos2::new(body.right(), body.top()), Align2::RIGHT_BOTTOM, format!("×{}", stack.len()), FontId::proportional((px * 0.55).clamp(8.0, 14.0)), YELLOW);
