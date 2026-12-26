@@ -18,7 +18,9 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 pub struct CommandSeat {
     pub side: Faction,
     pub room: String,
-    writer: TcpStream,
+    /// 联网：指挥官连接；单机：None，命令交给本程序里的单机线程
+    writer: Option<TcpStream>,
+    local: Option<std::sync::mpsc::Sender<super::solo::SoloMsg>>,
     /// 最新收到的局面回合号（命令里要带上）
     tick: Arc<AtomicI32>,
     /// 服务器说明被拒的命令（最新的在后）
@@ -66,15 +68,25 @@ impl CommandSeat {
             };
             *en.lock().unwrap() = Some(reason);
         });
-        Ok(CommandSeat { side, room: room.to_string(), writer, tick, rejected, ended, welcomed })
+        Ok(CommandSeat { side, room: room.to_string(), writer: Some(writer), local: None, tick, rejected, ended, welcomed })
+    }
+
+    /// 单机模式的座位：命令直接交给本程序里的单机线程。
+    pub fn local(side: Faction, tx: std::sync::mpsc::Sender<super::solo::SoloMsg>, rejected: Arc<Mutex<VecDeque<String>>>, ended: Arc<Mutex<Option<String>>>) -> CommandSeat {
+        CommandSeat { side, room: String::new(), writer: None, local: Some(tx), tick: Arc::new(AtomicI32::new(0)), rejected, ended, welcomed: Arc::new(AtomicBool::new(true)) }
     }
 
     pub fn send(&mut self, orders: Vec<Order>) {
         if orders.is_empty() {
             return;
         }
+        if let Some(tx) = &self.local {
+            let _ = tx.send(super::solo::SoloMsg::Orders(orders));
+            return;
+        }
         let tick = self.tick.load(Ordering::Relaxed);
-        let _ = self.writer.write_all(&project571_rs::wire::encode_client(&ClientMsg::Orders { tick, orders, think_us: 0 }));
+        let Some(writer) = self.writer.as_mut() else { return };
+        let _ = writer.write_all(&project571_rs::wire::encode_client(&ClientMsg::Orders { tick, orders, think_us: 0 }));
     }
 
     pub fn is_over(&self) -> bool {
@@ -84,7 +96,9 @@ impl CommandSeat {
 
 impl Drop for CommandSeat {
     fn drop(&mut self) {
-        let _ = self.writer.shutdown(std::net::Shutdown::Both);
+        if let Some(w) = &self.writer {
+            let _ = w.shutdown(std::net::Shutdown::Both);
+        }
     }
 }
 

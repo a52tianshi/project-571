@@ -848,6 +848,13 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
         for t in targets {
             ring(t, Color32::from_rgba_unmultiplied(253, 224, 71, 200), 1.6);
         }
+        // 布阵：部署区边界
+        if let (Some(sh), Some(me)) = (&app.solo, app.cmd.side()) {
+            if sh.deploying.load(std::sync::atomic::Ordering::Relaxed) {
+                let pts: Vec<Pos2> = super::solo::deploy_border(cols, rows, me).into_iter().filter_map(|p| pr.s(v3(p.x, p.y, 0.3))).collect();
+                painter.add(Shape::line(pts, Stroke::new(3.0, Color32::from_rgb(120, 220, 140))));
+            }
+        }
         // 拉阵线的预览
         if let Some(a) = app.cmd.line_start {
             if let (Some(pa), Some(pb)) = (pr.s(v3(a.x, a.y, 0.3)), resp.interact_pointer_pos()) {

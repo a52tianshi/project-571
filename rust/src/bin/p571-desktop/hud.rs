@@ -60,13 +60,26 @@ impl App {
         let mut reform = false;
         let mut pick: Option<(usize, bool)> = None;
         let mut assign: Option<usize> = None;
-        egui::Area::new(egui::Id::new("command_hud"))
+        let deploying = self.solo.as_ref().is_some_and(|s| s.deploying.load(std::sync::atomic::Ordering::Relaxed));
+        let mut go = false;
+        egui::Area::new(egui::Id::unique("command_hud"))
             .order(egui::Order::Foreground)
             .pivot(Align2::LEFT_BOTTOM)
             .fixed_pos(board.left_bottom() + Vec2::new(10.0, -26.0))
             .show(ui.ctx(), |ui| {
                 egui::Frame::popup(ui.style()).inner_margin(8.0).show(ui, |ui| {
                     ui.set_max_width(board.width() - 40.0);
+                    // ---- 布阵
+                    if deploying {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("布阵中").strong().color(Color32::from_rgb(120, 220, 140)));
+                            ui.label("时钟停着：右键单击 / 按住右键拉线，部队直接摆到位（绿线以内是部署区），点阵型就地重排");
+                            if ui.button(egui::RichText::new("▶ 开始战斗").strong()).clicked() {
+                                go = true;
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
                     // ---- 阵型
                     ui.horizontal(|ui| {
                         if inf + art == 0 {
@@ -134,6 +147,9 @@ impl App {
         if reform && self.cmd.active() {
             self.cmd.reform(&w);
         }
+        if go {
+            self.send(Control::Resume);
+        }
     }
 
     /// 右边：时间 + 指挥链（师部 → 各队 → 各连），别的都不放。
@@ -166,6 +182,11 @@ impl App {
             ui.colored_label(if win { Color32::from_rgb(120, 220, 140) } else { ERROR }, egui::RichText::new(format!("{}：{}", if win { "胜利" } else { "战败" }, w.win_reason)).size(18.0).strong());
         }
         if let Some(seat) = self.cmd.seat.as_ref() {
+            if self.solo.is_some() {
+                if let Some(note) = seat.ended.lock().unwrap().clone() {
+                    ui.weak(egui::RichText::new(note).size(11.0));
+                }
+            }
             let rj: Vec<String> = seat.rejected.lock().unwrap().iter().rev().take(3).cloned().collect();
             for r in rj {
                 ui.colored_label(ERROR, egui::RichText::new(r).size(11.0));

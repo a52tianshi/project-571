@@ -23,27 +23,6 @@ pub fn opponent_ais() -> Vec<(&'static str, &'static str)> {
     project571_rs::arena::all_builtin_ais().into_iter().filter(|(id, _)| !behind.contains(id)).collect()
 }
 
-/// 单机模式：本程序在本机后台启动一个只听 127.0.0.1 的对战服务器，开一个房间，
-/// 对面座位放选好的 AI，你坐进自己这边亲手指挥（画面按你这一方的视野，和联网对战完全一样）。
-pub struct Solo {
-    server: Child,
-    /// 进单机前大厅连的服务器（回大厅时换回去）
-    prev_server: String,
-    prev_custom: bool,
-    pub side: Faction,
-    /// 房间建好后的房间名
-    pub room: Option<String>,
-    /// 已经自动开过局（之后的“再来一局”由你在房间面板点）
-    pub started: bool,
-}
-
-impl Drop for Solo {
-    fn drop(&mut self) {
-        let _ = self.server.kill();
-        let _ = self.server.wait();
-    }
-}
-
 /// 座位选择（本机程序在服务器看来也是“等人连入”，由房间面板里的“启动”按钮在本机启动）。
 #[derive(Clone, PartialEq, Debug)]
 pub enum SeatChoice {
@@ -156,8 +135,8 @@ pub struct LobbyUi {
     /// 本机程序座位启动的进程
     pub children: Vec<Child>,
     // 单机模式
-    pub solo: Option<Solo>,
     pub solo_ai: String,
+    pub solo_deploy: bool,
     pub solo_side: Faction,
     pub solo_size: i32,
 }
@@ -177,22 +156,10 @@ impl LobbyUi {
             new_speed: 200,
             local_cmd: [String::new(), String::new()],
             children: Vec::new(),
-            solo: None,
             solo_ai: "hard".into(),
             solo_side: Faction::Blue,
             solo_size: 100,
-        }
-    }
-
-    /// 离开单机模式：关掉本机服务器，大厅换回原来的服务器。
-    pub fn end_solo(&mut self) {
-        if let Some(s) = self.solo.take() {
-            self.conn = None;
-            if let Some(r) = &s.room {
-                self.my_rooms.remove(r);
-            }
-            self.server = s.prev_server.clone();
-            self.custom = s.prev_custom;
+            solo_deploy: true,
         }
     }
 
@@ -271,32 +238,8 @@ impl App {
         let created = self.lobby.conn.as_ref().and_then(|c| c.state.lock().unwrap().created.take());
         if let Some((room, key)) = created {
             self.lobby.my_rooms.insert(room.clone(), key);
-            if let Some(side) = self.lobby.solo.as_mut().filter(|s| s.room.is_none()).map(|s| {
-                s.room = Some(room.clone());
-                s.side
-            }) {
-                // 单机：以我方视角进房，坐进我方座位
-                self.enter_room_as(&room, side, &ctx);
-                match super::command::CommandSeat::connect(&self.lobby.server, &self.lobby.nickname, &room, side) {
-                    Ok(c) => self.cmd = super::command::Command { seat: Some(c), ..Default::default() },
-                    Err(e) => self.error = Some(format!("坐不进我方座位：{e}")),
-                }
-            } else {
-                self.enter_room(&room, &ctx);
-            }
+            self.enter_room(&room, &ctx);
             return;
-        }
-        if self.lobby.solo.as_ref().is_some_and(|s| s.room.is_none()) {
-            // 单机：等本机服务器回“房间建好了”
-            if let Some(e) = self.lobby.conn.as_ref().and_then(|c| c.state.lock().unwrap().error.clone()) {
-                self.error = Some(format!("单机模式开房失败：{e}"));
-                self.lobby.end_solo();
-                self.lobby.connect(&ctx);
-            } else {
-                ui.centered_and_justified(|ui| ui.heading("单机模式启动中……"));
-                ctx.request_repaint_after(std::time::Duration::from_millis(50));
-                return;
-            }
         }
         let (rooms, finished, lobby_err, lost, connected) = match self.lobby.conn.as_ref() {
             Some(c) => {
@@ -478,12 +421,7 @@ impl App {
         let info = self.lobby.room(room);
         let key = self.lobby.my_rooms.get(room).cloned();
         let owner = self.link.as_ref().is_some_and(|l| l.is_owner()) && key.is_some();
-        let solo = self.lobby.solo.as_ref().is_some_and(|s| s.room.as_deref() == Some(room));
-        if solo {
-            ui.heading("单机对战");
-        } else {
-            ui.heading(format!("房间 {room}{}", if owner { "（你是房主）" } else { "" }));
-        }
+        ui.heading(format!("房间 {room}{}", if owner { "（你是房主）" } else { "" }));
         let Some(info) = info else {
             ui.weak("房间信息加载中，或房间已关闭。");
             return;
@@ -496,7 +434,7 @@ impl App {
             info.watchers
         ));
         if info.state == "playing" {
-            ui.weak(if solo { "比赛中只有你这一方的视野，打完后可以看全知。暂停 / 调速在顶栏。" } else { "比赛中只能看一方的视角（顶栏切换蓝方 / 红方），打完后可以看全知。" });
+            ui.weak("比赛中只能看一方的视角（顶栏切换蓝方 / 红方），打完后可以看全知。");
         }
         if let Some(e) = &info.error {
             ui.colored_label(ERROR, e);
@@ -603,15 +541,6 @@ impl App {
                 }
             });
             let ready = !info.blue.is_empty() && !info.red.is_empty();
-            // 单机：两边都就位就自动开第一局
-            if let Some(solo) = self.lobby.solo.as_mut().filter(|s| s.room.as_deref() == Some(room) && !s.started) {
-                if ready {
-                    solo.started = true;
-                    self.lobby.send(ClientMsg::StartRoom { room: room.to_string(), key: key.clone(), tick_ms: Some(self.lobby.new_speed) });
-                } else {
-                    ui.weak("等 AI 就位，马上自动开局……");
-                }
-            }
             ui.horizontal(|ui| {
                 if ui.add_enabled(ready, egui::Button::new(if info.reason.starts_with("上一局") { "▶ 再来一局" } else { "▶ 开始对战" })).on_disabled_hover_text("两边都就位后才能开始").clicked() {
                     self.lobby.send(ClientMsg::StartRoom { room: room.to_string(), key: key.clone(), tick_ms: Some(self.lobby.new_speed) });
@@ -630,7 +559,7 @@ impl App {
     /// 大厅里的单机模式面板。
     fn solo_box(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.heading("单机模式（你 vs AI）");
-        ui.weak("不联网：你亲手指挥一方，对手从自带 AI 里选。画面只有你这一方的视野。左键点选 / 框选部队；选中后右键单击移动（点敌军就是进攻），按住右键拖动拉出阵线布阵，左下角选阵型；⌘/Ctrl+数字编队、数字选队，H 原地固守。镜头：WASD 平移、QE 旋转、滚轮缩放，没选中部队时按住右键拖动也能转镜头。");
+        ui.weak("不联网：游戏和对手 AI 都在本程序里跑，你亲手指挥一方，对手从自带 AI 里选。画面只有你这一方的视野。左键点选 / 框选部队；选中后右键单击移动（点敌军就是进攻），按住右键拖动拉出阵线布阵，左下角选阵型；⌘/Ctrl+数字编队、数字选队，H 原地固守。镜头：WASD 平移、QE 旋转、滚轮缩放，没选中部队时按住右键拖动也能转镜头。");
         ui.horizontal_wrapped(|ui| {
             ui.label("对手");
             let ais = opponent_ais();
@@ -651,67 +580,28 @@ impl App {
             for (l, ms) in SPEEDS {
                 ui.selectable_value(&mut self.lobby.new_speed, ms, l);
             }
+            ui.checkbox(&mut self.lobby.solo_deploy, "布阵模式").on_hover_text("开打前时钟停住，你把部队直接摆进己方部署区（不用行军），摆好点“开始战斗”");
             if ui.button(egui::RichText::new("▶ 开始单机").strong()).clicked() {
                 self.start_solo(ctx);
             }
         });
     }
 
-    /// 启动单机模式：本机后台起对战服务器 → 大厅连过去 → 开房（对面放 AI）；房间建好后由 `lobby_screen` 坐进我方座位。
+    /// 启动单机模式：游戏本体和对手 AI 都在本程序里跑（见 solo.rs），不联网、不碰服务器。
     pub fn start_solo(&mut self, ctx: &egui::Context) {
-        self.error = None;
-        self.lobby.end_solo();
-        let r = (|| -> io::Result<(Child, String)> {
-            // 先同时占两个空闲端口拿到端口号，再放开给服务器用
-            let (l1, l2) = (std::net::TcpListener::bind("127.0.0.1:0")?, std::net::TcpListener::bind("127.0.0.1:0")?);
-            let (game, admin) = (l1.local_addr()?.to_string(), l2.local_addr()?.to_string());
-            drop((l1, l2));
-            let dir = super::replay::replay_dir();
-            let mut child = Command::new(sibling("p571-server")?)
-                .args(["--game", &game, "--admin", &admin, "--wait", "86400", "--max-rooms", "2", "--max-size", "250"])
-                .arg("--replays")
-                .arg(&dir)
-                .args(["--replay-keep", "100000", "--exit-with-parent"])
-                // 管道一直开着；本程序不管怎么退出（包括崩溃），管道一关服务器就跟着退
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()?;
-            // 等服务器开好端口
-            let sock: std::net::SocketAddr = game.parse().map_err(io::Error::other)?;
-            let t0 = Instant::now();
-            while TcpStream::connect_timeout(&sock, std::time::Duration::from_millis(200)).is_err() {
-                if t0.elapsed().as_secs() >= 5 || child.try_wait()?.is_some() {
-                    let _ = child.kill();
-                    return Err(io::Error::other("本机服务器没能启动"));
-                }
-                std::thread::sleep(std::time::Duration::from_millis(30));
+        let side = self.lobby.solo_side;
+        match super::solo::start(&self.lobby.solo_ai, side, self.lobby.solo_size, self.lobby.new_speed, self.lobby.solo_deploy, &self.lobby.nickname, ctx.clone()) {
+            Ok((link, seat, shared)) => {
+                self.reset_view();
+                self.link = Some(link);
+                self.room = None;
+                self.perspective = Some(side);
+                self.cmd = super::command::Command { seat: Some(seat), ..Default::default() };
+                self.solo = Some(shared);
+                self.screen = Screen::Game;
             }
-            Ok((child, game))
-        })();
-        let (child, addr) = match r {
-            Ok(x) => x,
-            Err(e) => {
-                self.error = Some(format!("单机模式启动失败：{e}"));
-                return;
-            }
-        };
-        let solo = Solo { server: child, prev_server: self.lobby.server.clone(), prev_custom: self.lobby.custom, side: self.lobby.solo_side, room: None, started: false };
-        self.lobby.server = addr;
-        self.lobby.custom = true;
-        self.lobby.solo = Some(solo);
-        self.lobby.connect(ctx);
-        if self.lobby.conn.is_none() {
-            self.error = self.lobby.connect_error.clone();
-            self.lobby.end_solo();
-            return;
+            Err(e) => self.error = Some(format!("单机模式启动失败：{e}")),
         }
-        let ai = Some(self.lobby.solo_ai.clone());
-        let (blue, red) = if self.lobby.solo_side == Faction::Blue { (None, ai) } else { (ai, None) };
-        let size = self.lobby.solo_size;
-        let tick_ms = self.lobby.new_speed;
-        self.lobby.send(ClientMsg::CreateRoom { room: Some("单机".into()), size: Some(size), tick_ms: Some(tick_ms), blue, red });
-        self.screen = Screen::Lobby;
     }
 }
 

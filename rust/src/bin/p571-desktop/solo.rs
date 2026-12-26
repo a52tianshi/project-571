@@ -1,0 +1,374 @@
+//! 单机模式：游戏本体和对手 AI 都在本程序里跑（不联网、不启动任何服务器），你亲手指挥一方。
+//!
+//! - 后台线程持有世界：每回合先让 AI 按它那一方的战争迷雾出招，再执行你的命令，然后推进一回合；
+//! - 发给界面的画面先按你这一方的视野过滤（视野外的敌军、工事、战报都看不到），和联网对战一样；
+//! - 布阵模式：开打前时钟停住，你的命令不走路、直接把部队摆到己方部署区里的目标格（全面战争式部署），
+//!   摆好点“开始战斗”才开始走时间。对手 AI 用开局默认阵地。
+//! - 每回合录一份全知画面，打完自动存复盘（和服务器复盘同一格式）。
+
+use super::*;
+use project571_rs::arena::{brain_by_id, fogged_world, vision_mask, EventView};
+use std::collections::VecDeque;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+
+/// 一局最多多少回合（和对战服务器一样）
+pub const SOLO_MAX_TICKS: i32 = 3000;
+
+/// 界面发给单机线程的消息。
+pub enum SoloMsg {
+    Control(Control),
+    Orders(Vec<Order>),
+}
+
+/// 部署区：己方这一侧最靠边的三成地图（列）。
+pub fn in_deploy_zone(cols: i32, side: Faction, a: Axial) -> bool {
+    let c = axial_to_offset(a).0;
+    let depth = (cols as f32 * 0.3).round() as i32;
+    if side == Faction::Blue { c < depth } else { c >= cols - depth }
+}
+
+/// 部署区边界线（世界坐标折线，沿区内最外一列格子靠敌方那一侧的边）。
+pub fn deploy_border(cols: i32, rows: i32, side: Faction) -> Vec<Vec2> {
+    let depth = (cols as f32 * 0.3).round() as i32;
+    let (edge, dx) = if side == Faction::Blue { (depth - 1, 1.0) } else { (cols - depth, -1.0) };
+    (0..rows).map(|r| hex_center(offset_to_axial(edge, r)) + Vec2::new(dx * HEX * SQRT3 / 2.0, 0.0)).collect()
+}
+
+/// 单机线程和界面共享的状态。
+#[derive(Clone)]
+pub struct SoloShared {
+    /// 还在布阵（时钟没走）
+    pub deploying: Arc<AtomicBool>,
+}
+
+/// 按某一方视野过滤画面（同对战服务器的做法：视野外的格子保持上次看到的样子）。
+struct SideView {
+    side: Faction,
+    ctrl: Vec<u8>,
+    trench: Vec<u64>,
+    logs: VecDeque<String>,
+    last_tick: i32,
+}
+
+impl SideView {
+    fn observe(&mut self, full: &WatchFrame) -> WatchFrame {
+        let (cols, rows) = (full.cols, full.rows);
+        let mask = vision_mask(cols, rows, full.units.iter().filter(|u| u.faction == self.side).map(|u| u.pos), full.vision_range);
+        let seen = |a: Axial| {
+            let (c, r) = axial_to_offset(a);
+            c >= 0 && r >= 0 && c < cols && r < rows && mask[(r * cols + c) as usize]
+        };
+        let tiles = full.tile_ctrl.as_bytes();
+        if self.ctrl.len() != tiles.len() {
+            self.ctrl = tiles.to_vec(); // 开局：双方各占一半，公开信息
+        }
+        for (i, &t) in tiles.iter().enumerate() {
+            if mask.get(i).copied().unwrap_or(false) {
+                self.ctrl[i] = t;
+            }
+        }
+        if self.trench.len() != full.tile_trench.len() {
+            self.trench = vec![0; full.tile_trench.len()];
+        }
+        for (i, &t) in full.tile_trench.iter().enumerate() {
+            if mask.get(i).copied().unwrap_or(false) {
+                self.trench[i] = t;
+            }
+        }
+        let events: Vec<EventView> = full.events.iter().filter(|e| seen(e.at)).map(|e| EventView { from: e.from.iter().copied().filter(|&f| seen(f)).collect(), ..e.clone() }).collect();
+        if full.tick != self.last_tick {
+            for e in &events {
+                self.logs.push_front(format!("[{}] {}", battle_clock(full.tick), e.summary));
+            }
+            self.logs.truncate(40);
+        }
+        self.last_tick = full.tick;
+        let units = full
+            .units
+            .iter()
+            .filter(|u| u.faction == self.side || seen(u.pos))
+            .map(|u| if u.faction == self.side { u.clone() } else { WatchUnit { next: None, path_len: 0, bombard_target: None, move_progress: 0, ..u.clone() } })
+            .collect();
+        WatchFrame { units, events, tile_ctrl: String::from_utf8_lossy(&self.ctrl).into_owned(), tile_trench: self.trench.clone(), logs: self.logs.iter().cloned().collect(), ..full.clone() }
+    }
+}
+
+/// 世界 → 全知画面。
+fn full_frame(w: &World, names: &[String; 2], ids: &[String; 2], tick_ms: u64, paused: bool, engine_ms: f64) -> WatchFrame {
+    let over = w.winner.is_some() || w.tick >= SOLO_MAX_TICKS;
+    WatchFrame {
+        tick: w.tick,
+        cols: w.cols,
+        rows: w.rows,
+        per_side: w.per_side,
+        title: w.scenario_title.clone(),
+        blue_name: names[0].clone(),
+        red_name: names[1].clone(),
+        blue_doctrine: ids[0].clone(),
+        red_doctrine: ids[1].clone(),
+        paused,
+        tick_ms,
+        winner: w.winner,
+        win_reason: if w.winner.is_some() { w.win_reason.clone() } else if over { format!("{SOLO_MAX_TICKS} 回合到，未分胜负") } else { String::new() },
+        blue_lost: w.blue_lost,
+        red_destroyed: w.red_destroyed,
+        units: w
+            .units
+            .iter()
+            .filter(|u| u.strength > 0.0)
+            .map(|u| WatchUnit {
+                id: u.id.clone(),
+                name: u.name.clone(),
+                faction: u.faction,
+                kind: u.kind,
+                pos: u.pos,
+                strength: u.strength,
+                next: u.path.first().copied(),
+                path_len: u.path.len(),
+                bombard_target: u.bombard_target,
+                move_progress: u.move_progress,
+                entrench: u.entrench,
+                deployed: u.deployed(),
+            })
+            .collect(),
+        tile_ctrl: w.tiles.iter().map(|t| if t.controller == Faction::Blue { 'b' } else { 'r' }).collect(),
+        tile_trench: w.tiles.iter().map(|t| trench_code(&t.dug)).collect(),
+        events: w.events.iter().map(|e| EventView { kind: e.kind.to_string(), at: e.at, from: e.from.clone(), summary: e.summary.clone(), destroyed: e.destroyed }).collect(),
+        logs: w.logs.iter().take(40).cloned().collect(),
+        engine_ms,
+        hq_blue: headquarters(w.cols, w.rows, Faction::Blue),
+        hq_red: headquarters(w.cols, w.rows, Faction::Red),
+        vision_range: VISION_RANGE,
+        ..Default::default()
+    }
+}
+
+/// 布阵：把命令里的部队直接摆到目标格（部署区内、没被占的最近一格）。
+fn place(w: &mut World, side: Faction, orders: &[Order]) {
+    let moving: HashSet<&str> = orders.iter().filter(|o| o.move_to.is_some()).map(|o| o.unit.as_str()).collect();
+    let mut taken: HashSet<Axial> = w.units.iter().filter(|u| u.strength > 0.0 && !(u.faction == side && moving.contains(u.id.as_str()))).map(|u| u.pos).collect();
+    let (cols, rows) = (w.cols, w.rows);
+    let ok = |a: Axial, taken: &HashSet<Axial>| {
+        let (c, r) = axial_to_offset(a);
+        c >= 0 && r >= 0 && c < cols && r < rows && in_deploy_zone(cols, side, a) && !taken.contains(&a)
+    };
+    for o in orders {
+        let Some(t) = o.move_to else { continue };
+        let Some(u) = w.units.iter_mut().find(|u| u.faction == side && u.strength > 0.0 && u.id == o.unit) else { continue };
+        let mut best = None;
+        'ring: for rad in 0..40 {
+            for dq in -rad..=rad {
+                for dr in -rad..=rad {
+                    let a = Axial { q: t.q + dq, r: t.r + dr };
+                    if hex_distance(a, t) == rad && ok(a, &taken) {
+                        best = Some(a);
+                        break 'ring;
+                    }
+                }
+            }
+        }
+        // 摆不下（部署区满了）就留在原地
+        let to = best.unwrap_or(u.pos);
+        taken.insert(to);
+        u.pos = to;
+        u.path.clear();
+        u.bombard_target = None;
+        u.move_progress = 0;
+    }
+}
+
+/// 开一局单机：返回给界面的连接（画面 + 控制）和你的指挥座位。
+pub fn start(ai: &str, side: Faction, size: i32, tick_ms: u64, deploy: bool, nickname: &str, ctx: egui::Context) -> io::Result<(Link, command::CommandSeat, SoloShared)> {
+    let mut brain = brain_by_id(ai).ok_or_else(|| io::Error::other(format!("未知 AI {ai}")))?;
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(571);
+    let mut world = World::new_scaled_seeded(GameMode::Ext, Doctrine::Spearhead, Doctrine::Spearhead, size, t, t.rotate_left(17) ^ 0x571);
+    world.ai_external = true;
+    let ai_side = side.enemy();
+    let ai_name = format!("{}（AI）", builtin_ai_name(ai).unwrap_or(ai));
+    let mut names = [nickname.to_string(), ai_name.clone()];
+    let mut ids = [String::new(), ai.to_string()];
+    if side == Faction::Red {
+        names.swap(0, 1);
+        ids.swap(0, 1);
+    }
+    let n = world.per_side;
+    let opening = format!("[T+00] {n} vs {n} {}单机：你指挥{}，对手【{ai_name}】。{}", echelon_name(n), if side == Faction::Blue { "蓝方" } else { "红方" }, if deploy { "布阵中：把部队摆进己方部署区，摆好点“开始战斗”。" } else { "" });
+    match world.logs.first_mut() {
+        Some(l) => *l = opening,
+        None => world.logs.push(opening),
+    }
+
+    let (tx, rx): (Sender<SoloMsg>, Receiver<SoloMsg>) = std::sync::mpsc::channel();
+    let latest = Arc::new(Mutex::new(None));
+    let lost = Arc::new(Mutex::new(None));
+    let tape = Arc::new(Mutex::new(replay::Tape::default()));
+    let ended = Arc::new(Mutex::new(None));
+    let rejected = Arc::new(Mutex::new(VecDeque::new()));
+    let shared = SoloShared { deploying: Arc::new(AtomicBool::new(deploy)) };
+    let (latest_t, tape_t, ended_t, rejected_t, sh) = (latest.clone(), tape.clone(), ended.clone(), rejected.clone(), shared.clone());
+    let seed = t;
+    std::thread::Builder::new().name("单机对局".into()).spawn(move || {
+        let mut view = SideView { side, ctrl: Vec::new(), trench: Vec::new(), logs: VecDeque::new(), last_tick: -1 };
+        let mut enc = project571_rs::wire::ServerEncoder::new();
+        let mut tick_ms = tick_ms;
+        // 布阵时停着等你点“开始战斗”；不布阵就直接开打
+        let mut paused = deploy;
+        let mut pending: Vec<Order> = Vec::new();
+        let mut next = Instant::now();
+        let mut dirty = true;
+        let mut engine_ms = 0.0;
+        let mut saved = false;
+        loop {
+            let over = world.winner.is_some() || world.tick >= SOLO_MAX_TICKS;
+            // 等消息，最多等到下一回合
+            let wait = if paused || over { std::time::Duration::from_millis(100) } else { next.saturating_duration_since(Instant::now()) };
+            let first = match rx.recv_timeout(wait) {
+                Ok(m) => Some(m),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return, // 界面关了这一局
+            };
+            for m in first.into_iter().chain(rx.try_iter()) {
+                dirty = true;
+                match m {
+                    SoloMsg::Control(Control::Pause) => paused = true,
+                    SoloMsg::Control(Control::Resume) => {
+                        paused = false;
+                        sh.deploying.store(false, Ordering::Relaxed);
+                        next = Instant::now();
+                    }
+                    SoloMsg::Control(Control::Speed { tick_ms: ms }) => {
+                        tick_ms = ms.clamp(10, 60_000);
+                        next = Instant::now();
+                    }
+                    SoloMsg::Control(_) => {}
+                    SoloMsg::Orders(v) => {
+                        if sh.deploying.load(Ordering::Relaxed) {
+                            place(&mut world, side, &v);
+                        } else {
+                            pending.extend(v);
+                        }
+                    }
+                }
+            }
+            if !paused && !over && Instant::now() >= next {
+                let t0 = Instant::now();
+                let ai_orders = brain.plan(&mut fogged_world(&world, ai_side, seed ^ world.tick as u64), ai_side);
+                world.apply_orders(ai_side, &ai_orders);
+                if !pending.is_empty() {
+                    let rj = world.apply_orders(side, &pending);
+                    pending.clear();
+                    if !rj.is_empty() {
+                        let mut q = rejected_t.lock().unwrap();
+                        for r in rj.into_iter().take(4) {
+                            q.push_back(format!("[{}] {r}", battle_clock(world.tick)));
+                        }
+                        while q.len() > 8 {
+                            q.pop_front();
+                        }
+                    }
+                }
+                world.advance();
+                engine_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let interval = std::time::Duration::from_millis(tick_ms);
+                next += interval;
+                if next + interval * 20 < Instant::now() {
+                    next = Instant::now() + interval;
+                }
+                dirty = true;
+            }
+            if dirty {
+                dirty = false;
+                let full = full_frame(&world, &names, &ids, tick_ms, paused, engine_ms);
+                // 录全知画面（打完存复盘）
+                let mut bytes = enc.encode_frame(&full);
+                if let Ok(Some(body)) = project571_rs::wire::take_frame(&mut bytes) {
+                    tape_t.lock().unwrap().push(body, full.tick);
+                }
+                let mine = view.observe(&full);
+                *latest_t.lock().unwrap() = Some(Arc::new(mine));
+                ctx.request_repaint();
+            }
+            let over = world.winner.is_some() || world.tick >= SOLO_MAX_TICKS;
+            if over && !saved {
+                saved = true;
+                let t = tape_t.lock().unwrap();
+                let note = match replay::export(&t.bodies, t.start) {
+                    Ok((p, _)) => format!("本局结束，复盘已存：{}", p.display()),
+                    Err(e) => format!("本局结束（复盘没存成：{e}）"),
+                };
+                *ended_t.lock().unwrap() = Some(note);
+                ctx.request_repaint();
+            }
+        }
+    })?;
+
+    let link = Link {
+        addr: "单机".into(),
+        writer: None,
+        tape,
+        replay: None,
+        latest,
+        lost,
+        child: None,
+        owner: Arc::new(AtomicBool::new(true)),
+        side,
+        solo: Some(tx.clone()),
+    };
+    let seat = command::CommandSeat::local(side, tx, rejected, ended);
+    Ok((link, seat, shared))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn place_stays_in_zone_and_unique() {
+        let mut w = World::new_scaled_seeded(GameMode::Ext, Doctrine::Spearhead, Doctrine::Spearhead, 100, 1, 2);
+        let mine: Vec<String> = w.units.iter().filter(|u| u.faction == Faction::Blue).take(30).map(|u| u.id.clone()).collect();
+        // 全部摆到地图正中（部署区外）同一格：应被收进部署区、各占一格
+        let target = offset_to_axial(w.cols / 2, w.rows / 2);
+        let orders: Vec<Order> = mine.iter().map(|id| Order { unit: id.clone(), move_to: Some(target), ..Default::default() }).collect();
+        place(&mut w, Faction::Blue, &orders);
+        let cells: HashSet<Axial> = w.units.iter().filter(|u| u.strength > 0.0).map(|u| u.pos).collect();
+        assert_eq!(cells.len(), w.units.iter().filter(|u| u.strength > 0.0).count(), "有部队叠在一格");
+        for id in &mine {
+            let u = w.units.iter().find(|u| &u.id == id).unwrap();
+            assert!(in_deploy_zone(w.cols, Faction::Blue, u.pos), "{id} 摆到了部署区外");
+            assert!(u.path.is_empty());
+        }
+        // 红方部署区在右边
+        assert!(in_deploy_zone(w.cols, Faction::Red, offset_to_axial(w.cols - 1, 0)));
+        assert!(!in_deploy_zone(w.cols, Faction::Red, offset_to_axial(0, 0)));
+    }
+
+    fn latest(link: &Link) -> Arc<WatchFrame> {
+        link.latest.lock().unwrap().clone().expect("还没有画面")
+    }
+
+    #[test]
+    fn deploy_then_fight() {
+        let (mut link, mut seat, sh) = start("medium", Faction::Blue, 50, 5, true, "测试", egui::Context::default()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let f0 = latest(&link);
+        assert_eq!(f0.tick, 0);
+        assert!(sh.deploying.load(Ordering::Relaxed));
+        // 只看得见我方视野内的敌军（开局两军相距很远：一个都看不见）
+        assert!(f0.units.iter().all(|u| u.faction == Faction::Blue), "布阵时看见了敌军");
+        // 布阵：把一个连摆到部署区里另一个地方，时钟不走
+        let u = f0.units[0].clone();
+        let to = offset_to_axial(2, 2);
+        seat.send(vec![Order { unit: u.id.clone(), move_to: Some(to), ..Default::default() }]);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let f1 = latest(&link);
+        assert_eq!(f1.tick, 0, "布阵时时钟走了");
+        let moved = f1.units.iter().find(|x| x.id == u.id).unwrap();
+        assert!(hex_distance(moved.pos, to) <= 1, "没摆到位：{:?}", moved.pos);
+        // 开始战斗：时钟走起来，AI 在动
+        link.send(Control::Resume);
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let f2 = latest(&link);
+        assert!(!sh.deploying.load(Ordering::Relaxed));
+        assert!(f2.tick > 20, "开打后回合没走：{}", f2.tick);
+    }
+}

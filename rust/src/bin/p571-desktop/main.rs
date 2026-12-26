@@ -47,6 +47,7 @@ mod hud;
 mod lobby;
 mod replay;
 mod rules;
+mod solo;
 mod view3d;
 use lobby::{speed_label, LobbyUi, SPEEDS};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -309,6 +310,8 @@ struct Link {
     owner: Arc<AtomicBool>,
     /// 对战服务器上观战所选的视角
     side: Faction,
+    /// 单机模式：控制命令发给本程序里的单机线程
+    solo: Option<std::sync::mpsc::Sender<solo::SoloMsg>>,
 }
 
 impl Link {
@@ -371,7 +374,7 @@ impl Link {
             ClientMsg::Watch { side: Some(f), .. } => *f,
             _ => Faction::Blue,
         };
-        Ok(Link { addr: addr.to_string(), writer: Some(writer), tape, replay: None, latest, lost, child, owner, side })
+        Ok(Link { addr: addr.to_string(), writer: Some(writer), tape, replay: None, latest, lost, child, owner, side, solo: None })
     }
 
     /// 打开一个复盘文件来放。
@@ -397,6 +400,7 @@ impl Link {
             child: None,
             owner: Arc::new(AtomicBool::new(true)),
             side: Faction::Blue,
+            solo: None,
         })
     }
 
@@ -405,6 +409,10 @@ impl Link {
     }
 
     fn send(&mut self, cmd: Control) {
+        if let Some(tx) = &self.solo {
+            let _ = tx.send(solo::SoloMsg::Control(cmd));
+            return;
+        }
         if let Some((tx, _)) = &self.replay {
             let c = match cmd {
                 Control::Pause => replay::Cmd::Pause,
@@ -495,8 +503,10 @@ struct App {
     /// 蓝 / 红两个视角各自记得的地图归属：视野内实时更新，视野外保持最后看到的样子（不泄露视野外的敌军动向）。
     ctrl_memory: [Vec<u8>; 2],
     ctrl_tick: i32,
-    /// 亲手指挥（坐在对战服务器房间的一个座位上）
+    /// 亲手指挥（坐在对战服务器房间的一个座位上，或单机模式）
     cmd: command::Command,
+    /// 单机模式（游戏在本程序里跑）
+    solo: Option<solo::SoloShared>,
     /// 回放侧车指挥链：tick -> 该回合的指挥链树文本行（读 `<复盘>.chain.txt`）
     chain_blocks: Option<std::collections::BTreeMap<i32, Vec<String>>>,
 }
@@ -600,6 +610,7 @@ impl App {
             ctrl_memory: [Vec::new(), Vec::new()],
             ctrl_tick: 0,
             cmd: command::Command::default(),
+            solo: None,
             chain_blocks: opts.replay.as_deref().and_then(|p| load_chain(std::path::Path::new(p))),
         };
         if let (false, Some(room)) = (local, opts.watch.clone()) {
@@ -641,6 +652,7 @@ impl App {
     fn open_replay(&mut self, path: &std::path::Path, ctx: &egui::Context) {
         self.reset_view();
         self.cmd = command::Command::default();
+        self.solo = None;
         self.chain_blocks = load_chain(path);
         match Link::replay(path, ctx.clone()) {
             Ok(l) => {
@@ -656,6 +668,8 @@ impl App {
     /// 大厅里点“本机对战”：在本机启动游戏本体。
     fn start_local(&mut self, ctx: &egui::Context) {
         self.reset_view();
+        self.cmd = command::Command::default();
+        self.solo = None;
         match spawn_host(&self.opts).and_then(|(child, addr)| Link::connect(&addr, Some(child), ctx.clone())) {
             Ok(l) => {
                 self.link = Some(l);
@@ -670,7 +684,7 @@ impl App {
         self.cmd = command::Command::default();
         self.link = None;
         self.room = None;
-        self.lobby.end_solo();
+        self.solo = None;
         self.reset_view();
         self.screen = Screen::Lobby;
         if self.lobby.conn.as_ref().is_none_or(|c| !c.state.lock().unwrap().connected) {
@@ -706,20 +720,27 @@ impl App {
             }
             ui.separator();
             ui.add_enabled_ui(control && playing, |ui| {
-                if ui.button(if paused { "▶ 继续" } else { "⏸ 暂停" }).clicked() {
+                let deploying = self.solo.as_ref().is_some_and(|s| s.deploying.load(Ordering::Relaxed));
+                if ui.button(if deploying { "▶ 开始战斗" } else if paused { "▶ 继续" } else { "⏸ 暂停" }).clicked() {
                     cmds.push(if paused { Control::Resume } else { Control::Pause });
                 }
                 for (label, ms) in SPEEDS {
                     if ui.selectable_label(!paused && tick_ms == ms, label).clicked() {
                         cmds.push(Control::Speed { tick_ms: ms });
-                        cmds.push(Control::Resume);
+                        // 单机布阵中只改速度，不顺带开打
+                        if !self.solo.as_ref().is_some_and(|s| s.deploying.load(Ordering::Relaxed)) {
+                            cmds.push(Control::Resume);
+                        }
                     }
                 }
             });
             if online {
                 ui.weak(speed_label(tick_ms));
             }
-            if !online && ui.button("⏭ +1").clicked() {
+            let solo = self.solo.is_some();
+            // 单机打完之前不能导出（复盘是全知画面，导出来等于开全图）
+            let solo_running = solo && self.frame.as_ref().is_none_or(|f| f.winner.is_none() && f.tick < solo::SOLO_MAX_TICKS);
+            if !online && !solo && ui.button("⏭ +1").clicked() {
                 cmds.push(Control::Step { n: 1 });
             }
             ui.separator();
@@ -739,11 +760,16 @@ impl App {
                 if ui.button("导出战报").on_hover_text("把这个复盘生成 Markdown 战报，存在复盘文件旁边").clicked() {
                     export = true;
                 }
-            } else if ui.button("导出复盘").on_hover_text(format!("把这一局存成复盘文件和 Markdown 战报，放在 {}", replay::replay_dir().display())).clicked() {
+            } else if ui
+                .add_enabled(!solo_running, egui::Button::new("导出复盘"))
+                .on_hover_text(format!("把这一局存成复盘文件和 Markdown 战报，放在 {}", replay::replay_dir().display()))
+                .on_disabled_hover_text("单机打完才能导出（复盘是全知画面）；打完会自动存一份")
+                .clicked()
+            {
                 export = true;
             }
             ui.separator();
-            if !online && !replaying {
+            if !online && !replaying && !solo {
             ui.label("规模");
             egui::ComboBox::from_id_salt("size").selected_text(format!("{0} vs {0}", self.size)).show_ui(ui, |ui| {
                 for n in [50, 100, 250, 500, 1000, 2500] {
@@ -788,6 +814,10 @@ impl App {
                         }
                     }
                 }
+            } else if let (Some(_), Some(me)) = (&self.solo, self.cmd.side()) {
+                // 单机：只发来我方视野内的东西，视角固定是我方
+                self.perspective = Some(me);
+                ui.add_enabled(false, egui::Button::selectable(true, if me == Faction::Blue { "蓝方" } else { "红方" })).on_disabled_hover_text("单机模式只有你这一方的视野");
             } else {
                 ui.selectable_value(&mut self.perspective, None, "全知");
                 ui.selectable_value(&mut self.perspective, Some(Faction::Blue), "蓝方");
@@ -1379,6 +1409,13 @@ impl App {
             }
         }
 
+        // ---- 布阵：部署区边界
+        if let (Some(sh), Some(me)) = (&self.solo, self.cmd.side()) {
+            if sh.deploying.load(Ordering::Relaxed) {
+                let pts: Vec<Pos2> = solo::deploy_border(cols, rows, me).into_iter().map(|p| cam.to_screen(rect, p)).collect();
+                painter.add(Shape::line(pts, Stroke::new(2.5, Color32::from_rgb(120, 220, 140))));
+            }
+        }
         // ---- 拉阵线的预览
         if let Some(a) = self.cmd.line_start {
             if let Some(pb) = resp.interact_pointer_pos() {
