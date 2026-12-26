@@ -1,7 +1,20 @@
 //! 亲手指挥时的界面（全面战争式）：左下角编队栏 + 阵型按钮，右边只放时间和指挥链（各队在干什么）。
 
-use super::command::{status_color, unit_status, Formation, GROUPS, STATUS_ORDER};
+use super::command::{status_color, unit_status, ArtPriority, Formation, Stance, GROUPS, STATUS_ORDER};
 use super::*;
+
+/// 一批部队的锁敌档位：都一样就是那一档，不一样是 None（混合）。
+fn common<T: PartialEq + Copy>(mut it: impl Iterator<Item = T>) -> Option<T> {
+    let first = it.next()?;
+    it.all(|x| x == first).then_some(first)
+}
+
+fn stance_label(st: Option<Stance>) -> String {
+    match st {
+        Some(s) => format!("锁敌：{}", s.name()),
+        None => "锁敌：混合".to_string(),
+    }
+}
 
 /// 一批部队的统计：步兵数、炮兵数、兵力占满编的比例、各状态的连数。
 struct Tally {
@@ -62,6 +75,13 @@ impl App {
         let mut assign: Option<usize> = None;
         let deploying = self.solo.as_ref().is_some_and(|s| s.deploying.load(std::sync::atomic::Ordering::Relaxed));
         let mut go = false;
+        let mut set_stance: Option<Stance> = None;
+        let mut set_art: Option<ArtPriority> = None;
+        let mut hunt_all = false;
+        let picked_ids: Vec<String> = self.cmd.picked.iter().cloned().collect();
+        let cur_stance = common(picked_ids.iter().map(|id| self.cmd.engage_of(id).stance));
+        let art_ids: Vec<&String> = picked_ids.iter().filter(|id| by_id.get(id.as_str()).is_some_and(|u| u.kind == UnitKind::Artillery)).collect();
+        let cur_art = common(art_ids.iter().map(|id| self.cmd.engage_of(id).art));
         egui::Area::new(egui::Id::unique("command_hud"))
             .order(egui::Order::Foreground)
             .pivot(Align2::LEFT_BOTTOM)
@@ -95,7 +115,41 @@ impl App {
                             }
                             ui.weak("· 右键单击移动 · 按住右键拖动拉阵线 · H 固守");
                         }
+                        ui.separator();
+                        if ui
+                            .add_enabled(!deploying, egui::Button::new(egui::RichText::new("⚔ 全军猎杀").strong().color(Color32::from_rgb(235, 110, 80))))
+                            .on_hover_text("全军所有连切到“自由猎杀”：各自去打视野里最近的敌人，炮兵跟着推进")
+                            .on_disabled_hover_text("布阵中不能用，先开始战斗")
+                            .clicked()
+                        {
+                            hunt_all = true;
+                        }
                     });
+                    // ---- 自动锁敌
+                    if inf + art > 0 {
+                        ui.horizontal(|ui| {
+                            ui.label("自动锁敌");
+                            for st in Stance::ALL {
+                                if ui.selectable_label(cur_stance == Some(st), st.name()).on_hover_text(st.hint()).clicked() {
+                                    set_stance = Some(st);
+                                }
+                            }
+                            if art > 0 {
+                                ui.separator();
+                                let label = format!("炮兵：{} ▾", cur_art.map(|a| a.name()).unwrap_or("混合"));
+                                ui.menu_button(label, |ui| {
+                                    for a in ArtPriority::ALL {
+                                        if ui.selectable_label(cur_art == Some(a), a.name()).on_hover_text(a.hint()).clicked() {
+                                            set_art = Some(a);
+                                            ui.close();
+                                        }
+                                    }
+                                })
+                                .response
+                                .on_hover_text("炮兵挑目标的规则（锁敌“只开火”及以上生效）");
+                            }
+                        });
+                    }
                     ui.add_space(4.0);
                     // ---- 编队卡片
                     ui.horizontal(|ui| {
@@ -121,6 +175,7 @@ impl App {
                                         ui.spacing_mut().item_spacing.x = 4.0;
                                         status_line(ui, &t.status, 10.5);
                                     });
+                                    ui.label(egui::RichText::new(stance_label(common(g.ids.iter().map(|id| self.cmd.engage_of(id).stance)))).size(10.5).weak());
                                 });
                             });
                             let r = resp.response.interact(Sense::click()).on_hover_text(format!("点击选中第 {} 队（Shift 加选），键盘 {} 同效；⌘/Ctrl+{} 把选中的部队编进这一队", k + 1, k + 1, k + 1));
@@ -138,6 +193,12 @@ impl App {
                     });
                 });
             });
+        if set_stance.is_some() || set_art.is_some() {
+            self.cmd.set_engage(set_stance, set_art);
+        }
+        if hunt_all {
+            self.cmd.all_hunt(&w);
+        }
         if let Some((k, add)) = pick {
             self.cmd.select_group(k, add);
         }
@@ -211,7 +272,7 @@ impl App {
         });
         let mut pick: Option<(usize, bool)> = None;
         let mut pick_unit: Option<String> = None;
-        let mut grouped: HashSet<&str> = HashSet::new();
+        let mut grouped: HashSet<String> = HashSet::new();
         egui::ScrollArea::vertical().id_salt("chain").show(ui, |ui| {
             let mut rows: Vec<(Option<usize>, String, Vec<&WatchUnit>)> = Vec::new();
             for k in 0..GROUPS {
@@ -220,10 +281,10 @@ impl App {
                 if us.is_empty() {
                     continue;
                 }
-                grouped.extend(g.ids.iter().map(|s| s.as_str()));
+                grouped.extend(g.ids.iter().cloned());
                 rows.push((Some(k), format!("{} · {}", k + 1, g.name), us));
             }
-            let loose: Vec<&WatchUnit> = mine.iter().copied().filter(|u| !grouped.contains(u.id.as_str())).collect();
+            let loose: Vec<&WatchUnit> = mine.iter().copied().filter(|u| !grouped.contains(&u.id)).collect();
             if !loose.is_empty() {
                 rows.push((None, "未编队".to_string(), loose));
             }
@@ -242,6 +303,7 @@ impl App {
                         }
                     }
                     ui.label(egui::RichText::new(format!("步{} 炮{} · {:.0}%", t.inf, t.art, t.ratio * 100.0)).size(11.5));
+                    ui.label(egui::RichText::new(stance_label(common(us.iter().map(|u| self.cmd.engage_of(&u.id).stance)))).size(11.0).weak());
                 });
                 ui.horizontal_wrapped(|ui| {
                     ui.add_space(28.0);

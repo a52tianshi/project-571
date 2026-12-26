@@ -371,4 +371,42 @@ mod tests {
         assert!(!sh.deploying.load(Ordering::Relaxed));
         assert!(f2.tick > 20, "开打后回合没走：{}", f2.tick);
     }
+
+    /// 实测：玩家一个命令不下，只靠自动锁敌（某一档）打完一局。cargo test --release --bin p571-desktop auto_engage_bench -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn auto_engage_bench() {
+        use super::command::Stance;
+        for ai in ["easy", "medium", "hard", "ai-gpt"] {
+            for st in [Stance::FireOnly, Stance::Retaliate, Stance::Pursue, Stance::Hunt] {
+                let (_link, seat, _sh) = start(ai, Faction::Blue, 100, 2, false, "测试", egui::Context::default()).unwrap();
+                let mut cmd = command::Command { seat: Some(seat), ..Default::default() };
+                let link = _link;
+                let mut last = -1;
+                let t0 = Instant::now();
+                let f = loop {
+                    let f = link.latest.lock().unwrap().clone();
+                    if let Some(f) = f {
+                        if f.tick != last {
+                            last = f.tick;
+                            cmd.prune(&f);
+                            if f.tick == 1 {
+                                let ids: Vec<String> = f.units.iter().filter(|u| u.faction == Faction::Blue).map(|u| u.id.clone()).collect();
+                                for id in ids {
+                                    cmd.engage.insert(id, command::Engage { stance: st, ..Default::default() });
+                                }
+                            }
+                            cmd.auto(&f);
+                        }
+                        if f.winner.is_some() || f.tick >= SOLO_MAX_TICKS || t0.elapsed().as_secs() > 120 {
+                            break f;
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_micros(300));
+                };
+                let mine = f.units.iter().filter(|u| u.faction == Faction::Blue).count();
+                println!("对手 {ai:8} 锁敌 {:6} → 第 {:4} 回合 胜方 {:?}  我方剩 {mine} 连，战损 {}，歼敌 {}", st.name(), f.tick, f.winner, f.blue_lost, f.red_destroyed);
+            }
+        }
+    }
 }

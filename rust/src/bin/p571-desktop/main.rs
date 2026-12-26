@@ -1481,7 +1481,13 @@ impl eframe::App for App {
         if let Some(f) = fresh {
             self.anim.on_frame(self.frame.as_deref(), &f);
             self.remember_ctrl(&f);
+            // 自动锁敌：每个新回合替各连下命令（布阵中时钟没走，不动）
+            let new_tick = f.tick != self.cmd.last_tick;
             self.cmd.prune(&f);
+            let deploying = self.solo.as_ref().is_some_and(|s| s.deploying.load(Ordering::Relaxed));
+            if new_tick && self.cmd.active() && !deploying && f.winner.is_none() {
+                self.cmd.auto(&f);
+            }
             self.frame = Some(f);
         }
         // 亲手指挥：对局结束后服务器会断开指挥连接；房间回到等人状态时自动重新坐回原来的位置
@@ -1503,7 +1509,9 @@ impl eframe::App for App {
                 }
             }
             if h && self.cmd.active() {
-                self.cmd.hold();
+                if let Some(w) = self.frame.clone() {
+                    self.cmd.hold(&w);
+                }
             }
             // 编队：Ctrl(⌘)+数字编队，数字选队（Shift 加选）
             if !ui.ctx().egui_wants_keyboard_input() {
