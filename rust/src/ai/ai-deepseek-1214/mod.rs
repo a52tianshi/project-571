@@ -618,7 +618,7 @@ impl Ai {
             for s in self.slots.iter_mut() {
                 if let Some(id) = s.owner.clone() {
                     let safe = own_idx.get(id.as_str()).is_some_and(|&i| {
-                        !w.units.iter().any(|e| e.faction != me && e.strength > 0.0 && hex_distance(e.pos, w.units[i].pos) <= 3)
+                        !w.units.iter().any(|e| e.faction != me && e.strength > 0.0 && hex_distance(e.pos, w.units[i].pos) <= 2)
                     });
                     if weak(id.as_str()) && safe && spare > 0 {
                         spare -= 1;
