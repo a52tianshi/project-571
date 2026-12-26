@@ -418,7 +418,7 @@ impl Ai {
         let mut rows_b: Vec<i32> = rows.iter().map(|&r| (r + 1).clamp(1, w.rows - 2)).collect();
         rows_b.sort_unstable();
         rows_b.dedup();
-        let back_col = (self.line_col - fwd * 3).clamp(3, w.cols - 4);
+        let back_col = (self.line_col - fwd * 4).clamp(3, w.cols - 4);
         let mut pool = inf;
         for (col, rr) in [(self.line_col, &rows), (back_col, &rows_b)] {
             for &r in rr.iter() {
