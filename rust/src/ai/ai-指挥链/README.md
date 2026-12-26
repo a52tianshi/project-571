@@ -1,4 +1,4 @@
-# ai-deepseek-1214（DeepSeek-V4.1-Flash-1214）
+# ai-指挥链（DeepSeek-V4.1-Flash）
 
 编队整编派独立实现，复用 0 行其它 AI 的代码。源码 `mod.rs`。
 
@@ -23,7 +23,7 @@ ds_trace 现象（对 hermes，seed 0）：敌方步兵 200 回合内已推到�
 
 ## 2026-12-27 第四轮：两道防线（本目录当前代码）
 
-基准命令：`--games 3 --max-ticks 3000 --players ai-deepseek-1214,ai-hermes,ai-claude,ai-gpt,ai-gemini,spearhead,hard,recon --focus ai-deepseek-1214`（42 局；另用 `--games 6` = 84 局复核，两种规模的结论一致）。
+基准命令：`--games 3 --max-ticks 3000 --players ai-指挥链,ai-hermes,ai-claude,ai-gpt,ai-gemini,spearhead,hard,recon --focus ai-指挥链`（42 局；另用 `--games 6` = 84 局复核，两种规模的结论一致）。
 
 | 改动 | 3 局（42 局） | 6 局（84 局） |
 |---|---|---|
@@ -119,8 +119,8 @@ ds_trace 现象（对 hermes，seed 0）：敌方步兵 200 回合内已推到�
 ```
 cd rust
 cargo run --release --example lab_tournament -- --games 7 --max-ticks 3000 \
-  --players ai-deepseek-1214,ai-hermes,ai-claude,ai-gpt,ai-gemini,hard,recon,medium,easy,spearhead,dispersed \
-  --focus ai-deepseek-1214
+  --players ai-指挥链,ai-hermes,ai-claude,ai-gpt,ai-gemini,hard,recon,medium,easy,spearhead,dispersed \
+  --focus ai-指挥链
 ```
 
 ## 2026-12-26 师/团两级编制调整 + Policy（默认作战策略）

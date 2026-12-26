@@ -439,7 +439,7 @@ mod tests {
 
     #[test]
     fn watch_mode_shows_both_sides_and_chains() {
-        let (link, _seat, sh) = start("ai-claude", Faction::Red, 50, 2, true, "测试", Some("ai-deepseek-1214"), egui::Context::default()).unwrap();
+        let (link, _seat, sh) = start("ai-claude", Faction::Red, 50, 2, true, "测试", Some("ai-指挥链"), egui::Context::default()).unwrap();
         assert!(sh.watch);
         let t0 = Instant::now();
         while sh.chain.lock().unwrap().range(CHAIN_EVERY..).next().is_none() {

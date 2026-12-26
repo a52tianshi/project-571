@@ -1390,7 +1390,7 @@ pub enum Brain {
     AiGpt(Box<crate::ai::gpt::Ai>),
     AiGemini(Box<crate::ai::gemini::Ai>),
     AiHermes(Box<crate::ai::hermes::Ai>),
-    AiDeepseek1214(Box<crate::ai::deepseek1214::Ai>),
+    AiZhihuilian(Box<crate::ai::zhihuilian::Ai>),
 }
 
 impl Brain {
@@ -1404,7 +1404,7 @@ impl Brain {
             Brain::AiGpt(a) => a.plan(local, me),
             Brain::AiGemini(a) => a.plan(local, me),
             Brain::AiHermes(a) => a.plan(local, me),
-            Brain::AiDeepseek1214(a) => a.plan(local, me),
+            Brain::AiZhihuilian(a) => a.plan(local, me),
         }
     }
 
@@ -1412,7 +1412,7 @@ impl Brain {
     /// 没有编制的 AI 返回 None。`local` 是它自己那一方的迷雾局面（与 plan 收到的一致）。
     pub fn chain(&self, local: &World) -> Option<String> {
         match self {
-            Brain::AiDeepseek1214(a) => Some(a.chain_report(local)),
+            Brain::AiZhihuilian(a) => Some(a.chain_report(local)),
             _ => None,
         }
     }
@@ -1447,7 +1447,7 @@ pub fn all_builtin_ais() -> Vec<(&'static str, &'static str)> {
     v.push((crate::ai::gpt::ID, crate::ai::gpt::NAME));
     v.push((crate::ai::gemini::ID, crate::ai::gemini::NAME));
     v.push((crate::ai::hermes::ID, crate::ai::hermes::NAME));
-    v.push((crate::ai::deepseek1214::ID, crate::ai::deepseek1214::NAME));
+    v.push((crate::ai::zhihuilian::ID, crate::ai::zhihuilian::NAME));
     v.extend(Doctrine::ALL.iter().map(|d| (d.id(), d.name())));
     v
 }
@@ -1472,7 +1472,7 @@ pub fn brain_by_id(id: &str) -> Option<Brain> {
         crate::ai::gpt::ID => return Some(Brain::AiGpt(Box::default())),
         crate::ai::gemini::ID => return Some(Brain::AiGemini(Box::default())),
         crate::ai::hermes::ID => return Some(Brain::AiHermes(Box::default())),
-        crate::ai::deepseek1214::ID | "ai-deepseek-1214" => return Some(Brain::AiDeepseek1214(Box::default())),
+        crate::ai::zhihuilian::ID => return Some(Brain::AiZhihuilian(Box::default())),
         _ => {}
     }
     Doctrine::parse(id).map(Brain::Doctrine)

@@ -1,4 +1,4 @@
-//! ai-deepseek-1214（DeepSeek-V4.1-Flash-1214）：**编队整编派**，独立实现（不复用其它 ai 的代码）。
+//! ai-指挥链（DeepSeek-V4.1-Flash）：**编队整编派**，独立实现（不复用其它 ai 的代码）。
 //!
 //! 编制（100 对 100 时：80 步兵 + 20 炮兵）：
 //! - **守备营**（8 连）：大本营 2 连叠守 + 6 邻格各 1 连成「刺猬环」，全部停着挖壕。
@@ -16,10 +16,10 @@ use crate::engine::*;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 
-pub const ID: &str = "ai-deepseek-1214";
+pub const ID: &str = "ai-指挥链";
 /// 写这个 AI 的模型。
-pub const MODEL: &str = "DeepSeek-V4.1-Flash-1214";
-pub const NAME: &str = "ai-deepseek-1214（DeepSeek-V4.1-Flash-1214）";
+pub const MODEL: &str = "DeepSeek-V4.1-Flash";
+pub const NAME: &str = "ai-指挥链（DeepSeek-V4.1-Flash）";
 
 /// 战线在大本营前方多少列。
 const LINE_AHEAD: i32 = 16;

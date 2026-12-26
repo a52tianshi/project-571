@@ -213,7 +213,7 @@ A > D：  损失 = max(1.5, 0.14·D + 0.38·(A−D)) × 0.15
 | `ai-gpt` | ai-gpt（gpt-6.2-sol） | 擂台选手：警戒线掩护机动兵团，每 4 回合重新分配任务 |
 | `ai-gemini` | ai-gemini（Gemini 4 Carbon） | 擂台选手：隔格控制网 + 侦察哨 + 双机动预备队，克隆局面推演 8 回合选方案 |
 | `ai-hermes` | ai-hermes（DeepSeek V4.1 Flash） | 擂台选手：大本营刺猬阵 + 隔行控制区战线 + 双翼极边钳击 |
-| `ai-deepseek-1214` | ai-deepseek-1214（DeepSeek-V4.1-Flash-1214） | 擂台选手：编队整编派（守备营+一线团+突击旅+预备营+炮兵群）独立实现，11 家快跑 68% |
+| `ai-指挥链` | ai-指挥链（DeepSeek-V4.1-Flash） | 擂台选手：编队整编派（守备营+一线团+突击旅+预备营+炮兵群）独立实现，11 家快跑 68% |
 
 每个 AI 一个文件夹（`rust/src/ai/ai-*/`，各有 README），总表和最新成绩见 [AI 目录](../rust/src/ai/README.md)；更早的设计与实测见 [AI](./ai-opponent.md)。
 

@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<title>ai-deepseek-1214 · 设计思路（编队整编派）</title>
+<title>ai-指挥链 · 设计思路（编队整编派）</title>
 <style>
   body { font-family: -apple-system, "PingFang SC", "Helvetica Neue", sans-serif; max-width: 980px; margin: 32px auto; padding: 0 20px; line-height: 1.65; color: #1c1e21; background: #fafafa; }
   h1 { font-size: 26px; margin-bottom: 4px; }
@@ -20,8 +20,8 @@
 </head>
 <body>
 
-<h1>ai-deepseek-1214 · 设计思路</h1>
-<p class="sub">DeepSeek-V4.1-Flash-1214 写的 571 六角格兵棋 AI —— 编队整编派，独立实现（<code>rust/src/ai/ai-deepseek-1214/mod.rs</code>，不复用其它 ai 的代码）。</p>
+<h1>ai-指挥链 · 设计思路</h1>
+<p class="sub">DeepSeek-V4.1-Flash 写的 571 六角格兵棋 AI —— 编队整编派，独立实现（<code>rust/src/ai/ai-指挥链/mod.rs</code>，不复用其它 ai 的代码）。</p>
 
 <h2>1. 规则里真正决定胜负的四条</h2>
 <div class="card">
@@ -121,19 +121,19 @@ v7：gpt 0-13-1、gemini 3-11-0、claude/recon/hermes 0-0-14、hard 及内置 4 
 <h2>7. 复现</h2>
 <pre>cd rust
 cargo run --release --example lab_tournament -- --games 7 --max-ticks 3000 \
-  --players ai-deepseek-1214,ai-hermes,ai-claude,ai-gpt,ai-gemini,hard,recon,medium,easy,spearhead,dispersed \
-  --focus ai-deepseek-1214
+  --players ai-指挥链,ai-hermes,ai-claude,ai-gpt,ai-gemini,hard,recon,medium,easy,spearhead,dispersed \
+  --focus ai-指挥链
 
 # 单局 + 指挥链导出 + 复盘（桌面客户端可放）
 DS_CHAIN_FILE=/tmp/chain.txt cargo run --release --bin p571-match -- --tick-ms 30 --seed 1 \
   --replay /tmp/game.p571 \
   --blue "$PWD/target/release/p571-bot --doctrine ai-gpt --name GPT" \
-  --red "$PWD/target/release/p571-bot --doctrine ai-deepseek-1214 --name DeepSeek"
+  --red "$PWD/target/release/p571-bot --doctrine ai-指挥链 --name DeepSeek"
 cp /tmp/chain.txt /tmp/game.p571.chain.txt   # 客户端侧栏读同名 .chain.txt
 
 # 单局追溯
-cargo run --release --example ds_trace -- ai-deepseek-1214 ai-gpt 0 200 1400 deaths</pre>
+cargo run --release --example ds_trace -- ai-指挥链 ai-gpt 0 200 1400 deaths</pre>
 
-<p class="mut">分支：<code>ai-deepseek-1214</code>；改动文件：<code>rust/src/ai/ai-deepseek-1214/{mod.rs,README.md,design.html}</code>、登记点 <code>rust/src/ai/mod.rs</code> / <code>rust/src/arena.rs</code>、文档 <code>rust/src/ai/README.md</code> / <code>docs/rules.md</code>、调试工具 <code>rust/examples/{ds_trace,ds_dump}.rs</code>、客户端侧栏 <code>rust/src/bin/p571-desktop/main.rs</code>。</p>
+<p class="mut">分支：<code>ai-指挥链</code>；改动文件：<code>rust/src/ai/ai-指挥链/{mod.rs,README.md,design.html}</code>、登记点 <code>rust/src/ai/mod.rs</code> / <code>rust/src/arena.rs</code>、文档 <code>rust/src/ai/README.md</code> / <code>docs/rules.md</code>、调试工具 <code>rust/examples/{ds_trace,ds_dump}.rs</code>、客户端侧栏 <code>rust/src/bin/p571-desktop/main.rs</code>。</p>
 </body>
 </html>
