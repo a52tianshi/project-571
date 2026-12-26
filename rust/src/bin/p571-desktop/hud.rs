@@ -1,0 +1,254 @@
+//! 亲手指挥时的界面（全面战争式）：左下角编队栏 + 阵型按钮，右边只放时间和指挥链（各队在干什么）。
+
+use super::command::{status_color, unit_status, Formation, GROUPS, STATUS_ORDER};
+use super::*;
+
+/// 一批部队的统计：步兵数、炮兵数、兵力占满编的比例、各状态的连数。
+struct Tally {
+    inf: usize,
+    art: usize,
+    ratio: f64,
+    status: [usize; 5],
+}
+
+fn tally<'a>(units: impl Iterator<Item = &'a WatchUnit>, foes: &HashSet<Axial>) -> Tally {
+    let (mut inf, mut art, mut s, mut m) = (0, 0, 0.0, 0.0);
+    let mut status = [0usize; 5];
+    for u in units {
+        if u.kind == UnitKind::Infantry { inf += 1 } else { art += 1 }
+        s += u.strength;
+        m += tpl(u.kind).max_strength;
+        let st = unit_status(u, foes);
+        if let Some(k) = STATUS_ORDER.iter().position(|x| *x == st) {
+            status[k] += 1;
+        }
+    }
+    Tally { inf, art, ratio: if m > 0.0 { s / m } else { 0.0 }, status }
+}
+
+/// "交战3 · 行军5" 这样的状态串（按显示顺序，只列有的）。
+fn status_line(ui: &mut egui::Ui, st: &[usize; 5], size: f32) {
+    for (k, n) in st.iter().enumerate() {
+        if *n > 0 {
+            ui.label(egui::RichText::new(format!("{}{n}", STATUS_ORDER[k])).size(size).color(status_color(STATUS_ORDER[k])));
+        }
+    }
+}
+
+fn strength_bar(ui: &mut egui::Ui, ratio: f64, width: f32) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(width, 4.0), Sense::hover());
+    ui.painter().rect_filled(r, 1.0, Color32::from_gray(60));
+    let mut f = r;
+    f.set_width(r.width() * ratio.clamp(0.0, 1.0) as f32);
+    let col = if ratio > 0.6 { Color32::from_rgb(110, 190, 120) } else if ratio > 0.3 { Color32::from_rgb(220, 180, 80) } else { Color32::from_rgb(220, 90, 70) };
+    ui.painter().rect_filled(f, 1.0, col);
+}
+
+impl App {
+    fn foes_seen(&self, w: &WatchFrame) -> HashSet<Axial> {
+        let side = self.cmd.side().unwrap_or(Faction::Blue);
+        w.units.iter().filter(|u| u.faction != side).map(|u| u.pos).collect()
+    }
+
+    /// 左下角：阵型按钮（按选中部队的组成）+ 编队卡片。
+    pub fn command_hud(&mut self, ui: &mut egui::Ui, board: Rect) {
+        let Some(w) = self.frame.clone() else { return };
+        let Some(side) = self.cmd.side() else { return };
+        let foes = self.foes_seen(&w);
+        let by_id: HashMap<&str, &WatchUnit> = w.units.iter().filter(|u| u.faction == side).map(|u| (u.id.as_str(), u)).collect();
+        let (inf, art) = self.cmd.picked_mix(&w);
+        let mut reform = false;
+        let mut pick: Option<(usize, bool)> = None;
+        let mut assign: Option<usize> = None;
+        egui::Area::new(egui::Id::new("command_hud"))
+            .order(egui::Order::Foreground)
+            .pivot(Align2::LEFT_BOTTOM)
+            .fixed_pos(board.left_bottom() + Vec2::new(10.0, -26.0))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).inner_margin(8.0).show(ui, |ui| {
+                    ui.set_max_width(board.width() - 40.0);
+                    // ---- 阵型
+                    ui.horizontal(|ui| {
+                        if inf + art == 0 {
+                            ui.weak("选中部队后可选阵型 · 右键单击移动 · 右键按住拖动拉阵线");
+                        } else {
+                            ui.label(format!("选中 步{inf} 炮{art}　阵型"));
+                            let cur = self.cmd.effective_formation(&w);
+                            for f in Formation::options(inf, art) {
+                                if ui.selectable_label(cur == f, f.name()).on_hover_text(format!("{}\n点一下：选中的部队就地按这个阵型重排", f.hint())).clicked() {
+                                    self.cmd.formation = Some(f);
+                                    reform = true;
+                                }
+                            }
+                            ui.weak("· 右键单击移动 · 按住右键拖动拉阵线 · H 固守");
+                        }
+                    });
+                    ui.add_space(4.0);
+                    // ---- 编队卡片
+                    ui.horizontal(|ui| {
+                        for k in 0..GROUPS {
+                            let g = &self.cmd.groups[k];
+                            if g.ids.is_empty() {
+                                continue;
+                            }
+                            let t = tally(g.ids.iter().filter_map(|id| by_id.get(id.as_str()).copied()), &foes);
+                            let selected = g.ids.iter().all(|id| self.cmd.picked.contains(id));
+                            let fill = if selected { Color32::from_rgb(92, 78, 44) } else { Color32::from_rgb(40, 44, 38) };
+                            let stroke = if selected { Stroke::new(1.5, SELECT) } else { Stroke::new(1.0, Color32::from_gray(80)) };
+                            let resp = egui::Frame::new().fill(fill).stroke(stroke).corner_radius(3.0).inner_margin(6.0).show(ui, |ui| {
+                                ui.set_width(104.0);
+                                ui.vertical(|ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(egui::RichText::new(format!("{}", k + 1)).strong().color(SELECT));
+                                        ui.label(egui::RichText::new(&g.name).strong().size(12.0));
+                                    });
+                                    ui.label(egui::RichText::new(format!("步{} 炮{} · {:.0}%", t.inf, t.art, t.ratio * 100.0)).size(11.0));
+                                    strength_bar(ui, t.ratio, 100.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        status_line(ui, &t.status, 10.5);
+                                    });
+                                });
+                            });
+                            let r = resp.response.interact(Sense::click()).on_hover_text(format!("点击选中第 {} 队（Shift 加选），键盘 {} 同效；⌘/Ctrl+{} 把选中的部队编进这一队", k + 1, k + 1, k + 1));
+                            if r.clicked() {
+                                pick = Some((k, ui.input(|i| i.modifiers.shift)));
+                            }
+                        }
+                        if inf + art > 0 {
+                            if let Some(k) = (0..GROUPS).find(|&k| self.cmd.groups[k].ids.is_empty()) {
+                                if ui.button(format!("＋ 编为第 {} 队", k + 1)).on_hover_text("把选中的部队编成新的一队（⌘/Ctrl+数字也行）").clicked() {
+                                    assign = Some(k);
+                                }
+                            }
+                        }
+                    });
+                });
+            });
+        if let Some((k, add)) = pick {
+            self.cmd.select_group(k, add);
+        }
+        if let Some(k) = assign {
+            self.cmd.assign_group(k);
+        }
+        if reform && self.cmd.active() {
+            self.cmd.reform(&w);
+        }
+    }
+
+    /// 右边：时间 + 指挥链（师部 → 各队 → 各连），别的都不放。
+    pub fn command_panel(&mut self, ui: &mut egui::Ui) {
+        if let Some(err) = &self.error {
+            ui.colored_label(ERROR, err);
+        }
+        // 开局前 / 打完后：房间面板（再来一局等）
+        if let Some(room) = self.room.clone() {
+            if self.lobby.room(&room).is_some_and(|r| r.state != "playing") {
+                self.room_panel(ui, &room);
+                ui.separator();
+            }
+        }
+        let Some(w) = self.frame.clone() else {
+            ui.weak("正在等待对局……");
+            return;
+        };
+        let Some(side) = self.cmd.side() else { return };
+        // ---- 时间
+        ui.label(egui::RichText::new(battle_clock(w.tick)).size(26.0).strong());
+        ui.horizontal(|ui| {
+            ui.label(format!("开战 {}", battle_elapsed(w.tick)));
+            if w.paused && w.winner.is_none() {
+                ui.colored_label(YELLOW, "⏸ 暂停中");
+            }
+        });
+        if let Some(f) = w.winner {
+            let win = f == side;
+            ui.colored_label(if win { Color32::from_rgb(120, 220, 140) } else { ERROR }, egui::RichText::new(format!("{}：{}", if win { "胜利" } else { "战败" }, w.win_reason)).size(18.0).strong());
+        }
+        if let Some(seat) = self.cmd.seat.as_ref() {
+            let rj: Vec<String> = seat.rejected.lock().unwrap().iter().rev().take(3).cloned().collect();
+            for r in rj {
+                ui.colored_label(ERROR, egui::RichText::new(r).size(11.0));
+            }
+        }
+        ui.separator();
+
+        // ---- 指挥链
+        let foes = self.foes_seen(&w);
+        let mine: Vec<&WatchUnit> = w.units.iter().filter(|u| u.faction == side).collect();
+        let by_id: HashMap<&str, &WatchUnit> = mine.iter().map(|u| (u.id.as_str(), *u)).collect();
+        let all = tally(mine.iter().copied(), &foes);
+        let (color, label) = if side == Faction::Blue { (BLUE_EDGE, "蓝方") } else { (RED_EDGE, "红方") };
+        let lost = if side == Faction::Blue { w.blue_lost } else { w.red_destroyed };
+        ui.horizontal(|ui| {
+            ui.colored_label(color, egui::RichText::new(format!("师部（{label}）")).strong());
+            ui.label(egui::RichText::new(format!("步{} 炮{} · 兵力 {:.0}% · 战损 {lost}", all.inf, all.art, all.ratio * 100.0)).size(12.0));
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(14.0);
+            status_line(ui, &all.status, 12.0);
+        });
+        let mut pick: Option<(usize, bool)> = None;
+        let mut pick_unit: Option<String> = None;
+        let mut grouped: HashSet<&str> = HashSet::new();
+        egui::ScrollArea::vertical().id_salt("chain").show(ui, |ui| {
+            let mut rows: Vec<(Option<usize>, String, Vec<&WatchUnit>)> = Vec::new();
+            for k in 0..GROUPS {
+                let g = &self.cmd.groups[k];
+                let us: Vec<&WatchUnit> = g.ids.iter().filter_map(|id| by_id.get(id.as_str()).copied()).collect();
+                if us.is_empty() {
+                    continue;
+                }
+                grouped.extend(g.ids.iter().map(|s| s.as_str()));
+                rows.push((Some(k), format!("{} · {}", k + 1, g.name), us));
+            }
+            let loose: Vec<&WatchUnit> = mine.iter().copied().filter(|u| !grouped.contains(u.id.as_str())).collect();
+            if !loose.is_empty() {
+                rows.push((None, "未编队".to_string(), loose));
+            }
+            for (k, name, us) in rows {
+                let t = tally(us.iter().copied(), &foes);
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(14.0);
+                    let selected = us.iter().all(|u| self.cmd.picked.contains(&u.id));
+                    let r = ui.selectable_label(selected, egui::RichText::new(&name).strong());
+                    if r.clicked() {
+                        if let Some(k) = k {
+                            pick = Some((k, ui.input(|i| i.modifiers.shift)));
+                        } else {
+                            self.cmd.picked = us.iter().map(|u| u.id.clone()).collect();
+                        }
+                    }
+                    ui.label(egui::RichText::new(format!("步{} 炮{} · {:.0}%", t.inf, t.art, t.ratio * 100.0)).size(11.5));
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_space(28.0);
+                    status_line(ui, &t.status, 11.5);
+                });
+                egui::CollapsingHeader::new(egui::RichText::new("各连").size(11.0)).id_salt(("chain_units", k)).show(ui, |ui| {
+                    let mut us = us.clone();
+                    us.sort_by_key(|u| (u.kind != UnitKind::Infantry, u.name.clone()));
+                    for u in us {
+                        ui.horizontal(|ui| {
+                            ui.add_space(20.0);
+                            let st = unit_status(u, &foes);
+                            if ui.selectable_label(self.cmd.picked.contains(&u.id), egui::RichText::new(&u.name).size(11.0)).clicked() {
+                                pick_unit = Some(u.id.clone());
+                            }
+                            ui.label(egui::RichText::new(st).size(11.0).color(status_color(st)));
+                            ui.label(egui::RichText::new(format!("{:.0}/{:.0}", u.strength, tpl(u.kind).max_strength)).size(11.0).weak());
+                        });
+                    }
+                });
+            }
+        });
+        if let Some((k, add)) = pick {
+            self.cmd.select_group(k, add);
+        }
+        if let Some(id) = pick_unit {
+            self.cmd.picked.clear();
+            self.cmd.picked.insert(id);
+        }
+    }
+}

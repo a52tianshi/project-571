@@ -1,8 +1,11 @@
-//! 亲手指挥（钢铁雄心式）：客户端以玩家身份坐进对战服务器房间的一个座位，用鼠标指挥本方部队。
+//! 亲手指挥（全面战争式）：客户端以玩家身份坐进对战服务器房间的一个座位（单机模式就是本机服务器的房间），用鼠标指挥本方部队。
 //!
 //! - 左键点选 / 拖框选己方部队，Shift 加选，Ctrl(⌘)+A 全选，Esc 取消；
-//! - 右键空地：选中的部队开过去，自动铺开到目标周围不同的格子（不挤一格，避免堆叠惩罚）；
+//! - 右键单击空地：选中的部队按当前阵型开过去（阵线朝行进方向，一格一个连，不挤一格）；
+//! - 右键按住拖动：拉出一条阵线，松手后部队按阵型沿这条线展开（线越长越宽越薄），正面朝敌方大本营一侧；
 //! - 右键敌军：步兵冲上去打（引擎寻路到相邻格发起近战），炮兵在射程内直接炮击、射程外先开过去；
+//! - 阵型按选中部队的组成给几种（纯步兵 / 步炮混编 / 纯炮兵）；
+//! - 编队：Ctrl(⌘)+数字把选中的部队编成第几队，按数字选中那一队；开局自动按南北分成四个团 + 炮兵群；
 //! - H：原地固守。
 //!
 //! 画面用观战连接（服务器按本方视野过滤的画面），命令走另一条指挥官连接（与 AI 程序用的协议完全一样）。
@@ -85,7 +88,82 @@ impl Drop for CommandSeat {
     }
 }
 
-/// 指挥状态（选中的部队、下过的目的地、框选）。
+/// 阵型。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Formation {
+    /// 两列横队：正面宽
+    #[default]
+    Line,
+    /// 四列纵深：正面窄、后排顶上
+    Deep,
+    /// 单列散开：隔一格一个连，正面最宽、怕被突破
+    Loose,
+    /// 步兵两列在前，炮兵在后面隔两排
+    InfFront,
+    /// 炮兵隔一格一门排成一线
+    ArtLine,
+}
+
+impl Formation {
+    pub fn name(self) -> &'static str {
+        match self {
+            Formation::Line => "横队",
+            Formation::Deep => "纵深",
+            Formation::Loose => "散开",
+            Formation::InfFront => "步前炮后",
+            Formation::ArtLine => "炮兵线",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            Formation::Line => "两列横队：正面宽，适合守一条线",
+            Formation::Deep => "四列纵深：正面窄，前排打残了后排顶上，适合突破",
+            Formation::Loose => "单列、隔一格一个连：正面最宽，挨炮少，但薄、容易被突破",
+            Formation::InfFront => "步兵两列在前挡着，炮兵在后面隔两排开炮",
+            Formation::ArtLine => "炮兵隔一格一门排成一线，挨炮少",
+        }
+    }
+
+    /// 按部队组成能选的阵型（第一个是默认）。
+    pub fn options(inf: usize, art: usize) -> Vec<Formation> {
+        match (inf > 0, art > 0) {
+            (true, false) => vec![Formation::Line, Formation::Deep, Formation::Loose],
+            (true, true) => vec![Formation::InfFront, Formation::Line, Formation::Deep],
+            (false, true) => vec![Formation::ArtLine, Formation::Deep],
+            _ => vec![],
+        }
+    }
+
+    /// 不给阵线宽度时（右键单击）排几列
+    fn ranks(self) -> usize {
+        match self {
+            Formation::Deep => 4,
+            Formation::Loose | Formation::ArtLine => 1,
+            _ => 2,
+        }
+    }
+
+    /// 同一列里相邻两个连隔几格
+    fn gap(self) -> f32 {
+        match self {
+            Formation::Loose | Formation::ArtLine => 2.0,
+            _ => 1.0,
+        }
+    }
+}
+
+/// 一个编队（键盘 1..9）。
+#[derive(Clone, Default)]
+pub struct Group {
+    pub name: String,
+    pub ids: Vec<String>,
+}
+
+/// 编队数（键盘 1..9）
+pub const GROUPS: usize = 9;
+
+/// 指挥状态（选中的部队、下过的目的地、框选、编队、阵型）。
 #[derive(Default)]
 pub struct Command {
     pub seat: Option<CommandSeat>,
@@ -94,10 +172,54 @@ pub struct Command {
     pub dest: HashMap<String, Axial>,
     /// 框选：按下的屏幕位置
     pub box_start: Option<Pos2>,
+    /// 右键拉阵线：按下的地面位置（世界坐标）
+    pub line_start: Option<Vec2>,
+    /// 拉阵线时预览的格子
+    pub preview: Vec<Axial>,
+    /// 选的阵型（没选过、或选中部队的组成不支持时，用它能用的第一个）
+    pub formation: Option<Formation>,
+    pub groups: [Group; GROUPS],
+    /// 这一局已经自动编过队
+    pub auto_grouped: bool,
+    /// 测试用：不连服务器时当作哪一方
+    #[cfg(test)]
+    pub test_side: Option<Faction>,
+}
+
+/// 一个连现在在干什么（指挥链和编队卡片用）。
+pub fn unit_status(u: &WatchUnit, foes: &HashSet<Axial>) -> &'static str {
+    if u.bombard_target.is_some() {
+        "炮击"
+    } else if u.kind == UnitKind::Infantry && (foes.contains(&u.pos) || u.pos.neighbors().iter().any(|n| foes.contains(n))) {
+        "交战"
+    } else if u.next.is_some() || u.path_len > 0 {
+        "行军"
+    } else if u.deployed {
+        "固守"
+    } else {
+        "待命"
+    }
+}
+
+/// 状态的显示顺序
+pub const STATUS_ORDER: [&str; 5] = ["交战", "炮击", "行军", "固守", "待命"];
+
+pub fn status_color(st: &str) -> Color32 {
+    match st {
+        "交战" => Color32::from_rgb(235, 110, 80),
+        "炮击" => Color32::from_rgb(235, 170, 80),
+        "行军" => Color32::from_rgb(160, 200, 240),
+        "固守" => Color32::from_rgb(120, 190, 140),
+        _ => Color32::from_rgb(150, 160, 170),
+    }
 }
 
 impl Command {
     pub fn side(&self) -> Option<Faction> {
+        #[cfg(test)]
+        if self.test_side.is_some() {
+            return self.test_side;
+        }
         self.seat.as_ref().map(|s| s.side)
     }
 
@@ -122,17 +244,217 @@ impl Command {
         self.picked = w.units.iter().filter(|u| u.faction == side).map(|u| u.id.clone()).collect();
     }
 
-    /// 去掉已经阵亡的；到了目的地的不再画连线。
+    /// 去掉已经阵亡的；到了目的地的不再画连线。开局时自动编队。
     pub fn prune(&mut self, w: &WatchFrame) {
         let alive: HashMap<&str, Axial> = w.units.iter().map(|u| (u.id.as_str(), u.pos)).collect();
         self.picked.retain(|id| alive.contains_key(id.as_str()));
         self.dest.retain(|id, d| alive.get(id.as_str()).is_some_and(|p| p != d));
+        for g in self.groups.iter_mut() {
+            g.ids.retain(|id| alive.contains_key(id.as_str()));
+        }
+        if !self.auto_grouped && self.active() {
+            self.auto_group(w);
+        }
+    }
+
+    /// 自动编队：炮兵全部编进第 9 队“炮兵群”，步兵按南北位置平分成四个团（1..4 队）。
+    pub fn auto_group(&mut self, w: &WatchFrame) {
+        let Some(side) = self.side() else { return };
+        let mut inf: Vec<&WatchUnit> = w.units.iter().filter(|u| u.faction == side && u.kind == UnitKind::Infantry).collect();
+        if inf.is_empty() {
+            return;
+        }
+        self.auto_grouped = true;
+        self.groups = Default::default();
+        inf.sort_by_key(|u| (axial_to_offset(u.pos).1, axial_to_offset(u.pos).0, u.id.clone()));
+        let names = ["一团（北）", "二团", "三团", "四团（南）"];
+        let per = inf.len().div_ceil(4);
+        for (k, chunk) in inf.chunks(per.max(1)).enumerate().take(4) {
+            self.groups[k] = Group { name: names[k].to_string(), ids: chunk.iter().map(|u| u.id.clone()).collect() };
+        }
+        let art: Vec<String> = w.units.iter().filter(|u| u.faction == side && u.kind == UnitKind::Artillery).map(|u| u.id.clone()).collect();
+        if !art.is_empty() {
+            self.groups[8] = Group { name: "炮兵群".into(), ids: art };
+        }
+    }
+
+    /// 把选中的部队编成第 k 队（从别的队里拿出来）。
+    pub fn assign_group(&mut self, k: usize) {
+        if self.picked.is_empty() {
+            return;
+        }
+        for g in self.groups.iter_mut() {
+            g.ids.retain(|id| !self.picked.contains(id));
+        }
+        let mut ids: Vec<String> = self.picked.iter().cloned().collect();
+        ids.sort();
+        let name = if self.groups[k].name.is_empty() { format!("第{}队", k + 1) } else { self.groups[k].name.clone() };
+        self.groups[k] = Group { name, ids };
+    }
+
+    /// 选中第 k 队（shift 加选）。
+    pub fn select_group(&mut self, k: usize, add: bool) {
+        if !add {
+            self.picked.clear();
+        }
+        self.picked.extend(self.groups[k].ids.iter().cloned());
+    }
+
+    /// 选中部队的组成（步兵数, 炮兵数）。
+    pub fn picked_mix(&self, w: &WatchFrame) -> (usize, usize) {
+        let mut n = (0, 0);
+        for u in w.units.iter().filter(|u| self.picked.contains(&u.id)) {
+            if u.kind == UnitKind::Infantry { n.0 += 1 } else { n.1 += 1 }
+        }
+        n
+    }
+
+    /// 选中部队实际用的阵型：选的阵型这批部队用不了就用它能用的第一个。
+    pub fn effective_formation(&self, w: &WatchFrame) -> Formation {
+        let (i, a) = self.picked_mix(w);
+        let opts = Formation::options(i, a);
+        match self.formation {
+            Some(f) if opts.contains(&f) => f,
+            _ => opts.first().copied().unwrap_or_default(),
+        }
+    }
+
+    /// 敌方大本营方向（从 `from` 看过去，单位向量）。
+    fn toward_enemy(&self, w: &WatchFrame, from: Vec2) -> Vec2 {
+        let side = self.side().unwrap_or(Faction::Blue);
+        let hq = if side == Faction::Blue { w.hq_red } else { w.hq_blue };
+        let d = hex_center(hq) - from;
+        if d.length() > 1e-3 { d.normalized() } else { Vec2::new(if side == Faction::Blue { 1.0 } else { -1.0 }, 0.0) }
+    }
+
+    /// 布阵：选中的部队按阵型排在以 `center`（世界坐标）为中心、正面朝 `facing` 的阵线上。
+    /// `width`：阵线长度（世界坐标，右键拉线时给）；不给就按阵型默认的列数。返回（部队, 目标格）。
+    pub fn plan(&self, w: &WatchFrame, center: Vec2, facing: Vec2, width: Option<f32>) -> Vec<(String, Axial)> {
+        let Some(side) = self.side() else { return Vec::new() };
+        let f = self.effective_formation(w);
+        let mine: Vec<&WatchUnit> = w.units.iter().filter(|u| u.faction == side && self.picked.contains(&u.id)).collect();
+        let (inf, art): (Vec<&WatchUnit>, Vec<&WatchUnit>) = mine.iter().partition(|u| u.kind == UnitKind::Infantry);
+        // 步前炮后：步兵是前一块、炮兵是后一块；其它阵型所有部队一起排（步兵排前面几列）
+        let blocks: Vec<(Vec<&WatchUnit>, f32, usize)> = match f {
+            Formation::InfFront => vec![(inf, 1.0, 2), (art, 1.0, 1)],
+            _ => {
+                let mut all = inf;
+                all.extend(art);
+                vec![(all, f.gap(), f.ranks())]
+            }
+        };
+        let along = Vec2::new(-facing.y, facing.x);
+        // 相邻两格中心不管朝哪个方向都隔 √3·HEX，排与排、列与列都按这个间距
+        let col_step = HEX * SQRT3;
+        let row_step = col_step;
+        let inside = |a: Axial| {
+            let (c, r) = axial_to_offset(a);
+            c >= 0 && r >= 0 && c < w.cols && r < w.rows
+        };
+        let enemy: HashSet<Axial> = w.units.iter().filter(|u| u.faction != side).map(|u| u.pos).collect();
+        let mut taken: HashSet<Axial> = HashSet::new();
+        let mut out = Vec::new();
+        let mut row0 = 0.0f32;
+        for (units, gap, ranks) in blocks {
+            if units.is_empty() {
+                continue;
+            }
+            let n = units.len();
+            let cols = match width {
+                Some(wd) => ((wd / (col_step * gap)).round() as usize + 1).clamp(1, n),
+                None => n.div_ceil(ranks).max(1),
+            };
+            let rows = n.div_ceil(cols);
+            let mut slots: Vec<Axial> = Vec::new();
+            for i in 0..n {
+                let (row, col) = (i / cols, i % cols);
+                let in_row = if row + 1 == rows { n - row * cols } else { cols };
+                let off = (col as f32 - (in_row as f32 - 1.0) / 2.0) * col_step * gap;
+                let p = center + along * off - facing * ((row0 + row as f32) * row_step * gap.max(1.0));
+                // 落到格子上；被占了 / 在图外 / 有敌军就往外找最近的空格
+                let want = pixel_to_axial(p);
+                let mut best: Option<Axial> = None;
+                'ring: for rad in 0..12 {
+                    for dq in -rad..=rad {
+                        for dr in -rad..=rad {
+                            let a = Axial { q: want.q + dq, r: want.r + dr };
+                            if hex_distance(a, want) == rad && inside(a) && !enemy.contains(&a) && !taken.contains(&a) {
+                                best = Some(a);
+                                break 'ring;
+                            }
+                        }
+                    }
+                }
+                if let Some(a) = best {
+                    taken.insert(a);
+                    slots.push(a);
+                }
+            }
+            // 每个格子挑离它最近、还没分到的连（从两翼往中间分，减少交叉）
+            let mut free: Vec<&WatchUnit> = units.clone();
+            let mid = center;
+            slots.sort_by(|a, b| (hex_center(*b) - mid).length().total_cmp(&(hex_center(*a) - mid).length()));
+            for cell in slots {
+                let Some(k) = (0..free.len()).min_by_key(|&k| (hex_distance(free[k].pos, cell), k)) else { break };
+                let u = free.remove(k);
+                out.push((u.id.clone(), cell));
+            }
+            row0 += rows as f32 + if f == Formation::InfFront { 2.0 } else { 0.0 };
+        }
+        out
+    }
+
+    fn send_plan(&mut self, plan: Vec<(String, Axial)>) {
+        let mut orders = Vec::new();
+        for (id, cell) in plan {
+            orders.push(Order { unit: id.clone(), move_to: Some(cell), ..Default::default() });
+            self.dest.insert(id, cell);
+        }
+        if let Some(seat) = self.seat.as_mut() {
+            seat.send(orders);
+        }
+    }
+
+    /// 选中部队的中心（世界坐标）。
+    fn picked_center(&self, w: &WatchFrame) -> Option<Vec2> {
+        let ps: Vec<Vec2> = w.units.iter().filter(|u| self.picked.contains(&u.id)).map(|u| hex_center(u.pos)).collect();
+        if ps.is_empty() {
+            return None;
+        }
+        Some(ps.iter().fold(Vec2::ZERO, |a, b| a + *b) / ps.len() as f32)
+    }
+
+    /// 右键拉阵线 a → b（世界坐标）：阵线方向沿 a→b，正面朝敌方大本营那一侧。
+    pub fn line_plan(&self, w: &WatchFrame, a: Vec2, b: Vec2) -> Vec<(String, Axial)> {
+        let d = b - a;
+        if d.length() < 1e-3 {
+            return Vec::new();
+        }
+        let mid = (a + b) / 2.0;
+        let mut facing = Vec2::new(d.y, -d.x).normalized();
+        if facing.dot(self.toward_enemy(w, mid)) < 0.0 {
+            facing = -facing;
+        }
+        self.plan(w, mid, facing, Some(d.length()))
+    }
+
+    pub fn order_line(&mut self, w: &WatchFrame, a: Vec2, b: Vec2) {
+        let p = self.line_plan(w, a, b);
+        self.send_plan(p);
+    }
+
+    /// 就地换阵型：在现在的位置按新阵型重排，正面朝敌。
+    pub fn reform(&mut self, w: &WatchFrame) {
+        let Some(c) = self.picked_center(w) else { return };
+        let facing = self.toward_enemy(w, c);
+        let p = self.plan(w, c, facing, None);
+        self.send_plan(p);
     }
 
     /// 右键：对目标格下命令。
     pub fn order_to(&mut self, w: &WatchFrame, target: Axial) {
         let Some(side) = self.side() else { return };
-        let mut mine: Vec<&WatchUnit> = w.units.iter().filter(|u| u.faction == side && self.picked.contains(&u.id)).collect();
+        let mine: Vec<&WatchUnit> = w.units.iter().filter(|u| u.faction == side && self.picked.contains(&u.id)).collect();
         if mine.is_empty() {
             return;
         }
@@ -145,36 +467,13 @@ impl Command {
                 self.dest.insert(u.id.clone(), target);
             }
         } else {
-            // 开进：目标周围一圈圈铺开，每格一个连；离目标近的格子先分给离得近的连
-            let inside = |a: Axial| {
-                let (c, r) = axial_to_offset(a);
-                c >= 0 && r >= 0 && c < w.cols && r < w.rows
-            };
-            let enemy: HashSet<Axial> = w.units.iter().filter(|u| u.faction != side).map(|u| u.pos).collect();
-            let mut cells: Vec<Axial> = Vec::new();
-            let mut radius = 0;
-            while cells.len() < mine.len() && radius < 30 {
-                for dq in -radius..=radius {
-                    for dr in -radius..=radius {
-                        let a = Axial { q: target.q + dq, r: target.r + dr };
-                        if hex_distance(a, target) == radius && inside(a) && !enemy.contains(&a) {
-                            cells.push(a);
-                        }
-                    }
-                }
-                radius += 1;
-            }
-            cells.sort_by_key(|&a| (hex_distance(a, target), a.q, a.r));
-            cells.truncate(mine.len());
-            // 外圈的格子先挑最近的连，减少交叉
-            mine.sort_by_key(|u| (hex_distance(u.pos, target), u.id.clone()));
-            let mut free: Vec<&WatchUnit> = mine.clone();
-            for &cell in cells.iter().rev() {
-                let Some(k) = (0..free.len()).min_by_key(|&k| (hex_distance(free[k].pos, cell), k)) else { break };
-                let u = free.remove(k);
-                orders.push(Order { unit: u.id.clone(), move_to: Some(cell), ..Default::default() });
-                self.dest.insert(u.id.clone(), cell);
-            }
+            // 开进：按阵型排开，正面朝行进方向（走得很近时朝敌方大本营）
+            let to = hex_center(target);
+            let from = self.picked_center(w).unwrap_or(to);
+            let facing = if (to - from).length() > HEX * SQRT3 * 3.0 { (to - from).normalized() } else { self.toward_enemy(w, to) };
+            let plan = self.plan(w, to, facing, None);
+            self.send_plan(plan);
+            return;
         }
         if let Some(seat) = self.seat.as_mut() {
             seat.send(orders);
@@ -189,5 +488,87 @@ impl Command {
         if let Some(seat) = self.seat.as_mut() {
             seat.send(orders);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(inf: usize, art: usize) -> WatchFrame {
+        let mut w = WatchFrame { cols: 92, rows: 64, hq_blue: offset_to_axial(6, 32), hq_red: offset_to_axial(85, 31), ..Default::default() };
+        for i in 0..inf + art {
+            let kind = if i < inf { UnitKind::Infantry } else { UnitKind::Artillery };
+            w.units.push(WatchUnit { id: format!("u{i}"), name: format!("u{i}"), faction: Faction::Blue, kind, pos: offset_to_axial(10 + (i % 5) as i32, 20 + (i / 5) as i32), strength: 100.0, next: None, path_len: 0, bombard_target: None, move_progress: 0, entrench: 0, deployed: false });
+        }
+        w
+    }
+
+    fn cmd(w: &WatchFrame) -> Command {
+        Command { test_side: Some(Faction::Blue), picked: w.units.iter().map(|u| u.id.clone()).collect(), ..Default::default() }
+    }
+
+    /// 每个连一个格子，不重复，全在图内
+    fn check(w: &WatchFrame, p: &[(String, Axial)]) {
+        assert_eq!(p.len(), w.units.len());
+        let cells: HashSet<Axial> = p.iter().map(|x| x.1).collect();
+        assert_eq!(cells.len(), p.len(), "有两个连分到同一格");
+        let ids: HashSet<&String> = p.iter().map(|x| &x.0).collect();
+        assert_eq!(ids.len(), p.len());
+    }
+
+    #[test]
+    fn options_follow_mix() {
+        assert_eq!(Formation::options(5, 0)[0], Formation::Line);
+        assert_eq!(Formation::options(5, 2)[0], Formation::InfFront);
+        assert_eq!(Formation::options(0, 3)[0], Formation::ArtLine);
+        let w = frame(0, 4);
+        let mut c = cmd(&w);
+        c.formation = Some(Formation::Loose); // 纯炮兵用不了散开 → 退回炮兵线
+        assert_eq!(c.effective_formation(&w), Formation::ArtLine);
+    }
+
+    #[test]
+    fn line_drag_width_sets_columns() {
+        let w = frame(12, 0);
+        let c = cmd(&w);
+        // 竖着拉一条 12 格长的线（蓝方朝东）：应排成一列 12 个，都在同一个 q 附近、正面朝东
+        let a = hex_center(offset_to_axial(40, 20));
+        let b = hex_center(offset_to_axial(40, 31));
+        let p = c.line_plan(&w, a, b);
+        check(&w, &p);
+        let cols: HashSet<i32> = p.iter().map(|x| axial_to_offset(x.1).0).collect();
+        assert!(cols.len() <= 2, "竖线应基本在同一列：{cols:?}");
+        // 短线：变成多排
+        let p2 = c.line_plan(&w, a, hex_center(offset_to_axial(40, 23)));
+        check(&w, &p2);
+        let cols2: HashSet<i32> = p2.iter().map(|x| axial_to_offset(x.1).0).collect();
+        assert!(cols2.len() >= 3, "短线应排成好几排：{cols2:?}");
+    }
+
+    #[test]
+    fn artillery_behind_infantry() {
+        let w = frame(10, 5);
+        let c = cmd(&w);
+        let p = c.plan(&w, hex_center(offset_to_axial(40, 30)), Vec2::new(1.0, 0.0), None);
+        check(&w, &p);
+        let col = |id: &str| axial_to_offset(p.iter().find(|x| x.0 == id).unwrap().1).0;
+        let inf_min = (0..10).map(|i| col(&format!("u{i}"))).min().unwrap();
+        let art_max = (10..15).map(|i| col(&format!("u{i}"))).max().unwrap();
+        assert!(art_max + 2 <= inf_min, "炮兵应在步兵后面（西边）至少两格：炮 {art_max} 步 {inf_min}");
+    }
+
+    #[test]
+    fn auto_group_splits() {
+        let w = frame(17, 3);
+        let mut c = cmd(&w);
+        c.auto_group(&w);
+        let n: usize = c.groups[..4].iter().map(|g| g.ids.len()).sum();
+        assert_eq!(n, 17);
+        assert_eq!(c.groups[8].ids.len(), 3);
+        c.picked = ["u0".to_string()].into_iter().collect();
+        c.assign_group(5);
+        assert_eq!(c.groups[5].ids, vec!["u0".to_string()]);
+        assert_eq!(c.groups[..4].iter().map(|g| g.ids.len()).sum::<usize>(), 16);
     }
 }

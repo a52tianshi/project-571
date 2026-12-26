@@ -4,7 +4,8 @@
 //! 正面左侧为北约兵种符号（步兵 ╳、炮兵 ●，上方 I 表示连级），右侧为竖向兵力条与兵力数字；
 //! 同格多个连像筹码一样叠成一摞。兵牌朝向跟随镜头，旋转后字不会倒。镜头拉远时退化为平面小牌、再远为色点。
 //!
-//! 操作：左键拖动平移，右键 / 中键拖动旋转与俯仰，滚轮缩放；Q / E 旋转，R 复位视角，F 适配全图。
+//! 操作：左键拖动 / WASD 平移，右键 / 中键拖动旋转与俯仰，滚轮缩放；Q / E 旋转，R 复位视角，F 适配全图。
+//! 亲手指挥时左键归选兵、选中部队后右键归下命令；平移用 WASD / 中键，没选中部队时右键拖动照样转镜头。
 
 use super::*;
 use eframe::egui::PointerButton;
@@ -503,7 +504,9 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
         app.last_map3 = (cols, rows);
         app.fit3 = true;
     }
-    let (q, e, r_key) = ui.input(|i| (i.key_down(egui::Key::Q), i.key_down(egui::Key::E), i.key_pressed(egui::Key::R)));
+    // 键盘镜头：QE 旋转、WASD 平移、R 复位（在输入框里打字时不算）
+    let typing = ui.ctx().egui_wants_keyboard_input();
+    let (q, e, r_key) = if typing { (false, false, false) } else { ui.input(|i| (i.key_down(egui::Key::Q), i.key_down(egui::Key::E), i.key_pressed(egui::Key::R))) };
     if r_key {
         app.fit3 = true;
     }
@@ -536,8 +539,10 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
         ui.ctx().request_repaint();
     }
     let mut pr = Proj::new(&app.cam3, rect);
-    // 亲手指挥时：左键框选 / 点选，右键单击下命令；平移改用中键拖动或 WASD / 方向键
+    // 亲手指挥时：左键框选 / 点选，选中部队后右键下命令；平移改用中键拖动或 WASD / 方向键，
+    // 没选中部队时按住右键拖动照样转镜头
     let commanding = app.cmd.seat.is_some();
+    let ordering = commanding && !app.cmd.picked.is_empty();
     let pan_button = if commanding { PointerButton::Middle } else { PointerButton::Primary };
     if resp.dragged_by(pan_button) {
         if let Some(cur) = resp.interact_pointer_pos() {
@@ -547,7 +552,7 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
             }
         }
     }
-    if commanding {
+    if !typing {
         let (kw, ka, ks, kd) = ui.input(|i| {
             (
                 i.key_down(egui::Key::W) || i.key_down(egui::Key::ArrowUp),
@@ -569,7 +574,7 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
             ui.ctx().request_repaint();
         }
     }
-    if resp.dragged_by(PointerButton::Secondary) || (!commanding && resp.dragged_by(PointerButton::Middle)) {
+    if (resp.dragged_by(PointerButton::Secondary) && !ordering) || (!commanding && resp.dragged_by(PointerButton::Middle)) {
         let d = resp.drag_delta();
         app.cam3.yaw += d.x * 0.006;
         app.cam3.pitch = (app.cam3.pitch - d.y * 0.005).clamp(PITCH_MIN.to_radians(), PITCH_MAX.to_radians());
@@ -601,6 +606,7 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
             }
         }
     }
+    // 选中部队后：右键单击 = 移动 / 进攻；右键按住拖动 = 拉阵线布阵（全面战争式）
     if commanding && resp.clicked_by(PointerButton::Secondary) {
         if let Some(g) = resp.interact_pointer_pos().and_then(|p| pr.ray_ground(p)) {
             let a = pixel_to_axial(Vec2::new(g.x, g.y));
@@ -608,6 +614,26 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
             if inside(c, r) && app.cmd.active() {
                 app.cmd.order_to(&w, a);
             }
+        }
+    }
+    if ordering && resp.drag_started_by(PointerButton::Secondary) {
+        let origin = ui.input(|i| i.pointer.press_origin());
+        app.cmd.line_start = origin.and_then(|p| pr.ray_ground(p)).map(|g| Vec2::new(g.x, g.y));
+    }
+    if let Some(a) = app.cmd.line_start {
+        let b = resp.interact_pointer_pos().or(resp.hover_pos()).and_then(|p| pr.ray_ground(p)).map(|g| Vec2::new(g.x, g.y));
+        if resp.drag_stopped_by(PointerButton::Secondary) || !ordering {
+            if let (Some(b), true) = (b, ordering && app.cmd.active()) {
+                if (b - a).length() < HEX * 2.0 {
+                    app.cmd.order_to(&w, pixel_to_axial(b));
+                } else {
+                    app.cmd.order_line(&w, a, b);
+                }
+            }
+            app.cmd.line_start = None;
+            app.cmd.preview.clear();
+        } else if let Some(b) = b {
+            app.cmd.preview = if (b - a).length() < HEX * 2.0 { Vec::new() } else { app.cmd.line_plan(&w, a, b).into_iter().map(|(_, c)| c).collect() };
         }
     }
     // 框选
@@ -821,6 +847,15 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
         painter.add(Shape::mesh(m));
         for t in targets {
             ring(t, Color32::from_rgba_unmultiplied(253, 224, 71, 200), 1.6);
+        }
+        // 拉阵线的预览
+        if let Some(a) = app.cmd.line_start {
+            if let (Some(pa), Some(pb)) = (pr.s(v3(a.x, a.y, 0.3)), resp.interact_pointer_pos()) {
+                painter.line_segment([pa, pb], Stroke::new(2.0, Color32::from_rgba_unmultiplied(120, 220, 140, 200)));
+            }
+        }
+        for &c in &app.cmd.preview {
+            ring(c, Color32::from_rgb(120, 220, 140), 2.0);
         }
     }
 
@@ -1044,7 +1079,11 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
     painter.text(
         rect.left_bottom() + Vec2::new(8.0, -8.0),
         Align2::LEFT_BOTTOM,
-        format!("{hint}左键平移 · 右键旋转/俯仰 · 滚轮缩放 · Q/E 旋转 · R 复位"),
+        if app.cmd.seat.is_some() {
+            format!("{hint}WASD 平移 · Q/E 旋转 · 滚轮缩放 · 右键拖动转镜头（没选中部队时）· R 复位")
+        } else {
+            format!("{hint}左键 / WASD 平移 · 右键旋转/俯仰 · 滚轮缩放 · Q/E 旋转 · R 复位")
+        },
         FontId::proportional(12.0),
         Color32::from_gray(150),
     );

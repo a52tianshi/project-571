@@ -6,6 +6,7 @@
 //!               [--replays 目录（默认 ./replays，off 不存）] [--replay-keep 1000]
 //!
 //! 每局结束后存一份复盘（.p571，全知画面），后台端口上 GET /replays 列出、GET /replays/<文件> 下载。
+//! --exit-with-parent：标准输入读到结尾（启动它的程序退出、管道关闭）就退出（桌面客户端单机模式用）。
 //! --wait：房间多久没动静自动关闭（秒）：没人开局 / 没人操作，或对局中双方都没下命令。
 //! 后台密码：环境变量 P571_ADMIN_PASSWORD 或 --password-file 指定的文件（第一行）；都没有就不设密码。
 //! 自带 AI 对手由同目录的 p571-bot 进程提供（hello 里带 "vs": "easy" / "medium" / "hard"）。
@@ -28,6 +29,14 @@ fn main() {
             "--wait" => cfg.wait_secs = v.parse().expect("--wait"),
             "--replays" => cfg.replay_dir = if v == "off" { None } else { Some(v.into()) },
             "--replay-keep" => cfg.replay_keep = v.parse().expect("--replay-keep"),
+            "--exit-with-parent" => {
+                std::thread::spawn(|| {
+                    let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+                    std::process::exit(0);
+                });
+                i += 1;
+                continue;
+            }
             "--password-file" => {
                 let text = std::fs::read_to_string(&v).unwrap_or_else(|e| panic!("读不了密码文件 {v}：{e}"));
                 cfg.admin_password = text.lines().next().map(|l| l.trim().to_string()).filter(|p| !p.is_empty());

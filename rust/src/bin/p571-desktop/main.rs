@@ -12,8 +12,9 @@
 //!   ./target/release/p571-desktop
 //!
 //! 视图：默认 3D 战场（钢铁雄心 3 风格立体兵牌，见 view3d.rs），顶栏可切回 2D。
-//! 操作：左键拖动平移，右键拖动旋转 / 俯仰（3D），滚轮 / 触控板捏合缩放，点击格子查看驻军；
-//! 空格暂停 / 继续，N 单步，F 适配全图，Q / E 旋转、R 复位视角（3D）。
+//! 操作：左键拖动平移，右键拖动旋转 / 俯仰（3D；2D 里亲手指挥时是平移），滚轮 / 触控板捏合缩放，点击格子查看驻军；
+//! WASD / 方向键平移，Q / E 旋转、R 复位视角（3D），空格暂停 / 继续，N 单步，F 适配全图。
+//! 亲手指挥（单机模式或坐进服务器座位）：左键点选 / 框选己方部队，选中后右键下命令；没选中时右键拖动照样转镜头。
 //!
 //! 启动参数（都可省略）：
 //!   --size 100 --blue hard --red medium（easy / medium / hard 三档难度） --speed 100（每回合毫秒）--play（启动即开始）
@@ -27,6 +28,7 @@
 //!   --server 地址:端口：大厅默认连的对战服务器（默认 571 官方服务器）
 //!   --watch 房间名：启动后直接进对战服务器的这个房间观战（配合 --view red 以红方视角）
 //!   --replay 文件.p571：打开复盘（对局中点“导出复盘”存下的文件，默认在 ~/Documents/p571复盘）
+//!   --solo <AI>：启动直接进单机模式（你亲手指挥，对手是这个 AI；--view red 打红方，--size 规模）
 //!   --rules：启动时打开规则窗口（规则页编译在程序里，不联网也能看）
 //!   --local：跳过大厅，直接本机对战（给了 --play / --demo / --record / --connect / --blue-cmd 等本机参数时也是）
 
@@ -41,6 +43,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 mod command;
+mod hud;
 mod lobby;
 mod replay;
 mod rules;
@@ -553,7 +556,7 @@ impl App {
             (None, None)
         };
         let mut lobby = LobbyUi::new(opts.server.clone());
-        if !local {
+        if !local && opts.solo.is_none() {
             lobby.connect(&ctx);
         }
         let mut app = App {
@@ -601,6 +604,12 @@ impl App {
         };
         if let (false, Some(room)) = (local, opts.watch.clone()) {
             app.enter_room_as(&room, opts.view.unwrap_or(Faction::Blue), &ctx);
+        }
+        if let (false, Some(ai)) = (local, opts.solo.clone()) {
+            app.lobby.solo_ai = ai;
+            app.lobby.solo_side = opts.view.unwrap_or(Faction::Blue);
+            app.lobby.solo_size = opts.size;
+            app.start_solo(&ctx);
         }
         app
     }
@@ -661,6 +670,7 @@ impl App {
         self.cmd = command::Command::default();
         self.link = None;
         self.room = None;
+        self.lobby.end_solo();
         self.reset_view();
         self.screen = Screen::Lobby;
         if self.lobby.conn.as_ref().is_none_or(|c| !c.state.lock().unwrap().connected) {
@@ -766,8 +776,11 @@ impl App {
                         self.perspective = None;
                     }
                 });
+                // 坐在座位上指挥时，比赛中不能切到对方视角看
+                let seated = self.cmd.seat.as_ref().map(|s| s.side);
                 for (f, l) in [(Faction::Blue, "蓝方"), (Faction::Red, "红方")] {
-                    if ui.selectable_label(self.perspective == Some(f), l).clicked() {
+                    let allowed = !(playing && seated.is_some_and(|me| me != f));
+                    if ui.add_enabled(allowed, egui::Button::selectable(self.perspective == Some(f), l)).on_disabled_hover_text("你在指挥另一方，比赛中不能看对方视角").clicked() {
                         if f != watch_side {
                             switch_side = Some(f);
                         } else {
@@ -813,6 +826,11 @@ impl App {
     }
 
     fn side_panel(&mut self, ui: &mut egui::Ui) {
+        // 亲手指挥：右边只放时间和指挥链
+        if self.cmd.seat.is_some() {
+            self.command_panel(ui);
+            return;
+        }
         let mut change: Option<(Faction, &'static str)> = None;
         // 指挥链（回放时读同名 .chain.txt 侧车文件，放最上面，不用滚到战报后面找）
         if self.chain_blocks.is_some() {
@@ -870,7 +888,7 @@ impl App {
                 if !self.cmd.active() {
                     ui.weak(if seat.is_over() { "本局已结束，等房主开下一局" } else { "已就位，等房主开局" });
                 }
-                ui.weak("左键点选 / 拖框选 · Shift 加选 · ⌘/Ctrl+A 全选 · Esc 取消\n右键空地：开过去（自动铺开）· 右键敌军：进攻 / 炮击 · H 固守\n平移：中键拖动或 WASD / 方向键 · 右键拖动旋转");
+                ui.weak("左键点选 / 拖框选 · Shift 加选 · ⌘/Ctrl+A 全选 · Esc 取消\n右键空地：开过去（自动铺开）· 右键敌军：进攻 / 炮击 · H 固守\n镜头：WASD 平移 · Q/E 旋转 · 滚轮缩放 · 中键拖动平移\n没选中部队时按住右键拖动转镜头");
                 let rj: Vec<String> = seat.rejected.lock().unwrap().iter().rev().take(4).cloned().collect();
                 for r in rj {
                     ui.colored_label(ERROR, egui::RichText::new(r).size(12.0));
@@ -1059,10 +1077,31 @@ impl App {
         }
         // 亲手指挥时：左键框选 / 点选，右键单击下命令；平移改用中键 / 右键拖动
         let commanding = self.cmd.seat.is_some();
-        let panning = if commanding { resp.dragged_by(egui::PointerButton::Middle) || resp.dragged_by(egui::PointerButton::Secondary) } else { resp.dragged() };
+        // 选中了部队时右键归下命令；没选中时右键拖动照样平移
+        let ordering = commanding && !self.cmd.picked.is_empty();
+        let panning = if commanding { resp.dragged_by(egui::PointerButton::Middle) || (resp.dragged_by(egui::PointerButton::Secondary) && !ordering) } else { resp.dragged() };
         if panning {
             self.cam.center -= resp.drag_delta() / self.cam.zoom;
             self.auto_fit = false;
+        }
+        // WASD / 方向键平移（在输入框里打字时不算）
+        if !ui.ctx().egui_wants_keyboard_input() {
+            let (kw, ka, ks, kd) = ui.input(|i| {
+                (
+                    i.key_down(egui::Key::W) || i.key_down(egui::Key::ArrowUp),
+                    (i.key_down(egui::Key::A) && !i.modifiers.command) || i.key_down(egui::Key::ArrowLeft),
+                    i.key_down(egui::Key::S) || i.key_down(egui::Key::ArrowDown),
+                    i.key_down(egui::Key::D) || i.key_down(egui::Key::ArrowRight),
+                )
+            });
+            if kw || ka || ks || kd {
+                let dt = ui.input(|i| i.stable_dt).min(0.1);
+                let step = rect.height() * 0.9 * dt / self.cam.zoom;
+                let mv = Vec2::new((kd as i32 - ka as i32) as f32, (ks as i32 - kw as i32) as f32);
+                self.cam.center += mv * step;
+                self.auto_fit = false;
+                ui.ctx().request_repaint();
+            }
         }
         if let Some(hover) = resp.hover_pos() {
             let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
@@ -1089,12 +1128,32 @@ impl App {
                 }
             }
         }
+        // 选中部队后：右键单击 = 移动 / 进攻；右键按住拖动 = 拉阵线布阵
         if commanding && resp.clicked_by(egui::PointerButton::Secondary) {
             if let Some(p) = resp.interact_pointer_pos() {
                 let a = pixel_to_axial(self.cam.to_world(rect, p));
                 if in_map(a) && self.cmd.active() {
                     self.cmd.order_to(&w, a);
                 }
+            }
+        }
+        if ordering && resp.drag_started_by(egui::PointerButton::Secondary) {
+            self.cmd.line_start = ui.input(|i| i.pointer.press_origin()).map(|p| self.cam.to_world(rect, p));
+        }
+        if let Some(a) = self.cmd.line_start {
+            let b = resp.interact_pointer_pos().or(resp.hover_pos()).map(|p| self.cam.to_world(rect, p));
+            if resp.drag_stopped_by(egui::PointerButton::Secondary) || !ordering {
+                if let (Some(b), true) = (b, ordering && self.cmd.active()) {
+                    if (b - a).length() < HEX * 2.0 {
+                        self.cmd.order_to(&w, pixel_to_axial(b));
+                    } else {
+                        self.cmd.order_line(&w, a, b);
+                    }
+                }
+                self.cmd.line_start = None;
+                self.cmd.preview.clear();
+            } else if let Some(b) = b {
+                self.cmd.preview = if (b - a).length() < HEX * 2.0 { Vec::new() } else { self.cmd.line_plan(&w, a, b).into_iter().map(|(_, c)| c).collect() };
             }
         }
         if commanding {
@@ -1320,6 +1379,17 @@ impl App {
             }
         }
 
+        // ---- 拉阵线的预览
+        if let Some(a) = self.cmd.line_start {
+            if let Some(pb) = resp.interact_pointer_pos() {
+                painter.line_segment([cam.to_screen(rect, a), pb], Stroke::new(2.0, Color32::from_rgba_unmultiplied(120, 220, 140, 200)));
+            }
+        }
+        for &c in &self.cmd.preview {
+            let pts: Vec<Pos2> = (0..6).map(|k| cam.to_screen(rect, hex_center(c) + corner(k) * HEX * 0.85)).collect();
+            painter.add(Shape::closed_line(pts, Stroke::new(2.0, Color32::from_rgb(120, 220, 140))));
+        }
+
         // ---- 选中格
         if let Some(a) = self.selected {
             let center = hex_center(a);
@@ -1398,6 +1468,20 @@ impl eframe::App for App {
             if h && self.cmd.active() {
                 self.cmd.hold();
             }
+            // 编队：Ctrl(⌘)+数字编队，数字选队（Shift 加选）
+            if !ui.ctx().egui_wants_keyboard_input() {
+                const KEYS: [egui::Key; 9] = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6, egui::Key::Num7, egui::Key::Num8, egui::Key::Num9];
+                for (k, key) in KEYS.iter().enumerate() {
+                    let (pressed, cmd, shift) = ui.input(|i| (i.key_pressed(*key), i.modifiers.command || i.modifiers.ctrl, i.modifiers.shift));
+                    if pressed {
+                        if cmd {
+                            self.cmd.assign_group(k);
+                        } else {
+                            self.cmd.select_group(k, shift);
+                        }
+                    }
+                }
+            }
         }
         if let Some(msg) = lost {
             self.error = Some(msg);
@@ -1432,10 +1516,14 @@ impl eframe::App for App {
         egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
         egui::Panel::right("side").resizable(true).default_size(360.0).show(ui, |ui| self.side_panel(ui));
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+            let board = ui.max_rect();
             if self.view3d {
                 view3d::board(self, ui)
             } else {
                 self.board(ui)
+            }
+            if self.cmd.seat.is_some() {
+                self.command_hud(ui, board);
             }
         });
     }
@@ -1765,6 +1853,8 @@ struct Opts {
     watch: Option<String>,
     /// 启动即打开这个复盘文件
     replay: Option<String>,
+    /// 启动即进单机模式，对手是这个 AI（我方用 --view，默认蓝方）
+    solo: Option<String>,
 }
 
 impl Opts {
@@ -1775,7 +1865,7 @@ impl Opts {
 }
 
 fn parse_opts() -> Opts {
-    let mut o = Opts { size: 100, blue: "hard".into(), red: "medium".into(), speed_ms: 1000.0, play: false, blue_cmd: None, red_cmd: None, connect: None, flat: false, view: None, demo: false, record: None, record_size: None, record_until_end: false, window: None, cam_zoom: 1.0, cam_yaw: 0.0, cam_hq: false, screenshot: None, server: None, local: false, watch: None, replay: None, rules: false };
+    let mut o = Opts { size: 100, blue: "hard".into(), red: "medium".into(), speed_ms: 1000.0, play: false, blue_cmd: None, red_cmd: None, connect: None, flat: false, view: None, demo: false, record: None, record_size: None, record_until_end: false, window: None, cam_zoom: 1.0, cam_yaw: 0.0, cam_hq: false, screenshot: None, server: None, local: false, watch: None, replay: None, rules: false, solo: None };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -1791,6 +1881,7 @@ fn parse_opts() -> Opts {
             "--server" => o.server = Some(v),
             "--watch" => o.watch = Some(v),
             "--replay" => o.replay = Some(v),
+            "--solo" => o.solo = Some(v),
             "--rules" => {
                 o.rules = true;
                 i += 1;
