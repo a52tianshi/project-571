@@ -122,6 +122,10 @@ impl Anim {
 
     /// 新局面到达：以当前显示状态为起点开始下一段过渡。
     fn on_frame(&mut self, old: Option<&WatchFrame>, new: &WatchFrame) {
+        // 同一回合的补发画面（如下令后单机回传的一帧）：不重启动画，也不计入回合间隔，否则兵牌会走走停停
+        if old.is_some_and(|o| o.tick == new.tick && o.cols == new.cols && o.rows == new.rows) {
+            return;
+        }
         let now = Instant::now();
         if let Some(last) = self.last_arrival {
             let dt = (now - last).as_secs_f32();
@@ -507,6 +511,8 @@ struct App {
     cmd: command::Command,
     /// 单机模式（游戏在本程序里跑）
     solo: Option<solo::SoloShared>,
+    /// --autoplay：单机开局后由客户端自动锁敌接管全军（全军猎杀 + 步兵敌炮优先），用来演示
+    autoplay: bool,
     /// 回放侧车指挥链：tick -> 该回合的指挥链树文本行（读 `<复盘>.chain.txt`）
     chain_blocks: Option<std::collections::BTreeMap<i32, Vec<String>>>,
 }
@@ -611,6 +617,7 @@ impl App {
             ctrl_tick: 0,
             cmd: command::Command::default(),
             solo: None,
+            autoplay: opts.autoplay,
             chain_blocks: opts.replay.as_deref().and_then(|p| load_chain(std::path::Path::new(p))),
         };
         if let (false, Some(room)) = (local, opts.watch.clone()) {
@@ -620,6 +627,10 @@ impl App {
             app.lobby.solo_ai = ai;
             app.lobby.solo_side = opts.view.unwrap_or(Faction::Blue);
             app.lobby.solo_size = opts.size;
+            if opts.autoplay {
+                app.lobby.solo_deploy = false;
+                app.lobby.new_speed = opts.speed_ms as u64;
+            }
             app.start_solo(&ctx);
         }
         app
@@ -1486,6 +1497,14 @@ impl eframe::App for App {
             self.cmd.prune(&f);
             let deploying = self.solo.as_ref().is_some_and(|s| s.deploying.load(Ordering::Relaxed));
             if new_tick && self.cmd.active() && !deploying && f.winner.is_none() {
+                if self.autoplay && self.cmd.side().is_some() {
+                    self.autoplay = false;
+                    let mine: Vec<String> = f.units.iter().filter(|u| Some(u.faction) == self.cmd.side()).map(|u| u.id.clone()).collect();
+                    let keep = std::mem::replace(&mut self.cmd.picked, mine.into_iter().collect());
+                    self.cmd.set_engage(None, Some(command::ArtPriority::EnemyArtillery), Some(command::InfPriority::EnemyArtillery));
+                    self.cmd.picked = keep;
+                    self.cmd.all_hunt(&f);
+                }
                 self.cmd.auto(&f);
             }
             self.frame = Some(f);
@@ -1900,6 +1919,7 @@ struct Opts {
     replay: Option<String>,
     /// 启动即进单机模式，对手是这个 AI（我方用 --view，默认蓝方）
     solo: Option<String>,
+    autoplay: bool,
 }
 
 impl Opts {
@@ -1910,7 +1930,7 @@ impl Opts {
 }
 
 fn parse_opts() -> Opts {
-    let mut o = Opts { size: 100, blue: "hard".into(), red: "medium".into(), speed_ms: 1000.0, play: false, blue_cmd: None, red_cmd: None, connect: None, flat: false, view: None, demo: false, record: None, record_size: None, record_until_end: false, window: None, cam_zoom: 1.0, cam_yaw: 0.0, cam_hq: false, screenshot: None, server: None, local: false, watch: None, replay: None, rules: false, solo: None };
+    let mut o = Opts { size: 100, blue: "hard".into(), red: "medium".into(), speed_ms: 1000.0, play: false, blue_cmd: None, red_cmd: None, connect: None, flat: false, view: None, demo: false, record: None, record_size: None, record_until_end: false, window: None, cam_zoom: 1.0, cam_yaw: 0.0, cam_hq: false, screenshot: None, server: None, local: false, watch: None, replay: None, rules: false, solo: None, autoplay: false };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -1927,6 +1947,7 @@ fn parse_opts() -> Opts {
             "--watch" => o.watch = Some(v),
             "--replay" => o.replay = Some(v),
             "--solo" => o.solo = Some(v),
+            "--autoplay" => o.autoplay = v != "0",
             "--rules" => {
                 o.rules = true;
                 i += 1;
@@ -2006,3 +2027,4 @@ fn main() -> eframe::Result {
     };
     eframe::run_native("Project 571", options, Box::new(move |cc| Ok(Box::new(App::new(cc, &opts)))))
 }
+

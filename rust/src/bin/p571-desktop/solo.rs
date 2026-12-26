@@ -395,7 +395,8 @@ mod tests {
         for (ai, st, ip) in combos.iter().flat_map(|c| std::iter::repeat_n(c.clone(), n)) {
             let ai = ai.as_str();
             {
-                let (_link, seat, _sh) = start(ai, Faction::Blue, 100, 2, false, "测试", egui::Context::default()).unwrap();
+                let me = if std::env::var("P571_BENCH_SIDE").as_deref() == Ok("red") { Faction::Red } else { Faction::Blue };
+                let (_link, seat, _sh) = start(ai, me, 100, 2, false, "测试", egui::Context::default()).unwrap();
                 let mut cmd = command::Command { seat: Some(seat), ..Default::default() };
                 let link = _link;
                 let mut last = -1;
@@ -407,7 +408,7 @@ mod tests {
                             last = f.tick;
                             cmd.prune(&f);
                             if f.tick == 1 {
-                                let ids: Vec<String> = f.units.iter().filter(|u| u.faction == Faction::Blue).map(|u| u.id.clone()).collect();
+                                let ids: Vec<String> = f.units.iter().filter(|u| u.faction == me).map(|u| u.id.clone()).collect();
                                 for id in ids {
                                     cmd.engage.insert(id, command::Engage { stance: st, inf: ip, ..Default::default() });
                                 }
@@ -420,7 +421,7 @@ mod tests {
                     }
                     std::thread::sleep(std::time::Duration::from_micros(300));
                 };
-                let mine = f.units.iter().filter(|u| u.faction == Faction::Blue).count();
+                let mine = f.units.iter().filter(|u| u.faction == me).count();
                 println!("对手 {ai:8} 锁敌 {:6} 步兵 {:6} → 第 {:4} 回合 胜方 {:?}  我方剩 {mine} 连，战损 {}，歼敌 {}", st.name(), ip.name(), f.tick, f.winner, f.blue_lost, f.red_destroyed);
             }
         }
