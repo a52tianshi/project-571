@@ -1446,8 +1446,12 @@ let mut remaining: HashMap<usize, f64> = HashMap::new();
                     best = Some((sc, epos));
                 }
             }
+            // 敌炮兵优先：射程内有敌炮兵格时不集火（集火 target 是步兵堆，会放着敌炮不管，被反炮兵打光）
+            let best_is_art = best.is_some_and(|(_, t)| {
+                g.cell(t).is_some_and(|c| foe_units.get(&c).is_some_and(|v| v.iter().any(|&k| w.units[k].kind == UnitKind::Artillery)))
+            });
             let best = match (focus_cell, best) {
-                (Some(fc), _) if {
+                (Some(fc), _) if !best_is_art && {
                     let d = hex_distance(u.pos, fc);
                     d >= 2 && d <= ARTILLERY.range
                 } =>
