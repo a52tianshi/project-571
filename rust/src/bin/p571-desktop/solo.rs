@@ -39,7 +39,14 @@ pub fn deploy_border(cols: i32, rows: i32, side: Faction) -> Vec<Vec2> {
 pub struct SoloShared {
     /// 还在布阵（时钟没走）
     pub deploying: Arc<AtomicBool>,
+    /// 观战模式：两边都是 AI，画面全知
+    pub watch: bool,
+    /// 双方 AI 的指挥链快照：回合 -> 文本行（每 CHAIN_EVERY 回合一份；没有编制的 AI 只有一行说明）
+    pub chain: Arc<Mutex<std::collections::BTreeMap<i32, Vec<String>>>>,
 }
+
+/// 指挥链快照间隔（回合）
+pub const CHAIN_EVERY: i32 = 8;
 
 /// 按某一方视野过滤画面（同对战服务器的做法：视野外的格子保持上次看到的样子）。
 struct SideView {
@@ -178,21 +185,35 @@ fn place(w: &mut World, side: Faction, orders: &[Order]) {
 }
 
 /// 开一局单机：返回给界面的连接（画面 + 控制）和你的指挥座位。
-pub fn start(ai: &str, side: Faction, size: i32, tick_ms: u64, deploy: bool, nickname: &str, ctx: egui::Context) -> io::Result<(Link, command::CommandSeat, SoloShared)> {
+///
+/// `me_ai` 给了就是观战模式：`side` 这一方也交给这个 AI，画面全知，界面发来的命令不执行。
+pub fn start(ai: &str, side: Faction, size: i32, tick_ms: u64, deploy: bool, nickname: &str, me_ai: Option<&str>, ctx: egui::Context) -> io::Result<(Link, command::CommandSeat, SoloShared)> {
     let mut brain = brain_by_id(ai).ok_or_else(|| io::Error::other(format!("未知 AI {ai}")))?;
+    let mut my_brain = match me_ai {
+        Some(id) => Some(brain_by_id(id).ok_or_else(|| io::Error::other(format!("未知 AI {id}")))?),
+        None => None,
+    };
+    let watch = my_brain.is_some();
+    let deploy = deploy && !watch;
+    let me_name = me_ai.map(|id| format!("{}（AI）", builtin_ai_name(id).unwrap_or(id)));
+    let nickname = me_name.as_deref().unwrap_or(nickname);
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(571);
     let mut world = World::new_scaled_seeded(GameMode::Ext, Doctrine::Spearhead, Doctrine::Spearhead, size, t, t.rotate_left(17) ^ 0x571);
     world.ai_external = true;
     let ai_side = side.enemy();
     let ai_name = format!("{}（AI）", builtin_ai_name(ai).unwrap_or(ai));
     let mut names = [nickname.to_string(), ai_name.clone()];
-    let mut ids = [String::new(), ai.to_string()];
+    let mut ids = [me_ai.unwrap_or("").to_string(), ai.to_string()];
     if side == Faction::Red {
         names.swap(0, 1);
         ids.swap(0, 1);
     }
     let n = world.per_side;
-    let opening = format!("[T+00] {n} vs {n} {}单机：你指挥{}，对手【{ai_name}】。{}", echelon_name(n), if side == Faction::Blue { "蓝方" } else { "红方" }, if deploy { "布阵中：把部队摆进己方部署区，摆好点“开始战斗”。" } else { "" });
+    let opening = if watch {
+        format!("[T+00] {n} vs {n} {}单机观战：蓝方【{}】对红方【{}】。", echelon_name(n), names[0], names[1])
+    } else {
+        format!("[T+00] {n} vs {n} {}单机：你指挥{}，对手【{ai_name}】。{}", echelon_name(n), if side == Faction::Blue { "蓝方" } else { "红方" }, if deploy { "布阵中：把部队摆进己方部署区，摆好点“开始战斗”。" } else { "" })
+    };
     match world.logs.first_mut() {
         Some(l) => *l = opening,
         None => world.logs.push(opening),
@@ -204,7 +225,7 @@ pub fn start(ai: &str, side: Faction, size: i32, tick_ms: u64, deploy: bool, nic
     let tape = Arc::new(Mutex::new(replay::Tape::default()));
     let ended = Arc::new(Mutex::new(None));
     let rejected = Arc::new(Mutex::new(VecDeque::new()));
-    let shared = SoloShared { deploying: Arc::new(AtomicBool::new(deploy)) };
+    let shared = SoloShared { deploying: Arc::new(AtomicBool::new(deploy)), watch, chain: Arc::new(Mutex::new(Default::default())) };
     let (latest_t, tape_t, ended_t, rejected_t, sh) = (latest.clone(), tape.clone(), ended.clone(), rejected.clone(), shared.clone());
     let seed = t;
     std::thread::Builder::new().name("单机对局".into()).spawn(move || {
@@ -241,6 +262,7 @@ pub fn start(ai: &str, side: Faction, size: i32, tick_ms: u64, deploy: bool, nic
                         next = Instant::now();
                     }
                     SoloMsg::Control(_) => {}
+                    SoloMsg::Orders(_) if watch => {}
                     SoloMsg::Orders(v) => {
                         if sh.deploying.load(Ordering::Relaxed) {
                             place(&mut world, side, &v);
@@ -252,7 +274,35 @@ pub fn start(ai: &str, side: Faction, size: i32, tick_ms: u64, deploy: bool, nic
             }
             if !paused && !over && Instant::now() >= next {
                 let t0 = Instant::now();
-                let ai_orders = brain.plan(&mut fogged_world(&world, ai_side, seed ^ world.tick as u64), ai_side);
+                let mut ai_view = fogged_world(&world, ai_side, seed ^ world.tick as u64);
+                let ai_orders = brain.plan(&mut ai_view, ai_side);
+                let mut my_view = my_brain.as_ref().map(|_| fogged_world(&world, side, seed.rotate_left(7) ^ world.tick as u64));
+                if let (Some(b), Some(v)) = (my_brain.as_mut(), my_view.as_mut()) {
+                    pending = b.plan(v, side);
+                }
+                // 指挥链快照（按各自迷雾局面；观战时界面实时显示，你亲手指挥时只进复盘侧车文件）
+                if world.tick % CHAIN_EVERY == 0 {
+                    let mut lines = Vec::new();
+                    let mut add = |label: &str, b: Option<&project571_rs::arena::Brain>, v: Option<&World>| {
+                        let Some(b) = b else { return };
+                        lines.push(format!("【{label}】"));
+                        match v.and_then(|v| b.chain(v)) {
+                            Some(t) => lines.extend(t.lines().filter(|l| !l.trim().is_empty()).map(|l| format!("  {l}"))),
+                            None => lines.push("  （这家 AI 没有编制，各连单独决策）".into()),
+                        }
+                    };
+                    let (bl, rl) = (format!("蓝方 {}", names[0]), format!("红方 {}", names[1]));
+                    let (ai_l, my_l) = if ai_side == Faction::Blue { (bl.clone(), rl.clone()) } else { (rl.clone(), bl.clone()) };
+                    let ai_first = ai_side == Faction::Blue;
+                    if ai_first {
+                        add(&ai_l, Some(&brain), Some(&ai_view));
+                        add(&my_l, my_brain.as_ref(), my_view.as_ref());
+                    } else {
+                        add(&my_l, my_brain.as_ref(), my_view.as_ref());
+                        add(&ai_l, Some(&brain), Some(&ai_view));
+                    }
+                    sh.chain.lock().unwrap().insert(world.tick, lines);
+                }
                 world.apply_orders(ai_side, &ai_orders);
                 if !pending.is_empty() {
                     let rj = world.apply_orders(side, &pending);
@@ -284,7 +334,7 @@ pub fn start(ai: &str, side: Faction, size: i32, tick_ms: u64, deploy: bool, nic
                 if let Ok(Some(body)) = project571_rs::wire::take_frame(&mut bytes) {
                     tape_t.lock().unwrap().push(body, full.tick);
                 }
-                let mine = view.observe(&full);
+                let mine = if watch { full } else { view.observe(&full) };
                 *latest_t.lock().unwrap() = Some(Arc::new(mine));
                 ctx.request_repaint();
             }
@@ -293,7 +343,22 @@ pub fn start(ai: &str, side: Faction, size: i32, tick_ms: u64, deploy: bool, nic
                 saved = true;
                 let t = tape_t.lock().unwrap();
                 let note = match replay::export(&t.bodies, t.start) {
-                    Ok((p, _)) => format!("本局结束，复盘已存：{}", p.display()),
+                    Ok((p, _)) => {
+                        // 指挥链侧车文件：回放时右边显示（格式见 main.rs load_chain）
+                        let chain = sh.chain.lock().unwrap();
+                        if !chain.is_empty() {
+                            let mut text = String::new();
+                            for (t, lines) in chain.iter() {
+                                text.push_str(&format!("=== {t} ===\n"));
+                                for l in lines {
+                                    text.push_str(l);
+                                    text.push('\n');
+                                }
+                            }
+                            let _ = std::fs::write(format!("{}.chain.txt", p.display()), text);
+                        }
+                        format!("本局结束，复盘已存：{}", p.display())
+                    }
                     Err(e) => format!("本局结束（复盘没存成：{e}）"),
                 };
                 *ended_t.lock().unwrap() = Some(note);
@@ -348,7 +413,7 @@ mod tests {
 
     #[test]
     fn deploy_then_fight() {
-        let (mut link, mut seat, sh) = start("medium", Faction::Blue, 50, 5, true, "测试", egui::Context::default()).unwrap();
+        let (mut link, mut seat, sh) = start("medium", Faction::Blue, 50, 5, true, "测试", None, egui::Context::default()).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(300));
         let f0 = latest(&link);
         assert_eq!(f0.tick, 0);
@@ -370,6 +435,27 @@ mod tests {
         let f2 = latest(&link);
         assert!(!sh.deploying.load(Ordering::Relaxed));
         assert!(f2.tick > 20, "开打后回合没走：{}", f2.tick);
+    }
+
+    #[test]
+    fn watch_mode_shows_both_sides_and_chains() {
+        let (link, _seat, sh) = start("ai-claude", Faction::Red, 50, 2, true, "测试", Some("ai-deepseek-1214"), egui::Context::default()).unwrap();
+        assert!(sh.watch);
+        let t0 = Instant::now();
+        while sh.chain.lock().unwrap().range(CHAIN_EVERY..).next().is_none() {
+            assert!(t0.elapsed().as_secs() < 20, "观战没开打或没录指挥链");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // 全知画面：两边部队都在（开局两军相距很远，我方视野里本来看不到敌军）
+        let f = latest(&link);
+        assert!(f.units.iter().any(|u| u.faction == Faction::Blue) && f.units.iter().any(|u| u.faction == Faction::Red));
+        assert!(!sh.deploying.load(Ordering::Relaxed), "观战不该停在布阵");
+        let c = sh.chain.lock().unwrap();
+        let lines = c.range(CHAIN_EVERY..).next().unwrap().1;
+        let text = lines.join("\n");
+        assert!(text.contains("【蓝方") && text.contains("【红方"), "{text}");
+        assert!(text.contains("师"), "DeepSeek 的编制没出来：{text}");
+        assert!(text.contains("没有编制"), "Claude 应标明没有编制：{text}");
     }
 
     /// 实测：玩家一个命令不下，只靠自动锁敌（某一档）打完一局。cargo test --release --bin p571-desktop auto_engage_bench -- --ignored --nocapture
@@ -398,7 +484,7 @@ mod tests {
                 let me = if std::env::var("P571_BENCH_SIDE").as_deref() == Ok("red") { Faction::Red } else { Faction::Blue };
                 // P571_BENCH_MS：每回合毫秒数（默认 2；太快时自动锁敌收不齐画面，约每 8 回合才下一次命令，比真人开着它弱）
                 let ms: u64 = std::env::var("P571_BENCH_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
-                let (_link, seat, _sh) = start(ai, me, 100, ms, false, "测试", egui::Context::default()).unwrap();
+                let (_link, seat, _sh) = start(ai, me, 100, ms, false, "测试", None, egui::Context::default()).unwrap();
                 let mut cmd = command::Command { seat: Some(seat), ..Default::default() };
                 let link = _link;
                 let mut last = -1;

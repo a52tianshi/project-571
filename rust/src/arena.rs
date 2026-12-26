@@ -1407,6 +1407,15 @@ impl Brain {
             Brain::AiDeepseek1214(a) => a.plan(local, me),
         }
     }
+
+    /// 这个 AI 当前的指挥链（树形文本，每行一个编队，两个空格一层，格式同 `<复盘>.chain.txt`）。
+    /// 没有编制的 AI 返回 None。`local` 是它自己那一方的迷雾局面（与 plan 收到的一致）。
+    pub fn chain(&self, local: &World) -> Option<String> {
+        match self {
+            Brain::AiDeepseek1214(a) => Some(a.chain_report(local)),
+            _ => None,
+        }
+    }
 }
 
 impl From<Doctrine> for Brain {

@@ -137,6 +137,8 @@ pub struct LobbyUi {
     // 单机模式
     pub solo_ai: String,
     pub solo_deploy: bool,
+    /// 单机观战：我方也交给这个 AI（None = 亲手指挥）
+    pub solo_me_ai: Option<String>,
     pub solo_side: Faction,
     pub solo_size: i32,
 }
@@ -160,6 +162,7 @@ impl LobbyUi {
             solo_side: Faction::Blue,
             solo_size: 100,
             solo_deploy: true,
+            solo_me_ai: None,
         }
     }
 
@@ -570,6 +573,16 @@ impl App {
                 }
             });
             ui.label("我方");
+            let me_txt = match &self.lobby.solo_me_ai {
+                None => "亲手指挥".to_string(),
+                Some(id) => format!("交给 {}（观战）", builtin_ai_name(id).unwrap_or(id)),
+            };
+            egui::ComboBox::from_id_salt("solo_me_ai").selected_text(me_txt).width(200.0).show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.lobby.solo_me_ai, None, "亲手指挥");
+                for (id, name) in opponent_ais() {
+                    ui.selectable_value(&mut self.lobby.solo_me_ai, Some(id.to_string()), format!("交给 {name}（观战，全知 + 双方指挥链）"));
+                }
+            });
             ui.selectable_value(&mut self.lobby.solo_side, Faction::Blue, egui::RichText::new("蓝方").color(BLUE_EDGE));
             ui.selectable_value(&mut self.lobby.solo_side, Faction::Red, egui::RichText::new("红方").color(RED_EDGE));
             ui.label("规模");
@@ -590,13 +603,20 @@ impl App {
     /// 启动单机模式：游戏本体和对手 AI 都在本程序里跑（见 solo.rs），不联网、不碰服务器。
     pub fn start_solo(&mut self, ctx: &egui::Context) {
         let side = self.lobby.solo_side;
-        match super::solo::start(&self.lobby.solo_ai, side, self.lobby.solo_size, self.lobby.new_speed, self.lobby.solo_deploy, &self.lobby.nickname, ctx.clone()) {
+        let me_ai = self.lobby.solo_me_ai.clone();
+        match super::solo::start(&self.lobby.solo_ai, side, self.lobby.solo_size, self.lobby.new_speed, self.lobby.solo_deploy, &self.lobby.nickname, me_ai.as_deref(), ctx.clone()) {
             Ok((link, seat, shared)) => {
                 self.reset_view();
                 self.link = Some(link);
                 self.room = None;
-                self.perspective = Some(side);
-                self.cmd = super::command::Command { seat: Some(seat), ..Default::default() };
+                if me_ai.is_some() {
+                    // 观战：全知视角，不坐指挥席
+                    self.perspective = None;
+                    self.cmd = super::command::Command::default();
+                } else {
+                    self.perspective = Some(side);
+                    self.cmd = super::command::Command { seat: Some(seat), ..Default::default() };
+                }
                 self.solo = Some(shared);
                 self.screen = Screen::Game;
             }

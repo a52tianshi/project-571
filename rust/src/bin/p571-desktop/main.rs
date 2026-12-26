@@ -29,6 +29,7 @@
 //!   --watch 房间名：启动后直接进对战服务器的这个房间观战（配合 --view red 以红方视角）
 //!   --replay 文件.p571：打开复盘（对局中点“导出复盘”存下的文件，默认在 ~/Documents/p571复盘）
 //!   --solo <AI>：启动直接进单机模式（你亲手指挥，对手是这个 AI；--view red 打红方，--size 规模）
+//!   --solo-me <AI>：配合 --solo，单机观战：我方也交给这个 AI（全知画面 + 右边显示双方指挥链）
 //!   --rules：启动时打开规则窗口（规则页编译在程序里，不联网也能看）
 //!   --local：跳过大厅，直接本机对战（给了 --play / --demo / --record / --connect / --blue-cmd 等本机参数时也是）
 
@@ -627,8 +628,11 @@ impl App {
             app.lobby.solo_ai = ai;
             app.lobby.solo_side = opts.view.unwrap_or(Faction::Blue);
             app.lobby.solo_size = opts.size;
+            app.lobby.solo_me_ai = opts.solo_me.clone();
             if opts.autoplay {
                 app.lobby.solo_deploy = false;
+            }
+            if opts.autoplay || opts.solo_me.is_some() {
                 app.lobby.new_speed = opts.speed_ms as u64;
             }
             app.start_solo(&ctx);
@@ -1509,6 +1513,13 @@ impl eframe::App for App {
             }
             self.frame = Some(f);
         }
+        // 单机观战：双方 AI 的指挥链实时显示在右边（亲手指挥时不显示对手的，只进复盘侧车文件）
+        if let Some(sh) = self.solo.as_ref().filter(|s| s.watch) {
+            let c = sh.chain.lock().unwrap();
+            if self.chain_blocks.as_ref().map(|m| m.len()) != Some(c.len()) {
+                self.chain_blocks = Some(c.clone());
+            }
+        }
         // 亲手指挥：对局结束后服务器会断开指挥连接；房间回到等人状态时自动重新坐回原来的位置
         if let (Some(seat), Some(room)) = (self.cmd.seat.as_ref(), self.room.clone()) {
             if seat.is_over() && self.lobby.room(&room).is_some_and(|r| r.state == "waiting") {
@@ -1920,6 +1931,7 @@ struct Opts {
     /// 启动即进单机模式，对手是这个 AI（我方用 --view，默认蓝方）
     solo: Option<String>,
     autoplay: bool,
+    solo_me: Option<String>,
 }
 
 impl Opts {
@@ -1930,7 +1942,7 @@ impl Opts {
 }
 
 fn parse_opts() -> Opts {
-    let mut o = Opts { size: 100, blue: "hard".into(), red: "medium".into(), speed_ms: 1000.0, play: false, blue_cmd: None, red_cmd: None, connect: None, flat: false, view: None, demo: false, record: None, record_size: None, record_until_end: false, window: None, cam_zoom: 1.0, cam_yaw: 0.0, cam_hq: false, screenshot: None, server: None, local: false, watch: None, replay: None, rules: false, solo: None, autoplay: false };
+    let mut o = Opts { size: 100, blue: "hard".into(), red: "medium".into(), speed_ms: 1000.0, play: false, blue_cmd: None, red_cmd: None, connect: None, flat: false, view: None, demo: false, record: None, record_size: None, record_until_end: false, window: None, cam_zoom: 1.0, cam_yaw: 0.0, cam_hq: false, screenshot: None, server: None, local: false, watch: None, replay: None, rules: false, solo: None, autoplay: false, solo_me: None };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -1948,6 +1960,7 @@ fn parse_opts() -> Opts {
             "--replay" => o.replay = Some(v),
             "--solo" => o.solo = Some(v),
             "--autoplay" => o.autoplay = v != "0",
+            "--solo-me" => o.solo_me = Some(v),
             "--rules" => {
                 o.rules = true;
                 i += 1;
