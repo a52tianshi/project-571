@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<title>ai-deepseek-1214 · 设计思路（编队整编派）</title>
+<title>ai-指挥链 · 设计思路（编队整编派）</title>
 <style>
   body { font-family: -apple-system, "PingFang SC", "Helvetica Neue", sans-serif; max-width: 980px; margin: 32px auto; padding: 0 20px; line-height: 1.65; color: #1c1e21; background: #fafafa; }
   h1 { font-size: 26px; margin-bottom: 4px; }
@@ -20,8 +20,8 @@
 </head>
 <body>
 
-<h1>ai-deepseek-1214 · 设计思路</h1>
-<p class="sub">DeepSeek-V4.1-Flash-1214 写的 571 六角格兵棋 AI —— 编队整编派，独立实现（<code>rust/src/ai/ai-deepseek-1214/mod.rs</code>，不复用其它 ai 的代码）。</p>
+<h1>ai-指挥链 · 设计思路</h1>
+<p class="sub">DeepSeek-V4.1-Flash 写的 571 六角格兵棋 AI —— 编队整编派，独立实现（<code>rust/src/ai/ai-指挥链/mod.rs</code>，不复用其它 ai 的代码）。</p>
 
 <h2>1. 规则里真正决定胜负的四条</h2>
 <div class="card">
@@ -60,7 +60,7 @@
 <div class="grid">
 <div class="card"><b>寻路：反向 Dijkstra 距离场</b><br>每个目标格一张距离场并缓存；敌占格不可走，踏入敌方展开步兵的控制区代价 ×2，贴敌 2 格再加价。约 3 ms/回合（预算 20 ms）。</div>
 <div class="card"><b>炮兵：逐门核算 + 反炮兵</b><br>每门炮对 2~10 格敌格算预计杀伤（工事/展开减伤、残血折算）；含敌炮的格 ×12、能击杀炮兵格 +30；炮位集中排在战线后 9 列错列。</div>
-<div class="card"><b>换编 / 整编（每 64 回合）</b><br>refresh_org：各建制的连刷新为活着的；哨位按行序切 4 团、每团切 3 营（各 4 连），每营挂 1 门团属炮；侦察营各 3 连；预备营 = 其余活步兵连。<br>整编：步兵 &lt;45 连 → 隔行守（2 行 1 连，空出哨位连进预备营）；&lt;30 连 → 3 行 1 连。</div>
+<div class="card"><b>换编 / 整编（每 12 回合）</b><br>refresh_org：各建制的连刷新为活着的；哨位按行序切 4 团、每团切 3 营（各 4 连），每营挂 1 门团属炮；侦察营各 3 连；预备营 = 其余活步兵连。<br>整编：步兵 &lt;45 连 → 隔行守（2 行 1 连，空出哨位连进预备营）；&lt;30 连 → 3 行 1 连。</div>
 <div class="card"><b>迷雾记忆</b><br>只吃 <code>plan()</code> 传入的迷雾局面；记住 60 回合内见过的敌军位置/兵力用于威胁判断。</div>
 <div class="card"><b>总攻 AllOut</b><br>tick ≥1200、可见敌 ≤4 连、我方强度 ≥1100 且步兵 ≥8、≥5 倍可见敌 → 取消哨位全军压向敌大本营；炮兵对敌大本营 3 格内目标 +40 分。</div>
 <div class="card"><b>指挥链导出</b><br>环境变量 <code>DS_CHAIN_FILE=&lt;路径&gt;</code> 时每 8 回合把整棵 Formation 树追加写入；回放 HTML 侧栏 / 桌面客户端侧栏（读 <code>&lt;复盘&gt;.chain.txt</code>）显示。</div>
@@ -73,29 +73,67 @@
 <tr><td>v2 指挥链</td><td>64~68%</td><td>Formation 树 + 状态机</td></tr>
 <tr><td>v3</td><td>74%</td><td>修 all_out 重复下单 bug；炮位后撤 9 列；反炮兵 4→12 / 15→30；总攻门槛 3000→1100</td></tr>
 <tr><td>v4</td><td>78~79%</td><td>侦察连（从突击旅抽）+ 保命撤退；补线不受 reserve≤2 卡</td></tr>
-<tr><td>v5</td><td>80%</td><td>换编（64 回合重分编）+ 整编（&lt;45 隔行 / &lt;30 三行一守）+ 指挥链中文状态与兵种计数</td></tr>
+<tr><td>v5</td><td>80%</td><td>换编（当时 64 回合重分编）+ 整编（&lt;45 隔行 / &lt;30 三行一守）+ 指挥链中文状态与兵种计数</td></tr>
 <tr><td>v6 混编</td><td>78%</td><td>炮兵群护卫连 2 步 + 旅直属支援连 3 步；侦察连敌进 6 格就撤</td></tr>
 <tr><td><b>v7 当前（新编制）</b></td><td class="bad">68%（73-24-43）</td><td>取消步兵旅/突击支队；4 团 × 3 营（每营 4 步 1 炮）；侦察营 ×2；预备营 18；炮兵群 8 + 团属 12（编制挂营，射击仍集中）</td></tr>
 </table>
 <p class="mut">各版对比（7 局每边）：v6：gpt 0-7-7、gemini 0-6-8、claude 0-0-14、recon 12-1-1、hermes 11-0-3、hard 13-0-1、内置 4 家全 14-0-0。
 v7：gpt 0-13-1、gemini 3-11-0、claude/recon/hermes 0-0-14、hard 及内置 4 家 14-0-0。</p>
 
-<h2>6. 复现</h2>
+<h2>6. 师/团两级编制调整 + Policy（默认作战策略）</h2>
+<p>编制（80 步 + 20 炮 = 100 连）：</p>
+<pre>师（L0）            步 78 + 炮 20
+├─ 守备营（L2）      步 8     大本营 2 连叠守 + 6 邻格刺猬环（全挖壕）
+├─ 一团（L1）        步 12 + 炮 3
+│    ├─ 一团一营（L2）  步 4 + 炮 1
+│    ├─ 一团二营（L2）  步 4 + 炮 1
+│    └─ 一团三营（L2）  步 4 + 炮 1
+├─ 二团 / 三团 / 四团（L1） 同上：各 3 营 ×（4 步 + 1 炮）
+├─ 侦察一营（L2）    步 3     只侦察/放偷袭：线前 6 列，敌进 6 格退回本行线后 2 列
+├─ 侦察二营（L2）    步 3
+├─ 预备营（L2）      步 18    补空哨位 / 侧击 / 大本营告急反冲击
+├─ 炮兵群（L1）      炮 8     集中使用（团属 12 门只按编制挂在营下）
+└─ 休整营（L2）      撤下来整补的残连（第 22 号节点）</pre>
+<p><b>各级调整能力（每 12 回合，紧急立即）</b>：师部调直属营与 4 团（重切编制、从预备营补连、残部收回、下策略、师按预备营耗空切 统筹↔纵深防御）；
+团部只管自己 3 营（按哨位行序重切、残营（≤1 连）并入最大兄弟营、给营下策略、给团定策略）；营管自己的 4 步 + 1 炮。
+同级不互相指挥，只走 parent/children；改编制只改数据，不直接给单位下命令。</p>
+<table>
+<tr><th>Policy</th><th>中文</th><th>开局谁拿</th><th>语义</th></tr>
+<tr><td>Command</td><td>统筹</td><td>师</td><td>师部总控（总攻/全局切换）</td></tr>
+<tr><td>Garrison</td><td>守备</td><td>守备营</td><td>大本营刺猬环 + 全挖壕，贴脸才反击</td></tr>
+<tr><td>HoldLine</td><td>固守哨位</td><td>团、营（默认）</td><td>停在哨位挖壕，只打贴脸 1 格之敌</td></tr>
+<tr><td>DefenceInDepth</td><td>纵深防御</td><td>师（预备营耗空时）</td><td>收缩线、留纵深</td></tr>
+<tr><td>Refit</td><td>撤二线整补</td><td>团、营（缺编一半以上）</td><td>撤到休整营补人，别在哨位挨打</td></tr>
+<tr><td>Reserve</td><td>预备</td><td>预备营</td><td>待命：补空哨位 / 侧击 / 反冲击</td></tr>
+<tr><td>Screen</td><td>只侦察</td><td>侦察一 / 二营</td><td>不接战、不突入，敌近 6 格就退</td></tr>
+<tr><td>FireSupport</td><td>炮火支援</td><td>炮兵群</td><td>反炮兵、压制被围哨位、拆壕</td></tr>
+</table>
+<p>State（本级上报实况，自下而上算）：指挥 / 总攻 / 守备 / 固守 / 接敌 / 整补 / 反击 / 侦察 / 预备 / 增援 / 反冲击 / 炮火准备 / 炮火支援
+（外加 出击 / 强攻 / 重整 / 迂回 / 集结）。Policy = 上级给的授权与意图，State = 下级实况；指挥链每行显示 <code>[State] … 策略=Policy</code>。</p>
+<div class="card">
+<p><b>实现状态</b>：Policy 已写入每个建制、每 12 回合由师/团下发、指挥链可显示；<b>出招逻辑还没读 Policy</b>（仍按老的 State/条件逻辑打），
+配对跑分与加之前相同（对 hermes/claude/gpt/gemini/spearhead 0-6，对 hard/recon 6-0）。<br>
+<b>营级策略小实验</b>（<code>rust/examples/bn_eval.rs</code>，1 营 = 4 步 + 1 炮，12 策略两两，264 局）：
+整补 82% &gt; 炮火协同 61% &gt; 弹性防御/迟滞撤退/侦察/屏护炮兵 55% &gt; 固守哨位/反冲击/伏击 43% &gt; 刺猬/渗透/集火3方向 36%。
+保留意见：实验没有夺城/大本营目标，谁前进谁吃炮，「站住不动」占便宜。</p>
+</div>
+
+<h2>7. 复现</h2>
 <pre>cd rust
 cargo run --release --example lab_tournament -- --games 7 --max-ticks 3000 \
-  --players ai-deepseek-1214,ai-hermes,ai-claude,ai-gpt,ai-gemini,hard,recon,medium,easy,spearhead,dispersed \
-  --focus ai-deepseek-1214
+  --players ai-指挥链,ai-hermes,ai-claude,ai-gpt,ai-gemini,hard,recon,medium,easy,spearhead,dispersed \
+  --focus ai-指挥链
 
 # 单局 + 指挥链导出 + 复盘（桌面客户端可放）
 DS_CHAIN_FILE=/tmp/chain.txt cargo run --release --bin p571-match -- --tick-ms 30 --seed 1 \
   --replay /tmp/game.p571 \
   --blue "$PWD/target/release/p571-bot --doctrine ai-gpt --name GPT" \
-  --red "$PWD/target/release/p571-bot --doctrine ai-deepseek-1214 --name DeepSeek"
+  --red "$PWD/target/release/p571-bot --doctrine ai-指挥链 --name DeepSeek"
 cp /tmp/chain.txt /tmp/game.p571.chain.txt   # 客户端侧栏读同名 .chain.txt
 
 # 单局追溯
-cargo run --release --example ds_trace -- ai-deepseek-1214 ai-gpt 0 200 1400 deaths</pre>
+cargo run --release --example ds_trace -- ai-指挥链 ai-gpt 0 200 1400 deaths</pre>
 
-<p class="mut">分支：<code>ai-deepseek-1214</code>；改动文件：<code>rust/src/ai/ai-deepseek-1214/{mod.rs,README.md,design.html}</code>、登记点 <code>rust/src/ai/mod.rs</code> / <code>rust/src/arena.rs</code>、文档 <code>rust/src/ai/README.md</code> / <code>docs/rules.md</code>、调试工具 <code>rust/examples/{ds_trace,ds_dump}.rs</code>、客户端侧栏 <code>rust/src/bin/p571-desktop/main.rs</code>。</p>
+<p class="mut">分支：<code>ai-指挥链</code>；改动文件：<code>rust/src/ai/ai-指挥链/{mod.rs,README.md,design.html}</code>、登记点 <code>rust/src/ai/mod.rs</code> / <code>rust/src/arena.rs</code>、文档 <code>rust/src/ai/README.md</code> / <code>docs/rules.md</code>、调试工具 <code>rust/examples/{ds_trace,ds_dump}.rs</code>、客户端侧栏 <code>rust/src/bin/p571-desktop/main.rs</code>。</p>
 </body>
 </html>

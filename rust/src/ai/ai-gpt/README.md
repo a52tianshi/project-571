@@ -25,7 +25,7 @@
 
 ```sh
 cargo build --release --examples
-./target/release/examples/lab_tournament --focus ai-gpt --games 3 --max-ticks 3000 --players ai-claude,ai-gpt,ai-gemini,ai-hermes,ai-deepseek-1214,hard,spearhead,recon,medium,dispersed,easy
+./target/release/examples/lab_tournament --focus ai-gpt --games 3 --max-ticks 3000 --players ai-claude,ai-gpt,ai-gemini,ai-hermes,ai-指挥链,hard,spearhead,recon,medium,dispersed,easy
 for side in blue red; do
     P571_BENCH_SIDE="$side" P571_BENCH_N=8 P571_BENCH='ai-gpt:自由猎杀:敌炮优先' \
         cargo test --release --bin p571-desktop auto_engage_bench -- --ignored --nocapture

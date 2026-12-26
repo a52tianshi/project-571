@@ -1,4 +1,4 @@
-//! ai-deepseek-1214（DeepSeek-V4.1-Flash-1214）：**编队整编派**，独立实现（不复用其它 ai 的代码）。
+//! ai-指挥链（DeepSeek-V4.1-Flash）：**编队整编派**，独立实现（不复用其它 ai 的代码）。
 //!
 //! 编制（100 对 100 时：80 步兵 + 20 炮兵）：
 //! - **守备营**（8 连）：大本营 2 连叠守 + 6 邻格各 1 连成「刺猬环」，全部停着挖壕。
@@ -16,10 +16,10 @@ use crate::engine::*;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 
-pub const ID: &str = "ai-deepseek-1214";
+pub const ID: &str = "ai-指挥链";
 /// 写这个 AI 的模型。
-pub const MODEL: &str = "DeepSeek-V4.1-Flash-1214";
-pub const NAME: &str = "ai-deepseek-1214（DeepSeek-V4.1-Flash-1214）";
+pub const MODEL: &str = "DeepSeek-V4.1-Flash";
+pub const NAME: &str = "ai-指挥链（DeepSeek-V4.1-Flash）";
 
 /// 战线在大本营前方多少列。
 const LINE_AHEAD: i32 = 16;
@@ -270,6 +270,33 @@ enum State {
 }
 
 /// 编队（指挥链上的一个节点）：师 → 旅/团/营 → 连（units 是叶子节点的连队 id）。
+/// 上级下发的默认作战策略（授权/意图），与 State（本级上报的实况）配对使用。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Policy {
+    Command,
+    Garrison,
+    HoldLine,
+    DefenceInDepth,
+    Refit,
+    Reserve,
+    Screen,
+    FireSupport,
+}
+impl Policy {
+    fn cn(self) -> &'static str {
+        match self {
+            Policy::Command => "统筹",
+            Policy::Garrison => "守备",
+            Policy::HoldLine => "固守哨位",
+            Policy::DefenceInDepth => "纵深防御",
+            Policy::Refit => "撤二线整补",
+            Policy::Reserve => "预备",
+            Policy::Screen => "只侦察",
+            Policy::FireSupport => "炮火支援",
+        }
+    }
+}
+
 struct Formation {
     name: &'static str,
     level: u8,
@@ -281,6 +308,8 @@ struct Formation {
     state: State,
     since: i32,
     anchor: Axial,
+    /// 上级下发的默认作战策略
+    policy: Policy,
     /// 已解散：不再出现在指挥链里，也不再分到人
     dissolved: bool,
     /// 本回合在出击（围歼附近之敌 / 突击敌炮兵）
@@ -320,12 +349,20 @@ pub struct Ai {
     guns: Vec<String>,
     intel: HashMap<String, Rec>,
     all_out: bool,
+    /// 反冲击目标格（本回合突破口），炮兵优先压制
+    breach_cell: Option<Axial>,
     /// 最后一次看见敌军的回合
     last_contact: i32,
     /// 指挥链：forms[0] 是师部，往下是旅/团/营，叶子节点挂着连。
     forms: Vec<Formation>,
     /// 撤出战线休整的连（兵力 < REFIT_RATIO）
     refit: Vec<String>,
+    /// 炮群行中心（带滞回：敌重心小动不重排炮位，免得炮兵一直挪窝掉壕）
+    gun_center: Option<i32>,
+    /// 全群反炮兵集火目标格（粘住不放，直到那一格的敌炮被打光/打不到，免得伤害摊到多门敌炮上谁都打不死）
+    art_target: Option<Axial>,
+    /// 炮群前出反炮兵保持到第几回合（带滞回：敌炮进射程才前出，敌炮没了/出射程后再等一会才退回去）
+    gun_fwd_until: i32,
 }
 
 impl Ai {
@@ -374,34 +411,37 @@ impl Ai {
             }
         }
 
-        // ---- 一线（4 团 × 3 营 × 4 连 = 48 个哨位）：一行一个连
-        let half = if w.rows >= 56 { 24 } else { w.rows / 3 };
+        // ---- 两道防线：前沿 12 哨位（line_col 一行一个连）+ 第二线 12 哨位（线后 3 列、行错开 1 格）
+        //      前沿被突破后第二线还在，敌人得再打穿一遍；预备营仍有 40+ 连，够排两道线。
+        let half = if w.rows >= 56 { 6 } else { w.rows / 3 }; // B: 前沿只留 12 个哨位当薄幕，其余进预备营做纵深/反冲击 // 小图(68x56)纵队太薄：48→32 个哨位，空出 16 连做预备/反冲击
         let mut rows: Vec<i32> = Vec::new();
         for r in (hq_row - half).max(1)..=(hq_row + half - 1).min(w.rows - 2) {
             rows.push(r);
         }
         rows.sort_unstable();
         rows.dedup();
-        let mut assigned: Vec<Option<String>> = vec![None; rows.len()];
+        // 第二线：行错开 1 格，盖住前沿两个相邻哨位之间的缝
+        let mut rows_b: Vec<i32> = rows.iter().map(|&r| (r + 1).clamp(1, w.rows - 2)).collect();
+        rows_b.sort_unstable();
+        rows_b.dedup();
+        let back_col = (self.line_col - fwd * 4).clamp(3, w.cols - 4);
         let mut pool = inf;
-        for k in 0..rows.len() {
-            if assigned[k].is_some() || pool.is_empty() {
-                continue;
+        for (col, rr) in [(self.line_col, &rows), (back_col, &rows_b)] {
+            for &r in rr.iter() {
+                if pool.is_empty() {
+                    break;
+                }
+                let j = (0..pool.len())
+                    .min_by_key(|&j| {
+                        (
+                            (axial_to_offset(w.units[pool[j]].pos).1 - r).abs(),
+                            w.units[pool[j]].id.clone(),
+                        )
+                    })
+                    .unwrap();
+                let i = pool.remove(j);
+                self.slots.push(Slot { pos: offset_to_axial(col, r), owner: Some(w.units[i].id.clone()) });
             }
-            let target_row = rows[k];
-            let j = (0..pool.len())
-                .min_by_key(|&j| {
-                    (
-                        (axial_to_offset(w.units[pool[j]].pos).1 - target_row).abs(),
-                        w.units[pool[j]].id.clone(),
-                    )
-                })
-                .unwrap();
-            let i = pool.remove(j);
-            assigned[k] = Some(w.units[i].id.clone());
-        }
-        for (k, r) in rows.iter().enumerate() {
-            self.slots.push(Slot { pos: offset_to_axial(self.line_col, *r), owner: assigned[k].clone() });
         }
         for i in pool {
             self.reserve.push(w.units[i].id.clone());
@@ -425,7 +465,7 @@ impl Ai {
         // ---- 指挥链：师 → 守备营 / 一~四团(各 3 营) / 侦察营×2 / 预备营 / 炮兵群
         let mk = |name: &'static str, level: u8, parent: Option<usize>, children: Vec<usize>, units: Vec<String>, anchor: Axial| {
             let full = units.len();
-            Formation { name, level, parent, children, units, full, state: State::Command, since: w.tick, anchor, dissolved: false, sortie: false }
+            Formation { name, level, parent, children, units, full, state: State::Command, since: w.tick, anchor, policy: Policy::HoldLine, dissolved: false, sortie: false }
         };
         let gar_units: Vec<String> = self.garrison.iter().chain(self.ring.iter().map(|(_, id)| id)).cloned().collect();
         let mut seg_units: Vec<Vec<String>> = vec![Vec::new(); 4];
@@ -481,6 +521,16 @@ impl Ai {
         forms.push(mk("休整营", 2, Some(0), vec![], vec![], offset_to_axial((hq_col + fwd * REFIT_AHEAD).clamp(2, w.cols - 3), hq_row)));
         forms[22].state = State::Refit;
         self.forms = forms;
+        for f in self.forms.iter_mut() {
+            f.policy = match f.name {
+                "师" => Policy::Command,
+                "守备营" => Policy::Garrison,
+                "预备营" => Policy::Reserve,
+                "炮兵群" => Policy::FireSupport,
+                "侦察一营" | "侦察二营" => Policy::Screen,
+                _ => Policy::HoldLine,
+            };
+        }
     }
 
     pub fn plan(&mut self, w: &World, me: Faction) -> Vec<Order> {
@@ -574,12 +624,36 @@ impl Ai {
             for s in self.slots.iter_mut() {
                 if let Some(id) = s.owner.clone() {
                     let safe = own_idx.get(id.as_str()).is_some_and(|&i| {
-                        !w.units.iter().any(|e| e.faction != me && e.strength > 0.0 && hex_distance(e.pos, w.units[i].pos) <= 3)
+                        !w.units.iter().any(|e| e.faction != me && e.strength > 0.0 && hex_distance(e.pos, w.units[i].pos) <= 2)
                     });
                     if weak(id.as_str()) && safe && spare > 0 {
                         spare -= 1;
                         s.owner = None;
                         self.refit.push(id);
+                    }
+                }
+            }
+            // 把「Policy=撤二线整补」的营里、3 格内无敌的哨位连也撤到休整营
+            let mut pol_refit: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for i in 10usize..22 {
+                if let Some(f) = self.forms.get(i) {
+                    if f.policy == Policy::Refit {
+                        for id in &f.units {
+                            pol_refit.insert(id.clone());
+                        }
+                    }
+                }
+            }
+            if !pol_refit.is_empty() {
+                for s in self.slots.iter_mut() {
+                    if let Some(id) = s.owner.clone() {
+                        let safe = own_idx.get(id.as_str()).is_some_and(|&i| {
+                            !w.units.iter().any(|e| e.faction != me && e.strength > 0.0 && hex_distance(e.pos, w.units[i].pos) <= 3)
+                        });
+                        if pol_refit.contains(&id) && safe {
+                            s.owner = None;
+                            self.refit.push(id);
+                        }
                     }
                 }
             }
@@ -610,8 +684,8 @@ impl Ai {
         let mut foe_cells: Vec<usize> = foe_units.keys().copied().collect();
         foe_cells.sort_unstable();
 
-        // ---- 换编/整编：每 64 回合按当前存活/位置重新分编
-        if w.tick % 64 == 0 {
+        // ---- 换编/整编 + 师/团两级编制调整：每 12 回合
+        if w.tick % 12 == 0 {
             if self.line_spacing == 0 {
                 self.line_spacing = 1;
             }
@@ -634,6 +708,7 @@ impl Ai {
                 }
                 self.refresh_org(w, me);
             }
+            self.directives();
         }
         // ---- 指挥链状态刷新（师 → 旅/团/营）
         self.update_states(w, &foe_units, &own_idx, my_hq, w.tick);
@@ -1090,16 +1165,21 @@ impl Ai {
                 }
             }
         }
-        // 其余预备队回待命点（战线后 4 列，按行分散）
-        let res_col = (self.line_col - fwd * 4).clamp(2, w.cols - 3);
-        let res_posts: [Axial; 5] = [
-            offset_to_axial(res_col, (hq_row - 10).clamp(1, w.rows - 2)),
-            offset_to_axial(res_col, (hq_row - 4).clamp(1, w.rows - 2)),
-            offset_to_axial(res_col, hq_row.clamp(1, w.rows - 2)),
-            offset_to_axial(res_col, (hq_row + 4).clamp(1, w.rows - 2)),
-            offset_to_axial(res_col, (hq_row + 10).clamp(1, w.rows - 2)),
-        ];
-        let mut used_posts = [0usize; 5];
+        // 其余预备队回待命点：线后 4~5 列铺开成一格一个连——别再 42 个连挤在 5 个格子里挨炮
+        let mut res_posts: Vec<Axial> = Vec::new();
+        for back in [4, 5] {
+            let col = (self.line_col - fwd * back).clamp(2, w.cols - 3);
+            for r in (hq_row - 10).max(1)..=(hq_row + 10).min(w.rows - 2) {
+                let p = offset_to_axial(col, r);
+                if g.cell(p).is_some_and(|c| own_cnt[c] == 0) {
+                    res_posts.push(p);
+                }
+            }
+        }
+        if res_posts.is_empty() {
+            res_posts.push(offset_to_axial((self.line_col - fwd * 4).clamp(2, w.cols - 3), hq_row.clamp(1, w.rows - 2)));
+        }
+        let mut used_posts = vec![0usize; res_posts.len()];
         for &i in &free_res {
             if decided[i] {
                 continue;
@@ -1115,6 +1195,70 @@ impl Ai {
                 let d = field_get(&mut fields, g, &foe_cnt, &zoc, &threat, p);
                 let path = route(g, d, u.pos);
                 order_go(&mut orders, u, &path);
+            }
+        }
+
+        // =============== 4.5 反冲击预备队：敌穿到我方线后 → 抽预备营最近的 4 连，凑够 >=3 方向 + 炮火压制后同时打 ===============
+        {
+            let mut breach: Option<(i32, Axial)> = None;
+            for &ec in &foe_cells {
+                let p = g.pos(ec);
+                let (pc, _) = axial_to_offset(p);
+                if (pc - self.line_col).abs() <= 1 || pc < self.line_col {
+                    let d = hex_distance(p, my_hq);
+                    if breach.is_none_or(|(bd, _)| d < bd) {
+                        breach = Some((d, p));
+                    }
+                }
+            }
+            self.breach_cell = breach.map(|(_, p)| p);
+            if let Some((_, bp)) = breach {
+                let mut cand: Vec<(i32, usize)> = Vec::new();
+                if let Some(f) = self.forms.get(8) {
+                    for id in &f.units {
+                        if let Some(&i) = own_idx.get(id.as_str()) {
+                            if !decided[i] && w.units[i].strength > 0.0 && w.units[i].kind == UnitKind::Infantry {
+                                cand.push((hex_distance(w.units[i].pos, bp), i));
+                            }
+                        }
+                    }
+                }
+                cand.sort_by_key(|&(d, _)| d);
+                let adj_own = w
+                    .units
+                    .iter()
+                    .filter(|u| u.faction == me && u.strength > 0.0 && hex_distance(u.pos, bp) == 1)
+                    .count();
+                // 3 方向夹击才是 25.2 > 防 24 的跳变：凑够就同回合压上，凑不够先就位
+                // 反冲击规模 4 → 8 连：4 连只够勉强凑 3 方向，被敌 4~6 路清格逐个吃掉。
+                let go = adj_own + cand.iter().take(8).filter(|&&(d, _)| d == 1).count() >= 3;
+                for &(d, i) in cand.iter().take(8) {
+                    let u = &w.units[i];
+                    decided[i] = true;
+                    if d == 1 {
+                        if go {
+                            order_attack(&mut orders, u, bp);
+                        } else {
+                            order_hold(&mut orders, u);
+                        }
+                    } else {
+                        let dest = bp
+                            .neighbors()
+                            .into_iter()
+                            .filter(|&b| g.cell(b).is_some_and(|c| foe_cnt[c] == 0))
+                            .min_by_key(|&b| (hex_distance(b, u.pos), axial_to_offset(b).1))
+                            .unwrap_or(bp);
+                        if dest == u.pos {
+                            if go {
+                                order_attack(&mut orders, u, bp);
+                            }
+                        } else {
+                            let dd = field_get(&mut fields, g, &foe_cnt, &zoc, &threat, dest);
+                            let path = route(g, dd, u.pos);
+                            order_go(&mut orders, u, &path);
+                        }
+                    }
+                }
             }
         }
 
@@ -1142,7 +1286,20 @@ impl Ai {
                     .map(|&c| (hex_distance(g.pos(c), u.pos), g.pos(c)))
                     .min_by_key(|&(d, _)| d);
                 let reach = if is_guard { 10 } else { 11 };
-                if let Some((d, tgt)) = near.filter(|(d, _)| *d <= reach) {
+                // 护卫连守炮：只打贴到炮群 5 格内（或贴到护卫自己 5 格内）的敌兵，别看见线前敌人就离开炮群
+                let near = if is_guard {
+                    let gun_pts: Vec<Axial> = self
+                        .guns
+                        .iter()
+                        .filter_map(|gid| own_idx.get(gid.as_str()).map(|&gi| w.units[gi].pos))
+                        .collect();
+                    near.filter(|(d, tgt)| {
+                        *d <= reach && (*d <= 5 || gun_pts.iter().any(|&gp| hex_distance(gp, *tgt) <= 5))
+                    })
+                } else {
+                    near.filter(|(d, _)| *d <= reach)
+                };
+                if let Some((d, tgt)) = near {
                     if d == 1 {
                         order_attack(&mut orders, u, tgt);
                     } else {
@@ -1183,8 +1340,19 @@ impl Ai {
             .min()
             .unwrap_or(i32::MAX);
         let _ = foe_gap;
-        let gun_back = 9;
-        let art_c = (hq_col + fwd * (self.line_col_distance().max(6) - gun_back)).clamp(2, w.cols - 3);
+        let line_dist = self.line_col_distance().max(6);
+        let fwd_c = (hq_col + fwd * (line_dist - 6)).clamp(2, w.cols - 3);
+        // 炮位默认退到线后 9 列（敌炮射程 10，线后 6 列会被敌炮点名）；
+        // 只在有目标够得着（敌炮兵或敌兵进了前出炮位射程）时才前出，带 60 回合滞回；
+        // 没目标就退回线后 9 列，免得白挨敌炮点名。
+        let art_seen = self.intel.values().any(|r| {
+            w.tick - r.tick <= 50 && (axial_to_offset(r.pos).0 - fwd_c).abs() <= ARTILLERY.range + 2
+        });
+        if art_seen {
+            self.gun_fwd_until = w.tick + 60;
+        }
+        let gun_back = if w.tick < self.gun_fwd_until { 6 } else { 9 };
+        let art_c = (hq_col + fwd * (line_dist - gun_back)).clamp(2, w.cols - 3);
         let mut sum_r = 0.0;
         let mut sum_w = 0.0;
         for e in w.units.iter().filter(|u| u.faction != me && u.strength > 0.0) {
@@ -1192,9 +1360,111 @@ impl Ai {
             sum_r += r as f64 * e.strength.max(20.0);
             sum_w += e.strength.max(20.0);
         }
-        let focus_row = if sum_w > 0.0 { (sum_r / sum_w).round() as i32 } else { hq_row };
+        let raw_focus_row = if sum_w > 0.0 { (sum_r / sum_w).round() as i32 } else { hq_row };
+        // 滞回：敌重心挪不到 4 行就不重排炮位（否则每回合重算 → 炮一直挪窝、掉壕掉展开）
+        let focus_row = match self.gun_center {
+            Some(old) if (raw_focus_row - old).abs() < 4 => old,
+            _ => {
+                self.gun_center = Some(raw_focus_row);
+                raw_focus_row
+            }
+        };
         let gun_n = self.guns.len() as i32;
-        let mut remaining: HashMap<usize, f64> = HashMap::new();
+                // 被 2+ 路贴着的哨位格旁的敌人 = 本回合大概率要冲的突击群，炮兵优先压制
+        let mut hot: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        for sl in &self.slots {
+            let adj: Vec<usize> = sl
+                .pos
+                .neighbors()
+                .into_iter()
+                .filter_map(|p| g.cell(p))
+                .filter(|&c| foe_cnt[c] > 0)
+                .collect();
+            if adj.len() >= 2 {
+                for c in adj {
+                    hot.insert(c);
+                }
+            }
+        }
+        // 集中炮火：全体炮兵打同一个目标 —— 选「贴着我方哨位、或贴线 1~3 格内集结的敌步兵堆」里最厚的
+        let focus_cell: Option<Axial> = {
+            let mut cand: Option<(f64, Axial)> = None;
+            for &ec in &foe_cells {
+                let epos = g.pos(ec);
+                let units = &foe_units[&ec];
+                let mut sc: f64 = units.iter().map(|&k| w.units[k].strength.max(0.0)).sum();
+                let col = axial_to_offset(epos).0;
+                let line_d = (col - self.line_col) * fwd; // >0 在战线前（敌侧）
+                let inf_n = units.iter().filter(|&&k| w.units[k].kind == UnitKind::Infantry).count();
+                let cluster = epos
+                    .neighbors()
+                    .into_iter()
+                    .filter(|&p| g.cell(p).is_some_and(|c| foe_cnt[c] > 0))
+                    .count();
+                if self.slots.iter().any(|sl| hex_distance(sl.pos, epos) <= 1) {
+                    sc += 120.0;
+                }
+                // 线前火力拦阻：贴线 1~3 格内的敌步兵堆（尤其是几路攒在一起的集结格）优先集火
+                if line_d >= 1 && line_d <= 3 && inf_n > 0 {
+                    sc += 30.0 + 12.0 * units.len() as f64 + 8.0 * cluster as f64;
+                }
+                if cand.is_none_or(|(b, _)| sc > b) {
+                    cand = Some((sc, epos));
+                }
+            }
+            cand.map(|(_, p)| p)
+        };
+        // 全群反炮兵集火：射程内出现敌炮兵格时，所有能打到的炮都打同一格（先把敌炮打废），不挑步兵堆。
+        // 目标粘住不放（art_target），直到格内敌炮被打光/打不到；选「格内敌炮兵力最高、能打到的炮最多、离战线最近」的。
+        let art_focus: Option<Axial> = {
+            let reach_of = |epos: Axial| -> usize {
+                self.guns
+                    .iter()
+                    .filter(|id| {
+                        own_idx.get(id.as_str()).is_some_and(|&gi| {
+                            let d = hex_distance(w.units[gi].pos, epos);
+                            d >= 2 && d <= ARTILLERY.range
+                        })
+                    })
+                    .count()
+            };
+            let mut cand: Option<(f64, Axial)> = None;
+            for &ec in &foe_cells {
+                let units = &foe_units[&ec];
+                let art_str: f64 = units
+                    .iter()
+                    .filter(|&&k| w.units[k].kind == UnitKind::Artillery)
+                    .map(|&k| w.units[k].strength.max(0.0))
+                    .sum();
+                if art_str <= 0.0 {
+                    continue;
+                }
+                let epos = g.pos(ec);
+                let reach = reach_of(epos);
+                if reach == 0 {
+                    continue;
+                }
+                let col = axial_to_offset(epos).0;
+                let near_line = (col - self.line_col).abs();
+                let mut sc = reach as f64 * 5.0 + art_str * 3.0 - near_line as f64;
+                if self.art_target == Some(epos) {
+                    sc += 1000.0; // 粘住上一回合的反炮兵目标
+                }
+                if std::env::var("DS_ART_DBG").is_ok() && w.tick % 50 == 0 {
+                    eprintln!(
+                        "[dbg t{}] art cell {:?} art_str={:.0} reach={} near_line={} sc={:.0}",
+                        w.tick, axial_to_offset(epos), art_str, reach, near_line, sc
+                    );
+                }
+                if cand.is_none_or(|(b, _)| sc > b) {
+                    cand = Some((sc, epos));
+                }
+            }
+            let out = cand.map(|(_, p)| p);
+            self.art_target = out;
+            out
+        };
+let mut remaining: HashMap<usize, f64> = HashMap::new();
         let mut bombarded: HashMap<Axial, i32> = HashMap::new();
         let mut any_bombard = false;
         for (gk, id) in self.guns.clone().iter().enumerate() {
@@ -1262,6 +1532,25 @@ impl Ai {
                 if self.slots.iter().any(|s| hex_distance(s.pos, epos) <= 1) {
                     sc += 18.0;
                 }
+                // 线前火力拦阻：贴线 1~3 格内的敌步兵堆（集结格）优先拦阻射击
+                let line_d = (axial_to_offset(epos).0 - self.line_col) * fwd;
+                if line_d >= 1 && line_d <= 3 {
+                    let inf_n = units.iter().filter(|&&k| w.units[k].kind == UnitKind::Infantry).count();
+                    let cluster = epos
+                        .neighbors()
+                        .into_iter()
+                        .filter(|&p| g.cell(p).is_some_and(|c| foe_cnt[c] > 0))
+                        .count();
+                    if inf_n > 0 {
+                        sc += 20.0 + 8.0 * (units.len().saturating_sub(1)) as f64 + 8.0 * cluster as f64;
+                    }
+                }
+                if hot.contains(&ec) {
+                    sc += 35.0;
+                }
+                if self.breach_cell == Some(epos) {
+                    sc += 60.0;
+                }
                 if bombarded.contains_key(&epos) {
                     sc *= FOCUS_MULT;
                 }
@@ -1270,6 +1559,41 @@ impl Ai {
                 }
                 if best.is_none_or(|(b, _)| sc > b) {
                     best = Some((sc, epos));
+                }
+            }
+            // 敌炮兵优先：射程内有敌炮兵格时不集火（集火 target 是步兵堆，会放着敌炮不管，被反炮兵打光）
+            let best_is_art = best.is_some_and(|(_, t)| {
+                g.cell(t).is_some_and(|c| foe_units.get(&c).is_some_and(|v| v.iter().any(|&k| w.units[k].kind == UnitKind::Artillery)))
+            });
+            let best = match (focus_cell, best) {
+                (Some(fc), _) if !best_is_art && {
+                    let d = hex_distance(u.pos, fc);
+                    d >= 2 && d <= ARTILLERY.range
+                } =>
+                {
+                    Some((1.0, fc))
+                }
+                (_, b) => b,
+            };
+            // 全群反炮兵集火优先：能打到选定的敌炮格就打它，跳过集火/挑堆逻辑
+            let best = match art_focus {
+                Some(af) if {
+                    let d = hex_distance(u.pos, af);
+                    d >= 2 && d <= ARTILLERY.range
+                } =>
+                {
+                    Some((1.0, af))
+                }
+                _ => best,
+            };
+            if std::env::var("DS_ART_DBG").is_ok() && w.tick % 50 == 0 {
+                if let Some((_, t)) = best {
+                    eprintln!(
+                        "[dbg t{}] gun {} pos {:?} -> target {:?} art_focus={:?}",
+                        w.tick, u.id, axial_to_offset(u.pos), axial_to_offset(t), art_focus.map(axial_to_offset)
+                    );
+                } else {
+                    eprintln!("[dbg t{}] gun {} pos {:?} -> none art_focus={:?}", w.tick, u.id, axial_to_offset(u.pos), art_focus.map(axial_to_offset));
                 }
             }
             if let Some((_, target)) = best {
@@ -1323,7 +1647,8 @@ impl Ai {
                 let prow = (focus_row - gun_n / 2 + gk as i32).clamp(1, w.rows - 2);
                 let pcol = if gk % 2 == 0 { art_c } else { (art_c + fwd).clamp(2, w.cols - 3) };
                 let post = offset_to_axial(pcol, prow);
-                if u.pos == post {
+                if u.pos == post || (u.deployed() && hex_distance(u.pos, post) <= 2) {
+                    // 已展开且炮位就在脚边：别为 1~2 格挪窝（挪一步就掉展开、掉所在格工事）
                     order_hold(&mut orders, u);
                 } else {
                     let d = field_get(&mut fields, g, &foe_cnt, &zoc, &threat, post);
@@ -1427,8 +1752,45 @@ impl Ai {
             .filter(|u| u.faction == me && u.strength > 0.0 && u.kind == UnitKind::Infantry && !used.contains(&u.id))
             .map(|u| u.id.clone())
             .collect();
+        // 炮兵营护卫连：从预备营抽 2 个步兵连（缺编时补），编进 gun_guard 就不算预备营
+        let rest_set: std::collections::HashSet<String> = rest.iter().cloned().collect();
+        let mut guard: Vec<String> = self.gun_guard.iter().filter(|id| rest_set.contains(*id)).cloned().collect();
+        guard.truncate(2);
+        let mut remain: Vec<String> = rest.iter().filter(|id| !guard.contains(*id)).cloned().collect();
+        if guard.len() < 2 && !remain.is_empty() {
+            let gun_pos: Vec<Axial> = self
+                .guns
+                .iter()
+                .filter_map(|id| w.units.iter().find(|u| &u.id == id && u.strength > 0.0).map(|u| u.pos))
+                .collect();
+            let center = if gun_pos.is_empty() {
+                self.my_hq
+            } else {
+                let pts: Vec<(i32, i32)> = gun_pos.iter().map(|p| axial_to_offset(*p)).collect();
+                offset_to_axial(
+                    pts.iter().map(|p| p.0).sum::<i32>() / pts.len() as i32,
+                    pts.iter().map(|p| p.1).sum::<i32>() / pts.len() as i32,
+                )
+            };
+            while guard.len() < 2 && !remain.is_empty() {
+                let k = remain
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(k, id)| {
+                        w.units
+                            .iter()
+                            .find(|u| &u.id == *id)
+                            .map(|u| (hex_distance(u.pos, center), *k))
+                            .unwrap_or((999, *k))
+                    })
+                    .map(|(k, _)| k)
+                    .unwrap();
+                guard.push(remain.remove(k));
+            }
+        }
+        self.gun_guard = guard;
         if let Some(f) = self.forms.get_mut(8) {
-            f.units = rest;
+            f.units = remain;
         }
     }
 
@@ -1486,7 +1848,7 @@ impl Ai {
             let mut acc = [0i32; 4]; // 步活, 步编, 炮活, 炮编
             tally(f, forms, w, &mut acc);
             out.push_str(&format!(
-                "{}{} (L{},上级{:?}) [{}] 步{}/{} 炮{}/{} 锚点({},{})\n",
+                "{}{} (L{},上级{:?}) [{}] 步{}/{} 炮{}/{} 锚点({},{}) 策略={}\n",
                 "  ".repeat(depth),
                 f.name,
                 f.level,
@@ -1494,7 +1856,8 @@ impl Ai {
                 if f.sortie { "出击" } else { Ai::state_cn(f.state) },
                 acc[0], acc[1], acc[2], acc[3],
                 axial_to_offset(f.anchor).0,
-                axial_to_offset(f.anchor).1
+                axial_to_offset(f.anchor).1,
+                f.policy.cn()
             ));
             for &c in &f.children {
                 if c < forms.len() {
@@ -1507,6 +1870,55 @@ impl Ai {
             walk(&self.forms, 0, 0, w, &mut out);
         }
         out
+    }
+
+    /// 师部/团部每 12 回合的编制调整与默认策略下发：
+    /// 团部：残营（<=1 连）并入最大的兄弟营；给营下默认策略；给团下策略。
+    /// 师部：预备营策略；预备营空 → 师转纵深防御。
+    fn directives(&mut self) {
+        for k in 0..4usize {
+            let kids = [10 + 3 * k, 11 + 3 * k, 12 + 3 * k];
+            let big = *kids
+                .iter()
+                .max_by_key(|&&i| self.forms.get(i).map(|f| f.units.len()).unwrap_or(0))
+                .unwrap();
+            for &i in &kids {
+                if i == big {
+                    continue;
+                }
+                let n = self.forms.get(i).map(|f| f.units.len()).unwrap_or(0);
+                if n <= 1 {
+                    let mv: Vec<String> = self.forms.get(i).map(|f| f.units.clone()).unwrap_or_default();
+                    if let Some(f) = self.forms.get_mut(i) {
+                        f.units.clear();
+                    }
+                    if let Some(f) = self.forms.get_mut(big) {
+                        f.units.extend(mv);
+                    }
+                }
+            }
+            let res_n = self.forms.get(8).map(|f| f.units.len()).unwrap_or(0);
+            for &i in &kids {
+                let (n, _full) = self.forms.get(i).map(|f| (f.units.len(), f.full.max(1))).unwrap_or((0, 1));
+                // 收紧：只在这营被打剩 <=2 连、且预备营还有 >=3 连能顶上时才撤二线整补
+                let pol = if n <= 2 && res_n >= 3 { Policy::Refit } else { Policy::HoldLine };
+                if let Some(f) = self.forms.get_mut(i) {
+                    f.policy = pol;
+                }
+            }
+            let tot: usize = kids.iter().map(|&i| self.forms.get(i).map(|f| f.units.len()).unwrap_or(0)).sum();
+            let pol = if tot * 2 < 12 * 2 { Policy::Refit } else { Policy::HoldLine };
+            if let Some(f) = self.forms.get_mut(2 + k) {
+                f.policy = pol;
+            }
+        }
+        let res_n = self.forms.get(8).map(|f| f.units.len()).unwrap_or(0);
+        if let Some(f) = self.forms.get_mut(8) {
+            f.policy = if res_n == 0 { Policy::Refit } else { Policy::Reserve };
+        }
+        if let Some(f) = self.forms.get_mut(0) {
+            f.policy = if res_n == 0 { Policy::DefenceInDepth } else { Policy::Command };
+        }
     }
 
     fn set_state(&mut self, idx: usize, st: State, tick: i32) {

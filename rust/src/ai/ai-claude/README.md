@@ -63,7 +63,7 @@
 
 **循环赛**（`lab_tournament --focus ai-claude --games 3 --max-ticks 3000`，11 家，60 局）：98%（59-1-0，其中 17 局攻占大本营），出招 0.47 ms/回合。只输 ai-gemini 1 局。
 
-| 对手 | ai-gemini | ai-gpt | ai-hermes | ai-deepseek-1214 | hard | spearhead | recon | medium | dispersed | easy |
+| 对手 | ai-gemini | ai-gpt | ai-hermes | ai-指挥链 | hard | spearhead | recon | medium | dispersed | easy |
 |---|---|---|---|---|---|---|---|---|---|---|
 | 胜-负-平 | 5-1-0 | 6-0-0 | 6-0-0 | 6-0-0 | 6-0-0 | 6-0-0 | 6-0-0 | 6-0-0 | 6-0-0 | 6-0-0 |
 

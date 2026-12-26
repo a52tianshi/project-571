@@ -13,7 +13,7 @@
 | [ai-gpt/](./ai-gpt/) | `ai-gpt` | ai-gpt（gpt-6.2-sol） | 擂台选手 |
 | [ai-gemini/](./ai-gemini/) | `ai-gemini` | ai-gemini（Gemini 4 Carbon） | 擂台选手 |
 | [ai-hermes/](./ai-hermes/) | `ai-hermes` | ai-hermes（DeepSeek V4.1 Flash） | 擂台选手 |
-| [ai-deepseek-1214/](./ai-deepseek-1214/) | `ai-deepseek-1214` | ai-deepseek-1214（DeepSeek-V4.1-Flash-1214） | 擂台选手（编队整编派，独立实现） |
+| [ai-指挥链/](./ai-指挥链/) | `ai-指挥链`（旧 ID `ai-指挥链` 仍认） | ai-指挥链（DeepSeek-V4.1-Flash） | 擂台选手（编队整编派，独立实现） |
 
 擂台选手的旧 ID `lab-claude` / `lab-gpt` / `lab-gemini` / `lab-hermes` 仍然认。界面下拉框只列初级 / 中级 / 高级三档，其它 AI 用 ID 选。
 
@@ -40,7 +40,7 @@
 
 复现：`cd rust && cargo run --release --example lab_tournament -- --games 3 --max-ticks 3000 --players ai-hermes,ai-claude,ai-gpt,ai-gemini,hard,recon,medium,easy,spearhead,dispersed`
 
-2026-12-25 加入第十一家 `ai-deepseek-1214`（DeepSeek-V4.1-Flash-1214，编队整编派独立实现）后复跑同配置（11 家、330 局）：当前快跑 60 局涉及本 AI 时 **68%（27-5-28）排第 2**（ai-gemini 75% 第 1），对 hermes/gpt/claude/hard 以平局为主。
+2026-12-25 加入第十一家 `ai-指挥链`（DeepSeek-V4.1-Flash，编队整编派独立实现）后复跑同配置（11 家、330 局）：当前快跑 60 局涉及本 AI 时 **68%（27-5-28）排第 2**（ai-gemini 75% 第 1），对 hermes/gpt/claude/hard 以平局为主。
 
 ## 代码怎么组织
 
