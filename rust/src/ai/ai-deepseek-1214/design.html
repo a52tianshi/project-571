@@ -80,7 +80,18 @@
 <p class="mut">各版对比（7 局每边）：v6：gpt 0-7-7、gemini 0-6-8、claude 0-0-14、recon 12-1-1、hermes 11-0-3、hard 13-0-1、内置 4 家全 14-0-0。
 v7：gpt 0-13-1、gemini 3-11-0、claude/recon/hermes 0-0-14、hard 及内置 4 家 14-0-0。</p>
 
-<h2>6. 复现</h2>
+<h2>6. 师/团两级编制调整 + Policy（默认作战策略）</h2>
+<div class="card">
+<p>在 State（上报实况）之上加了 Policy（上级下发的默认策略）：
+统筹 / 守备 / 固守哨位 / 纵深防御 / 撤二线整补 / 预备 / 只侦察 / 炮火支援。
+每 12 回合：团部重切 3 营 + 残营（≤1 连）并入最大兄弟营 + 给营下策略；师部调预备营/师策略。
+指挥链每行末尾多一列 <code>策略=…</code>。</p>
+<p><b>营级策略小实验</b>（<code>rust/examples/bn_eval.rs</code>，1 营=4 步+1 炮，12 策略两两，264 局）：
+整补 82% &gt; 炮火协同 61% &gt; 弹性防御/迟滞撤退/侦察/屏护炮兵 55% &gt; 固守哨位/反冲击/伏击 43% &gt; 刺猬/渗透/集火3方向 36%。
+保留意见：实验没有夺城/大本营目标，谁前进谁吃炮，「站住不动」占便宜；且 policy 目前只写数据、出招逻辑还没读它（配对跑分与加之前相同）。</p>
+</div>
+
+<h2>7. 复现</h2>
 <pre>cd rust
 cargo run --release --example lab_tournament -- --games 7 --max-ticks 3000 \
   --players ai-deepseek-1214,ai-hermes,ai-claude,ai-gpt,ai-gemini,hard,recon,medium,easy,spearhead,dispersed \

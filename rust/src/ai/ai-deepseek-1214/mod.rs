@@ -270,6 +270,33 @@ enum State {
 }
 
 /// 编队（指挥链上的一个节点）：师 → 旅/团/营 → 连（units 是叶子节点的连队 id）。
+/// 上级下发的默认作战策略（授权/意图），与 State（本级上报的实况）配对使用。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Policy {
+    Command,
+    Garrison,
+    HoldLine,
+    DefenceInDepth,
+    Refit,
+    Reserve,
+    Screen,
+    FireSupport,
+}
+impl Policy {
+    fn cn(self) -> &'static str {
+        match self {
+            Policy::Command => "统筹",
+            Policy::Garrison => "守备",
+            Policy::HoldLine => "固守哨位",
+            Policy::DefenceInDepth => "纵深防御",
+            Policy::Refit => "撤二线整补",
+            Policy::Reserve => "预备",
+            Policy::Screen => "只侦察",
+            Policy::FireSupport => "炮火支援",
+        }
+    }
+}
+
 struct Formation {
     name: &'static str,
     level: u8,
@@ -281,6 +308,8 @@ struct Formation {
     state: State,
     since: i32,
     anchor: Axial,
+    /// 上级下发的默认作战策略
+    policy: Policy,
     /// 已解散：不再出现在指挥链里，也不再分到人
     dissolved: bool,
     /// 本回合在出击（围歼附近之敌 / 突击敌炮兵）
@@ -375,7 +404,7 @@ impl Ai {
         }
 
         // ---- 一线（4 团 × 3 营 × 4 连 = 48 个哨位）：一行一个连
-        let half = if w.rows >= 56 { 24 } else { w.rows / 3 };
+        let half = if w.rows >= 56 { 16 } else { w.rows / 3 }; // 小图(68x56)纵队太薄：48→32 个哨位，空出 16 连做预备/反冲击
         let mut rows: Vec<i32> = Vec::new();
         for r in (hq_row - half).max(1)..=(hq_row + half - 1).min(w.rows - 2) {
             rows.push(r);
@@ -425,7 +454,7 @@ impl Ai {
         // ---- 指挥链：师 → 守备营 / 一~四团(各 3 营) / 侦察营×2 / 预备营 / 炮兵群
         let mk = |name: &'static str, level: u8, parent: Option<usize>, children: Vec<usize>, units: Vec<String>, anchor: Axial| {
             let full = units.len();
-            Formation { name, level, parent, children, units, full, state: State::Command, since: w.tick, anchor, dissolved: false, sortie: false }
+            Formation { name, level, parent, children, units, full, state: State::Command, since: w.tick, anchor, policy: Policy::HoldLine, dissolved: false, sortie: false }
         };
         let gar_units: Vec<String> = self.garrison.iter().chain(self.ring.iter().map(|(_, id)| id)).cloned().collect();
         let mut seg_units: Vec<Vec<String>> = vec![Vec::new(); 4];
@@ -481,6 +510,16 @@ impl Ai {
         forms.push(mk("休整营", 2, Some(0), vec![], vec![], offset_to_axial((hq_col + fwd * REFIT_AHEAD).clamp(2, w.cols - 3), hq_row)));
         forms[22].state = State::Refit;
         self.forms = forms;
+        for f in self.forms.iter_mut() {
+            f.policy = match f.name {
+                "师" => Policy::Command,
+                "守备营" => Policy::Garrison,
+                "预备营" => Policy::Reserve,
+                "炮兵群" => Policy::FireSupport,
+                "侦察一营" | "侦察二营" => Policy::Screen,
+                _ => Policy::HoldLine,
+            };
+        }
     }
 
     pub fn plan(&mut self, w: &World, me: Faction) -> Vec<Order> {
@@ -610,8 +649,8 @@ impl Ai {
         let mut foe_cells: Vec<usize> = foe_units.keys().copied().collect();
         foe_cells.sort_unstable();
 
-        // ---- 换编/整编：每 64 回合按当前存活/位置重新分编
-        if w.tick % 64 == 0 {
+        // ---- 换编/整编 + 师/团两级编制调整：每 12 回合
+        if w.tick % 12 == 0 {
             if self.line_spacing == 0 {
                 self.line_spacing = 1;
             }
@@ -634,6 +673,7 @@ impl Ai {
                 }
                 self.refresh_org(w, me);
             }
+            self.directives();
         }
         // ---- 指挥链状态刷新（师 → 旅/团/营）
         self.update_states(w, &foe_units, &own_idx, my_hq, w.tick);
@@ -1194,7 +1234,23 @@ impl Ai {
         }
         let focus_row = if sum_w > 0.0 { (sum_r / sum_w).round() as i32 } else { hq_row };
         let gun_n = self.guns.len() as i32;
-        let mut remaining: HashMap<usize, f64> = HashMap::new();
+                // 被 2+ 路贴着的哨位格旁的敌人 = 本回合大概率要冲的突击群，炮兵优先压制
+        let mut hot: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        for sl in &self.slots {
+            let adj: Vec<usize> = sl
+                .pos
+                .neighbors()
+                .into_iter()
+                .filter_map(|p| g.cell(p))
+                .filter(|&c| foe_cnt[c] > 0)
+                .collect();
+            if adj.len() >= 2 {
+                for c in adj {
+                    hot.insert(c);
+                }
+            }
+        }
+let mut remaining: HashMap<usize, f64> = HashMap::new();
         let mut bombarded: HashMap<Axial, i32> = HashMap::new();
         let mut any_bombard = false;
         for (gk, id) in self.guns.clone().iter().enumerate() {
@@ -1261,6 +1317,9 @@ impl Ai {
                 }
                 if self.slots.iter().any(|s| hex_distance(s.pos, epos) <= 1) {
                     sc += 18.0;
+                }
+                if hot.contains(&ec) {
+                    sc += 35.0;
                 }
                 if bombarded.contains_key(&epos) {
                     sc *= FOCUS_MULT;
@@ -1486,7 +1545,7 @@ impl Ai {
             let mut acc = [0i32; 4]; // 步活, 步编, 炮活, 炮编
             tally(f, forms, w, &mut acc);
             out.push_str(&format!(
-                "{}{} (L{},上级{:?}) [{}] 步{}/{} 炮{}/{} 锚点({},{})\n",
+                "{}{} (L{},上级{:?}) [{}] 步{}/{} 炮{}/{} 锚点({},{}) 策略={}\n",
                 "  ".repeat(depth),
                 f.name,
                 f.level,
@@ -1494,7 +1553,8 @@ impl Ai {
                 if f.sortie { "出击" } else { Ai::state_cn(f.state) },
                 acc[0], acc[1], acc[2], acc[3],
                 axial_to_offset(f.anchor).0,
-                axial_to_offset(f.anchor).1
+                axial_to_offset(f.anchor).1,
+                f.policy.cn()
             ));
             for &c in &f.children {
                 if c < forms.len() {
@@ -1507,6 +1567,53 @@ impl Ai {
             walk(&self.forms, 0, 0, w, &mut out);
         }
         out
+    }
+
+    /// 师部/团部每 12 回合的编制调整与默认策略下发：
+    /// 团部：残营（<=1 连）并入最大的兄弟营；给营下默认策略；给团下策略。
+    /// 师部：预备营策略；预备营空 → 师转纵深防御。
+    fn directives(&mut self) {
+        for k in 0..4usize {
+            let kids = [10 + 3 * k, 11 + 3 * k, 12 + 3 * k];
+            let big = *kids
+                .iter()
+                .max_by_key(|&&i| self.forms.get(i).map(|f| f.units.len()).unwrap_or(0))
+                .unwrap();
+            for &i in &kids {
+                if i == big {
+                    continue;
+                }
+                let n = self.forms.get(i).map(|f| f.units.len()).unwrap_or(0);
+                if n <= 1 {
+                    let mv: Vec<String> = self.forms.get(i).map(|f| f.units.clone()).unwrap_or_default();
+                    if let Some(f) = self.forms.get_mut(i) {
+                        f.units.clear();
+                    }
+                    if let Some(f) = self.forms.get_mut(big) {
+                        f.units.extend(mv);
+                    }
+                }
+            }
+            for &i in &kids {
+                let (n, full) = self.forms.get(i).map(|f| (f.units.len(), f.full.max(1))).unwrap_or((0, 1));
+                let pol = if n * 2 < full { Policy::Refit } else { Policy::HoldLine };
+                if let Some(f) = self.forms.get_mut(i) {
+                    f.policy = pol;
+                }
+            }
+            let tot: usize = kids.iter().map(|&i| self.forms.get(i).map(|f| f.units.len()).unwrap_or(0)).sum();
+            let pol = if tot * 2 < 12 * 2 { Policy::Refit } else { Policy::HoldLine };
+            if let Some(f) = self.forms.get_mut(2 + k) {
+                f.policy = pol;
+            }
+        }
+        let res_n = self.forms.get(8).map(|f| f.units.len()).unwrap_or(0);
+        if let Some(f) = self.forms.get_mut(8) {
+            f.policy = if res_n == 0 { Policy::Refit } else { Policy::Reserve };
+        }
+        if let Some(f) = self.forms.get_mut(0) {
+            f.policy = if res_n == 0 { Policy::DefenceInDepth } else { Policy::Command };
+        }
     }
 
     fn set_state(&mut self, idx: usize, st: State, tick: i32) {

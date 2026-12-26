@@ -1,0 +1,213 @@
+//! 营级策略小实验场：小地图上 1 营（4 步 + 1 炮）对 1 营，12 种预置策略两两循环，看胜率排名。
+//! 用法：cargo run --release --no-default-features --example bn_eval
+use project571_rs::engine::*;
+
+pub const POLICIES: [&str; 12] = [
+    "固守哨位", "弹性防御", "反冲击", "刺猬", "伏击", "迟滞撤退", "侦察", "渗透", "集火3方向", "屏护炮兵", "整补", "炮火协同",
+];
+
+fn mk(id: &str, f: Faction, k: UnitKind, c: i32, r: i32) -> Unit {
+    Unit {
+        id: id.into(), name: id.into(), faction: f, kind: k, pos: offset_to_axial(c, r), strength: 100.0, morale: 100.0,
+        path: vec![], bombard_target: None, move_progress: 0, move_required: 0, attack_penalty: 1.0,
+        entrench: 0, dug_ticks: 0, still: 0,
+    }
+}
+
+fn setup(seed: u64) -> World {
+    let mut w = World::new_scaled_seeded(GameMode::Pve, Doctrine::Spearhead, Doctrine::Spearhead, 10, seed, seed + 7);
+    w.units.clear();
+    let cb = (w.cols * 30 / 100).max(2);
+    let cr = (w.cols * 70 / 100).min(w.cols - 3);
+    for k in 0..4 {
+        let r = (w.rows / 2 - 2 + k).clamp(1, w.rows - 2);
+        w.units.push(mk(&format!("b-inf-{k}"), Faction::Blue, UnitKind::Infantry, cb, r));
+        w.units.push(mk(&format!("r-inf-{k}"), Faction::Red, UnitKind::Infantry, cr, r));
+    }
+    w.units.push(mk("b-art-0", Faction::Blue, UnitKind::Artillery, cb - 4, w.rows / 2));
+    w.units.push(mk("r-art-0", Faction::Red, UnitKind::Artillery, cr + 4, w.rows / 2));
+    w.rebuild_occupancy();
+    w
+}
+
+fn centroid(ps: &[Axial]) -> (i32, i32) {
+    let (mut c, mut r) = (0, 0);
+    for &p in ps {
+        let (a, b) = axial_to_offset(p);
+        c += a;
+        r += b;
+    }
+    (c / ps.len().max(1) as i32, r / ps.len().max(1) as i32)
+}
+
+fn orders_for(w: &World, me: Faction, pol: usize) -> Vec<Order> {
+    let foe = me.enemy();
+    let inf: Vec<&Unit> = w.units.iter().filter(|u| u.faction == me && u.kind == UnitKind::Infantry && u.strength > 0.0).collect();
+    let art: Vec<&Unit> = w.units.iter().filter(|u| u.faction == me && u.kind == UnitKind::Artillery && u.strength > 0.0).collect();
+    let foes: Vec<&Unit> = w.units.iter().filter(|u| u.faction == foe && u.strength > 0.0).collect();
+    let mut out = vec![];
+    if inf.is_empty() || foes.is_empty() {
+        return out;
+    }
+    let (ic, ir) = centroid(&inf.iter().map(|u| u.pos).collect::<Vec<_>>());
+    let dir = if axial_to_offset(inf[0].pos).0 < axial_to_offset(foes[0].pos).0 { 1 } else { -1 };
+    // 炮兵统一策略：射程内挑敌堆最多的一格炮击；没有目标就退到己方步兵后 8 列
+    for a in &art {
+        let mut best: Option<(f64, Axial)> = None;
+        for e in &foes {
+            let d = hex_distance(a.pos, e.pos);
+            if d < 2 || d > 10 {
+                continue;
+            }
+            let s: f64 = foe_cell(w, e.pos).iter().map(|u| u.strength).sum();
+            if best.is_none_or(|(b, _)| s > b) {
+                best = Some((s, e.pos));
+            }
+        }
+        match best {
+            Some((_, tgt)) => out.push(Order { unit: a.id.clone(), bombard: Some(tgt), ..Default::default() }),
+            None => {
+                let (ac, ar) = axial_to_offset(a.pos);
+                let post = offset_to_axial((ac - dir * 8).clamp(1, w.cols - 2), ar);
+                if a.pos != post {
+                    out.push(Order { unit: a.id.clone(), move_to: Some(post), ..Default::default() });
+                } else {
+                    out.push(Order { unit: a.id.clone(), hold: true, ..Default::default() });
+                }
+            }
+        }
+    }
+    // 步兵按策略
+    for (k, u) in inf.iter().enumerate() {
+        let near = foes.iter().min_by_key(|e| hex_distance(e.pos, u.pos)).unwrap();
+        let d = hex_distance(near.pos, u.pos);
+        let (uc, ur) = axial_to_offset(u.pos);
+        let mut target: Option<Axial> = None;
+        let mut hold = false;
+        match pol {
+            0 => { // 固守哨位
+                if d <= 1 { target = Some(near.pos); } else { hold = true; }
+            }
+            1 => { // 弹性防御：贴脸打，2~3 格退一格
+                if d <= 1 { target = Some(near.pos); }
+                else if d <= 3 { target = Some(offset_to_axial((uc - dir).clamp(1, w.cols - 2), ur)); }
+                else { hold = true; }
+            }
+            2 => { // 反冲击
+                if d <= 5 { target = Some(near.pos); } else { hold = true; }
+            }
+            3 => { // 刺猬：往营中心叠
+                let c = offset_to_axial(ic, ir);
+                if u.pos != c && d > 1 { target = Some(c); } else if d <= 1 { target = Some(near.pos); } else { hold = true; }
+            }
+            4 => { // 伏击：不动，进来才打
+                if d <= 1 { target = Some(near.pos); } else { hold = true; }
+            }
+            5 => { // 迟滞撤退
+                if d <= 1 { target = Some(near.pos); }
+                else if d <= 6 { target = Some(offset_to_axial((uc - dir).clamp(1, w.cols - 2), ur)); }
+                else { hold = true; }
+            }
+            6 => { // 侦察：敌近 5 就退
+                if d <= 5 { target = Some(offset_to_axial((uc - dir * 2).clamp(1, w.cols - 2), ur)); } else { hold = true; }
+            }
+            7 => { // 渗透：沿边绕到敌后
+                let (ec, _) = axial_to_offset(near.pos);
+                let lane = if ur < w.rows / 2 { 2 } else { w.rows - 3 };
+                if (uc - ec).abs() <= 3 { target = Some(near.pos); }
+                else if ur != lane { target = Some(offset_to_axial(uc, lane)); }
+                else { target = Some(offset_to_axial((ec + dir * 3).clamp(1, w.cols - 2), lane)); }
+            }
+            8 => { // 集火 3 方向：每连去一个不同的相邻格
+                let nbs = near.pos.neighbors();
+                let pick = nbs[(k * 2) % 6];
+                let (pc, pr) = axial_to_offset(pick);
+                target = Some(offset_to_axial(pc.clamp(1, w.cols - 2), pr.clamp(1, w.rows - 2)));
+            }
+            9 => { // 屏护炮兵：贴着炮站，敌近 4 就打
+                if let Some(a) = art.first() {
+                    if hex_distance(near.pos, a.pos) <= 4 { target = Some(near.pos); }
+                    else if hex_distance(u.pos, a.pos) > 1 {
+                        let (ac, ar) = axial_to_offset(a.pos);
+                        target = Some(offset_to_axial(ac.clamp(1, w.cols - 2), (ar + (k as i32 - 2)).clamp(1, w.rows - 2)));
+                    } else { hold = true; }
+                } else { hold = true; }
+            }
+            10 => { // 整补：退回后方
+                let post = offset_to_axial((ic - dir * 4).clamp(1, w.cols - 2), ir);
+                if u.pos != post { target = Some(post); } else { hold = true; }
+            }
+            _ => { // 炮火协同：等炮击该格再上；简化：贴脸才打，否则向敌靠近 2 格
+                if d <= 2 { target = Some(near.pos); }
+                else { target = Some(offset_to_axial((uc + dir).clamp(1, w.cols - 2), ur)); }
+            }
+        }
+        if let Some(t) = target {
+            out.push(Order { unit: u.id.clone(), move_to: Some(t), ..Default::default() });
+        } else if hold {
+            out.push(Order { unit: u.id.clone(), hold: true, ..Default::default() });
+        }
+    }
+    out
+}
+
+fn foe_cell<'a>(w: &'a World, p: Axial) -> Vec<&'a Unit> {
+    w.units.iter().filter(|u| u.pos == p && u.strength > 0.0).collect()
+}
+
+/// 返回 Some(winner) 或 None（平，按剩余兵力判）
+fn play(pol_b: usize, pol_r: usize, seed: u64) -> Option<bool> {
+    let mut w = setup(seed);
+    let mut t = 0;
+    while t < 400 {
+        let ob = orders_for(&w, Faction::Blue, pol_b);
+        let or = orders_for(&w, Faction::Red, pol_r);
+        w.apply_orders(Faction::Blue, &ob);
+        w.apply_orders(Faction::Red, &or);
+        w.advance();
+        t += 1;
+        let lb = w.units.iter().filter(|u| u.faction == Faction::Blue && u.strength > 0.0).count();
+        let lr = w.units.iter().filter(|u| u.faction == Faction::Red && u.strength > 0.0).count();
+        if lb == 0 || lr == 0 {
+            break;
+        }
+    }
+    let sb: f64 = w.units.iter().filter(|u| u.faction == Faction::Blue).map(|u| u.strength).sum();
+    let sr: f64 = w.units.iter().filter(|u| u.faction == Faction::Red).map(|u| u.strength).sum();
+    if sb <= 1.0 && sr <= 1.0 { return None; }
+    // 目标：控制地图中线 6 格内的兵力多者胜；控制相同再比总兵力
+    let mid = offset_to_axial(w.cols / 2, w.rows / 2);
+    let cb: f64 = w.units.iter().filter(|u| u.faction == Faction::Blue && hex_distance(u.pos, mid) <= 6).map(|u| u.strength).sum();
+    let cr: f64 = w.units.iter().filter(|u| u.faction == Faction::Red && hex_distance(u.pos, mid) <= 6).map(|u| u.strength).sum();
+    if (cb - cr).abs() >= 5.0 { return Some(cb > cr); }
+    if (sb - sr).abs() < 5.0 { None } else { Some(sb > sr) }
+}
+
+fn main() {
+    let n = POLICIES.len();
+    let mut win = vec![0i32; n];
+    let mut loss = vec![0i32; n];
+    let mut draw = vec![0i32; n];
+    for a in 0..n {
+        for b in (a + 1)..n {
+            for (seed, swap) in [(1u64, false), (2, false), (3, true), (4, true)] {
+                let (pb, pr) = if swap { (b, a) } else { (a, b) };
+                match play(pb, pr, seed) {
+                    Some(true) => { win[pb] += 1; loss[pr] += 1; }
+                    Some(false) => { win[pr] += 1; loss[pb] += 1; }
+                    None => { draw[pb] += 1; draw[pr] += 1; }
+                }
+            }
+        }
+    }
+    let mut idx: Vec<usize> = (0..n).collect();
+    idx.sort_by_key(|&i| -(win[i] * 2 + draw[i]));
+    println!("营级策略循环赛（1 营 = 4 步 + 1 炮，68x56 图，每对 4 局，共 {} 局）", n * (n - 1) * 2);
+    println!("| 名次 | 策略 | 胜 | 负 | 平 | 得分率 |");
+    println!("|---:|---|---:|---:|---:|---:|");
+    for (rank, &i) in idx.iter().enumerate() {
+        let tot = win[i] + loss[i] + draw[i];
+        let pct = if tot > 0 { (win[i] * 2 + draw[i]) as f64 * 100.0 / (2 * tot) as f64 } else { 0.0 };
+        println!("| {} | {} | {} | {} | {} | {:.0}% |", rank + 1, POLICIES[i], win[i], loss[i], draw[i], pct);
+    }
+}
