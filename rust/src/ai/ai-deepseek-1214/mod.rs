@@ -1159,16 +1159,21 @@ impl Ai {
                 }
             }
         }
-        // 其余预备队回待命点（战线后 4 列，按行分散）
-        let res_col = (self.line_col - fwd * 4).clamp(2, w.cols - 3);
-        let res_posts: [Axial; 5] = [
-            offset_to_axial(res_col, (hq_row - 10).clamp(1, w.rows - 2)),
-            offset_to_axial(res_col, (hq_row - 4).clamp(1, w.rows - 2)),
-            offset_to_axial(res_col, hq_row.clamp(1, w.rows - 2)),
-            offset_to_axial(res_col, (hq_row + 4).clamp(1, w.rows - 2)),
-            offset_to_axial(res_col, (hq_row + 10).clamp(1, w.rows - 2)),
-        ];
-        let mut used_posts = [0usize; 5];
+        // 其余预备队回待命点：线后 4~5 列铺开成一格一个连——别再 42 个连挤在 5 个格子里挨炮
+        let mut res_posts: Vec<Axial> = Vec::new();
+        for back in [4, 5] {
+            let col = (self.line_col - fwd * back).clamp(2, w.cols - 3);
+            for r in (hq_row - 10).max(1)..=(hq_row + 10).min(w.rows - 2) {
+                let p = offset_to_axial(col, r);
+                if g.cell(p).is_some_and(|c| own_cnt[c] == 0) {
+                    res_posts.push(p);
+                }
+            }
+        }
+        if res_posts.is_empty() {
+            res_posts.push(offset_to_axial((self.line_col - fwd * 4).clamp(2, w.cols - 3), hq_row.clamp(1, w.rows - 2)));
+        }
+        let mut used_posts = vec![0usize; res_posts.len()];
         for &i in &free_res {
             if decided[i] {
                 continue;
