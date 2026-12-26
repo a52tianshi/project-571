@@ -1385,14 +1385,27 @@ impl Ai {
                 }
             }
         }
-        // 集中炮火：全体炮兵打同一个目标 —— 选「贴着我方哨位、兵力最多」的敌格（对 4~5 路突破的集结点）
+        // 集中炮火：全体炮兵打同一个目标 —— 选「贴着我方哨位、或贴线 1~3 格内集结的敌步兵堆」里最厚的
         let focus_cell: Option<Axial> = {
             let mut cand: Option<(f64, Axial)> = None;
             for &ec in &foe_cells {
                 let epos = g.pos(ec);
-                let mut sc: f64 = foe_units.get(&ec).map(|v| v.iter().map(|&k| w.units[k].strength.max(0.0)).sum()).unwrap_or(0.0);
+                let units = &foe_units[&ec];
+                let mut sc: f64 = units.iter().map(|&k| w.units[k].strength.max(0.0)).sum();
+                let col = axial_to_offset(epos).0;
+                let line_d = (col - self.line_col) * fwd; // >0 在战线前（敌侧）
+                let inf_n = units.iter().filter(|&&k| w.units[k].kind == UnitKind::Infantry).count();
+                let cluster = epos
+                    .neighbors()
+                    .into_iter()
+                    .filter(|&p| g.cell(p).is_some_and(|c| foe_cnt[c] > 0))
+                    .count();
                 if self.slots.iter().any(|sl| hex_distance(sl.pos, epos) <= 1) {
                     sc += 120.0;
+                }
+                // 线前火力拦阻：贴线 1~3 格内的敌步兵堆（尤其是几路攒在一起的集结格）优先集火
+                if line_d >= 1 && line_d <= 3 && inf_n > 0 {
+                    sc += 30.0 + 12.0 * units.len() as f64 + 8.0 * cluster as f64;
                 }
                 if cand.is_none_or(|(b, _)| sc > b) {
                     cand = Some((sc, epos));
@@ -1517,6 +1530,19 @@ let mut remaining: HashMap<usize, f64> = HashMap::new();
                 }
                 if self.slots.iter().any(|s| hex_distance(s.pos, epos) <= 1) {
                     sc += 18.0;
+                }
+                // 线前火力拦阻：贴线 1~3 格内的敌步兵堆（集结格）优先拦阻射击
+                let line_d = (axial_to_offset(epos).0 - self.line_col) * fwd;
+                if line_d >= 1 && line_d <= 3 {
+                    let inf_n = units.iter().filter(|&&k| w.units[k].kind == UnitKind::Infantry).count();
+                    let cluster = epos
+                        .neighbors()
+                        .into_iter()
+                        .filter(|&p| g.cell(p).is_some_and(|c| foe_cnt[c] > 0))
+                        .count();
+                    if inf_n > 0 {
+                        sc += 20.0 + 8.0 * (units.len().saturating_sub(1)) as f64 + 8.0 * cluster as f64;
+                    }
                 }
                 if hot.contains(&ec) {
                     sc += 35.0;
