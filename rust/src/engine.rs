@@ -349,6 +349,10 @@ pub const BOMBARD_DIG_LOSS: i32 = 3;
 /// 步炮协同：本回合挨了炮击的守军（被压制）在近战中的反击倍率——挨着炮的人抬不起头还手。
 pub const SUPPRESSED_RETURN_FIRE: f64 = 0.5;
 
+/// 近战进攻方的代价：进攻方挨的反击 × 这个倍数。没有工事时一对一（双方数值对称），
+/// 打到进攻方折损一半时累计战损比约 1.5 : 1（兵力相等时每回合 1.37 : 1，进攻方越打越弱、比例逐渐上升）。
+pub const ATTACKER_LOSS_FACTOR: f64 = 1.37;
+
 fn trench_frac(v: i32) -> f64 {
     v.clamp(0, ENTRENCH_MAX) as f64 / ENTRENCH_MAX as f64
 }
@@ -774,6 +778,8 @@ pub struct World {
     pub disable_variance: bool,
     /// 为真时引擎内不运行任何 AI，双方命令全部来自外部（指挥官进程或网页玩家）；`mode` 仍可是 pve / eve 供界面显示。
     pub ai_external: bool,
+    /// 上回合在近战里当进攻方的连（攻防方：已经先发起的进攻不受“挨打不能进攻”限制）
+    pub attacking: HashSet<String>,
 
     blue_count: Vec<i32>,
     red_count: Vec<i32>,
@@ -989,6 +995,7 @@ impl World {
             rng: Some(Pcg::new(s1, s2)),
             disable_variance: false,
             ai_external: false,
+            attacking: HashSet::new(),
             blue_count: Vec::new(),
             red_count: Vec::new(),
             blue_units: Vec::new(),
@@ -1536,6 +1543,7 @@ impl World {
             rng: Some(Pcg::new(s1, s2)),
             disable_variance: false,
             ai_external: false,
+            attacking: HashSet::new(),
             blue_count: Vec::new(),
             red_count: Vec::new(),
             blue_units: Vec::new(),
@@ -2072,6 +2080,39 @@ impl World {
             }
         }
 
+        // 攻防方（钢铁雄心式）：所在格正被进攻的连只能防守，不能再主动发起新的进攻。
+        // 已经在进攻的（上回合就是进攻方）照常；两个连同时互相发起进攻时两边都算进攻方
+        // （只有“先手”的一方——在继续进攻、或自己没挨打——才能把对方压成守方）。
+        {
+            fn under_attack(c: &BTreeMap<String, Clash>, pos: Axial, f: Faction) -> Option<&Clash> {
+                c.get(&format!("{}:{},{}", f.enemy().key(), pos.q, pos.r))
+            }
+            let mut cancel: HashSet<usize> = HashSet::new();
+            for c in clashes.values() {
+                for &i in &c.attackers {
+                    let u = &self.units[i];
+                    if self.attacking.contains(&u.id) {
+                        continue;
+                    }
+                    let Some(hit) = under_attack(&clashes, u.pos, u.faction) else { continue };
+                    let pressed = hit.attackers.iter().any(|&v| {
+                        let vu = &self.units[v];
+                        self.attacking.contains(&vu.id) || under_attack(&clashes, vu.pos, vu.faction).is_none()
+                    });
+                    if pressed {
+                        cancel.insert(i);
+                    }
+                }
+            }
+            if !cancel.is_empty() {
+                for c in clashes.values_mut() {
+                    c.attackers.retain(|i| !cancel.contains(i));
+                }
+                clashes.retain(|_, c| !c.attackers.is_empty());
+            }
+        }
+        let mut attacking_now: HashSet<String> = HashSet::new();
+
         // 同时结算：① 按本阶段开始时的兵力算出每处交战的双向伤害（随机数按键序抽取）；
         // ② 统一扣血；③ 再判断各处守军是否被清空并推进。
         struct ClashResult {
@@ -2131,6 +2172,10 @@ impl World {
             let mut def_fire: Vec<f64> = Vec::with_capacity(def_indices.len());
             for &d_idx in &def_indices {
                 engaged[d_idx] = true;
+                // 行军中挨打：行军中断（攒的进度清零），防御不打折
+                if !self.units[d_idx].path.is_empty() && !self.attacking.contains(&self.units[d_idx].id) {
+                    self.units[d_idx].move_progress = 0;
+                }
                 let d = &self.units[d_idx];
                 let dt = tpl(d.kind);
                 let d_ratio = f64::max(0.25, d.strength / f64::max(1.0, dt.max_strength));
@@ -2151,7 +2196,12 @@ impl World {
                 let atk = at.attack * str_ratio * att.attack_penalty * flank_bonus;
                 raw_to_def += compute_casualties(atk, eff_def) * entrench_factor(self.trench_vs(lead, att.pos));
                 let my_def = at.defense * str_ratio;
-                raw_to_att.push(def_fire.iter().map(|&f| compute_casualties(f, my_def)).sum::<f64>());
+                // 守方每个连的反击按冲上来的连数平分（一个连没法同时对六个方向都打出全力），进攻方再多挨 ATTACKER_LOSS_FACTOR 倍
+                let n_att = valid_att.len() as f64;
+                raw_to_att.push(def_fire.iter().map(|&f| compute_casualties(f, my_def)).sum::<f64>() / n_att * ATTACKER_LOSS_FACTOR);
+            }
+            for &idx in &valid_att {
+                attacking_now.insert(self.units[idx].id.clone());
             }
             let dmg_to_def = raw_to_def * self.roll_damage_factor();
             let back = self.roll_damage_factor();
@@ -2172,6 +2222,7 @@ impl World {
             });
         }
 
+        self.attacking = attacking_now;
         for r in results.iter_mut() {
             let prev = self.units[r.lead].strength;
             self.units[r.lead].strength = f64::max(0.0, self.units[r.lead].strength - r.dmg_to_def);
