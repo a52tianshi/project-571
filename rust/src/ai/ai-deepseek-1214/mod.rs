@@ -1281,7 +1281,20 @@ impl Ai {
                     .map(|&c| (hex_distance(g.pos(c), u.pos), g.pos(c)))
                     .min_by_key(|&(d, _)| d);
                 let reach = if is_guard { 10 } else { 11 };
-                if let Some((d, tgt)) = near.filter(|(d, _)| *d <= reach) {
+                // 护卫连守炮：只打贴到炮群 5 格内（或贴到护卫自己 5 格内）的敌兵，别看见线前敌人就离开炮群
+                let near = if is_guard {
+                    let gun_pts: Vec<Axial> = self
+                        .guns
+                        .iter()
+                        .filter_map(|gid| own_idx.get(gid.as_str()).map(|&gi| w.units[gi].pos))
+                        .collect();
+                    near.filter(|(d, tgt)| {
+                        *d <= reach && (*d <= 5 || gun_pts.iter().any(|&gp| hex_distance(gp, *tgt) <= 5))
+                    })
+                } else {
+                    near.filter(|(d, _)| *d <= reach)
+                };
+                if let Some((d, tgt)) = near {
                     if d == 1 {
                         order_attack(&mut orders, u, tgt);
                     } else {
@@ -1626,8 +1639,45 @@ let mut remaining: HashMap<usize, f64> = HashMap::new();
             .filter(|u| u.faction == me && u.strength > 0.0 && u.kind == UnitKind::Infantry && !used.contains(&u.id))
             .map(|u| u.id.clone())
             .collect();
+        // 炮兵营护卫连：从预备营抽 2 个步兵连（缺编时补），编进 gun_guard 就不算预备营
+        let rest_set: std::collections::HashSet<String> = rest.iter().cloned().collect();
+        let mut guard: Vec<String> = self.gun_guard.iter().filter(|id| rest_set.contains(*id)).cloned().collect();
+        guard.truncate(2);
+        let mut remain: Vec<String> = rest.iter().filter(|id| !guard.contains(*id)).cloned().collect();
+        if guard.len() < 2 && !remain.is_empty() {
+            let gun_pos: Vec<Axial> = self
+                .guns
+                .iter()
+                .filter_map(|id| w.units.iter().find(|u| &u.id == id && u.strength > 0.0).map(|u| u.pos))
+                .collect();
+            let center = if gun_pos.is_empty() {
+                self.my_hq
+            } else {
+                let pts: Vec<(i32, i32)> = gun_pos.iter().map(|p| axial_to_offset(*p)).collect();
+                offset_to_axial(
+                    pts.iter().map(|p| p.0).sum::<i32>() / pts.len() as i32,
+                    pts.iter().map(|p| p.1).sum::<i32>() / pts.len() as i32,
+                )
+            };
+            while guard.len() < 2 && !remain.is_empty() {
+                let k = remain
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(k, id)| {
+                        w.units
+                            .iter()
+                            .find(|u| &u.id == *id)
+                            .map(|u| (hex_distance(u.pos, center), *k))
+                            .unwrap_or((999, *k))
+                    })
+                    .map(|(k, _)| k)
+                    .unwrap();
+                guard.push(remain.remove(k));
+            }
+        }
+        self.gun_guard = guard;
         if let Some(f) = self.forms.get_mut(8) {
-            f.units = rest;
+            f.units = remain;
         }
     }
 
