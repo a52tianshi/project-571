@@ -264,7 +264,7 @@ impl Stance {
             Stance::FireOnly => "不离开阵位。炮兵射程内自动挑目标开炮，打光了自动换下一个；步兵不冲锋",
             Stance::Retaliate => "敌人贴到相邻格，步兵就冲上去打，打完回阵位；炮兵同“只开火”",
             Stance::Pursue => "阵位周围 4 格内的敌人主动去打，没有了就收兵回阵位；炮兵够不着时往前挪着打",
-            Stance::Hunt => "去打视野里最近的敌人，不回阵位；炮兵跟着推进，保持在射程内",
+            Stance::Hunt => "去打视野里最近的敌人，不回阵位；看不到敌人就往敌方大本营推进找人；炮兵跟着推进，保持在射程内",
         }
     }
 }
@@ -299,11 +299,54 @@ impl ArtPriority {
     }
 }
 
+/// 步兵挑目标的规则（锁敌“就地反击”及以上生效）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash)]
+pub enum InfPriority {
+    #[default]
+    Nearest,
+    Weakest,
+    EnemyArtillery,
+    Outnumber,
+    Shelled,
+}
+
+impl InfPriority {
+    pub const ALL: [InfPriority; 5] = [InfPriority::Nearest, InfPriority::Weakest, InfPriority::EnemyArtillery, InfPriority::Outnumber, InfPriority::Shelled];
+    pub fn name(self) -> &'static str {
+        match self {
+            InfPriority::Nearest => "打最近的",
+            InfPriority::Weakest => "残兵优先",
+            InfPriority::EnemyArtillery => "敌炮优先",
+            InfPriority::Outnumber => "以多打少",
+            InfPriority::Shelled => "跟着炮火冲",
+        }
+    }
+    pub fn hint(self) -> &'static str {
+        match self {
+            InfPriority::Nearest => "够得着的敌人里离得最近的",
+            InfPriority::Weakest => "先打兵力最少的一格（收割残兵），同样少的打近的",
+            InfPriority::EnemyArtillery => "先冲敌方炮兵（炮兵近战很弱，端掉一门少挨很多炮），没有再打最近的",
+            InfPriority::Outnumber => "先打我方已经围上去最多的那一格（几个连一起打一个点，最多 6 个），新目标挑周围我方多的",
+            InfPriority::Shelled => "先冲我方炮兵正在轰的格子（被炮压着的敌人还手弱），没有再打最近的",
+        }
+    }
+}
+
+/// 一个目标同时最多派几个步兵连去打（“以多打少”放宽到两倍）；多出来的去打别的
+pub const MAX_ATTACKERS: usize = 3;
+/// 不送死：目标格敌军兵力超过（我这个连 + 目标附近 SUPPORT_R 格内的友军步兵）这么多倍就不主动去打
+pub const SUICIDE_ODDS: f64 = 2.5;
+/// 算支援时看目标周围几格内的友军（赶得过来一起打）
+pub const SUPPORT_R: i32 = 3;
+/// 自由猎杀时，先在身边几格内按规则挑；都没有再去最近的
+pub const HUNT_SCAN: i32 = 8;
+
 /// 一个连的锁敌设置。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash)]
 pub struct Engage {
     pub stance: Stance,
     pub art: ArtPriority,
+    pub inf: InfPriority,
 }
 
 /// 状态的显示顺序
@@ -607,7 +650,7 @@ impl Command {
     }
 
     /// 给选中的部队设锁敌档位 / 炮兵规则。
-    pub fn set_engage(&mut self, stance: Option<Stance>, art: Option<ArtPriority>) {
+    pub fn set_engage(&mut self, stance: Option<Stance>, art: Option<ArtPriority>, inf: Option<InfPriority>) {
         for id in &self.picked {
             let e = self.engage.entry(id.clone()).or_default();
             if let Some(s) = stance {
@@ -615,6 +658,9 @@ impl Command {
             }
             if let Some(a) = art {
                 e.art = a;
+            }
+            if let Some(i) = inf {
+                e.inf = i;
             }
             self.auto_sent.remove(id);
         }
@@ -656,6 +702,29 @@ impl Command {
             e.1 |= u.kind == UnitKind::Artillery;
         }
         let my_inf: HashSet<Axial> = w.units.iter().filter(|u| u.faction == side && u.kind == UnitKind::Infantry).map(|u| u.pos).collect();
+        // 我方炮兵正在轰的格子
+        let shelled: HashSet<Axial> = w.units.iter().filter(|u| u.faction == side).filter_map(|u| u.bombard_target).collect();
+        // 每个敌占格：贴着它的我方步兵兵力、已经派去打它的步兵连数（含正在打的）
+        let mut near_str: HashMap<Axial, f64> = HashMap::new();
+        let mut near_n: HashMap<Axial, usize> = HashMap::new();
+        let my_inf_units: Vec<&WatchUnit> = w.units.iter().filter(|u| u.faction == side && u.kind == UnitKind::Infantry).collect();
+        for c in foe.keys() {
+            for u in &my_inf_units {
+                let d = hex_distance(u.pos, *c);
+                if d <= SUPPORT_R {
+                    *near_str.entry(*c).or_default() += u.strength;
+                }
+                if d == 1 {
+                    *near_n.entry(*c).or_default() += 1;
+                }
+            }
+        }
+        let mut assigned: HashMap<Axial, usize> = HashMap::new();
+        for (c, fire, _) in self.auto_sent.values() {
+            if !fire && foe.contains_key(c) {
+                *assigned.entry(*c).or_default() += 1;
+            }
+        }
         let tick = w.tick;
         let mut out = Vec::new();
         let mine: Vec<WatchUnit> = w.units.iter().filter(|u| u.faction == side).cloned().collect();
@@ -708,20 +777,79 @@ impl Command {
                         match near {
                             Some(c) => Some((c, false)), // 引擎会让炮兵走到射程内就开炮
                             None if e.stance == Stance::Pursue && u.pos != post => Some((post, false)),
+                            None if e.stance == Stance::Hunt => Some((if side == Faction::Blue { w.hq_red } else { w.hq_blue }, false)),
                             None => None,
                         }
                     }
                 }
             } else {
-                let target = match e.stance {
-                    Stance::Retaliate => u.pos.neighbors().iter().filter(|n| foe.contains_key(n)).min_by(|a, b| foe[a].0.total_cmp(&foe[b].0)).copied(),
-                    Stance::Pursue => foe.keys().filter(|c| hex_distance(post, **c) <= PURSUE_LEASH).min_by_key(|c| (hex_distance(u.pos, **c), c.q, c.r)).copied(),
-                    Stance::Hunt => foe.keys().min_by_key(|c| (hex_distance(u.pos, **c), c.q, c.r)).copied(),
-                    _ => None,
+                // 够得着的目标：反击 = 相邻格；追击 = 阵位 4 格内；猎杀 = 身边 8 格内（都没有就最近的）
+                let reach = |c: &Axial| match e.stance {
+                    Stance::Retaliate => hex_distance(u.pos, *c) == 1,
+                    Stance::Pursue => hex_distance(post, *c) <= PURSUE_LEASH,
+                    Stance::Hunt => hex_distance(u.pos, *c) <= HUNT_SCAN,
+                    _ => false,
                 };
+                let mine_cur = self.auto_sent.get(&u.id).filter(|(c, f, _)| !f && foe.contains_key(c)).map(|x| x.0);
+                // 不送死：敌军比（我 + 已经贴上去的友军）强太多就不主动去（已经贴着的照打，引擎反正会打起来）
+                let sane = |c: &Axial| {
+                    let friends = near_str.get(c).copied().unwrap_or(0.0) - if hex_distance(u.pos, *c) <= SUPPORT_R { u.strength } else { 0.0 };
+                    foe[c].0 <= SUICIDE_ODDS * (u.strength + friends.max(0.0)) || hex_distance(u.pos, *c) == 1
+                };
+                let key = |c: &Axial| -> (i64, i32, i32, i32, i32) {
+                    let (st, art) = foe[c];
+                    let class = match e.inf {
+                        InfPriority::Nearest => 0,
+                        InfPriority::Weakest => (st / 10.0) as i64,
+                        InfPriority::EnemyArtillery => (!art) as i64,
+                        InfPriority::Outnumber => -((near_n.get(c).copied().unwrap_or(0) + assigned.get(c).copied().unwrap_or(0)) as i64),
+                        InfPriority::Shelled => (!shelled.contains(c)) as i64,
+                    };
+                    // 自己正在打的不算挤占；别人已经派满了的往后排（以多打少放宽到两倍）
+                    let cap = if e.inf == InfPriority::Outnumber { MAX_ATTACKERS * 2 } else { MAX_ATTACKERS };
+                    let crowded = Some(*c) != mine_cur && assigned.get(c).copied().unwrap_or(0) >= cap;
+                    (class, crowded as i32, hex_distance(u.pos, *c), c.q, c.r)
+                };
+                let mut target = foe.keys().filter(|c| reach(c) && sane(c)).min_by_key(|c| key(c)).copied();
+                // 正在打的目标还在、而且不比最好的差一档：接着打，不来回换
+                if let (Some(cur), Some(best)) = (mine_cur, target) {
+                    if reach(&cur) && key(&cur).0 <= key(&best).0 {
+                        target = Some(cur);
+                    }
+                }
+                if target.is_none() && e.stance == Stance::Hunt {
+                    target = foe.keys().filter(|c| sane(c)).min_by_key(|c| (hex_distance(u.pos, **c), c.q, c.r)).copied();
+                }
+                if let Some(c) = target {
+                    if Some(c) != mine_cur {
+                        if let Some(old) = mine_cur {
+                            if let Some(n) = assigned.get_mut(&old) {
+                                *n = n.saturating_sub(1);
+                            }
+                        }
+                        *assigned.entry(c).or_default() += 1;
+                    }
+                }
                 match target {
                     Some(c) => Some((c, false)),
                     None if matches!(e.stance, Stance::Retaliate | Stance::Pursue) && u.pos != post => Some((post, false)),
+                    // 自由猎杀：一个敌人都看不到就往敌方大本营去找；看得见但单独打不过，先到离它 SUPPORT_R 格的地方集结，人够了再上
+                    None if e.stance == Stance::Hunt => match foe.keys().min_by_key(|c| (hex_distance(u.pos, **c), c.q, c.r)).copied() {
+                        None => Some((if side == Faction::Blue { w.hq_red } else { w.hq_blue }, false)),
+                        Some(c) if hex_distance(u.pos, c) > SUPPORT_R => {
+                            let mut stage = c;
+                            for dq in -SUPPORT_R..=SUPPORT_R {
+                                for dr in -SUPPORT_R..=SUPPORT_R {
+                                    let a = Axial { q: c.q + dq, r: c.r + dr };
+                                    if hex_distance(a, c) == SUPPORT_R && !foe.contains_key(&a) && (stage == c || (hex_distance(a, u.pos), a.q, a.r) < (hex_distance(stage, u.pos), stage.q, stage.r)) {
+                                        stage = a;
+                                    }
+                                }
+                            }
+                            (stage != c).then_some((stage, false))
+                        }
+                        Some(_) => None,
+                    },
                     None => None,
                 }
             };
@@ -837,7 +965,7 @@ mod tests {
     fn cmd_for(st: Stance, art: ArtPriority, w: &WatchFrame) -> Command {
         let mut c = Command { test_side: Some(Faction::Blue), ..Default::default() };
         for u in w.units.iter().filter(|u| u.faction == Faction::Blue) {
-            c.engage.insert(u.id.clone(), Engage { stance: st, art });
+            c.engage.insert(u.id.clone(), Engage { stance: st, art, ..Default::default() });
         }
         c
     }
@@ -924,5 +1052,89 @@ mod tests {
         let mut c2 = cmd_for(Stance::FireOnly, ArtPriority::Nearest, &w);
         c2.all_hunt(&w);
         assert_eq!(c2.engage_of("i").stance, Stance::Hunt);
+    }
+
+    #[test]
+    fn infantry_priorities() {
+        // 我步兵在 (30,30)，猎杀档；敌：近处 (32,30) 80、残兵 (34,30) 10、炮兵 (35,30)、被我炮轰的 (33,33) 80
+        let mut gun = unit("gun", Faction::Blue, UnitKind::Artillery, 25, 33, 20.0);
+        gun.bombard_target = Some(offset_to_axial(33, 33));
+        let base = vec![
+            unit("i", Faction::Blue, UnitKind::Infantry, 30, 30, 100.0),
+            gun,
+            unit("e_near", Faction::Red, UnitKind::Infantry, 32, 30, 80.0),
+            unit("e_weak", Faction::Red, UnitKind::Infantry, 34, 30, 10.0),
+            unit("e_art", Faction::Red, UnitKind::Artillery, 35, 30, 20.0),
+            unit("e_shell", Faction::Red, UnitKind::Infantry, 33, 33, 80.0),
+        ];
+        let w = world(base.clone());
+        for (p, want) in [
+            (InfPriority::Nearest, (32, 30)),
+            (InfPriority::Weakest, (34, 30)),
+            (InfPriority::EnemyArtillery, (35, 30)),
+            (InfPriority::Shelled, (33, 33)),
+        ] {
+            let mut c = cmd_for(Stance::Hunt, ArtPriority::Nearest, &w);
+            for e in c.engage.values_mut() {
+                e.inf = p;
+            }
+            let o = c.auto_orders(&w, Faction::Blue);
+            assert_eq!(target_of(&o, "i"), Some((None, Some(offset_to_axial(want.0, want.1)))), "{p:?}");
+        }
+        // 以多打少：两个友军已经贴着 (34,30)，就去那里
+        let mut v = base.clone();
+        let tw = offset_to_axial(34, 30).neighbors();
+        for (k, n) in [tw[1], tw[5]].into_iter().enumerate() {
+            let mut f = unit(&format!("f{k}"), Faction::Blue, UnitKind::Infantry, 0, 0, 100.0);
+            f.pos = n;
+            v.push(f);
+        }
+        let w2 = world(v);
+        let mut c = cmd_for(Stance::Manual, ArtPriority::Nearest, &w2);
+        c.engage.insert("i".into(), Engage { stance: Stance::Hunt, inf: InfPriority::Outnumber, ..Default::default() });
+        let o = c.auto_orders(&w2, Faction::Blue);
+        let t = target_of(&o, "i").unwrap().1.unwrap();
+        let best = w2.units.iter().filter(|u| u.faction == Faction::Red).map(|u| near_count(&w2, u.pos)).max().unwrap();
+        assert!(best >= 2 && near_count(&w2, t) == best, "以多打少应去友军围得最多的格：{t:?}（围了 {}，最多 {best}）", near_count(&w2, t));
+    }
+
+    fn near_count(w: &WatchFrame, c: Axial) -> usize {
+        w.units.iter().filter(|u| u.faction == Faction::Blue && u.kind == UnitKind::Infantry && hex_distance(u.pos, c) == 1).count()
+    }
+
+    #[test]
+    fn crowding_and_no_suicide() {
+        // 5 个步兵、两个敌人：最多 3 个打同一个，其余去另一个
+        let mut v: Vec<WatchUnit> = (0..5).map(|k| unit(&format!("i{k}"), Faction::Blue, UnitKind::Infantry, 30, 26 + k * 2, 100.0)).collect();
+        v.push(unit("a", Faction::Red, UnitKind::Infantry, 33, 30, 50.0));
+        v.push(unit("b", Faction::Red, UnitKind::Infantry, 36, 30, 50.0));
+        let w = world(v);
+        let mut c = cmd_for(Stance::Hunt, ArtPriority::Nearest, &w);
+        let o = c.auto_orders(&w, Faction::Blue);
+        let on_a = o.iter().filter(|x| x.move_to == Some(offset_to_axial(33, 30))).count();
+        assert!(on_a <= MAX_ATTACKERS, "一个目标派了 {on_a} 个连");
+        assert_eq!(o.len(), 5);
+        // 不送死：一个残连（20）不去打 3 格外的满编堆（300）
+        let w2 = world(vec![
+            unit("i", Faction::Blue, UnitKind::Infantry, 30, 30, 20.0),
+            unit("e1", Faction::Red, UnitKind::Infantry, 33, 30, 100.0),
+            unit("e2", Faction::Red, UnitKind::Infantry, 33, 30, 100.0),
+            unit("e3", Faction::Red, UnitKind::Infantry, 33, 30, 100.0),
+        ]);
+        let mut c2 = cmd_for(Stance::Hunt, ArtPriority::Nearest, &w2);
+        let o2 = c2.auto_orders(&w2, Faction::Blue);
+        assert!(target_of(&o2, "i").is_none_or(|t| t.1 != Some(offset_to_axial(33, 30))), "残连不该去送死");
+        // 远处的强敌：先到 3 格外集结，不贴上去
+        let w3 = world(vec![
+            unit("i", Faction::Blue, UnitKind::Infantry, 20, 30, 20.0),
+            unit("e1", Faction::Red, UnitKind::Infantry, 33, 30, 300.0),
+        ]);
+        let mut c3 = cmd_for(Stance::Hunt, ArtPriority::Nearest, &w3);
+        let t3 = target_of(&c3.auto_orders(&w3, Faction::Blue), "i").and_then(|t| t.1).expect("应该去集结");
+        assert_eq!(hex_distance(t3, offset_to_axial(33, 30)), SUPPORT_R);
+        // 一个敌人都看不到：往敌方大本营去找
+        let w4 = world(vec![unit("i", Faction::Blue, UnitKind::Infantry, 20, 30, 100.0)]);
+        let mut c4 = cmd_for(Stance::Hunt, ArtPriority::Nearest, &w4);
+        assert_eq!(target_of(&c4.auto_orders(&w4, Faction::Blue), "i"), Some((None, Some(w4.hq_red))));
     }
 }

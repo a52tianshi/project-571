@@ -377,8 +377,24 @@ mod tests {
     #[ignore]
     fn auto_engage_bench() {
         use super::command::Stance;
-        for ai in ["easy", "medium", "hard", "ai-gpt"] {
-            for st in [Stance::FireOnly, Stance::Retaliate, Stance::Pursue, Stance::Hunt] {
+        use super::command::InfPriority;
+        // P571_BENCH=ai:档:规则（逗号分隔）、P571_BENCH_N=每组局数；不给就全跑一遍
+        let n: usize = std::env::var("P571_BENCH_N").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+        let combos: Vec<(String, Stance, InfPriority)> = match std::env::var("P571_BENCH") {
+            Ok(v) => v
+                .split(',')
+                .map(|c| {
+                    let p: Vec<&str> = c.split(':').collect();
+                    let st = Stance::ALL.into_iter().find(|s| s.name() == p[1]).expect("档位名");
+                    let ip = InfPriority::ALL.into_iter().find(|s| s.name() == p[2]).expect("规则名");
+                    (p[0].to_string(), st, ip)
+                })
+                .collect(),
+            Err(_) => ["medium", "hard", "ai-gpt"].iter().flat_map(|ai| [Stance::Pursue, Stance::Hunt].into_iter().flat_map(move |s| InfPriority::ALL.into_iter().map(move |p| (ai.to_string(), s, p)))).collect(),
+        };
+        for (ai, st, ip) in combos.iter().flat_map(|c| std::iter::repeat_n(c.clone(), n)) {
+            let ai = ai.as_str();
+            {
                 let (_link, seat, _sh) = start(ai, Faction::Blue, 100, 2, false, "测试", egui::Context::default()).unwrap();
                 let mut cmd = command::Command { seat: Some(seat), ..Default::default() };
                 let link = _link;
@@ -393,7 +409,7 @@ mod tests {
                             if f.tick == 1 {
                                 let ids: Vec<String> = f.units.iter().filter(|u| u.faction == Faction::Blue).map(|u| u.id.clone()).collect();
                                 for id in ids {
-                                    cmd.engage.insert(id, command::Engage { stance: st, ..Default::default() });
+                                    cmd.engage.insert(id, command::Engage { stance: st, inf: ip, ..Default::default() });
                                 }
                             }
                             cmd.auto(&f);
@@ -405,7 +421,7 @@ mod tests {
                     std::thread::sleep(std::time::Duration::from_micros(300));
                 };
                 let mine = f.units.iter().filter(|u| u.faction == Faction::Blue).count();
-                println!("对手 {ai:8} 锁敌 {:6} → 第 {:4} 回合 胜方 {:?}  我方剩 {mine} 连，战损 {}，歼敌 {}", st.name(), f.tick, f.winner, f.blue_lost, f.red_destroyed);
+                println!("对手 {ai:8} 锁敌 {:6} 步兵 {:6} → 第 {:4} 回合 胜方 {:?}  我方剩 {mine} 连，战损 {}，歼敌 {}", st.name(), ip.name(), f.tick, f.winner, f.blue_lost, f.red_destroyed);
             }
         }
     }

@@ -1,6 +1,6 @@
 //! 亲手指挥时的界面（全面战争式）：左下角编队栏 + 阵型按钮，右边只放时间和指挥链（各队在干什么）。
 
-use super::command::{status_color, unit_status, ArtPriority, Formation, Stance, GROUPS, STATUS_ORDER};
+use super::command::{status_color, unit_status, ArtPriority, Formation, InfPriority, Stance, GROUPS, STATUS_ORDER};
 use super::*;
 
 /// 一批部队的锁敌档位：都一样就是那一档，不一样是 None（混合）。
@@ -77,11 +77,14 @@ impl App {
         let mut go = false;
         let mut set_stance: Option<Stance> = None;
         let mut set_art: Option<ArtPriority> = None;
+        let mut set_inf: Option<InfPriority> = None;
         let mut hunt_all = false;
         let picked_ids: Vec<String> = self.cmd.picked.iter().cloned().collect();
         let cur_stance = common(picked_ids.iter().map(|id| self.cmd.engage_of(id).stance));
         let art_ids: Vec<&String> = picked_ids.iter().filter(|id| by_id.get(id.as_str()).is_some_and(|u| u.kind == UnitKind::Artillery)).collect();
         let cur_art = common(art_ids.iter().map(|id| self.cmd.engage_of(id).art));
+        let inf_ids: Vec<&String> = picked_ids.iter().filter(|id| by_id.get(id.as_str()).is_some_and(|u| u.kind == UnitKind::Infantry)).collect();
+        let cur_inf = common(inf_ids.iter().map(|id| self.cmd.engage_of(id).inf));
         egui::Area::new(egui::Id::unique("command_hud"))
             .order(egui::Order::Foreground)
             .pivot(Align2::LEFT_BOTTOM)
@@ -133,6 +136,20 @@ impl App {
                                 if ui.selectable_label(cur_stance == Some(st), st.name()).on_hover_text(st.hint()).clicked() {
                                     set_stance = Some(st);
                                 }
+                            }
+                            if inf > 0 {
+                                ui.separator();
+                                let label = format!("步兵：{} ▾", cur_inf.map(|a| a.name()).unwrap_or("混合"));
+                                ui.menu_button(label, |ui| {
+                                    for a in InfPriority::ALL {
+                                        if ui.selectable_label(cur_inf == Some(a), a.name()).on_hover_text(a.hint()).clicked() {
+                                            set_inf = Some(a);
+                                            ui.close();
+                                        }
+                                    }
+                                })
+                                .response
+                                .on_hover_text("步兵挑目标的规则（锁敌“就地反击”及以上生效）。都会避开强太多的敌人（不送死），一个目标最多派 3 个连（以多打少 6 个）");
                             }
                             if art > 0 {
                                 ui.separator();
@@ -193,8 +210,8 @@ impl App {
                     });
                 });
             });
-        if set_stance.is_some() || set_art.is_some() {
-            self.cmd.set_engage(set_stance, set_art);
+        if set_stance.is_some() || set_art.is_some() || set_inf.is_some() {
+            self.cmd.set_engage(set_stance, set_art, set_inf);
         }
         if hunt_all {
             self.cmd.all_hunt(&w);
