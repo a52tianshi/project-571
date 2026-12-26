@@ -357,6 +357,8 @@ pub struct Ai {
     forms: Vec<Formation>,
     /// 撤出战线休整的连（兵力 < REFIT_RATIO）
     refit: Vec<String>,
+    /// 炮群行中心（带滞回：敌重心小动不重排炮位，免得炮兵一直挪窝掉壕）
+    gun_center: Option<i32>,
 }
 
 impl Ai {
@@ -1329,7 +1331,15 @@ impl Ai {
             sum_r += r as f64 * e.strength.max(20.0);
             sum_w += e.strength.max(20.0);
         }
-        let focus_row = if sum_w > 0.0 { (sum_r / sum_w).round() as i32 } else { hq_row };
+        let raw_focus_row = if sum_w > 0.0 { (sum_r / sum_w).round() as i32 } else { hq_row };
+        // 滞回：敌重心挪不到 4 行就不重排炮位（否则每回合重算 → 炮一直挪窝、掉壕掉展开）
+        let focus_row = match self.gun_center {
+            Some(old) if (raw_focus_row - old).abs() < 4 => old,
+            _ => {
+                self.gun_center = Some(raw_focus_row);
+                raw_focus_row
+            }
+        };
         let gun_n = self.guns.len() as i32;
                 // 被 2+ 路贴着的哨位格旁的敌人 = 本回合大概率要冲的突击群，炮兵优先压制
         let mut hot: std::collections::HashSet<usize> = std::collections::HashSet::new();
@@ -1511,7 +1521,8 @@ let mut remaining: HashMap<usize, f64> = HashMap::new();
                 let prow = (focus_row - gun_n / 2 + gk as i32).clamp(1, w.rows - 2);
                 let pcol = if gk % 2 == 0 { art_c } else { (art_c + fwd).clamp(2, w.cols - 3) };
                 let post = offset_to_axial(pcol, prow);
-                if u.pos == post {
+                if u.pos == post || (u.deployed() && hex_distance(u.pos, post) <= 2) {
+                    // 已展开且炮位就在脚边：别为 1~2 格挪窝（挪一步就掉展开、掉所在格工事）
                     order_hold(&mut orders, u);
                 } else {
                     let d = field_get(&mut fields, g, &foe_cnt, &zoc, &threat, post);
