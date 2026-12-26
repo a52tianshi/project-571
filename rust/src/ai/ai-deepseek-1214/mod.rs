@@ -1312,7 +1312,7 @@ impl Ai {
             .min()
             .unwrap_or(i32::MAX);
         let _ = foe_gap;
-        let gun_back = 9;
+        let gun_back = 6; // 反炮兵：炮群前推 3 列（9→6），才能打到对方前出的炮（战报里它在 55~58 列打我们 64~69）
         let art_c = (hq_col + fwd * (self.line_col_distance().max(6) - gun_back)).clamp(2, w.cols - 3);
         let mut sum_r = 0.0;
         let mut sum_w = 0.0;
