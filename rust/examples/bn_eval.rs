@@ -41,7 +41,28 @@ fn centroid(ps: &[Axial]) -> (i32, i32) {
     (c / ps.len().max(1) as i32, r / ps.len().max(1) as i32)
 }
 
-fn orders_for(w: &World, me: Faction, pol: usize) -> Vec<Order> {
+pub const TARGETS: [&str; 6] = ["最近", "炮兵优先", "弱敌", "强敌", "集群", "孤立"];
+pub const MOVES: [&str; 4] = ["自由移动", "有限反击", "原地固守", "隔回合"];
+
+fn pick_target<'a>(foes: &[&'a Unit], u: &Unit, rule: usize) -> &'a Unit {
+    let nearest = |f: &&&Unit| hex_distance(f.pos, u.pos);
+    match rule {
+        1 => foes.iter().filter(|f| f.kind == UnitKind::Artillery).min_by_key(nearest).copied()
+            .unwrap_or_else(|| foes.iter().min_by_key(nearest).copied().unwrap()),
+        2 => foes.iter().min_by_key(|f| (f.strength as i64, hex_distance(f.pos, u.pos))).copied().unwrap(),
+        3 => foes.iter().max_by_key(|f| (f.strength as i64, -hex_distance(f.pos, u.pos))).copied().unwrap(),
+        4 => foes.iter().max_by_key(|f| {
+            let n = foes.iter().filter(|g| g.pos == f.pos).count();
+            (n as i64, -hex_distance(f.pos, u.pos) as i64)
+        }).copied().unwrap(),
+        5 => foes.iter().filter(|f| {
+            !foes.iter().any(|g| g.pos != f.pos && hex_distance(g.pos, f.pos) == 1)
+        }).min_by_key(nearest).copied().unwrap_or_else(|| foes.iter().min_by_key(nearest).copied().unwrap()),
+        _ => foes.iter().min_by_key(nearest).copied().unwrap(),
+    }
+}
+
+fn orders_for(w: &World, me: Faction, pol: usize, tgt: usize, mv: usize) -> Vec<Order> {
     let foe = me.enemy();
     let inf: Vec<&Unit> = w.units.iter().filter(|u| u.faction == me && u.kind == UnitKind::Infantry && u.strength > 0.0).collect();
     let art: Vec<&Unit> = w.units.iter().filter(|u| u.faction == me && u.kind == UnitKind::Artillery && u.strength > 0.0).collect();
@@ -80,7 +101,7 @@ fn orders_for(w: &World, me: Faction, pol: usize) -> Vec<Order> {
     }
     // 步兵按策略
     for (k, u) in inf.iter().enumerate() {
-        let near = foes.iter().min_by_key(|e| hex_distance(e.pos, u.pos)).unwrap();
+        let near = pick_target(&foes, u, tgt);
         let d = hex_distance(near.pos, u.pos);
         let (uc, ur) = axial_to_offset(u.pos);
         let mut target: Option<Axial> = None;
@@ -168,6 +189,13 @@ fn orders_for(w: &World, me: Faction, pol: usize) -> Vec<Order> {
                 else { target = Some(offset_to_axial((uc + dir).clamp(1, w.cols - 2), ur)); }
             }
         }
+        // 移动策略：有限反击 = 只有贴脸才动；原地固守 = 只打 1 格；隔回合 = 奇数回合不动
+        match mv {
+            1 => { if d > 1 { target = None; hold = true; } }
+            2 => { if d > 1 { target = None; hold = true; } else { target = Some(near.pos); hold = false; } }
+            3 => { if w.tick % 2 == 1 { target = None; hold = true; } }
+            _ => {}
+        }
         if let Some(t) = target {
             out.push(Order { unit: u.id.clone(), move_to: Some(t), ..Default::default() });
         } else if hold {
@@ -181,27 +209,24 @@ fn foe_cell<'a>(w: &'a World, p: Axial) -> Vec<&'a Unit> {
     w.units.iter().filter(|u| u.pos == p && u.strength > 0.0).collect()
 }
 
-/// 返回 Some(winner) 或 None（平，按剩余兵力判）
-fn play(pol_b: usize, pol_r: usize, seed: u64) -> Option<bool> {
+/// 返回 Some(winner) 或 None（平）
+fn play(a: (usize, usize, usize), b: (usize, usize, usize), seed: u64) -> Option<bool> {
     let mut w = setup(seed);
     let mut t = 0;
     while t < 400 {
-        let ob = orders_for(&w, Faction::Blue, pol_b);
-        let or = orders_for(&w, Faction::Red, pol_r);
+        let ob = orders_for(&w, Faction::Blue, a.0, a.1, a.2);
+        let or = orders_for(&w, Faction::Red, b.0, b.1, b.2);
         w.apply_orders(Faction::Blue, &ob);
         w.apply_orders(Faction::Red, &or);
         w.advance();
         t += 1;
         let lb = w.units.iter().filter(|u| u.faction == Faction::Blue && u.strength > 0.0).count();
         let lr = w.units.iter().filter(|u| u.faction == Faction::Red && u.strength > 0.0).count();
-        if lb == 0 || lr == 0 {
-            break;
-        }
+        if lb == 0 || lr == 0 { break; }
     }
     let sb: f64 = w.units.iter().filter(|u| u.faction == Faction::Blue).map(|u| u.strength).sum();
     let sr: f64 = w.units.iter().filter(|u| u.faction == Faction::Red).map(|u| u.strength).sum();
     if sb <= 1.0 && sr <= 1.0 { return None; }
-    // 目标：控制地图中线 6 格内的兵力多者胜；控制相同再比总兵力
     let mid = offset_to_axial(w.cols / 2, w.rows / 2);
     let cb: f64 = w.units.iter().filter(|u| u.faction == Faction::Blue && hex_distance(u.pos, mid) <= 6).map(|u| u.strength).sum();
     let cr: f64 = w.units.iter().filter(|u| u.faction == Faction::Red && hex_distance(u.pos, mid) <= 6).map(|u| u.strength).sum();
@@ -209,31 +234,49 @@ fn play(pol_b: usize, pol_r: usize, seed: u64) -> Option<bool> {
     if (sb - sr).abs() < 5.0 { None } else { Some(sb > sr) }
 }
 
-fn main() {
-    let n = POLICIES.len();
-    let mut win = vec![0i32; n];
-    let mut loss = vec![0i32; n];
-    let mut draw = vec![0i32; n];
-    for a in 0..n {
-        for b in (a + 1)..n {
-            for (seed, swap) in [(1u64, false), (2, false), (3, true), (4, true)] {
-                let (pb, pr) = if swap { (b, a) } else { (a, b) };
-                match play(pb, pr, seed) {
-                    Some(true) => { win[pb] += 1; loss[pr] += 1; }
-                    Some(false) => { win[pr] += 1; loss[pb] += 1; }
-                    None => { draw[pb] += 1; draw[pr] += 1; }
-                }
-            }
+fn eval_variants(label: &str, variants: &[(String, (usize, usize, usize))], base: (usize, usize, usize)) {
+    let mut rows: Vec<(String, i32, i32, i32)> = Vec::new();
+    for (name, v) in variants {
+        let (mut w, mut l, mut d) = (0i32, 0i32, 0i32);
+        for (seed, swap) in [(1u64, false), (2, false), (3, false), (4, false), (1, true), (2, true), (3, true), (4, true)] {
+            let (ba, bt) = if swap { (*v, base) } else { (base, *v) };
+            // 返回是否「蓝方赢」：解析为 v 是否赢
+            let res = play(ba, bt, seed);
+            let v_wins = match res { Some(t) => if swap { !t } else { t }, None => { d += 1; continue } };
+            if v_wins { w += 1 } else { l += 1 }
         }
+        rows.push((name.clone(), w, l, d));
     }
-    let mut idx: Vec<usize> = (0..n).collect();
-    idx.sort_by_key(|&i| -(win[i] * 2 + draw[i]));
-    println!("营级策略循环赛（1 营 = 4 步 + 1 炮，68x56 图，每对 4 局，共 {} 局）", n * (n - 1) * 2);
-    println!("| 名次 | 策略 | 胜 | 负 | 平 | 得分率 |");
-    println!("|---:|---|---:|---:|---:|---:|");
-    for (rank, &i) in idx.iter().enumerate() {
-        let tot = win[i] + loss[i] + draw[i];
-        let pct = if tot > 0 { (win[i] * 2 + draw[i]) as f64 * 100.0 / (2 * tot) as f64 } else { 0.0 };
-        println!("| {} | {} | {} | {} | {} | {:.0}% |", rank + 1, POLICIES[i], win[i], loss[i], draw[i], pct);
+    rows.sort_by_key(|r| -(r.1 * 2 + r.3));
+    println!("\n## {}（对手 = 固守哨位/最近/自由移动）", label);
+    println!("| 策略 | 胜 | 负 | 平 | 得分率 |");
+    println!("|---|---:|---:|---:|---:|");
+    for (n, w, l, d) in rows {
+        let tot = w + l + d;
+        println!("| {} | {} | {} | {} | {:.0}% |", n, w, l, d, if tot > 0 { (w * 2 + d) as f64 * 100.0 / (2 * tot) as f64 } else { 0.0 });
     }
+}
+
+fn main() {
+    let base = (0usize, 0usize, 0usize); // 固守哨位 / 最近 / 自由移动
+    // A：18 种走位策略（固定 索敌=最近、移动=自由）对基准
+    let mut va = Vec::new();
+    for i in 0..POLICIES.len() {
+        if i == 0 { continue; }
+        va.push((POLICIES[i].to_string(), (i, 0, 0)));
+    }
+    eval_variants("A. 走位策略 18 种 对 基准（固守哨位/最近/自由移动）", &va, base);
+    // B：索敌规则（固定走位=正面强攻，才看得出差别）对基准
+    let base2 = (12usize, 0usize, 0usize);
+    let mut vb = Vec::new();
+    for t in 1..TARGETS.len() {
+        vb.push((format!("索敌：{}", TARGETS[t]), (12, t, 0)));
+    }
+    eval_variants("B. 索敌规则（走位=正面强攻） 对 基准（正面强攻/最近/自由）", &vb, base2);
+    // C：移动策略（走位=正面强攻）对基准
+    let mut vc = Vec::new();
+    for m in 1..MOVES.len() {
+        vc.push((format!("移动：{}", MOVES[m]), (12, 0, m)));
+    }
+    eval_variants("C. 移动策略（走位=正面强攻） 对 基准（正面强攻/最近/自由）", &vc, base2);
 }
