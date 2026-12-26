@@ -349,6 +349,8 @@ pub struct Ai {
     guns: Vec<String>,
     intel: HashMap<String, Rec>,
     all_out: bool,
+    /// 反冲击目标格（本回合突破口），炮兵优先压制
+    breach_cell: Option<Axial>,
     /// 最后一次看见敌军的回合
     last_contact: i32,
     /// 指挥链：forms[0] 是师部，往下是旅/团/营，叶子节点挂着连。
@@ -404,7 +406,7 @@ impl Ai {
         }
 
         // ---- 一线（4 团 × 3 营 × 4 连 = 48 个哨位）：一行一个连
-        let half = if w.rows >= 56 { 16 } else { w.rows / 3 }; // 小图(68x56)纵队太薄：48→32 个哨位，空出 16 连做预备/反冲击
+        let half = if w.rows >= 56 { 6 } else { w.rows / 3 }; // B: 前沿只留 12 个哨位当薄幕，其余进预备营做纵深/反冲击 // 小图(68x56)纵队太薄：48→32 个哨位，空出 16 连做预备/反冲击
         let mut rows: Vec<i32> = Vec::new();
         for r in (hq_row - half).max(1)..=(hq_row + half - 1).min(w.rows - 2) {
             rows.push(r);
@@ -619,6 +621,30 @@ impl Ai {
                         spare -= 1;
                         s.owner = None;
                         self.refit.push(id);
+                    }
+                }
+            }
+            // 把「Policy=撤二线整补」的营里、3 格内无敌的哨位连也撤到休整营
+            let mut pol_refit: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for i in 10usize..22 {
+                if let Some(f) = self.forms.get(i) {
+                    if f.policy == Policy::Refit {
+                        for id in &f.units {
+                            pol_refit.insert(id.clone());
+                        }
+                    }
+                }
+            }
+            if !pol_refit.is_empty() {
+                for s in self.slots.iter_mut() {
+                    if let Some(id) = s.owner.clone() {
+                        let safe = own_idx.get(id.as_str()).is_some_and(|&i| {
+                            !w.units.iter().any(|e| e.faction != me && e.strength > 0.0 && hex_distance(e.pos, w.units[i].pos) <= 3)
+                        });
+                        if pol_refit.contains(&id) && safe {
+                            s.owner = None;
+                            self.refit.push(id);
+                        }
                     }
                 }
             }
@@ -1158,6 +1184,69 @@ impl Ai {
             }
         }
 
+        // =============== 4.5 反冲击预备队：敌穿到我方线后 → 抽预备营最近的 4 连，凑够 >=3 方向 + 炮火压制后同时打 ===============
+        {
+            let mut breach: Option<(i32, Axial)> = None;
+            for &ec in &foe_cells {
+                let p = g.pos(ec);
+                let (pc, _) = axial_to_offset(p);
+                if (pc - self.line_col).abs() <= 1 || pc < self.line_col {
+                    let d = hex_distance(p, my_hq);
+                    if breach.is_none_or(|(bd, _)| d < bd) {
+                        breach = Some((d, p));
+                    }
+                }
+            }
+            self.breach_cell = breach.map(|(_, p)| p);
+            if let Some((_, bp)) = breach {
+                let mut cand: Vec<(i32, usize)> = Vec::new();
+                if let Some(f) = self.forms.get(8) {
+                    for id in &f.units {
+                        if let Some(&i) = own_idx.get(id.as_str()) {
+                            if !decided[i] && w.units[i].strength > 0.0 && w.units[i].kind == UnitKind::Infantry {
+                                cand.push((hex_distance(w.units[i].pos, bp), i));
+                            }
+                        }
+                    }
+                }
+                cand.sort_by_key(|&(d, _)| d);
+                let adj_own = w
+                    .units
+                    .iter()
+                    .filter(|u| u.faction == me && u.strength > 0.0 && hex_distance(u.pos, bp) == 1)
+                    .count();
+                // 3 方向夹击才是 25.2 > 防 24 的跳变：凑够就同回合压上，凑不够先就位
+                let go = adj_own + cand.iter().take(4).filter(|&&(d, _)| d == 1).count() >= 3;
+                for &(d, i) in cand.iter().take(4) {
+                    let u = &w.units[i];
+                    decided[i] = true;
+                    if d == 1 {
+                        if go {
+                            order_attack(&mut orders, u, bp);
+                        } else {
+                            order_hold(&mut orders, u);
+                        }
+                    } else {
+                        let dest = bp
+                            .neighbors()
+                            .into_iter()
+                            .filter(|&b| g.cell(b).is_some_and(|c| foe_cnt[c] == 0))
+                            .min_by_key(|&b| (hex_distance(b, u.pos), axial_to_offset(b).1))
+                            .unwrap_or(bp);
+                        if dest == u.pos {
+                            if go {
+                                order_attack(&mut orders, u, bp);
+                            }
+                        } else {
+                            let dd = field_get(&mut fields, g, &foe_cnt, &zoc, &threat, dest);
+                            let path = route(g, dd, u.pos);
+                            order_go(&mut orders, u, &path);
+                        }
+                    }
+                }
+            }
+        }
+
         // =============== 5.5 混编：炮兵营护卫连 + 步兵旅支援连 ===============
         {
             let gun_row: i32 = {
@@ -1250,6 +1339,21 @@ impl Ai {
                 }
             }
         }
+        // 集中炮火：全体炮兵打同一个目标 —— 选「贴着我方哨位、兵力最多」的敌格（对 4~5 路突破的集结点）
+        let focus_cell: Option<Axial> = {
+            let mut cand: Option<(f64, Axial)> = None;
+            for &ec in &foe_cells {
+                let epos = g.pos(ec);
+                let mut sc: f64 = foe_units.get(&ec).map(|v| v.iter().map(|&k| w.units[k].strength.max(0.0)).sum()).unwrap_or(0.0);
+                if self.slots.iter().any(|sl| hex_distance(sl.pos, epos) <= 1) {
+                    sc += 120.0;
+                }
+                if cand.is_none_or(|(b, _)| sc > b) {
+                    cand = Some((sc, epos));
+                }
+            }
+            cand.map(|(_, p)| p)
+        };
 let mut remaining: HashMap<usize, f64> = HashMap::new();
         let mut bombarded: HashMap<Axial, i32> = HashMap::new();
         let mut any_bombard = false;
@@ -1321,6 +1425,9 @@ let mut remaining: HashMap<usize, f64> = HashMap::new();
                 if hot.contains(&ec) {
                     sc += 35.0;
                 }
+                if self.breach_cell == Some(epos) {
+                    sc += 60.0;
+                }
                 if bombarded.contains_key(&epos) {
                     sc *= FOCUS_MULT;
                 }
@@ -1331,6 +1438,16 @@ let mut remaining: HashMap<usize, f64> = HashMap::new();
                     best = Some((sc, epos));
                 }
             }
+            let best = match (focus_cell, best) {
+                (Some(fc), _) if {
+                    let d = hex_distance(u.pos, fc);
+                    d >= 2 && d <= ARTILLERY.range
+                } =>
+                {
+                    Some((1.0, fc))
+                }
+                (_, b) => b,
+            };
             if let Some((_, target)) = best {
                 *bombarded.entry(target).or_default() += 1;
                 let ec = g.cell(target).unwrap();
@@ -1594,9 +1711,11 @@ let mut remaining: HashMap<usize, f64> = HashMap::new();
                     }
                 }
             }
+            let res_n = self.forms.get(8).map(|f| f.units.len()).unwrap_or(0);
             for &i in &kids {
-                let (n, full) = self.forms.get(i).map(|f| (f.units.len(), f.full.max(1))).unwrap_or((0, 1));
-                let pol = if n * 2 < full { Policy::Refit } else { Policy::HoldLine };
+                let (n, _full) = self.forms.get(i).map(|f| (f.units.len(), f.full.max(1))).unwrap_or((0, 1));
+                // 收紧：只在这营被打剩 <=2 连、且预备营还有 >=3 连能顶上时才撤二线整补
+                let pol = if n <= 2 && res_n >= 3 { Policy::Refit } else { Policy::HoldLine };
                 if let Some(f) = self.forms.get_mut(i) {
                     f.policy = pol;
                 }
