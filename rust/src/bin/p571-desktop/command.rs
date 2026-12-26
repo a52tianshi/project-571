@@ -206,6 +206,12 @@ pub struct Command {
     pub manual_at: HashMap<String, i32>,
     /// 自动锁敌上次给每个连下的命令（目标格, 回合），避免每回合重复发
     pub auto_sent: HashMap<String, (Axial, bool, i32)>,
+    /// 自动锁敌给每个步兵连定的攻击目标（敌占格）
+    pub auto_target: HashMap<String, Axial>,
+    /// 包围：每个步兵连分到的进攻位置（目标, 目标旁边的格子）
+    pub approach: HashMap<String, (Axial, Axial)>,
+    /// 手动右键打敌军时分头包抄的连：到位后自动发起进攻
+    pub manual_attack: HashMap<String, Axial>,
     /// 最新画面的回合
     pub last_tick: i32,
     /// 测试用：不连服务器时当作哪一方
@@ -347,6 +353,30 @@ pub struct Engage {
     pub stance: Stance,
     pub art: ArtPriority,
     pub inf: InfPriority,
+}
+
+/// 目标格 `target` 对从 `from` 方向来的攻击有几级工事（朝 d、d±1 的工事护住 d 方向；看得见的最新样子）。
+fn trench_toward(w: &WatchFrame, target: Axial, from: Axial) -> i32 {
+    let (c, r) = axial_to_offset(target);
+    if c < 0 || r < 0 || c >= w.cols || r >= w.rows {
+        return 0;
+    }
+    let code = w.tile_trench.get((r * w.cols + c) as usize).copied().unwrap_or(0);
+    let Some(d) = hex_dir_toward(target, from) else { return 0 };
+    [(d + 5) % 6, d, (d + 1) % 6].into_iter().map(|k| trench_code_value(code, k)).max().unwrap_or(0)
+}
+
+/// 包围：给去打 `target` 的连挑一个目标旁边的空格当进攻位置——没被占（`taken`）、没有敌军、在图内；
+/// 先挑对方工事最薄的那一面（背面不吃工事），同样薄的挑离自己近的。没空位返回 None（直接正面打）。
+fn surround_slot(w: &WatchFrame, foe: &HashMap<Axial, (f64, bool)>, taken: &HashSet<Axial>, me: Axial, target: Axial) -> Option<Axial> {
+    target
+        .neighbors()
+        .into_iter()
+        .filter(|n| {
+            let (c, r) = axial_to_offset(*n);
+            c >= 0 && r >= 0 && c < w.cols && r < w.rows && !foe.contains_key(n) && !taken.contains(n)
+        })
+        .min_by_key(|n| (trench_toward(w, target, *n) / 40, hex_distance(me, *n), n.q, n.r))
 }
 
 /// 状态的显示顺序
@@ -614,11 +644,36 @@ impl Command {
         let mut orders = Vec::new();
         if enemy_here {
             // 攻击：引擎会让炮兵在射程内直接炮击、步兵走到相邻格发起近战
+            // 步兵分头包抄：贴着的直接打，其余各占目标旁边一面（先挑工事薄的背面），到位后自动进攻
+            let mut foe: HashMap<Axial, (f64, bool)> = HashMap::new();
+            for e in w.units.iter().filter(|e| e.faction != side) {
+                let x = foe.entry(e.pos).or_default();
+                x.0 += e.strength;
+                x.1 |= e.kind == UnitKind::Artillery;
+            }
+            let mut taken: HashSet<Axial> = w.units.iter().filter(|x| x.faction == side && !self.picked.contains(&x.id)).map(|x| x.pos).collect();
+            let mut mine = mine;
+            mine.sort_by_key(|u| (hex_distance(u.pos, target), u.id.clone()));
             for u in &mine {
-                orders.push(Order { unit: u.id.clone(), move_to: Some(target), ..Default::default() });
+                let goal = if u.kind == UnitKind::Infantry && hex_distance(u.pos, target) > 1 {
+                    match surround_slot(w, &foe, &taken, u.pos, target) {
+                        Some(s) => {
+                            taken.insert(s);
+                            self.manual_attack.insert(u.id.clone(), target);
+                            s
+                        }
+                        None => target,
+                    }
+                } else {
+                    if u.kind == UnitKind::Infantry {
+                        taken.insert(u.pos);
+                    }
+                    target
+                };
+                orders.push(Order { unit: u.id.clone(), move_to: Some(goal), ..Default::default() });
                 self.manual_at.insert(u.id.clone(), self.last_tick);
                 self.auto_sent.remove(&u.id);
-                self.dest.insert(u.id.clone(), target);
+                self.dest.insert(u.id.clone(), goal);
             }
         } else {
             // 开进：按阵型排开，正面朝行进方向（走得很近时朝敌方大本营）
@@ -646,6 +701,35 @@ impl Command {
         }
         if let Some(seat) = self.seat.as_mut() {
             seat.send(orders);
+        }
+    }
+
+    /// 步兵去打 `target` 的这一步该往哪走：已经贴着就直接打；否则走到分给它的包围位置（到了再打）。
+    fn approach_goal(&mut self, w: &WatchFrame, foe: &HashMap<Axial, (f64, bool)>, taken: &mut HashSet<Axial>, u: &WatchUnit, target: Axial) -> Axial {
+        if hex_distance(u.pos, target) <= 1 {
+            self.approach.remove(&u.id);
+            return target;
+        }
+        // 沿用上回合分到的位置（还空着就不换，免得来回跑）
+        if let Some(&(t, s)) = self.approach.get(&u.id) {
+            if t == target && !foe.contains_key(&s) {
+                return s;
+            }
+            taken.remove(&s);
+        }
+        taken.remove(&u.pos);
+        let slot = surround_slot(w, foe, taken, u.pos, target);
+        taken.insert(u.pos);
+        match slot {
+            Some(s) => {
+                taken.insert(s);
+                self.approach.insert(u.id.clone(), (target, s));
+                s
+            }
+            None => {
+                self.approach.remove(&u.id);
+                target
+            }
         }
     }
 
@@ -720,10 +804,16 @@ impl Command {
             }
         }
         let mut assigned: HashMap<Axial, usize> = HashMap::new();
-        for (c, fire, _) in self.auto_sent.values() {
-            if !fire && foe.contains_key(c) {
-                *assigned.entry(*c).or_default() += 1;
-            }
+        self.auto_target.retain(|_, c| foe.contains_key(c));
+        for c in self.auto_target.values() {
+            *assigned.entry(*c).or_default() += 1;
+        }
+        // 包围：已经被我方部队占着的格子（贴着目标的从那一面打，别人另找一面）
+        let mut taken: HashSet<Axial> = w.units.iter().filter(|u| u.faction == side).map(|u| u.pos).collect();
+        let my_ids: HashSet<&str> = w.units.iter().filter(|u| u.faction == side).map(|u| u.id.as_str()).collect();
+        self.approach.retain(|id, (t, _)| my_ids.contains(id.as_str()) && foe.contains_key(t));
+        for (_, s) in self.approach.values() {
+            taken.insert(*s);
         }
         let tick = w.tick;
         let mut out = Vec::new();
@@ -732,6 +822,21 @@ impl Command {
             let e = self.engage_of(&u.id);
             let post = *self.post.entry(u.id.clone()).or_insert(u.pos);
             let busy = u.next.is_some() || u.path_len > 0;
+            // 手动包抄的连：到位了就发起进攻（目标没了就算完）
+            if let Some(&t) = self.manual_attack.get(&u.id) {
+                let mt = self.manual_at.get(&u.id).copied().unwrap_or(0);
+                if !foe.contains_key(&t) {
+                    self.manual_attack.remove(&u.id);
+                } else if !busy && tick > mt + 3 {
+                    self.manual_attack.remove(&u.id);
+                    if hex_distance(u.pos, t) == 1 {
+                        out.push(Order { unit: u.id.clone(), move_to: Some(t), ..Default::default() });
+                        self.manual_at.insert(u.id.clone(), tick);
+                        self.dest.insert(u.id.clone(), t);
+                        continue;
+                    }
+                }
+            }
             // 你手动下的命令还在执行：不接管（下完命令几回合内画面可能还没反映出来，也先不动）
             if let Some(&t) = self.manual_at.get(&u.id) {
                 if busy || (u.bombard_target.is_some() && self.dest.get(&u.id) == u.bombard_target.as_ref()) || tick <= t + 3 {
@@ -790,7 +895,7 @@ impl Command {
                     Stance::Hunt => hex_distance(u.pos, *c) <= HUNT_SCAN,
                     _ => false,
                 };
-                let mine_cur = self.auto_sent.get(&u.id).filter(|(c, f, _)| !f && foe.contains_key(c)).map(|x| x.0);
+                let mine_cur = self.auto_target.get(&u.id).copied();
                 // 不送死：敌军比（我 + 已经贴上去的友军）强太多就不主动去（已经贴着的照打，引擎反正会打起来）
                 let sane = |c: &Axial| {
                     let friends = near_str.get(c).copied().unwrap_or(0.0) - if hex_distance(u.pos, *c) <= SUPPORT_R { u.strength } else { 0.0 };
@@ -831,7 +936,10 @@ impl Command {
                     }
                 }
                 match target {
-                    Some(c) => Some((c, false)),
+                    Some(c) => {
+                        self.auto_target.insert(u.id.clone(), c);
+                        Some((self.approach_goal(w, &foe, &mut taken, u, c), false))
+                    }
                     None if matches!(e.stance, Stance::Retaliate | Stance::Pursue) && u.pos != post => Some((post, false)),
                     // 自由猎杀：一个敌人都看不到就往敌方大本营去找；看得见但单独打不过，先到离它 SUPPORT_R 格的地方集结，人够了再上
                     None if e.stance == Stance::Hunt => match foe.keys().min_by_key(|c| (hex_distance(u.pos, **c), c.q, c.r)).copied() {
@@ -853,6 +961,9 @@ impl Command {
                     None => None,
                 }
             };
+            if u.kind == UnitKind::Infantry && want.is_none_or(|(c, _)| !foe.contains_key(&c) && self.approach.get(&u.id).is_none_or(|(_, s)| *s != c)) {
+                self.auto_target.remove(&u.id);
+            }
             let Some((cell, fire)) = want else {
                 self.auto_sent.remove(&u.id);
                 continue;
@@ -970,6 +1081,14 @@ mod tests {
         c
     }
 
+    /// 这个连是不是在去打 `t`：直接冲 `t`，或者走向 `t` 旁边分到的包围位置
+    fn attacks(c: &Command, o: &[Order], id: &str, t: Axial) -> bool {
+        match target_of(o, id) {
+            Some((None, Some(m))) => m == t || (hex_distance(m, t) == 1 && c.auto_target.get(id) == Some(&t)),
+            _ => false,
+        }
+    }
+
     fn target_of(o: &[Order], id: &str) -> Option<(Option<Axial>, Option<Axial>)> {
         o.iter().find(|x| x.unit == id).map(|x| (x.bombard, x.move_to))
     }
@@ -1020,13 +1139,15 @@ mod tests {
         assert!(c2.auto_orders(&w2, Faction::Blue).is_empty());
         // 有限追击：4 格内追，6 格外不追
         let mut c3 = cmd_for(Stance::Pursue, ArtPriority::Nearest, &w2);
-        assert_eq!(target_of(&c3.auto_orders(&w2, Faction::Blue), "i"), Some((None, Some(offset_to_axial(33, 30)))));
+        let o3 = c3.auto_orders(&w2, Faction::Blue);
+        assert!(attacks(&c3, &o3, "i", offset_to_axial(33, 30)));
         let w3 = world(vec![unit("i", Faction::Blue, UnitKind::Infantry, 30, 30, 100.0), unit("e", Faction::Red, UnitKind::Infantry, 36, 30, 50.0)]);
         let mut c4 = cmd_for(Stance::Pursue, ArtPriority::Nearest, &w3);
         assert!(c4.auto_orders(&w3, Faction::Blue).is_empty());
         // 自由猎杀：多远都去
         let mut c5 = cmd_for(Stance::Hunt, ArtPriority::Nearest, &w3);
-        assert_eq!(target_of(&c5.auto_orders(&w3, Faction::Blue), "i"), Some((None, Some(offset_to_axial(36, 30)))));
+        let o5 = c5.auto_orders(&w3, Faction::Blue);
+        assert!(attacks(&c5, &o5, "i", offset_to_axial(36, 30)));
     }
 
     #[test]
@@ -1046,7 +1167,8 @@ mod tests {
         w.units[0].next = None;
         w.units[0].path_len = 0;
         w.tick += 5;
-        assert_eq!(target_of(&c.auto_orders(&w, Faction::Blue), "i"), Some((None, Some(offset_to_axial(31, 30)))));
+        let o = c.auto_orders(&w, Faction::Blue);
+        assert!(attacks(&c, &o, "i", offset_to_axial(31, 30)));
         assert_eq!(c.post.get("i"), Some(&offset_to_axial(20, 30)));
         // 全军猎杀：所有连都切过去
         let mut c2 = cmd_for(Stance::FireOnly, ArtPriority::Nearest, &w);
@@ -1079,7 +1201,7 @@ mod tests {
                 e.inf = p;
             }
             let o = c.auto_orders(&w, Faction::Blue);
-            assert_eq!(target_of(&o, "i"), Some((None, Some(offset_to_axial(want.0, want.1)))), "{p:?}");
+            assert!(attacks(&c, &o, "i", offset_to_axial(want.0, want.1)), "{p:?}：{:?}", target_of(&o, "i"));
         }
         // 以多打少：两个友军已经贴着 (34,30)，就去那里
         let mut v = base.clone();
@@ -1093,7 +1215,8 @@ mod tests {
         let mut c = cmd_for(Stance::Manual, ArtPriority::Nearest, &w2);
         c.engage.insert("i".into(), Engage { stance: Stance::Hunt, inf: InfPriority::Outnumber, ..Default::default() });
         let o = c.auto_orders(&w2, Faction::Blue);
-        let t = target_of(&o, "i").unwrap().1.unwrap();
+        let _ = &o;
+        let t = *c.auto_target.get("i").expect("应该有目标");
         let best = w2.units.iter().filter(|u| u.faction == Faction::Red).map(|u| near_count(&w2, u.pos)).max().unwrap();
         assert!(best >= 2 && near_count(&w2, t) == best, "以多打少应去友军围得最多的格：{t:?}（围了 {}，最多 {best}）", near_count(&w2, t));
     }
@@ -1136,5 +1259,48 @@ mod tests {
         let w4 = world(vec![unit("i", Faction::Blue, UnitKind::Infantry, 20, 30, 100.0)]);
         let mut c4 = cmd_for(Stance::Hunt, ArtPriority::Nearest, &w4);
         assert_eq!(target_of(&c4.auto_orders(&w4, Faction::Blue), "i"), Some((None, Some(w4.hq_red))));
+    }
+
+    #[test]
+    fn surround_spreads_and_flanks() {
+        // 敌人在 (40,30)，正面（西）挖满工事；4 个步兵从西边来：应各占一面，优先绕到东边没工事的背面
+        let target = offset_to_axial(40, 30);
+        let mut v: Vec<WatchUnit> = (0..4).map(|k| unit(&format!("i{k}"), Faction::Blue, UnitKind::Infantry, 34, 27 + k * 2, 100.0)).collect();
+        v.push(unit("e", Faction::Red, UnitKind::Infantry, 40, 30, 60.0));
+        let mut w = world(v);
+        w.tile_trench = vec![0; (w.cols * w.rows) as usize];
+        let (c, r) = axial_to_offset(target);
+        let west = hex_dir_toward(target, offset_to_axial(39, 30)).unwrap();
+        w.tile_trench[(r * w.cols + c) as usize] = (ENTRENCH_MAX as u64) << (8 * west);
+        let mut cmd = cmd_for(Stance::Hunt, ArtPriority::Nearest, &w);
+        let o = cmd.auto_orders(&w, Faction::Blue);
+        let goals: Vec<Axial> = o.iter().filter_map(|x| x.move_to).collect();
+        assert_eq!(goals.len(), 4);
+        let set: HashSet<Axial> = goals.iter().copied().collect();
+        assert_eq!(set.len(), goals.len(), "包围位置重复了：{goals:?}");
+        for g in &goals {
+            assert_eq!(hex_distance(*g, target), 1, "应该去目标旁边：{g:?}");
+        }
+        // 背面（工事护不到的）只有 3 格：先占满背面，第 4 个才去正面
+        let back = goals.iter().filter(|g| trench_toward(&w, target, **g) == 0).count();
+        assert_eq!(back, 3, "应该先绕到工事背面：{goals:?}");
+        // 到位了（贴着目标）就直接打
+        let mut w2 = w.clone();
+        w2.units[0].pos = goals[0];
+        w2.tick += 1;
+        let mut cmd2 = cmd_for(Stance::Hunt, ArtPriority::Nearest, &w2);
+        let o2 = cmd2.auto_orders(&w2, Faction::Blue);
+        assert_eq!(target_of(&o2, "i0"), Some((None, Some(target))));
+        // 手动右键打：步兵分头包抄，到位后自动进攻
+        let mut m = cmd_for(Stance::Manual, ArtPriority::Nearest, &w);
+        m.picked = (0..4).map(|k| format!("i{k}")).collect();
+        m.order_to(&w, target);
+        let slot = m.dest["i0"];
+        assert_eq!(hex_distance(slot, target), 1);
+        let mut w3 = w.clone();
+        w3.units[0].pos = slot;
+        w3.tick += 10;
+        let o3 = m.auto_orders(&w3, Faction::Blue);
+        assert_eq!(target_of(&o3, "i0"), Some((None, Some(target))), "到位后应自动进攻");
     }
 }
