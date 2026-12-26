@@ -361,6 +361,8 @@ pub struct Ai {
     gun_center: Option<i32>,
     /// 全群反炮兵集火目标格（粘住不放，直到那一格的敌炮被打光/打不到，免得伤害摊到多门敌炮上谁都打不死）
     art_target: Option<Axial>,
+    /// 炮群前出反炮兵保持到第几回合（带滞回：敌炮进射程才前出，敌炮没了/出射程后再等一会才退回去）
+    gun_fwd_until: i32,
 }
 
 impl Ai {
@@ -1337,8 +1339,19 @@ impl Ai {
             .min()
             .unwrap_or(i32::MAX);
         let _ = foe_gap;
-        let gun_back = 6; // 反炮兵：炮群前推 3 列（9→6），才能打到对方前出的炮（战报里它在 55~58 列打我们 64~69）
-        let art_c = (hq_col + fwd * (self.line_col_distance().max(6) - gun_back)).clamp(2, w.cols - 3);
+        let line_dist = self.line_col_distance().max(6);
+        let fwd_c = (hq_col + fwd * (line_dist - 6)).clamp(2, w.cols - 3);
+        // 炮位默认退到线后 9 列（敌炮射程 10，线后 6 列会被敌炮点名）；
+        // 只在有目标够得着（敌炮兵或敌兵进了前出炮位射程）时才前出，带 60 回合滞回；
+        // 没目标就退回线后 9 列，免得白挨敌炮点名。
+        let art_seen = self.intel.values().any(|r| {
+            w.tick - r.tick <= 50 && (axial_to_offset(r.pos).0 - fwd_c).abs() <= ARTILLERY.range + 2
+        });
+        if art_seen {
+            self.gun_fwd_until = w.tick + 60;
+        }
+        let gun_back = if w.tick < self.gun_fwd_until { 6 } else { 9 };
+        let art_c = (hq_col + fwd * (line_dist - gun_back)).clamp(2, w.cols - 3);
         let mut sum_r = 0.0;
         let mut sum_w = 0.0;
         for e in w.units.iter().filter(|u| u.faction != me && u.strength > 0.0) {
