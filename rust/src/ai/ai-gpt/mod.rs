@@ -108,6 +108,7 @@ impl Board {
 #[derive(Default)]
 struct Cell {
     friends: i32,
+    hostile_index: Option<usize>,
     foes: Vec<usize>,
     enemy_inf: f64,
     enemy_guns: f64,
@@ -214,6 +215,7 @@ impl<'a> Front<'a> {
                 }
             } else {
                 if f.cells[c].foes.is_empty() {
+                    f.cells[c].hostile_index = Some(f.hostile.len());
                     f.hostile.push(c);
                 }
                 f.cells[c].foes.push(i);
@@ -434,6 +436,18 @@ impl<'a> Front<'a> {
                     1.0
                 };
         }
+    }
+
+    fn assault_groups(&self, locked: &[bool]) -> Vec<Vec<usize>> {
+        let mut groups = vec![Vec::new(); self.hostile.len()];
+        for &i in self.infantry.iter().filter(|&&i| !locked[i]) {
+            for &n in self.board.neighbors[self.location[i]].iter().flatten() {
+                if let Some(target) = self.cells[n].hostile_index {
+                    groups[target].push(i);
+                }
+            }
+        }
+        groups
     }
 
     fn melee(&self, target: usize, units: &[usize]) -> (f64, f64) {
@@ -696,8 +710,9 @@ impl Ai {
             Self::infantry_goals(&f, &locked, rear, &self.contacts, &mut self.goals);
             Self::gun_goals(&f, rear, &self.contacts, &mut self.goals);
         }
-        Self::fire(&mut f, &locked, &self.goals, &mut out);
-        Self::assaults(&mut f, &locked, &self.goals);
+        let mut assault_groups = f.assault_groups(&locked);
+        Self::fire(&mut f, &assault_groups, &self.goals, &mut out);
+        Self::assaults(&mut f, &mut assault_groups, &self.goals);
         for i in f.infantry.clone() {
             if f.order[i].is_none() {
                 let from = f.location[i];
@@ -827,11 +842,11 @@ impl Ai {
         let row = b.row[b.objective];
         let opening = f.w.tick < 58 && f.hostile.is_empty();
         if opening {
-            // 每隔两行占一格，先展开屏护炮兵，再逐段推进。
-            let depth = (b.cols / 2 - 6)
+            // 小地图接敌早。警戒线后移、横向拉宽，先展开并给炮兵留纵深。
+            let depth = (b.cols / 2 - 9)
                 .max(b.depth[b.home] + 8)
                 .min(b.depth[b.objective]);
-            let span = ((mobile.len() as i32 / 2).max(6)).min(b.rows - 1);
+            let span = ((mobile.len() as i32 * 3 / 5).max(6)).min(b.rows - 1);
             for r in (row - span / 2..=row + span / 2).step_by(2) {
                 let c = b.at(depth, r);
                 slots.push(Slot {
@@ -1132,24 +1147,18 @@ impl Ai {
 
     fn fire(
         f: &mut Front<'_>,
-        locked: &[bool],
+        assault_groups: &[Vec<usize>],
         goals: &HashMap<String, usize>,
         out: &mut Vec<Order>,
     ) {
         let b = f.board;
         let mut assault_support = vec![0.0; f.cells.len()];
-        for &target in &f.hostile {
+        for (&target, nearby) in f.hostile.iter().zip(assault_groups) {
             if f.cells[target].cover < 1.1 || f.cells[target].enemy_inf == 0.0 {
                 continue;
             }
-            let nearby: Vec<_> = f
-                .infantry
-                .iter()
-                .copied()
-                .filter(|&i| !locked[i] && b.distance(f.location[i], target) == 1)
-                .collect();
             if nearby.len() >= 2 {
-                let (dealt, received) = f.melee(target, &nearby);
+                let (dealt, received) = f.melee(target, nearby);
                 if dealt >= 0.65 && dealt > received * 0.85 {
                     assault_support[target] = (received * 0.6).min(0.65);
                 }
@@ -1228,15 +1237,9 @@ impl Ai {
         }
     }
 
-    fn assaults(f: &mut Front<'_>, locked: &[bool], goals: &HashMap<String, usize>) {
-        let mut adjacent = vec![Vec::new(); f.hostile.len()];
+    fn assaults(f: &mut Front<'_>, adjacent: &mut [Vec<usize>], goals: &HashMap<String, usize>) {
         let mut choices = Vec::new();
         for (k, &c) in f.hostile.iter().enumerate() {
-            for &i in &f.infantry {
-                if !locked[i] && f.board.distance(c, f.location[i]) == 1 {
-                    adjacent[k].push(i);
-                }
-            }
             if adjacent[k].is_empty() {
                 continue;
             }

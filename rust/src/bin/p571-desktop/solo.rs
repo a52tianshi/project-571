@@ -396,7 +396,9 @@ mod tests {
             let ai = ai.as_str();
             {
                 let me = if std::env::var("P571_BENCH_SIDE").as_deref() == Ok("red") { Faction::Red } else { Faction::Blue };
-                let (_link, seat, _sh) = start(ai, me, 100, 2, false, "测试", egui::Context::default()).unwrap();
+                // P571_BENCH_MS：每回合毫秒数（默认 2；太快时自动锁敌收不齐画面，约每 8 回合才下一次命令，比真人开着它弱）
+                let ms: u64 = std::env::var("P571_BENCH_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
+                let (_link, seat, _sh) = start(ai, me, 100, ms, false, "测试", egui::Context::default()).unwrap();
                 let mut cmd = command::Command { seat: Some(seat), ..Default::default() };
                 let link = _link;
                 let mut last = -1;
@@ -417,7 +419,7 @@ mod tests {
                             }
                             cmd.auto(&f);
                         }
-                        if f.winner.is_some() || f.tick >= SOLO_MAX_TICKS || t0.elapsed().as_secs() > 120 {
+                        if f.winner.is_some() || f.tick >= SOLO_MAX_TICKS || t0.elapsed().as_secs() > 120 + 4 * ms {
                             break f;
                         }
                     }

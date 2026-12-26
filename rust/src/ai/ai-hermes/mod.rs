@@ -1,22 +1,30 @@
-//! AI 擂台选手「Hermes」（id: `ai-hermes`）第三轮：统一竞价调度 + 多方向合击 + 炮火压制。
+//! AI 擂台选手「Hermes」（id: `ai-hermes`）第四轮（小地图 68×56）：统一竞价调度 + 多方向合击 + 端炮 + 炮火压制。
 //! 只用 `plan()` 传进来的（迷雾还原的）局面，不看任何隐藏信息。
 //!
 //! 这一轮的规则（`docs/rules.md` 4.3）把近战改成了三件事，整套打法就是照着这三件事设计的：
 //!
 //! 1. **守军反击按攻方连数平分、每个攻方各算一份** → 围上去的人越多，每个攻方挨得越少；
-//!    多一个方向还多 +20% 攻击。所以近战估算按“每个攻方连各自一份、对主守军防御、按自己那一面算工事，
-//!    守军反击除以攻方连数再乘 1.37”逐项复刻，只有杀伤/损失比过线（`RATIO`）的仗才打；
-//!    一次性 4~6 路压上去的格子优先，单车硬冲（1.37:1 亏本）不干。
+//!    多一个方向还多 +20% 攻击。所以近战估算按“每个攻方连各自一份、对主守军防御（用本回合炮击后的残血）、
+//!    按自己那一面算工事（含炮击拆掉的壕），守军反击除以攻方连数再乘 1.37”逐项复刻，
+//!    只有杀伤/损失比过线（`RATIO`，1.60）的仗才打；已经咬住的续战按 1.45 略微放宽，别松手。
 //! 2. **攻方反击 ×1.37、被压制的守军反击减半** → 炮火先压制再上步兵。炮兵目标会把“这格守军还有没有
-//!    反击能力”算进去（首轮炮压制才值钱），步兵估算里也用 `shot_count` 判断目标这回合是否已被压制。
+//!    反击能力”算进去（首轮炮压制才值钱），步兵估算里也用 `shot_count` 判断目标这回合是否已被压制；
+//!    这个回合就要压上去的格子，额外值一门压制炮（`assault_support`）。
 //! 3. **攻防方（先手）** → 先动手的一方把对方压成守方（守方不能走、不能主动进攻）。所以只要
 //!    算得过来就抢先咬住，不留在原地被对面先手钉死。
 //!
 //! 结构：
 //! - **统一竞价**：每 4 回合重新生成“进攻位 / 2 格外火力位 / 大本营守备 / 散兵侦察位 / 战线推进位 /
 //!   敌方大本营抢占位”，每个连按“价值 − 距离”竞标一格，保证每个连都有活干、不扎堆、不掉队。
-//! - **进攻位偏好工事薄的一面**：工事只护正面 120°，从侧后打进去守军减伤少一半。
-//! - **大本营守备**：3 个连叠在老家格上（两个连一起反击时反击量 1.64 倍），有人踩上老家格就全员反攻。
+//! - **端炮优先**（本轮最大的一处提升，循环赛 88%→98%）：小地图上 10 格射程覆盖的比例大得多，
+//!   一门炮一回合打 10 点、炮兵只有 20 兵 10 防，被步兵贴住就废；所以步兵进攻位的价值里敌方炮兵
+//!   （`importance` 里 9.0×门数）远高于普通步兵格，炮兵自己也优先砸敌炮（`volley` 权重 8.5）。
+//! - **炮兵贴着自己人站**：炮位评分里“周围我方步兵兵力”（`cover`）权重 1.6，宁可少打几门也要有人挡着——
+//!   敌炮优先派系（自由猎杀、真人）最爱端炮。老家永远留 2 门炮看门（前 315 回合留到 7 门）。
+//! - **进攻位偏好工事薄的一面**：工事只护正面 120°，从侧后打进去守军减伤少一半。每个守军连的壕
+//!   按它实际挖的方向算（没展开的就是 0）。
+//! - **大本营守备**：3 个连叠在老家格上（两个连一起反击时反击量 1.64 倍），有人踩上老家格就全员反攻；
+//!   敌人在老家 3 格内（`breach`）立刻重新招标、守备加到 5 个连。
 //! - **后方告警**：敌军逼近老家（可见或情报记忆）时提高那些格子的价值、抽调后方兵力回援，
 //!   并留出“散兵侦察位”盯住敌人可能绕过来的走廊，专治真人“偷大本营”。
 //! - **迷雾**：只用看得见的部队 + 最近 48 回合的情报记忆（`contacts`），不读隐藏信息。
@@ -31,7 +39,7 @@ pub const MODEL: &str = "DeepSeek V4.1 Flash";
 pub const NAME: &str = "ai-hermes（DeepSeek V4.1 Flash）";
 
 /// 进攻门槛：杀伤/损失比超过这个值才冲（调参用，交付前固定）。
-const RATIO: f64 = 1.75;
+const RATIO: f64 = 1.60;
 
 #[derive(Default)]
 pub struct Ai {
@@ -425,7 +433,7 @@ impl<'a> Front<'a> {
                 continue;
             }
             let (weight, horizon) = if e.kind == UnitKind::Artillery {
-                (5.2, 16.0)
+                (8.5, 16.0)
             } else {
                 (1.0, 13.0)
             };
@@ -467,7 +475,9 @@ impl<'a> Front<'a> {
             return (0.0, 0.0);
         };
         let enemy = &self.w.units[lead];
-        let eff_def = tpl(enemy.kind).defense * ratio(enemy);
+        let template = tpl(enemy.kind);
+        let eff_def =
+            template.defense * ((enemy.strength - self.damage[lead]) / template.max_strength).max(0.25);
         let def_cnt = defenders.len() as i32;
         let suppressed = self.shot_count[target] > 0;
         let def_fire: Vec<f64> = defenders
@@ -484,7 +494,9 @@ impl<'a> Front<'a> {
                 }
             })
             .collect();
-        let dug = &self.w.tiles[target].dug;
+        let dug: [i32; 6] = self.w.tiles[target]
+            .dug
+            .map(|v| (v - BOMBARD_DIG_LOSS * i32::from(self.shot_count[target])).max(0));
         let mut directions = [false; 6];
         let mut count = 0;
         for &i in units {
@@ -506,7 +518,7 @@ impl<'a> Front<'a> {
                 * ratio(u)
                 * stack_attack_efficiency(self.cells[c].friends)
                 * flank;
-            let tv = hex_dir_toward(enemy.pos, u.pos).map_or(0, |d| trench_from(dug, d));
+            let tv = hex_dir_toward(enemy.pos, u.pos).map_or(0, |d| trench_from(&dug, d));
             dealt += damage(atk, eff_def) * entrench_factor(tv);
             let my_def = tpl(u.kind).defense * ratio(u);
             let back: f64 = def_fire.iter().map(|&f| damage(f, my_def)).sum();
@@ -581,7 +593,8 @@ impl Ai {
             let behind = b.depth[c] <= b.depth[b.home] + 25;
             let flank = (b.row[c] - b.row[b.home]).abs() >= b.rows / 4;
             if distance <= 20 || behind && flank && distance <= 38 {
-                strength += f.cells[c].enemy_inf + 0.8 * f.cells[c].enemy_guns;
+                let mass = f.cells[c].enemy_inf + 0.8 * f.cells[c].enemy_guns;
+                strength += mass * if distance <= 20 { 1.0 } else { 0.48 };
                 f.priority[c] = f.priority[c].max(12.0 + f64::from((26 - distance).max(0)) * 0.78);
                 close |= distance <= 13;
             }
@@ -604,7 +617,8 @@ impl Ai {
         let mut out = Vec::new();
         let home = f.board.home;
         let objective = f.board.objective;
-        let regroup = self.goals.is_empty() || w.tick % 4 == 0;
+        let breach = f.hostile.iter().any(|&c| f.board.distance(home, c) <= 3);
+        let regroup = self.goals.is_empty() || w.tick % 4 == 0 || breach;
         if regroup {
             f.mark_vision();
             self.contacts
@@ -626,10 +640,11 @@ impl Ai {
         self.guard
             .retain(|id| f.infantry.iter().any(|&i| w.units[i].id == *id));
         let guard_size = if f.infantry.len() >= 25 {
-            3
+            if breach { 5 } else { 3 }
         } else {
             usize::from(f.infantry.len() >= 5)
         };
+        self.guard.truncate(guard_size.max(1));
         if self.guard.len() < guard_size {
             let nearest = f
                 .infantry
@@ -722,7 +737,7 @@ impl Ai {
             Self::infantry_goals(&f, &locked, rear, &self.contacts, &mut self.goals);
             Self::gun_goals(&f, rear, &self.contacts, &mut self.goals);
         }
-        Self::fire(&mut f, &self.goals, &mut out);
+        Self::fire(&mut f, &locked, &self.goals, &mut out);
         Self::assaults(&mut f, &locked, &self.goals);
         for i in f.infantry.clone() {
             if f.order[i].is_none() {
@@ -766,7 +781,7 @@ impl Ai {
             let e = &f.cells[target];
             let close = e.cover >= 0.65;
             let importance = f.priority[target]
-                + 6.0 * e.enemy_guns.min(2.0)
+                + 9.0 * e.enemy_guns.min(2.0)
                 + if target == b.objective { 18.0 } else { 0.0 };
             let exposed = (e.enemy_near - 1.5 * e.enemy_inf).max(0.0);
             for &n in b.neighbors[target].iter().flatten() {
@@ -775,10 +790,25 @@ impl Ai {
                 }
                 let danger = f.cells[n].enemy_near - e.enemy_inf;
                 // 工事只护正面 120°，从薄的一面（多半是侧后）打进去，守军的减伤能少一半
-                let tv = hex_dir_toward(b.positions[target], b.positions[n])
-                    .map_or(0, |d| trench_from(&f.w.tiles[target].dug, d)) as f64
-                    * 0.03;
-                let base = 22.0 + importance - 2.4 * danger - tv - 0.7 * e.shell - 2.5 * f64::from(load[n]);
+                let cover = e
+                    .foes
+                    .iter()
+                    .map(|&i| {
+                        let u = &f.w.units[i];
+                        if u.entrench > 0 {
+                            hex_dir_toward(b.positions[target], b.positions[n])
+                                .map_or(0, |d| trench_from(&f.w.tiles[target].dug, d))
+                        } else {
+                            0
+                        }
+                    })
+                    .max()
+                    .unwrap_or(0);
+                let base = 22.0 + importance
+                    - 2.4 * danger
+                    - 0.7 * e.shell
+                    - 2.5 * f64::from(load[n])
+                    - f64::from(cover) * 0.014;
                 slots.push(Slot {
                     cell: n,
                     target,
@@ -1067,8 +1097,10 @@ impl Ai {
             0
         } else if rear >= 2.0 {
             ((rear * 0.42).ceil() as usize + 2).min(f.guns.len() * 3 / 4)
+        } else if f.w.tick < 315 {
+            (f.guns.len() / 5).min(7)
         } else {
-            0
+            2
         };
         for (rank, i) in batteries.into_iter().enumerate() {
             if rank < rear_guns {
@@ -1113,7 +1145,7 @@ impl Ai {
                 let contact = value[n] > 0.0;
                 let depth = b.depth[n];
                 let r = b.row[n];
-                let mut score = 1.5 * value[n].min(21.0) + cell.cover.min(4.0) * 0.8
+                let mut score = 1.5 * value[n].min(21.0) + cell.cover.min(4.0) * 1.6
                     - cell.enemy_near * 9.0
                     - cell.shell * 1.4
                     - d as f64 * 1.07
@@ -1148,8 +1180,32 @@ impl Ai {
         }
     }
 
-    fn fire(f: &mut Front<'_>, goals: &HashMap<String, usize>, out: &mut Vec<Order>) {
+    fn fire(
+        f: &mut Front<'_>,
+        locked: &[bool],
+        goals: &HashMap<String, usize>,
+        out: &mut Vec<Order>,
+    ) {
         let b = f.board;
+        // 步炮协同：这个回合就要被我步兵压上去的格子，多值一门压制炮（守军反击减半才值钱）。
+        let mut assault_support = vec![0.0; f.cells.len()];
+        for &target in &f.hostile {
+            if f.cells[target].cover < 1.1 || f.cells[target].enemy_inf == 0.0 {
+                continue;
+            }
+            let nearby: Vec<_> = f
+                .infantry
+                .iter()
+                .copied()
+                .filter(|&i| !locked[i] && b.distance(f.location[i], target) == 1)
+                .collect();
+            if nearby.len() >= 2 {
+                let (dealt, received) = f.melee(target, &nearby);
+                if dealt >= 0.65 && dealt > received * 0.85 {
+                    assault_support[target] = (received * 0.6).min(0.65);
+                }
+            }
+        }
         let mut guns = f.guns.clone();
         guns.sort_by_key(|&i| {
             let c = f.location[i];
@@ -1179,6 +1235,7 @@ impl Ai {
                 let suppress = if f.shot_count[n] == 0 {
                     (e.cover.min(4.0) * 0.14 + f.priority[n] * 0.028)
                         * (e.enemy_inf + e.enemy_guns).min(1.0)
+                        + assault_support[n]
                 } else {
                     0.0
                 };
@@ -1272,11 +1329,16 @@ impl Ai {
                 .map(|&i| f.cells[f.location[i]].shell)
                 .sum::<f64>()
                 / adjacent[k].len() as f64;
-            if dealt >= strength * 0.83
+            // 已经贴着打起来的那一格，续战可比新开辟战场略微亏一点也继续打（先手压制别松手）
+            let continuing = adjacent[k]
+                .iter()
+                .any(|&i| f.w.units[i].path.first() == Some(&f.board.positions[c]));
+            let attack_ratio = if continuing { 1.45 } else { RATIO };
+            if dealt >= strength * 0.95
                 || c == f.board.home
                 || foe.enemy_inf == 0.0 && (received < 0.75 || dealt * 3.0 >= weakest)
                 || dealt >= 0.78
-                    && dealt > received * RATIO
+                    && dealt > received * attack_ratio
                     && (committed > 0 || isolated || f.priority[c] > 0.0)
                     && (exposed < 8.5 || dealt > 2.0)
                 || isolated
