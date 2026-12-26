@@ -438,56 +438,54 @@ impl<'a> Front<'a> {
 
     fn melee(&self, target: usize, units: &[usize]) -> (f64, f64) {
         let defenders = &self.cells[target].foes;
-        let Some(lead) = defenders.iter().copied().max_by(|&a, &b| {
-            (self.w.units[a].strength - self.damage[a])
-                .total_cmp(&(self.w.units[b].strength - self.damage[b]))
-        }) else {
+        let remaining = |j: usize| self.w.units[j].strength - self.damage[j];
+        let Some(lead) = defenders
+            .iter()
+            .copied()
+            .max_by(|&a, &b| remaining(a).total_cmp(&remaining(b)))
+        else {
             return (0.0, 0.0);
         };
+        if remaining(lead) <= 0.0 {
+            return (0.0, 0.0);
+        }
         let enemy = &self.w.units[lead];
+        let template = tpl(enemy.kind);
+        let defense = template.defense * (remaining(lead) / template.max_strength).max(0.25);
         let mut directions = [false; 6];
-        let mut cover = 0.0;
-        let mut attack = 0.0;
-        let mut defense = 0.0;
-        let mut count = 0;
-        let dug = &self.w.tiles[target].dug;
+        for &i in units {
+            let dir = hex_dir_toward(enemy.pos, self.w.units[i].pos).unwrap();
+            directions[dir] = true;
+        }
+        let flank = 0.8 + 0.2 * directions.into_iter().filter(|&d| d).count() as f64;
+        let alive = defenders.iter().filter(|&&j| remaining(j) > 0.0).count();
+        let suppression = if self.shot_count[target] > 0 {
+            SUPPRESSED_RETURN_FIRE
+        } else {
+            1.0
+        };
+        let counter_factor = stack_attack_efficiency(alive as i32) * suppression;
+        let dug = self.w.tiles[target]
+            .dug
+            .map(|depth| (depth - BOMBARD_DIG_LOSS * i32::from(self.shot_count[target])).max(0));
+        let mut dealt = 0.0;
+        let mut received = 0.0;
         for &i in units {
             let u = &self.w.units[i];
-            let c = self.location[i];
-            let r = ratio(u);
-            attack += INFANTRY.attack * r * stack_attack_efficiency(self.cells[c].friends);
-            defense += INFANTRY.defense * r;
-            let dir = hex_dir_toward(enemy.pos, u.pos).unwrap();
-            if !directions[dir] {
-                directions[dir] = true;
-                count += 1;
-                cover += entrench_factor(trench(enemy, dug, u.pos));
+            let atk = INFANTRY.attack
+                * ratio(u)
+                * stack_attack_efficiency(self.cells[self.location[i]].friends);
+            dealt += damage(atk * flank, defense) * entrench_factor(trench(enemy, &dug, u.pos));
+            let own_defense = INFANTRY.defense * ratio(u);
+            for &j in defenders {
+                if remaining(j) > 0.0 {
+                    let t = tpl(self.w.units[j].kind);
+                    let atk = t.attack * (remaining(j) / t.max_strength).max(0.25);
+                    received += damage(atk * counter_factor, own_defense);
+                }
             }
         }
-        let counter: f64 = defenders
-            .iter()
-            .map(|&j| {
-                let u = &self.w.units[j];
-                if u.strength <= self.damage[j] {
-                    0.0
-                } else {
-                    tpl(u.kind).attack * ratio(u)
-                }
-            })
-            .sum::<f64>()
-            * stack_attack_efficiency(defenders.len() as i32)
-            * if self.shot_count[target] > 0 {
-                SUPPRESSED_RETURN_FIRE
-            } else {
-                1.0
-            };
-        let incoming = damage(counter, defense);
-        let dealt = damage(
-            attack * (1.0 + 0.2 * f64::from(count - 1)),
-            tpl(enemy.kind).defense * ratio(enemy),
-        ) * cover
-            / f64::from(count);
-        (dealt, incoming)
+        (dealt, received * ATTACKER_LOSS_FACTOR / units.len() as f64)
     }
 }
 
@@ -556,7 +554,8 @@ impl Ai {
             let behind = b.depth[c] <= b.depth[b.home] + 25;
             let flank = (b.row[c] - b.row[b.home]).abs() >= b.rows / 4;
             if distance <= 20 || behind && flank && distance <= 38 {
-                strength += f.cells[c].enemy_inf + 0.8 * f.cells[c].enemy_guns;
+                let mass = f.cells[c].enemy_inf + 0.8 * f.cells[c].enemy_guns;
+                strength += mass * if distance <= 20 { 1.0 } else { 0.48 };
                 f.priority[c] = f.priority[c].max(12.0 + f64::from((26 - distance).max(0)) * 0.78);
                 close |= distance <= 13;
             }
@@ -579,7 +578,8 @@ impl Ai {
         let mut out = Vec::new();
         let home = f.board.home;
         let objective = f.board.objective;
-        let regroup = self.goals.is_empty() || w.tick % 4 == 0;
+        let breach = f.hostile.iter().any(|&c| f.board.distance(home, c) <= 3);
+        let regroup = self.goals.is_empty() || w.tick % 4 == 0 || breach;
         if regroup {
             f.mark_vision();
             self.contacts
@@ -601,10 +601,11 @@ impl Ai {
         self.guard
             .retain(|id| f.infantry.iter().any(|&i| w.units[i].id == *id));
         let guard_size = if f.infantry.len() >= 25 {
-            3
+            if breach { 5 } else { 3 }
         } else {
             usize::from(f.infantry.len() >= 5)
         };
+        self.guard.truncate(guard_size.max(1));
         if self.guard.len() < guard_size {
             let nearest = f
                 .infantry
@@ -695,7 +696,7 @@ impl Ai {
             Self::infantry_goals(&f, &locked, rear, &self.contacts, &mut self.goals);
             Self::gun_goals(&f, rear, &self.contacts, &mut self.goals);
         }
-        Self::fire(&mut f, &self.goals, &mut out);
+        Self::fire(&mut f, &locked, &self.goals, &mut out);
         Self::assaults(&mut f, &locked, &self.goals);
         for i in f.infantry.clone() {
             if f.order[i].is_none() {
@@ -747,8 +748,17 @@ impl Ai {
                     continue;
                 }
                 let danger = f.cells[n].enemy_near - e.enemy_inf;
-                let base =
-                    22.0 + importance - 2.4 * danger - 0.7 * e.shell - 2.5 * f64::from(load[n]);
+                let cover = e
+                    .foes
+                    .iter()
+                    .map(|&i| trench(&f.w.units[i], &f.w.tiles[target].dug, b.positions[n]))
+                    .max()
+                    .unwrap_or(0);
+                let base = 22.0 + importance
+                    - 2.4 * danger
+                    - 0.7 * e.shell
+                    - 2.5 * f64::from(load[n])
+                    - f64::from(cover) * 0.014;
                 slots.push(Slot {
                     cell: n,
                     target,
@@ -1120,8 +1130,31 @@ impl Ai {
         }
     }
 
-    fn fire(f: &mut Front<'_>, goals: &HashMap<String, usize>, out: &mut Vec<Order>) {
+    fn fire(
+        f: &mut Front<'_>,
+        locked: &[bool],
+        goals: &HashMap<String, usize>,
+        out: &mut Vec<Order>,
+    ) {
         let b = f.board;
+        let mut assault_support = vec![0.0; f.cells.len()];
+        for &target in &f.hostile {
+            if f.cells[target].cover < 1.1 || f.cells[target].enemy_inf == 0.0 {
+                continue;
+            }
+            let nearby: Vec<_> = f
+                .infantry
+                .iter()
+                .copied()
+                .filter(|&i| !locked[i] && b.distance(f.location[i], target) == 1)
+                .collect();
+            if nearby.len() >= 2 {
+                let (dealt, received) = f.melee(target, &nearby);
+                if dealt >= 0.65 && dealt > received * 0.85 {
+                    assault_support[target] = (received * 0.6).min(0.65);
+                }
+            }
+        }
         let mut guns = f.guns.clone();
         guns.sort_by_key(|&i| {
             let c = f.location[i];
@@ -1149,6 +1182,7 @@ impl Ai {
                 let suppress = if f.shot_count[n] == 0 {
                     (e.cover.min(4.0) * 0.14 + f.priority[n] * 0.028)
                         * (e.enemy_inf + e.enemy_guns).min(1.0)
+                        + assault_support[n]
                 } else {
                     0.0
                 };
@@ -1242,11 +1276,15 @@ impl Ai {
                 .map(|&i| f.cells[f.location[i]].shell)
                 .sum::<f64>()
                 / adjacent[k].len() as f64;
-            if dealt >= strength * 0.83
+            let continuing = adjacent[k]
+                .iter()
+                .any(|&i| f.w.units[i].path.first() == Some(&f.board.positions[c]));
+            let attack_ratio = if continuing { 1.45 } else { 1.75 };
+            if dealt >= strength * 0.95
                 || c == f.board.home
                 || foe.enemy_inf == 0.0 && (received < 0.75 || dealt * 3.0 >= weakest)
                 || dealt >= 0.78
-                    && dealt > received * 1.75
+                    && dealt > received * attack_ratio
                     && (committed > 0 || isolated || f.priority[c] > 0.0)
                     && (exposed < 8.5 || dealt > 2.0)
                 || isolated
