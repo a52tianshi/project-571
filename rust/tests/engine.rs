@@ -47,7 +47,7 @@ fn standard_scenario_is_company_level_division_100v100() {
     let mut w = World::new_battle(GameMode::Pve, Doctrine::Spearhead, Doctrine::Dispersed);
     let st = w.snapshot();
     assert_eq!(st.scenario_title, "571号师级会战 · 100 vs 100 攻占大本营或全歼");
-    assert_eq!((st.cols, st.rows), (92, 64));
+    assert_eq!((st.cols, st.rows), (68, 56));
     let count = |f: Faction, k: UnitKind| st.units.iter().filter(|u| u.faction == f && u.kind == k).count();
     assert_eq!(count(Faction::Blue, UnitKind::Infantry), 80);
     assert_eq!(count(Faction::Blue, UnitKind::Artillery), 20);

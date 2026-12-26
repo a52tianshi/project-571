@@ -57,7 +57,7 @@ fn rules_doc_matches_constants() {
     assert_eq!(stack_attack_efficiency(6), 0.20);
     // 大本营位置（默认规模）
     let w = World::new_scaled_seeded(GameMode::Ext, Doctrine::Spearhead, Doctrine::Spearhead, 100, 1, 2);
-    assert_eq!((w.cols, w.rows), (92, 64));
-    assert_eq!(axial_to_offset(headquarters(w.cols, w.rows, Faction::Blue)), (6, 32));
-    assert_eq!(axial_to_offset(headquarters(w.cols, w.rows, Faction::Red)), (85, 31));
+    assert_eq!((w.cols, w.rows), (68, 56));
+    assert_eq!(axial_to_offset(headquarters(w.cols, w.rows, Faction::Blue)), (6, 28));
+    assert_eq!(axial_to_offset(headquarters(w.cols, w.rows, Faction::Red)), (61, 27));
 }

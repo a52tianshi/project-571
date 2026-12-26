@@ -400,6 +400,7 @@ mod tests {
                 let mut cmd = command::Command { seat: Some(seat), ..Default::default() };
                 let link = _link;
                 let mut last = -1;
+                let mut armed = false;
                 let t0 = Instant::now();
                 let f = loop {
                     let f = link.latest.lock().unwrap().clone();
@@ -407,7 +408,8 @@ mod tests {
                         if f.tick != last {
                             last = f.tick;
                             cmd.prune(&f);
-                            if f.tick == 1 {
+                            if !armed {
+                                armed = true;
                                 let ids: Vec<String> = f.units.iter().filter(|u| u.faction == me).map(|u| u.id.clone()).collect();
                                 for id in ids {
                                     cmd.engage.insert(id, command::Engage { stance: st, inf: ip, ..Default::default() });
@@ -422,7 +424,9 @@ mod tests {
                     std::thread::sleep(std::time::Duration::from_micros(300));
                 };
                 let mine = f.units.iter().filter(|u| u.faction == me).count();
-                println!("对手 {ai:8} 锁敌 {:6} 步兵 {:6} → 第 {:4} 回合 胜方 {:?}  我方剩 {mine} 连，战损 {}，歼敌 {}", st.name(), ip.name(), f.tick, f.winner, f.blue_lost, f.red_destroyed);
+                let foe = f.units.iter().filter(|u| u.faction != me).count();
+                let res = match f.winner { Some(x) if x == me => "自动锁敌胜", Some(_) => "AI 胜", None => "平局" };
+                println!("对手 {ai:8} 锁敌 {:6} 步兵 {:6} 执{} → 第 {:4} 回合 {res}  自动锁敌剩 {mine} 连，AI 剩 {foe} 连（AI 视野内）", st.name(), ip.name(), if me == Faction::Blue { "蓝" } else { "红" }, f.tick);
             }
         }
     }

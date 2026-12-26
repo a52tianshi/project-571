@@ -815,8 +815,8 @@ mod doctrines;
 pub use doctrines::{BREACH_DIST_WEIGHT, BREACH_RADIUS, BREACH_SECTOR_RADIUS, COUNTER_DENSITY_BONUS, COUNTER_HOLD_RADIUS, COUNTER_HOLD_TICKS};
 
 /// 地图留白（单位：格）。
-pub const FRONT_GAP_COLS: i32 = 24;
-pub const FLANK_ROWS: i32 = 6;
+pub const FRONT_GAP_COLS: i32 = 12;
+pub const FLANK_ROWS: i32 = 4;
 pub const REAR_MARGIN_COLS: i32 = 6;
 /// 基础地图长宽各放大的倍数。
 pub const MAP_SCALE: i32 = 2;
