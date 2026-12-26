@@ -1472,7 +1472,7 @@ pub fn brain_by_id(id: &str) -> Option<Brain> {
         crate::ai::gpt::ID => return Some(Brain::AiGpt(Box::default())),
         crate::ai::gemini::ID => return Some(Brain::AiGemini(Box::default())),
         crate::ai::hermes::ID => return Some(Brain::AiHermes(Box::default())),
-        crate::ai::deepseek1214::ID => return Some(Brain::AiDeepseek1214(Box::default())),
+        crate::ai::deepseek1214::ID | "ai-deepseek-1214" => return Some(Brain::AiDeepseek1214(Box::default())),
         _ => {}
     }
     Doctrine::parse(id).map(Brain::Doctrine)

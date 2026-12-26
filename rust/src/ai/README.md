@@ -13,7 +13,7 @@
 | [ai-gpt/](./ai-gpt/) | `ai-gpt` | ai-gpt（gpt-6.2-sol） | 擂台选手 |
 | [ai-gemini/](./ai-gemini/) | `ai-gemini` | ai-gemini（Gemini 4 Carbon） | 擂台选手 |
 | [ai-hermes/](./ai-hermes/) | `ai-hermes` | ai-hermes（DeepSeek V4.1 Flash） | 擂台选手 |
-| [ai-deepseek-1214/](./ai-deepseek-1214/) | `ai-deepseek-1214` | ai-deepseek-1214（DeepSeek-V4.1-Flash-1214） | 擂台选手（编队整编派，独立实现） |
+| [ai-deepseek-1214/](./ai-deepseek-1214/) | `ai-指挥链`（旧 ID `ai-deepseek-1214` 仍认） | ai-指挥链（DeepSeek-V4.1-Flash-1214） | 擂台选手（编队整编派，独立实现） |
 
 擂台选手的旧 ID `lab-claude` / `lab-gpt` / `lab-gemini` / `lab-hermes` 仍然认。界面下拉框只列初级 / 中级 / 高级三档，其它 AI 用 ID 选。
 

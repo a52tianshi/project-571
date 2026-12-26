@@ -1230,8 +1230,9 @@ impl Ai {
                     .filter(|u| u.faction == me && u.strength > 0.0 && hex_distance(u.pos, bp) == 1)
                     .count();
                 // 3 方向夹击才是 25.2 > 防 24 的跳变：凑够就同回合压上，凑不够先就位
-                let go = adj_own + cand.iter().take(4).filter(|&&(d, _)| d == 1).count() >= 3;
-                for &(d, i) in cand.iter().take(4) {
+                // 反冲击规模 4 → 8 连：4 连只够勉强凑 3 方向，被敌 4~6 路清格逐个吃掉。
+                let go = adj_own + cand.iter().take(8).filter(|&&(d, _)| d == 1).count() >= 3;
+                for &(d, i) in cand.iter().take(8) {
                     let u = &w.units[i];
                     decided[i] = true;
                     if d == 1 {
