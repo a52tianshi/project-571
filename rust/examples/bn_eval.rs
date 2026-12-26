@@ -2,8 +2,9 @@
 //! 用法：cargo run --release --no-default-features --example bn_eval
 use project571_rs::engine::*;
 
-pub const POLICIES: [&str; 12] = [
+pub const POLICIES: [&str; 18] = [
     "固守哨位", "弹性防御", "反冲击", "刺猬", "伏击", "迟滞撤退", "侦察", "渗透", "集火3方向", "屏护炮兵", "整补", "炮火协同",
+    "正面强攻", "三面夹击", "钳形", "弹性进攻", "诱敌反冲击", "穿插纵深",
 ];
 
 fn mk(id: &str, f: Faction, k: UnitKind, c: i32, r: i32) -> Unit {
@@ -136,6 +137,31 @@ fn orders_for(w: &World, me: Faction, pol: usize) -> Vec<Order> {
             10 => { // 整补：退回后方
                 let post = offset_to_axial((ic - dir * 4).clamp(1, w.cols - 2), ir);
                 if u.pos != post { target = Some(post); } else { hold = true; }
+            }
+            12 => { // 正面强攻：直接朝最近的敌人压上
+                target = Some(near.pos);
+            }
+            13 => { // 三面夹击：三个连分别去三个不同相邻格
+                let nbs = near.pos.neighbors();
+                let pick = nbs[(k * 2 + 1) % 6];
+                let (pc, pr) = axial_to_offset(pick);
+                target = Some(offset_to_axial(pc.clamp(1, w.cols - 2), pr.clamp(1, w.rows - 2)));
+            }
+            14 => { // 钳形：一半走北侧、一半走南侧
+                let lane = if k % 2 == 0 { (ur - 4).clamp(1, w.rows - 2) } else { (ur + 4).clamp(1, w.rows - 2) };
+                if d <= 2 { target = Some(near.pos); } else { target = Some(offset_to_axial((uc + dir).clamp(1, w.cols - 2), lane)); }
+            }
+            15 => { // 弹性进攻：前进一步停两回合
+                if w.tick % 3 == (k as i32) % 3 { target = Some(offset_to_axial((uc + dir).clamp(1, w.cols - 2), ur)); } else { hold = true; }
+            }
+            16 => { // 诱敌反冲击：距 2~4 退一格，贴脸打
+                if d <= 1 { target = Some(near.pos); }
+                else if d <= 4 { target = Some(offset_to_axial((uc - dir).clamp(1, w.cols - 2), ur)); }
+                else { hold = true; }
+            }
+            17 => { // 穿插纵深：直奔敌后方 4 列
+                let (ec, _) = axial_to_offset(near.pos);
+                target = Some(offset_to_axial((ec + dir * 4).clamp(1, w.cols - 2), ur));
             }
             _ => { // 炮火协同：等炮击该格再上；简化：贴脸才打，否则向敌靠近 2 格
                 if d <= 2 { target = Some(near.pos); }
