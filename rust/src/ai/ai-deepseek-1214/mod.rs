@@ -359,6 +359,8 @@ pub struct Ai {
     refit: Vec<String>,
     /// 炮群行中心（带滞回：敌重心小动不重排炮位，免得炮兵一直挪窝掉壕）
     gun_center: Option<i32>,
+    /// 全群反炮兵集火目标格（粘住不放，直到那一格的敌炮被打光/打不到，免得伤害摊到多门敌炮上谁都打不死）
+    art_target: Option<Axial>,
 }
 
 impl Ai {
@@ -1385,6 +1387,56 @@ impl Ai {
             }
             cand.map(|(_, p)| p)
         };
+        // 全群反炮兵集火：射程内出现敌炮兵格时，所有能打到的炮都打同一格（先把敌炮打废），不挑步兵堆。
+        // 目标粘住不放（art_target），直到格内敌炮被打光/打不到；选「格内敌炮兵力最高、能打到的炮最多、离战线最近」的。
+        let art_focus: Option<Axial> = {
+            let reach_of = |epos: Axial| -> usize {
+                self.guns
+                    .iter()
+                    .filter(|id| {
+                        own_idx.get(id.as_str()).is_some_and(|&gi| {
+                            let d = hex_distance(w.units[gi].pos, epos);
+                            d >= 2 && d <= ARTILLERY.range
+                        })
+                    })
+                    .count()
+            };
+            let mut cand: Option<(f64, Axial)> = None;
+            for &ec in &foe_cells {
+                let units = &foe_units[&ec];
+                let art_str: f64 = units
+                    .iter()
+                    .filter(|&&k| w.units[k].kind == UnitKind::Artillery)
+                    .map(|&k| w.units[k].strength.max(0.0))
+                    .sum();
+                if art_str <= 0.0 {
+                    continue;
+                }
+                let epos = g.pos(ec);
+                let reach = reach_of(epos);
+                if reach == 0 {
+                    continue;
+                }
+                let col = axial_to_offset(epos).0;
+                let near_line = (col - self.line_col).abs();
+                let mut sc = reach as f64 * 5.0 + art_str * 3.0 - near_line as f64;
+                if self.art_target == Some(epos) {
+                    sc += 1000.0; // 粘住上一回合的反炮兵目标
+                }
+                if std::env::var("DS_ART_DBG").is_ok() && w.tick % 50 == 0 {
+                    eprintln!(
+                        "[dbg t{}] art cell {:?} art_str={:.0} reach={} near_line={} sc={:.0}",
+                        w.tick, axial_to_offset(epos), art_str, reach, near_line, sc
+                    );
+                }
+                if cand.is_none_or(|(b, _)| sc > b) {
+                    cand = Some((sc, epos));
+                }
+            }
+            let out = cand.map(|(_, p)| p);
+            self.art_target = out;
+            out
+        };
 let mut remaining: HashMap<usize, f64> = HashMap::new();
         let mut bombarded: HashMap<Axial, i32> = HashMap::new();
         let mut any_bombard = false;
@@ -1483,6 +1535,27 @@ let mut remaining: HashMap<usize, f64> = HashMap::new();
                 }
                 (_, b) => b,
             };
+            // 全群反炮兵集火优先：能打到选定的敌炮格就打它，跳过集火/挑堆逻辑
+            let best = match art_focus {
+                Some(af) if {
+                    let d = hex_distance(u.pos, af);
+                    d >= 2 && d <= ARTILLERY.range
+                } =>
+                {
+                    Some((1.0, af))
+                }
+                _ => best,
+            };
+            if std::env::var("DS_ART_DBG").is_ok() && w.tick % 50 == 0 {
+                if let Some((_, t)) = best {
+                    eprintln!(
+                        "[dbg t{}] gun {} pos {:?} -> target {:?} art_focus={:?}",
+                        w.tick, u.id, axial_to_offset(u.pos), axial_to_offset(t), art_focus.map(axial_to_offset)
+                    );
+                } else {
+                    eprintln!("[dbg t{}] gun {} pos {:?} -> none art_focus={:?}", w.tick, u.id, axial_to_offset(u.pos), art_focus.map(axial_to_offset));
+                }
+            }
             if let Some((_, target)) = best {
                 *bombarded.entry(target).or_default() += 1;
                 let ec = g.cell(target).unwrap();
