@@ -405,7 +405,8 @@ impl Ai {
             }
         }
 
-        // ---- 一线（4 团 × 3 营 × 4 连 = 48 个哨位）：一行一个连
+        // ---- 两道防线：前沿 12 哨位（line_col 一行一个连）+ 第二线 12 哨位（线后 3 列、行错开 1 格）
+        //      前沿被突破后第二线还在，敌人得再打穿一遍；预备营仍有 40+ 连，够排两道线。
         let half = if w.rows >= 56 { 6 } else { w.rows / 3 }; // B: 前沿只留 12 个哨位当薄幕，其余进预备营做纵深/反冲击 // 小图(68x56)纵队太薄：48→32 个哨位，空出 16 连做预备/反冲击
         let mut rows: Vec<i32> = Vec::new();
         for r in (hq_row - half).max(1)..=(hq_row + half - 1).min(w.rows - 2) {
@@ -413,26 +414,28 @@ impl Ai {
         }
         rows.sort_unstable();
         rows.dedup();
-        let mut assigned: Vec<Option<String>> = vec![None; rows.len()];
+        // 第二线：行错开 1 格，盖住前沿两个相邻哨位之间的缝
+        let mut rows_b: Vec<i32> = rows.iter().map(|&r| (r + 1).clamp(1, w.rows - 2)).collect();
+        rows_b.sort_unstable();
+        rows_b.dedup();
+        let back_col = (self.line_col - fwd * 3).clamp(3, w.cols - 4);
         let mut pool = inf;
-        for k in 0..rows.len() {
-            if assigned[k].is_some() || pool.is_empty() {
-                continue;
+        for (col, rr) in [(self.line_col, &rows), (back_col, &rows_b)] {
+            for &r in rr.iter() {
+                if pool.is_empty() {
+                    break;
+                }
+                let j = (0..pool.len())
+                    .min_by_key(|&j| {
+                        (
+                            (axial_to_offset(w.units[pool[j]].pos).1 - r).abs(),
+                            w.units[pool[j]].id.clone(),
+                        )
+                    })
+                    .unwrap();
+                let i = pool.remove(j);
+                self.slots.push(Slot { pos: offset_to_axial(col, r), owner: Some(w.units[i].id.clone()) });
             }
-            let target_row = rows[k];
-            let j = (0..pool.len())
-                .min_by_key(|&j| {
-                    (
-                        (axial_to_offset(w.units[pool[j]].pos).1 - target_row).abs(),
-                        w.units[pool[j]].id.clone(),
-                    )
-                })
-                .unwrap();
-            let i = pool.remove(j);
-            assigned[k] = Some(w.units[i].id.clone());
-        }
-        for (k, r) in rows.iter().enumerate() {
-            self.slots.push(Slot { pos: offset_to_axial(self.line_col, *r), owner: assigned[k].clone() });
         }
         for i in pool {
             self.reserve.push(w.units[i].id.clone());
