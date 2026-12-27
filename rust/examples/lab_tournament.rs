@@ -1,7 +1,7 @@
 //! AI 擂台循环赛：每对 AI 各执蓝红打若干局（同一组种子，双方迷雾），多线程并行。
 //! 用法：cargo run --release --example lab_tournament -- [--games 3] [--size 100] [--max-ticks 1500]
 //!       [--players ai-claude,ai-gpt,ai-gemini,ai-hermes,hard,spearhead,medium] [--focus ai-gpt]
-//! --focus X：只打 X 参与的对局（自测用，快）。积分：胜 1、平 0.5、负 0。
+//! --focus X：只打 X 参与的对局（自测用，快）。--no-variance：关掉伤害随机浮动（A/B 快筛用，每局只剩地图种子不同）。积分：胜 1、平 0.5、负 0。
 //! 输出：积分榜、两两胜负矩阵、每个 AI 每回合出招的平均耗时（预算 20 ms）。
 use project571_rs::arena::{brain_by_id, fogged_world};
 use project571_rs::engine::*;
@@ -25,8 +25,9 @@ struct Outcome {
     ms: (f64, f64), // 每回合平均出招耗时（蓝, 红）
 }
 
-fn play(g: &Game, size: i32, max_ticks: i32) -> Outcome {
+fn play(g: &Game, size: i32, max_ticks: i32, no_var: bool) -> Outcome {
     let mut w = World::new_scaled_seeded(GameMode::Ext, Doctrine::Spearhead, Doctrine::Spearhead, size, 1000 + g.seed, 7 * g.seed + 3);
+    w.disable_variance = no_var;
     w.ai_external = true;
     let mut b = brain_by_id(&g.blue).unwrap_or_else(|| panic!("未知 AI {}", g.blue));
     let mut r = brain_by_id(&g.red).unwrap_or_else(|| panic!("未知 AI {}", g.red));
@@ -67,6 +68,7 @@ fn main() {
         .map(|s| s.trim().to_string())
         .collect();
     let focus = get("--focus");
+    let no_var = args.iter().any(|a| a == "--no-variance");
     let mut queue = Vec::new();
     for (i, a) in players.iter().enumerate() {
         for b in players.iter().skip(i + 1) {
@@ -92,7 +94,7 @@ fn main() {
             let (q, res) = (queue.clone(), results.clone());
             std::thread::spawn(move || loop {
                 let Some(g) = q.lock().unwrap().pop() else { break };
-                let o = play(&g, size, max_ticks);
+                let o = play(&g, size, max_ticks, no_var);
                 let mut r = res.lock().unwrap();
                 r.push(o);
                 if r.len() % 10 == 0 {

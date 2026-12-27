@@ -367,6 +367,8 @@ pub enum Cmd {
     Step(u32),
     /// 跳到最近一局的第几帧（0 = 开局）
     Seek(usize),
+    /// 跳到最近一局第一个回合数 ≥ 该值的帧，并暂停
+    SeekTick(i32),
 }
 
 #[derive(Clone, Copy, Default)]

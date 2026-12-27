@@ -35,6 +35,11 @@ pub fn spawn_player(mut p: Player, latest: Arc<Mutex<Option<Arc<WatchFrame>>>>, 
                             }
                         }
                         Cmd::Seek(k) => p.seek(k),
+                        Cmd::SeekTick(t) => {
+                            p.playing = false;
+                            p.seek(0);
+                            while p.frame().is_none_or(|f| f.tick < t) && p.step() {}
+                        }
                     }
                     publish(&p);
                 }

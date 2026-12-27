@@ -30,6 +30,7 @@
 //!   --replay 文件.p571：打开复盘（对局中点“导出复盘”存下的文件，默认在 ~/Documents/p571复盘）
 //!   --solo <AI>：启动直接进单机模式（你亲手指挥，对手是这个 AI；--view red 打红方，--size 规模）
 //!   --solo-me <AI>：配合 --solo，单机观战：我方也交给这个 AI（全知画面 + 右边显示双方指挥链）
+//!   --replay-tick <回合>：配合 --replay，打开后跳到该回合并暂停（配合 --screenshot 截关键回合）
 //!   --rules：启动时打开规则窗口（规则页编译在程序里，不联网也能看）
 //!   --local：跳过大厅，直接本机对战（给了 --play / --demo / --record / --connect / --blue-cmd 等本机参数时也是）
 
@@ -557,7 +558,12 @@ impl App {
         let local = opts.local_mode() || opts.replay.is_some();
         let (link, error) = if let Some(path) = &opts.replay {
             match Link::replay(std::path::Path::new(path), ctx.clone()) {
-                Ok(l) => (Some(l), None),
+                Ok(l) => {
+                    if let (Some(t), Some((tx, _))) = (opts.replay_tick, l.replay.as_ref()) {
+                        let _ = tx.send(replay::Cmd::SeekTick(t));
+                    }
+                    (Some(l), None)
+                }
                 Err(e) => (None, Some(format!("打不开复盘 {path}：{e}"))),
             }
         } else if local {
@@ -1932,6 +1938,7 @@ struct Opts {
     solo: Option<String>,
     autoplay: bool,
     solo_me: Option<String>,
+    replay_tick: Option<i32>,
 }
 
 impl Opts {
@@ -1942,7 +1949,7 @@ impl Opts {
 }
 
 fn parse_opts() -> Opts {
-    let mut o = Opts { size: 100, blue: "hard".into(), red: "medium".into(), speed_ms: 1000.0, play: false, blue_cmd: None, red_cmd: None, connect: None, flat: false, view: None, demo: false, record: None, record_size: None, record_until_end: false, window: None, cam_zoom: 1.0, cam_yaw: 0.0, cam_hq: false, screenshot: None, server: None, local: false, watch: None, replay: None, rules: false, solo: None, autoplay: false, solo_me: None };
+    let mut o = Opts { size: 100, blue: "hard".into(), red: "medium".into(), speed_ms: 1000.0, play: false, blue_cmd: None, red_cmd: None, connect: None, flat: false, view: None, demo: false, record: None, record_size: None, record_until_end: false, window: None, cam_zoom: 1.0, cam_yaw: 0.0, cam_hq: false, screenshot: None, server: None, local: false, watch: None, replay: None, rules: false, solo: None, autoplay: false, solo_me: None, replay_tick: None };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -1961,6 +1968,7 @@ fn parse_opts() -> Opts {
             "--solo" => o.solo = Some(v),
             "--autoplay" => o.autoplay = v != "0",
             "--solo-me" => o.solo_me = Some(v),
+            "--replay-tick" => o.replay_tick = v.parse().ok(),
             "--rules" => {
                 o.rules = true;
                 i += 1;
