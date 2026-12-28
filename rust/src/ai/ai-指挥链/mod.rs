@@ -38,6 +38,16 @@ const GUN_BACK_FWD: i32 = 6;
 const GUN_BACK_REAR: i32 = 9;
 /// 团属炮：开局把前 12 门炮（按行从北到南）编给四个团、每团 3 门，由团指挥，站在本团防区中段后方；其余归炮兵群
 const REG_GUNS: bool = false;
+/// 盯人：师把贴近我方一线（线前 0..=MARK_AHEAD 列）的敌连按行分给负责那段的团，团再分给离它最近的营；
+/// 营只盯分给自己的敌连：本营 MARK_R 格内至少 MARK_MIN 个连、兵力 ≥ 敌方局部兵力 × MARK_ODDS 时，派最多 MARK_MAX 个连多面围歼
+const MARK: bool = true;
+const MARK_AHEAD: i32 = 3;
+const MARK_R: i32 = 3;
+const MARK_MIN: usize = 2;
+const MARK_ODDS: f64 = 1.5;
+const MARK_MAX: usize = 4;
+/// 盯人和守线分工：一线哨位上的连只打贴脸的、盯给本营的敌连（不离开哨位去别处围，免得开口子让敌渗透），第二线的连才在 MARK_R 格内机动去围
+const MARK_FRONT_ADJ_ONLY: bool = true;
 /// 护卫连站在所护那门炮靠前线一侧几格
 const GUARD_AHEAD: i32 = 2;
 /// 反炮兵突击营的连数
@@ -284,6 +294,8 @@ enum Policy {
     Mopup,
     /// 团：迟滞突破的敌军（各营从第二线抽连挡在它和炮阵地之间，展开固守拖慢它）
     Delay,
+    /// 团：盯人围歼（师分给本团的敌连再分给各营，营局部占优就多面围歼）
+    Mark,
     /// 师：判明敌军没有急冲中路（稳步全宽压上）→ 展开两翼
     WideFront,
     /// 师：判明敌军全军急冲 → 收拢中路、留大预备队反冲击
@@ -306,6 +318,7 @@ impl Policy {
             Policy::Assault => "突击",
             Policy::Mopup => "清剿线后之敌",
             Policy::Delay => "迟滞敌军",
+            Policy::Mark => "盯人围歼",
             Policy::WideFront => "展开两翼",
             Policy::CenterHold => "收拢中路",
         }
@@ -1144,6 +1157,125 @@ impl Ai {
                     if delaying {
                         self.org.set_policy(0, r, Policy::Delay);
                     }
+                }
+            }
+        }
+
+        // =============== 2.7 盯人：师把贴近一线的敌连按行分给团，团分给最近的营；营局部占优时多面围歼自己盯的敌连 ===============
+        if MARK && !self.all_out {
+            // 各团防区（行范围；最北、最南的团延伸到地图边）
+            let mut bands: Vec<(usize, i32, i32)> = Vec::new();
+            for r in 2..=5usize {
+                if self.forms[r].dissolved {
+                    continue;
+                }
+                let rows: Vec<i32> = (0..self.slots.len())
+                    .filter(|&k| self.org.parent(self.slot_bat.get(k).copied().unwrap_or(0)) == Some(r))
+                    .map(|k| axial_to_offset(self.slots[k].pos).1)
+                    .collect();
+                if let (Some(&lo), Some(&hi)) = (rows.iter().min(), rows.iter().max()) {
+                    bands.push((r, lo, hi));
+                }
+            }
+            bands.sort_by_key(|b| b.1);
+            let nb = bands.len();
+            // 师：贴近一线的敌格 → 团
+            let near: Vec<Axial> = foe_cells
+                .iter()
+                .map(|&c| g.pos(c))
+                .filter(|&p| {
+                    let d = (axial_to_offset(p).0 - self.line_col) * fwd;
+                    d >= 0 && d <= MARK_AHEAD
+                })
+                .collect();
+            for (bi, &(r, lo, hi)) in bands.iter().enumerate() {
+                let lo = if bi == 0 { 0 } else { lo };
+                let hi = if bi + 1 == nb { w.rows } else { hi };
+                let mine: Vec<Axial> = near.iter().copied().filter(|&p| { let rr = axial_to_offset(p).1; rr >= lo && rr <= hi }).collect();
+                if mine.is_empty() {
+                    continue;
+                }
+                // 团：每个敌格分给本团离它最近的哨位所在的营
+                let kids: Vec<usize> = self.forms[r].children.iter().copied().filter(|&b| !self.forms[b].dissolved).collect();
+                let mut marks: HashMap<usize, Vec<Axial>> = HashMap::new();
+                for &t in &mine {
+                    let b = (0..self.slots.len())
+                        .filter(|&k| kids.contains(&self.slot_bat.get(k).copied().unwrap_or(0)))
+                        .min_by_key(|&k| (hex_distance(self.slots[k].pos, t), k))
+                        .map(|k| self.slot_bat[k]);
+                    if let Some(b) = b {
+                        marks.entry(b).or_default().push(t);
+                    }
+                }
+                let mut acted = false;
+                // 营：只盯分给自己的敌格，先打残的、敌炮
+                for b in kids {
+                    let Some(mut ts) = marks.remove(&b) else { continue };
+                    let lead_of = |t: Axial| -> f64 { g.cell(t).and_then(|c| foe_units.get(&c)).map(|v| v.iter().map(|&k| w.units[k].strength).fold(0.0f64, f64::max)).unwrap_or(0.0) };
+                    let art_at = |t: Axial| g.cell(t).and_then(|c| foe_units.get(&c)).is_some_and(|v| v.iter().any(|&k| w.units[k].kind == UnitKind::Artillery));
+                    ts.sort_by(|&a, &c| (!art_at(a), lead_of(a) as i64, a.q, a.r).cmp(&(!art_at(c), lead_of(c) as i64, c.q, c.r)));
+                    let mut l = orders.leaf(b);
+                    let back_c = (self.line_col - fwd * 4).clamp(3, w.cols - 4);
+                    let front_ids: std::collections::HashSet<String> = self
+                        .slots
+                        .iter()
+                        .filter(|sl| axial_to_offset(sl.pos).0 != back_c)
+                        .filter_map(|sl| sl.owner.clone())
+                        .collect();
+                    for t in ts {
+                        let Some(tc) = g.cell(t) else { continue };
+                        if foe_cnt[tc] == 0 {
+                            continue;
+                        }
+                        // 敌方局部兵力：目标格 + 相邻敌格的一半
+                        let mut foe_s: f64 = foe_units[&tc].iter().map(|&k| w.units[k].strength).sum();
+                        for nb2 in t.neighbors() {
+                            if let Some(c2) = g.cell(nb2) {
+                                if let Some(v) = foe_units.get(&c2) {
+                                    foe_s += 0.5 * v.iter().map(|&k| w.units[k].strength).sum::<f64>();
+                                }
+                            }
+                        }
+                        let mut cand: Vec<Co> = l
+                            .cos(&self.org, &own_idx)
+                            .into_iter()
+                            .filter(|c| {
+                                let u = &w.units[c.i()];
+                                let reach = if MARK_FRONT_ADJ_ONLY && front_ids.contains(&u.id) { 1 } else { MARK_R };
+                                !decided[c.i()] && u.kind == UnitKind::Infantry && hex_distance(u.pos, t) <= reach && u.strength >= SORTIE_MIN_RATIO * tpl(u.kind).max_strength
+                            })
+                            .collect();
+                        let own_s: f64 = cand.iter().map(|c| w.units[c.i()].strength).sum();
+                        if cand.len() < MARK_MIN || own_s < MARK_ODDS * foe_s {
+                            continue;
+                        }
+                        cand.sort_by_key(|c| (hex_distance(w.units[c.i()].pos, t), c.i()));
+                        let mut dirs: HashMap<Axial, i32> = HashMap::new();
+                        dirs.insert(t, t.neighbors().iter().filter(|&&nb| g.cell(nb).is_some_and(|c| own_cnt[c] > 0)).count() as i32);
+                        let mut claim: HashMap<Axial, i32> = HashMap::new();
+                        for c in cand.into_iter().take(MARK_MAX) {
+                            let u = &w.units[c.i()];
+                            let Some((tt, s2, adj)) = self.best_attack_slot(w, g, &own_cnt, &foe_cnt, &foe_units, &[t], &dirs, &claim, t, 80.0, u) else { continue };
+                            decided[c.i()] = true;
+                            acted = true;
+                            *dirs.entry(tt).or_default() += 1;
+                            if adj {
+                                l.attack(w, &c, tt);
+                            } else {
+                                *claim.entry(s2).or_default() += 1;
+                                if s2 == u.pos {
+                                    l.hold(w, &c);
+                                } else {
+                                    let d = field_get(&mut fields, g, &foe_cnt, &zoc, &threat, s2);
+                                    let p = route(g, d, u.pos);
+                                    l.go(w, &c, &p);
+                                }
+                            }
+                        }
+                    }
+                }
+                if acted && !matches!(self.org.policy(r), Policy::Mopup | Policy::Delay | Policy::Assault) {
+                    self.org.set_policy(0, r, Policy::Mark);
                 }
             }
         }
