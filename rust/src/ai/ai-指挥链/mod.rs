@@ -31,6 +31,13 @@ const GUARD_N: usize = 4;
 const GUARD_AT_START: bool = true;
 /// 清剿线后之敌：敌步兵越过一线、待在某团防区后面 → 师令该团清剿，团令各营从第二线抽最多 MOP_N 个没交战的连去打
 const MOP_N: usize = 1;
+/// 迟滞敌军：团令各营再从第二线抽最多 DELAY_N 个连，挡在越线敌连和我方炮阵地 / 大本营之间（离敌 2 格展开固守，用控制区拖慢它）
+const DELAY_N: usize = 2;
+/// 炮位离一线几列：有敌炮可打时前出到 GUN_BACK_FWD 列，否则退到 GUN_BACK_REAR 列
+const GUN_BACK_FWD: i32 = 6;
+const GUN_BACK_REAR: i32 = 9;
+/// 团属炮：开局把前 12 门炮（按行从北到南）编给四个团、每团 3 门，由团指挥，站在本团防区中段后方；其余归炮兵群
+const REG_GUNS: bool = false;
 /// 护卫连站在所护那门炮靠前线一侧几格
 const GUARD_AHEAD: i32 = 2;
 /// 反炮兵突击营的连数
@@ -275,6 +282,8 @@ enum Policy {
     Assault,
     /// 团：清剿越过本团一线、待在防区后面的敌步兵（各营从第二线抽连去打）
     Mopup,
+    /// 团：迟滞突破的敌军（各营从第二线抽连挡在它和炮阵地之间，展开固守拖慢它）
+    Delay,
     /// 师：判明敌军没有急冲中路（稳步全宽压上）→ 展开两翼
     WideFront,
     /// 师：判明敌军全军急冲 → 收拢中路、留大预备队反冲击
@@ -296,6 +305,7 @@ impl Policy {
             Policy::StrikeBattery => "反炮兵突击",
             Policy::Assault => "突击",
             Policy::Mopup => "清剿线后之敌",
+            Policy::Delay => "迟滞敌军",
             Policy::WideFront => "展开两翼",
             Policy::CenterHold => "收拢中路",
         }
@@ -521,8 +531,17 @@ impl Ai {
         members.push(sc_b);
         forms.push(mk("预备营", 2, Some(0), vec![], reserve.len(), offset_to_axial((self.line_col - fwd * 4).clamp(2, w.cols - 3), hq_row)));
         members.push(reserve);
-        forms.push(mk("炮兵群", 1, Some(0), vec![23], guns.len(), offset_to_axial((hq_col + fwd * 8).clamp(2, w.cols - 3), hq_row)));
-        members.push(guns);
+        let (reg_guns, grp_guns): (Vec<String>, Vec<String>) = if REG_GUNS {
+            (guns.iter().take(12).cloned().collect(), guns.iter().skip(12).cloned().collect())
+        } else {
+            (Vec::new(), guns.clone())
+        };
+        forms.push(mk("炮兵群", 1, Some(0), vec![23], grp_guns.len(), offset_to_axial((hq_col + fwd * 8).clamp(2, w.cols - 3), hq_row)));
+        members.push(grp_guns);
+        for k in 0..4 {
+            // 团属炮：第 k 个团（北 → 南）拿第 3k..3k+3 门（按行排序后北 → 南）
+            members[2 + k] = reg_guns.iter().skip(3 * k).take(3).cloned().collect();
+        }
         for k in 0..4 {
             let seg = &seg_units[k];
             let m = seg.len();
@@ -1045,8 +1064,11 @@ impl Ai {
                     if mine.is_empty() {
                         continue;
                     }
-                    // 师 → 团：清剿
+                    // 师 → 团：清剿（有连去迟滞时显示「迟滞敌军」）
                     self.org.set_policy(0, r, Policy::Mopup);
+                    let mut blocked: Vec<Axial> = Vec::new();
+                    let mut delaying = false;
+                    let gun_pts_all: Vec<Axial> = self.all_guns().iter().filter_map(|id| own_idx.get(id.as_str()).map(|&i| w.units[i].pos)).collect();
                     let mut dirs: HashMap<Axial, i32> = HashMap::new();
                     for &t in &mine {
                         dirs.insert(t, t.neighbors().iter().filter(|&&nb| g.cell(nb).is_some_and(|c| own_cnt[c] > 0)).count() as i32);
@@ -1077,6 +1099,29 @@ impl Ai {
                             cand.push(c);
                         }
                         cand.sort_by_key(|c| (mine.iter().map(|&t| hex_distance(t, w.units[c.i()].pos)).min().unwrap_or(99), c.i()));
+                        let mut cand = cand;
+                        let delay_cos: Vec<Co> = if DELAY_N > 0 && cand.len() > MOP_N { cand.split_off(MOP_N.min(cand.len())).into_iter().take(DELAY_N).collect() } else { Vec::new() };
+                        // 迟滞：挡在最近的越线敌连和我方炮阵地 / 大本营之间，离敌 2 格展开固守
+                        for c in &delay_cos {
+                            let u = &w.units[c.i()];
+                            let Some(&t) = mine.iter().min_by_key(|&&t| (hex_distance(t, u.pos), t.q, t.r)) else { continue };
+                            let guard_pt = gun_pts_all.iter().copied().min_by_key(|&gp| (hex_distance(gp, t), gp.q, gp.r)).unwrap_or(my_hq);
+                            let block = (-2..=2)
+                                .flat_map(|dq| (-2..=2).map(move |dr| Axial { q: t.q + dq, r: t.r + dr }))
+                                .filter(|&p| hex_distance(p, t) == 2 && g.cell(p).is_some_and(|cc| foe_cnt[cc] == 0) && !blocked.contains(&p))
+                                .min_by_key(|&p| (hex_distance(p, guard_pt), hex_distance(p, u.pos), p.q, p.r));
+                            let Some(bp) = block else { continue };
+                            blocked.push(bp);
+                            decided[c.i()] = true;
+                            delaying = true;
+                            if u.pos == bp {
+                                l.hold(w, c);
+                            } else {
+                                let d = field_get(&mut fields, g, &foe_cnt, &zoc, &threat, bp);
+                                let p = route(g, d, u.pos);
+                                l.go(w, c, &p);
+                            }
+                        }
                         for c in cand.into_iter().take(MOP_N) {
                             let u = &w.units[c.i()];
                             let Some((t, s2, adj)) = self.best_attack_slot(w, g, &own_cnt, &foe_cnt, &foe_units, &mine, &dirs, &claim, center, 60.0, u) else { continue };
@@ -1095,6 +1140,9 @@ impl Ai {
                                 }
                             }
                         }
+                    }
+                    if delaying {
+                        self.org.set_policy(0, r, Policy::Delay);
                     }
                 }
             }
@@ -1655,7 +1703,7 @@ impl Ai {
 
         // =============== 5.5 炮兵护卫连：护卫连指挥本连守炮 ===============
         {
-            let gun_ids: Vec<String> = self.org.members(9).to_vec();
+            let gun_ids: Vec<String> = self.all_guns();
             let gun_row: i32 = {
                 let rows: Vec<i32> = gun_ids
                     .iter()
@@ -1749,7 +1797,7 @@ impl Ai {
         if art_seen {
             self.gun_fwd_until = w.tick + 60;
         }
-        let gun_back = if w.tick < self.gun_fwd_until { 6 } else { 9 };
+        let gun_back = if w.tick < self.gun_fwd_until { GUN_BACK_FWD } else { GUN_BACK_REAR };
         let art_c = (hq_col + fwd * (line_dist - gun_back)).clamp(2, w.cols - 3);
         let mut sum_r = 0.0;
         let mut sum_w = 0.0;
@@ -1767,8 +1815,8 @@ impl Ai {
                 raw_focus_row
             }
         };
-        let gun_ids: Vec<String> = self.org.members(9).to_vec();
-        let gun_n = gun_ids.len() as i32;
+        let gun_ids: Vec<String> = self.all_guns();
+        let gun_n = self.org.members(9).len() as i32;
                 // 被 2+ 路贴着的哨位格旁的敌人 = 本回合大概率要冲的突击群，炮兵优先压制
         let mut hot: std::collections::HashSet<usize> = std::collections::HashSet::new();
         for sl in &self.slots {
@@ -1874,8 +1922,10 @@ impl Ai {
         let mut bombarded: HashMap<Axial, i32> = HashMap::new();
         let mut any_bombard = false;
         // 炮兵群指挥本群的炮
-        let mut l = orders.leaf(9);
-        for (gk, c) in l.cos(&self.org, &own_idx).iter().enumerate() {
+        // 炮兵群指挥本群的炮，各团指挥团属炮（同一套选目标 / 集火逻辑，各自领指挥权）
+        let gun_cos: Vec<Co> = [9usize, 2, 3, 4, 5].iter().flat_map(|&f| orders.leaf(f).cos(&self.org, &own_idx)).collect();
+        for (gk, c) in gun_cos.iter().enumerate() {
+            let mut l = orders.by(c);
             let gi = c.i();
             decided[gi] = true;
             let u = &w.units[gi];
@@ -2050,7 +2100,18 @@ impl Ai {
                 p.truncate(keep);
                 l.go(w, c, &p);
             } else {
-                let prow = (focus_row - gun_n / 2 + gk as i32).clamp(1, w.rows - 2);
+                let reg = self.org.form_of(&u.id).filter(|f| (2..=5).contains(f));
+                let prow = match reg {
+                    // 团属炮：本团三个营锚点行的中段，三门上下错开一行
+                    Some(r) => {
+                        let rows: Vec<i32> = self.forms[r].children.iter().filter(|&&b| !self.forms[b].dissolved).map(|&b| axial_to_offset(self.forms[b].anchor).1).collect();
+                        let mid = if rows.is_empty() { hq_row } else { rows.iter().sum::<i32>() / rows.len() as i32 };
+                        let j = self.org.members(r).iter().position(|x| x == &u.id).unwrap_or(0) as i32;
+                        mid + j - 1
+                    }
+                    None => focus_row - gun_n / 2 + gk as i32,
+                }
+                .clamp(1, w.rows - 2);
                 let pcol = if gk % 2 == 0 { art_c } else { (art_c + fwd).clamp(2, w.cols - 3) };
                 let post = offset_to_axial(pcol, prow);
                 if u.pos == post || (u.deployed() && hex_distance(u.pos, post) <= 2) {
@@ -2141,12 +2202,16 @@ impl Ai {
             if (0..3).all(|j| self.forms[10 + 3 * k + j].dissolved) {
                 self.forms[2 + k].dissolved = true;
                 self.forms[2 + k].state = State::Dissolved;
+                // 团撤编：团属炮由师划回炮兵群
+                for id in self.org.members(2 + k).to_vec() {
+                    self.org.transfer(0, &id, 9);
+                }
             }
         }
         // 炮兵护卫连：缺编时师从预备营调离炮群最近的连补齐 GUARD_N 个
         let unit_of = |id: &str| w.units.iter().find(|u| u.id == id);
         if self.org.members(23).len() < GUARD_N {
-            let gun_pos: Vec<Axial> = self.org.members(9).iter().filter_map(|id| unit_of(id).map(|u| u.pos)).collect();
+            let gun_pos: Vec<Axial> = self.all_guns().iter().filter_map(|id| unit_of(id).map(|u| u.pos)).collect();
             let center = if gun_pos.is_empty() {
                 self.my_hq
             } else {
@@ -2413,7 +2478,7 @@ impl Ai {
             self.slots.iter().filter_map(|s| s.owner.as_deref()).collect();
         let fwd = self.fwd;
         // 我方炮兵正在轰击的格子（上回合下的炮击命令）；炮兵是否稳固
-        let my_guns: Vec<usize> = self.org.members(9).iter().filter_map(|id| own_idx.get(id.as_str()).copied()).collect();
+        let my_guns: Vec<usize> = self.all_guns().iter().filter_map(|id| own_idx.get(id.as_str()).copied()).collect();
         let shelled_cells: std::collections::HashSet<Axial> = my_guns.iter().filter_map(|&i| w.units[i].bombard_target).collect();
         let guns_secure = !my_guns.is_empty()
             && !my_guns.iter().any(|&i| {
@@ -2735,6 +2800,11 @@ impl Ai {
             self.forms[small].dissolved = true;
             self.set_state(small, State::Dissolved, tick);
         }
+    }
+
+    /// 全师的炮：炮兵群 + 各团团属炮（团只有炮这一种直属连）
+    fn all_guns(&self) -> Vec<String> {
+        [9usize, 2, 3, 4, 5].iter().flat_map(|&f| self.org.members(f).to_vec()).collect()
     }
 
     /// 两个编队的共同上级（同团两营 = 团；否则一路往上找）
