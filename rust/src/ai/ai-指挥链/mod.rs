@@ -4,15 +4,18 @@
 //! - **守备营**（8 连）：大本营 2 连叠守 + 6 邻格各 1 连成「刺猬环」，全部停着挖壕。
 //! - **步兵旅**（约 32 连，隔行一个连）：守在 `hq_col + fwd*16` 列的偶数行上，
 //!   停满 4 回合自动展开形成控制区；中间空格同时在两侧控制区里，敌军挪一格要 12 点进度。
-//! - **突击支队**（南北两翼，每翼约 11 连）：沿地图最外侧两行绕到敌方大本营上下 11 行处集齐，
-//!   然后按「多方向夹击」分配攻击位，清掉大本营守军后占格，夺城后 2 连钉在大本营、其余占邻格死守 96 回合。
 //! - **预备营**（余下步兵）：待命在战线后，补线、侧击贴线之敌、回援大本营。
 //! - **师属炮兵群**（20 门）：在战线后错列一格一炮，逐门核算杀伤（炮击覆盖整格、优先敌炮兵），
 //!   敌情远（最近可见敌军离战线 ≥6 列）时炮群前出到战线后 4 列，敌情近时退回 8 列。
 //! - 情报（迷雾记忆）保留 60 回合；只用 `plan()` 拿到的迷雾局面。
+//! - 指挥链骨架在 `chain.rs`：编制表是唯一记录，调动只能由共同上级做，Policy 只能由直属上级下，
+//!   给连下命令必须凭直属编队领到的指挥权——从代码上杜绝越级指挥。
+
+mod chain;
 
 use crate::arena::vision_mask;
 use crate::engine::*;
+use chain::{Co, Fid, Org, Orders};
 use std::collections::HashMap;
 
 pub const ID: &str = "ai-指挥链";
@@ -22,7 +25,6 @@ pub const NAME: &str = "ai-指挥链（DeepSeek-V4.1-Flash）";
 
 /// 战线在大本营前方多少列。
 const LINE_AHEAD: i32 = 16;
-/// 突击支队集结点离敌方大本营上下多少行（对方视野 10 格，留 1 格余量）。
 /// 炮兵营护卫连数（师从预备营抽调，编进炮兵群名下）
 const GUARD_N: usize = 2;
 /// 护卫连站在所护那门炮靠前线一侧几格
@@ -45,17 +47,10 @@ const GANG_MIN: i32 = 2;
 const GANG_LEAD: f64 = 80.0;
 /// 邻营收拢接防：最远从几格外的安静哨位调人
 const COVER_R: i32 = 6;
-const STAGE_DIST: i32 = 11;
-/// 集结点最多等多少回合。
-const STAGE_WAIT: i32 = 20;
-/// 每翼步兵占步兵总数的比例。
-const WING_SHARE: f64 = 0.08;
 /// 大本营警戒半径。
 const HQ_ALERT: i32 = 18;
 /// 情报保留回合数。
 const INTEL_TTL: i32 = 60;
-/// 航点等待超时。
-const WP_TIMEOUT: i32 = 34;
 /// 总攻：最早第几回合、看得见的敌军不超过几个连、我方总兵力 ≥ 敌方几倍。
 /// 原来还要求我方总兵力 ≥1100，残局永远达不到，赢面局全拖成平局。
 const ALLOUT_TICK: i32 = 1000;
@@ -218,47 +213,6 @@ fn route(g: Grid, dist: &[i32], from: Axial) -> Vec<Axial> {
     path
 }
 
-fn order_go(orders: &mut Vec<Order>, u: &Unit, path: &[Axial]) {
-    if path.is_empty() {
-        return;
-    }
-    if u.path.as_slice() == path {
-        return;
-    }
-    orders.push(Order { unit: u.id.clone(), path: Some(path.to_vec()), ..Default::default() });
-}
-
-fn order_hold(orders: &mut Vec<Order>, u: &Unit) {
-    if !u.path.is_empty() || u.bombard_target.is_some() {
-        orders.push(Order { unit: u.id.clone(), hold: true, ..Default::default() });
-    }
-}
-
-fn order_attack(orders: &mut Vec<Order>, u: &Unit, target: Axial) {
-    if u.path.len() != 1 || u.path[0] != target || u.bombard_target.is_some() {
-        orders.push(Order { unit: u.id.clone(), path: Some(vec![target]), ..Default::default() });
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Phase {
-    March,
-    Stage,
-    Fight,
-}
-
-struct Wing {
-    ids: Vec<String>,
-    #[allow(dead_code)]
-    north: bool,
-    wp: Vec<Axial>,
-    wp_i: usize,
-    wp_since: i32,
-    phase: Phase,
-    phase_since: i32,
-    regroups: u8,
-}
-
 struct Slot {
     pos: Axial,
     owner: Option<String>,
@@ -283,14 +237,8 @@ enum State {
     Refit,
     /// 步兵旅/营：反击（接敌久了，主动打出去）
     CounterPush,
-    /// 突击支队/营：绕后行军
-    Flank,
-    /// 突击支队/营：集结点待机
-    Stage,
     /// 突击支队/营：围城强攻敌方大本营
     Assault,
-    /// 突击支队/营：打不动了，撤回集结点整队再攻
-    Regroup,
     /// 预备营：待命
     Reserve,
     /// 预备营：增援补线
@@ -305,7 +253,7 @@ enum State {
     Dissolved,
 }
 
-/// 编队（指挥链上的一个节点）：师 → 旅/团/营 → 连（units 是叶子节点的连队 id）。
+/// 编队（指挥链上的一个节点）：师 → 团 / 师直属营 → 营 → 连。哪个连归谁、当前 Policy 都在编制表 `Ai::org` 里。
 /// 上级下发的默认作战策略（授权/意图），与 State（本级上报的实况）配对使用。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Policy {
@@ -352,14 +300,9 @@ struct Formation {
     level: u8,
     parent: Option<usize>,
     children: Vec<usize>,
-    units: Vec<String>,
-    /// 编制满员时的连数（判断缺编）
-    full: usize,
     state: State,
     since: i32,
     anchor: Axial,
-    /// 上级下发的默认作战策略
-    policy: Policy,
     /// 已解散：不再出现在指挥链里，也不再分到人
     dissolved: bool,
     /// 本回合在出击（围歼附近之敌 / 突击敌炮兵）
@@ -379,35 +322,28 @@ pub struct Ai {
     my_hq: Axial,
     foe_hq: Axial,
     line_col: i32,
-    garrison: Vec<String>,
+    /// 编制表：哪个连归哪个编队直接指挥、各编队当前 Policy（唯一真相，见 chain.rs）
+    org: Org<Policy>,
+    /// 守备营刺猬环：哨位 → 守它的连（只是任务分配，编制在守备营）
     ring: Vec<(Axial, String)>,
     slots: Vec<Slot>,
-    reserve: Vec<String>,
-    /// 师直属侦察连（4 个）
-    scouts: Vec<String>,
-    /// 炮兵营护卫连（2 个步兵连，堵对面突脸兵）
-    gun_guard: Vec<String>,
-    /// 反炮兵突击营：师从预备营拨的步兵连，专门用近战端掉没有步兵护着的敌炮
-    strike: Vec<String>,
-    /// 抽调突击营：出击的正面（行范围）、抽来的连、截止回合、出发时兵力
+    /// 团级突击：出击的正面（行范围）、出击的连（各自仍归原营 / 预备营指挥）、截止回合、出发时兵力
     assault_sec: Option<(i32, i32)>,
     assault_ids: Vec<String>,
     assault_until: i32,
     assault_str0: f64,
     /// 团级突击：哪个团在突击
     assault_reg: Option<usize>,
+    /// 每个哨位归哪个营（forms 下标）：哨位上的连必须编在这个营
+    slot_bat: Vec<usize>,
     /// 师部敌情判断：0 未判明 / 1 展开两翼 / 2 收拢中路
     posture: i32,
-    /// 步兵旅直属支援连（3 个，随时补口/侧击）
-    line_support: Vec<String>,
     /// 三个扇区（北/中/南）是否已判明敌军集火 → 收拢进阵地
     fortify: [bool; 3],
     /// 整编后的战线间距：1=每行一个连（满编）；2/3=隔行/隔两行（兵力不足时收缩）
     line_spacing: i32,
     /// 各扇区 14 格内可见敌连数
     sector_mass: [usize; 3],
-    wings: Vec<Wing>,
-    guns: Vec<String>,
     intel: HashMap<String, Rec>,
     all_out: bool,
     /// 反冲击目标格（本回合突破口），炮兵优先压制
@@ -416,8 +352,6 @@ pub struct Ai {
     last_contact: i32,
     /// 指挥链：forms[0] 是师部，往下是旅/团/营，叶子节点挂着连。
     forms: Vec<Formation>,
-    /// 撤出战线休整的连（兵力 < REFIT_RATIO）
-    refit: Vec<String>,
     /// 炮群行中心（带滞回：敌重心小动不重排炮位，免得炮兵一直挪窝掉壕）
     gun_center: Option<i32>,
     /// 全群反炮兵集火目标格（粘住不放，直到那一格的敌炮被打光/打不到，免得伤害摊到多门敌炮上谁都打不死）
@@ -437,7 +371,6 @@ impl Ai {
         self.my_hq = headquarters(w.cols, w.rows, me);
         self.foe_hq = headquarters(w.cols, w.rows, me.enemy());
         let (hq_col, hq_row) = axial_to_offset(self.my_hq);
-        let (fq_col, fq_row) = axial_to_offset(self.foe_hq);
         let fwd = self.fwd;
         self.line_col = (hq_col + fwd * LINE_AHEAD).clamp(3, w.cols - 4);
 
@@ -453,9 +386,10 @@ impl Ai {
 
         // ---- 守备营：大本营 2 连 + 6 邻格各 1 连
         let gar_n = if n >= 16 { 2 } else { 1 }.min(n);
+        let mut garrison: Vec<String> = Vec::new();
         for _ in 0..gar_n {
             let i = inf.remove(0);
-            self.garrison.push(w.units[i].id.clone());
+            garrison.push(w.units[i].id.clone());
         }
         if n >= 16 {
             let mut posts: Vec<Axial> = self.my_hq.neighbors().into_iter().filter(|&p| g.cell(p).is_some()).collect();
@@ -472,9 +406,8 @@ impl Ai {
             }
         }
 
-        // ---- 两道防线：前沿 12 哨位（line_col 一行一个连）+ 第二线 12 哨位（线后 3 列、行错开 1 格）
-        //      前沿被突破后第二线还在，敌人得再打穿一遍；预备营仍有 40+ 连，够排两道线。
-        let half = if w.rows >= 56 { WIDE_HALF } else { w.rows / 3 }; // B: 前沿只留 12 个哨位当薄幕，其余进预备营做纵深/反冲击 // 小图(68x56)纵队太薄：48→32 个哨位，空出 16 连做预备/反冲击
+        // ---- 两道防线：前沿 + 第二线（线后 4 列、行错开 1 格）
+        let half = if w.rows >= 56 { WIDE_HALF } else { w.rows / 3 };
         let mut rows: Vec<i32> = Vec::new();
         for r in (hq_row - half).max(1)..=(hq_row + half - 1).min(w.rows - 2) {
             rows.push(r);
@@ -504,31 +437,26 @@ impl Ai {
                 self.slots.push(Slot { pos: offset_to_axial(col, r), owner: Some(w.units[i].id.clone()) });
             }
         }
-        for i in pool {
-            self.reserve.push(w.units[i].id.clone());
-        }
+        let mut reserve: Vec<String> = pool.iter().map(|&i| w.units[i].id.clone()).collect();
         // 侦察营 ×2（各 3 连）：从预备池抽 6 个
+        let mut scouts: Vec<String> = Vec::new();
         for _ in 0..6 {
-            if let Some(id) = self.reserve.pop() {
-                self.scouts.push(id);
+            if let Some(id) = reserve.pop() {
+                scouts.push(id);
             }
         }
 
-        // ---- 炮兵：4 团 × 3 门（每营 1 门）+ 炮兵群 8 门
+        // ---- 炮兵：全部 20 门归炮兵群集中指挥（分散到营 / 团试过都明显更差，见 README）
         let mut gs: Vec<usize> = (0..w.units.len())
             .filter(|&i| w.units[i].faction == me && w.units[i].strength > 0.0 && w.units[i].kind == UnitKind::Artillery)
             .collect();
         gs.sort_by_key(|&i| (axial_to_offset(w.units[i].pos).1, w.units[i].id.clone()));
-        for i in gs {
-            self.guns.push(w.units[i].id.clone());
-        }
+        let guns: Vec<String> = gs.iter().map(|&i| w.units[i].id.clone()).collect();
 
-        // ---- 指挥链：师 → 守备营 / 一~四团(各 3 营) / 侦察营×2 / 预备营 / 炮兵群
-        let mk = |name: &'static str, level: u8, parent: Option<usize>, children: Vec<usize>, units: Vec<String>, anchor: Axial| {
-            let full = units.len();
-            Formation { name, level, parent, children, units, full, state: State::Command, since: w.tick, anchor, policy: Policy::HoldLine, dissolved: false, sortie: false }
+        // ---- 指挥链：师 → 守备营 / 一~四团(各 3 营) / 侦察营×2 / 预备营 / 炮兵群(→ 护卫连) / 休整营 / 反炮兵突击营
+        let mk = |name: &'static str, level: u8, parent: Option<usize>, children: Vec<usize>, _full: usize, anchor: Axial| {
+            Formation { name, level, parent, children, state: State::Command, since: w.tick, anchor, dissolved: false, sortie: false }
         };
-        let gar_units: Vec<String> = self.garrison.iter().chain(self.ring.iter().map(|(_, id)| id)).cloned().collect();
         let mut seg_units: Vec<Vec<String>> = vec![Vec::new(); 4];
         {
             let mut all: Vec<(i32, String)> = Vec::new();
@@ -550,57 +478,72 @@ impl Ai {
             "一团一营", "一团二营", "一团三营", "二团一营", "二团二营", "二团三营",
             "三团一营", "三团二营", "三团三营", "四团一营", "四团二营", "四团三营",
         ];
-        let sc_a: Vec<String> = self.scouts.iter().take(3).cloned().collect();
-        let sc_b: Vec<String> = self.scouts.iter().skip(3).take(3).cloned().collect();
+        let gar_all: Vec<String> = garrison.iter().cloned().chain(self.ring.iter().map(|(_, id)| id.clone())).collect();
         let mut forms: Vec<Formation> = Vec::new();
-        forms.push(mk("师", 0, None, vec![1, 2, 3, 4, 5, 6, 7, 8, 25, 24, 22, 9], vec![], self.my_hq));
-        forms.push(mk("守备营", 2, Some(0), vec![], gar_units, self.my_hq));
+        let mut members: Vec<Vec<String>> = Vec::new();
+        forms.push(mk("师", 0, None, vec![1, 2, 3, 4, 5, 6, 7, 8, 24, 22, 9], 0, self.my_hq));
+        members.push(vec![]);
+        forms.push(mk("守备营", 2, Some(0), vec![], gar_all.len(), self.my_hq));
+        members.push(gar_all);
         for k in 0..4 {
-            forms.push(mk(rnames[k], 1, Some(0), vec![10 + 3 * k, 11 + 3 * k, 12 + 3 * k], vec![],
+            forms.push(mk(rnames[k], 1, Some(0), vec![10 + 3 * k, 11 + 3 * k, 12 + 3 * k], 0,
                 offset_to_axial(self.line_col, (hq_row - 18 + (k as i32) * 12).clamp(1, w.rows - 2))));
+            members.push(vec![]);
         }
-        forms.push(mk("侦察一营", 2, Some(0), vec![], sc_a, offset_to_axial((self.line_col + 6).clamp(2, w.cols - 3), hq_row)));
-        forms.push(mk("侦察二营", 2, Some(0), vec![], sc_b, offset_to_axial((self.line_col + 6).clamp(2, w.cols - 3), hq_row)));
-        forms.push(mk("预备营", 2, Some(0), vec![], self.reserve.clone(), offset_to_axial((self.line_col - fwd * 4).clamp(2, w.cols - 3), hq_row)));
-        let gun_units: Vec<String> = self.guns.iter().skip(12).cloned().collect();
-        forms.push(mk("炮兵群", 1, Some(0), vec![23], gun_units, offset_to_axial((hq_col + fwd * 8).clamp(2, w.cols - 3), hq_row)));
+        let sc_a: Vec<String> = scouts.iter().take(3).cloned().collect();
+        let sc_b: Vec<String> = scouts.iter().skip(3).take(3).cloned().collect();
+        forms.push(mk("侦察一营", 2, Some(0), vec![], sc_a.len(), offset_to_axial((self.line_col + 6).clamp(2, w.cols - 3), hq_row)));
+        members.push(sc_a);
+        forms.push(mk("侦察二营", 2, Some(0), vec![], sc_b.len(), offset_to_axial((self.line_col + 6).clamp(2, w.cols - 3), hq_row)));
+        members.push(sc_b);
+        forms.push(mk("预备营", 2, Some(0), vec![], reserve.len(), offset_to_axial((self.line_col - fwd * 4).clamp(2, w.cols - 3), hq_row)));
+        members.push(reserve);
+        forms.push(mk("炮兵群", 1, Some(0), vec![23], guns.len(), offset_to_axial((hq_col + fwd * 8).clamp(2, w.cols - 3), hq_row)));
+        members.push(guns);
         for k in 0..4 {
             let seg = &seg_units[k];
             let m = seg.len();
             for j in 0..3 {
                 let a = j * m / 3;
                 let b = (j + 1) * m / 3;
-                let mut units: Vec<String> = seg[a..b].to_vec();
-                if let Some(gid) = self.guns.get(3 * k + j) {
-                    units.push(gid.clone());
-                }
+                let units: Vec<String> = seg[a..b].to_vec();
                 let anchor = offset_to_axial(self.line_col, (hq_row - 18 + (k as i32) * 12 + (j as i32) * 4).clamp(1, w.rows - 2));
-                forms.push(mk(bnames[3 * k + j], 2, Some(2 + k), vec![], units, anchor));
+                forms.push(mk(bnames[3 * k + j], 2, Some(2 + k), vec![], units.len(), anchor));
+                members.push(units);
             }
         }
         // 22：休整营（撤下来的残连）
-        forms.push(mk("休整营", 2, Some(0), vec![], vec![], offset_to_axial((hq_col + fwd * REFIT_AHEAD).clamp(2, w.cols - 3), hq_row)));
+        forms.push(mk("休整营", 2, Some(0), vec![], 0, offset_to_axial((hq_col + fwd * REFIT_AHEAD).clamp(2, w.cols - 3), hq_row)));
+        members.push(vec![]);
         forms[22].state = State::Refit;
-        // 23：炮兵护卫连（师从预备营抽调，归炮兵群指挥：只打摸到炮位附近的敌步兵）
-        forms.push(mk("炮兵护卫连", 2, Some(9), vec![], vec![], offset_to_axial((hq_col + fwd * 8).clamp(2, w.cols - 3), hq_row)));
-        // 24：反炮兵突击营（下面）；25：突击营（师临时抽调，见 plan 2.5）
+        // 23：炮兵护卫连（师从预备营调给炮兵群：只打摸到炮位附近的敌步兵）
+        forms.push(mk("炮兵护卫连", 2, Some(9), vec![], 0, offset_to_axial((hq_col + fwd * 8).clamp(2, w.cols - 3), hq_row)));
+        members.push(vec![]);
         // 24：反炮兵突击营（师直属，平时线后待命，发现无人护的敌炮就由师下令出击）
-        forms.push(mk("反炮兵突击营", 2, Some(0), vec![], vec![], offset_to_axial((self.line_col - fwd * 3).clamp(2, w.cols - 3), hq_row)));
-        forms.push(mk("突击营", 2, Some(0), vec![], vec![], offset_to_axial(self.line_col, hq_row)));
-        self.forms = forms;
-        for f in self.forms.iter_mut() {
-            f.policy = match f.name {
+        forms.push(mk("反炮兵突击营", 2, Some(0), vec![], 0, offset_to_axial((self.line_col - fwd * 3).clamp(2, w.cols - 3), hq_row)));
+        members.push(vec![]);
+        let policy: Vec<Policy> = forms
+            .iter()
+            .map(|f| match f.name {
                 "师" => Policy::Command,
                 "守备营" => Policy::Garrison,
                 "预备营" => Policy::Reserve,
                 "炮兵群" => Policy::FireSupport,
                 "炮兵护卫连" => Policy::GunGuard,
                 "反炮兵突击营" => Policy::Reserve,
-                "突击营" => Policy::Reserve,
                 "侦察一营" | "侦察二营" => Policy::Screen,
                 _ => Policy::HoldLine,
-            };
+            })
+            .collect();
+        self.org = Org::new(forms.iter().map(|f| f.parent).collect(), policy);
+        for (f, ids) in members.iter().enumerate() {
+            for id in ids {
+                // 开局组建：师给全师入编
+                self.org.enlist(0, id, f);
+            }
         }
+        self.forms = forms;
+        self.slot_bat = self.slots.iter().map(|s| s.owner.as_ref().and_then(|o| self.org.form_of(o)).unwrap_or(10)).collect();
     }
 
     pub fn plan(&mut self, w: &World, me: Faction) -> Vec<Order> {
@@ -670,14 +613,10 @@ impl Ai {
             }
         }
 
-        // ---- 清理阵亡的编制
-        self.garrison.retain(|id| own_idx.contains_key(id.as_str()));
+        // ---- 阵亡的连从编制里注销
+        self.org.discharge(|id| own_idx.contains_key(id));
         self.ring.retain(|(_, id)| own_idx.contains_key(id.as_str()));
-        self.reserve.retain(|id| own_idx.contains_key(id.as_str()));
-        self.scouts.retain(|id| own_idx.contains_key(id.as_str()));
-        self.guns.retain(|id| own_idx.contains_key(id.as_str()));
-        self.refit.retain(|id| own_idx.contains_key(id.as_str()));
-        // ---- 休整：兵力不到编制 REFIT_RATIO 的哨位连 / 预备连撤出战线（总攻时不撤）
+        // ---- 休整（师令）：兵力不到编制 REFIT_RATIO 的哨位连 / 预备连调进休整营（总攻时不撤）
         if !self.all_out {
             let weak = |id: &str| {
                 own_idx.get(id).is_some_and(|&i| {
@@ -687,10 +626,12 @@ impl Ai {
             };
             // 只在附近 3 格没敌人、且预备营有满编以上的连能顶上时才撤（不然撤了就是开口子）
             let mut spare = self
-                .reserve
+                .org
+                .members(8)
                 .iter()
                 .filter(|id| own_idx.get(id.as_str()).is_some_and(|&i| w.units[i].strength >= 0.6 * tpl(w.units[i].kind).max_strength))
                 .count();
+            let mut to_refit: Vec<String> = Vec::new();
             for s in self.slots.iter_mut() {
                 if let Some(id) = s.owner.clone() {
                     let safe = own_idx.get(id.as_str()).is_some_and(|&i| {
@@ -699,21 +640,15 @@ impl Ai {
                     if weak(id.as_str()) && safe && spare > 0 {
                         spare -= 1;
                         s.owner = None;
-                        self.refit.push(id);
+                        to_refit.push(id);
                     }
                 }
             }
-            // 把「Policy=撤二线整补」的营里、3 格内无敌的哨位连也撤到休整营
-            let mut pol_refit: std::collections::HashSet<String> = std::collections::HashSet::new();
-            for i in 10usize..22 {
-                if let Some(f) = self.forms.get(i) {
-                    if f.policy == Policy::Refit {
-                        for id in &f.units {
-                            pol_refit.insert(id.clone());
-                        }
-                    }
-                }
-            }
+            // 「Policy=撤二线整补」的营里、3 格内无敌的哨位连也撤到休整营
+            let pol_refit: std::collections::HashSet<String> = (10usize..22)
+                .filter(|&i| self.org.policy(i) == Policy::Refit)
+                .flat_map(|i| self.org.members(i).to_vec())
+                .collect();
             if !pol_refit.is_empty() {
                 for s in self.slots.iter_mut() {
                     if let Some(id) = s.owner.clone() {
@@ -722,20 +657,14 @@ impl Ai {
                         });
                         if pol_refit.contains(&id) && safe {
                             s.owner = None;
-                            self.refit.push(id);
+                            to_refit.push(id);
                         }
                     }
                 }
             }
-            let (out, keep): (Vec<String>, Vec<String>) = self.reserve.drain(..).partition(|id| weak(id.as_str()));
-            self.reserve = keep;
-            self.refit.extend(out);
-            let refit = self.refit.clone();
-            for f in self.forms.iter_mut() {
-                f.units.retain(|id| !refit.contains(id));
-            }
-            if let Some(f) = self.forms.get_mut(22) {
-                f.units = refit;
+            to_refit.extend(self.org.members(8).iter().filter(|id| weak(id.as_str())).cloned());
+            for id in to_refit {
+                self.org.transfer(0, &id, 22);
             }
         }
         for s in self.slots.iter_mut() {
@@ -743,12 +672,9 @@ impl Ai {
                 s.owner = None;
             }
         }
-        for wg in self.wings.iter_mut() {
-            wg.ids.retain(|id| own_idx.contains_key(id.as_str()));
-        }
 
         let mut fields: HashMap<usize, Vec<i32>> = HashMap::new();
-        let mut orders: Vec<Order> = Vec::new();
+        let mut orders = Orders::default();
         let mut decided = vec![false; w.units.len()];
 
         let mut foe_cells: Vec<usize> = foe_units.keys().copied().collect();
@@ -772,7 +698,7 @@ impl Ai {
                 for k in 0..self.slots.len() {
                     if (k as i32) % sp != 0 {
                         if let Some(id) = self.slots[k].owner.take() {
-                            self.reserve.push(id);
+                            self.org.transfer(0, &id, 8);
                         }
                     }
                 }
@@ -782,120 +708,43 @@ impl Ai {
         }
         // ---- 指挥链状态刷新（师 → 旅/团/营）
         self.update_states(w, &foe_units, &own_idx, my_hq, w.tick);
-        // =============== 1. 守备营 ===============
-        for id in self.garrison.clone() {
-            let Some(&i) = own_idx.get(id.as_str()) else { continue };
-            decided[i] = true;
-            let u = &w.units[i];
-            if u.pos == my_hq {
-                order_hold(&mut orders, u);
-            } else if g.cell(my_hq).is_some_and(|c| foe_cnt[c] > 0) {
-                order_attack(&mut orders, u, my_hq);
-            } else {
-                let d = field_get(&mut fields, g, &foe_cnt, &zoc, &threat, my_hq);
-                let p = route(g, d, u.pos);
-                order_go(&mut orders, u, &p);
-            }
-        }
-        for (post, id) in self.ring.clone() {
-            let Some(&i) = own_idx.get(id.as_str()) else { continue };
-            if decided[i] {
-                continue;
-            }
-            decided[i] = true;
-            let u = &w.units[i];
-            if u.pos == post {
-                order_hold(&mut orders, u);
-            } else if g.cell(post).is_some_and(|c| foe_cnt[c] > 0) {
-                order_attack(&mut orders, u, post);
-            } else {
-                let d = field_get(&mut fields, g, &foe_cnt, &zoc, &threat, post);
-                let p = route(g, d, u.pos);
-                order_go(&mut orders, u, &p);
-            }
-        }
-
-        // =============== 2. 突击支队 ===============
-        let hq_in_sight_empty = g.cell(foe_hq).is_some_and(|c| seen[c] && foe_cnt[c] == 0);
-        for k in 0..self.wings.len() {
-            let members: Vec<usize> = self.wings[k].ids.iter().filter_map(|id| own_idx.get(id.as_str()).copied()).collect();
-            if members.is_empty() {
-                continue;
-            }
-            for &i in &members {
+        // =============== 1. 守备营：守备营指挥本营的连（大本营叠守 + 刺猬环） ===============
+        {
+            let ring_ids: std::collections::HashSet<String> = self.ring.iter().map(|(_, id)| id.clone()).collect();
+            let mut l = orders.leaf(1);
+            for c in l.cos(&self.org, &own_idx) {
+                let i = c.i();
+                if ring_ids.contains(&w.units[i].id) {
+                    continue;
+                }
                 decided[i] = true;
-            }
-            match self.wings[k].phase {
-                Phase::March => {
-                    let wp = self.wings[k].wp[self.wings[k].wp_i];
-                    let near = members.iter().filter(|&&i| hex_distance(w.units[i].pos, wp) <= 3).count();
-                    let last = self.wings[k].wp_i + 1 == self.wings[k].wp.len();
-                    if near * 10 >= members.len() * 6 || w.tick - self.wings[k].wp_since >= WP_TIMEOUT {
-                        if last {
-                            self.wings[k].phase = Phase::Stage;
-                            self.wings[k].phase_since = w.tick;
-                        } else {
-                            self.wings[k].wp_i += 1;
-                            self.wings[k].wp_since = w.tick;
-                        }
-                    }
+                let u = &w.units[i];
+                if u.pos == my_hq {
+                    l.hold(w, &c);
+                } else if g.cell(my_hq).is_some_and(|cc| foe_cnt[cc] > 0) {
+                    l.attack(w, &c, my_hq);
+                } else {
+                    let d = field_get(&mut fields, g, &foe_cnt, &zoc, &threat, my_hq);
+                    let p = route(g, d, u.pos);
+                    l.go(w, &c, &p);
                 }
-                Phase::Stage => {
-                    let stage = *self.wings[k].wp.last().unwrap();
-                    let near = members.iter().filter(|&&i| hex_distance(w.units[i].pos, stage) <= 4).count();
-                    if near * 10 >= members.len() * 6
-                        || w.tick - self.wings[k].phase_since >= STAGE_WAIT
-                        || hq_in_sight_empty
-                        || members.len() <= 4
-                    {
-                        self.wings[k].phase = Phase::Fight;
-                        self.wings[k].phase_since = w.tick;
-                    }
-                }
-                Phase::Fight => {}
             }
-            if self.wings[k].phase == Phase::Fight
-                && w.tick - self.wings[k].phase_since > 90
-                && self.wings[k].regroups < 2
-                && !g.cell(foe_hq).is_some_and(|c| own_cnt[c] > 0)
-            {
-                self.wings[k].phase = Phase::Stage;
-                self.wings[k].phase_since = w.tick;
-                self.wings[k].regroups += 1;
-            }
-            match self.wings[k].phase {
-                Phase::March | Phase::Stage => {
-                    let goal = if self.wings[k].phase == Phase::March {
-                        self.wings[k].wp[self.wings[k].wp_i]
-                    } else {
-                        *self.wings[k].wp.last().unwrap()
-                    };
-                    for &i in &members {
-                        let u = &w.units[i];
-                        if u.pos == goal {
-                            order_hold(&mut orders, u);
-                        } else {
-                            let d = field_get(&mut fields, g, &foe_cnt, &zoc, &threat, goal);
-                            let p = route(g, d, u.pos);
-                            order_go(&mut orders, u, &p);
-                        }
-                    }
+            for (post, id) in self.ring.clone() {
+                let Some(c) = l.co(&self.org, &own_idx, &id) else { continue };
+                let i = c.i();
+                if decided[i] {
+                    continue;
                 }
-                Phase::Fight => {
-                    let targets: Vec<Axial> = foe_cells
-                        .iter()
-                        .map(|&c| g.pos(c))
-                        .filter(|&t| {
-                            hex_distance(t, foe_hq) <= 8 || members.iter().any(|&m| w.units[m].pos.neighbors().contains(&t))
-                        })
-                        .collect();
-                    if targets.is_empty() {
-                        self.hold_foe_hq(w, g, &foe_cnt, &zoc, &threat, &members, &mut fields, &mut orders);
-                    } else {
-                        self.assault_foe_hq(
-                            w, g, &own_cnt, &foe_cnt, &foe_units, &members, &targets, &zoc, &threat, &mut fields, &mut orders,
-                        );
-                    }
+                decided[i] = true;
+                let u = &w.units[i];
+                if u.pos == post {
+                    l.hold(w, &c);
+                } else if g.cell(post).is_some_and(|cc| foe_cnt[cc] > 0) {
+                    l.attack(w, &c, post);
+                } else {
+                    let d = field_get(&mut fields, g, &foe_cnt, &zoc, &threat, post);
+                    let p = route(g, d, u.pos);
+                    l.go(w, &c, &p);
                 }
             }
         }
@@ -918,7 +767,7 @@ impl Ai {
                     if r >= lo && r <= hi + 1 {
                         keep.push(sl);
                     } else if let Some(id) = sl.owner {
-                        self.reserve.push(id);
+                        self.org.transfer(0, &id, 8);
                     }
                 }
                 self.slots = keep;
@@ -927,24 +776,23 @@ impl Ai {
                 self.posture = 1;
             }
         }
-        if let Some(f) = self.forms.get_mut(0) {
-            match self.posture {
-                1 => f.policy = Policy::WideFront,
-                2 => f.policy = Policy::CenterHold,
-                _ => {}
+        match self.posture {
+            1 => {
+                self.org.set_policy(0, 0, Policy::WideFront);
             }
+            2 => {
+                self.org.set_policy(0, 0, Policy::CenterHold);
+            }
+            _ => {}
         }
 
-        // =============== 2.5 抽调突击营：师在占优的团正面临时抽调各营闲着的连编成突击营去围歼，各团照常守线 ===============
+        // =============== 2.5 团级突击：师挑兵力占优的团下「突击」，团给出兵的营下「突击」，营指挥自己的连出击；
+        //                  师可令预备营加强（预备营指挥自己的连）。各团照常守线，空出的哨位由预备营 / 邻营派自己的连临时顶上 ===============
         {
-            let reg_inf = |s: &Self, r: usize| -> Vec<usize> {
-                let k = r - 2;
-                (0..3)
-                    .flat_map(|j| s.forms[10 + 3 * k + j].units.iter())
-                    .filter_map(|id| own_idx.get(id.as_str()).copied())
-                    .filter(|&i| w.units[i].kind == UnitKind::Infantry)
-                    .collect()
+            let bat_inf = |s: &Self, b: usize| -> Vec<usize> {
+                s.org.members(b).iter().filter_map(|id| own_idx.get(id.as_str()).copied()).filter(|&i| w.units[i].kind == UnitKind::Infantry).collect()
             };
+            let reg_inf = |s: &Self, r: usize| -> Vec<usize> { (0..3).flat_map(|j| bat_inf(s, 10 + 3 * (r - 2) + j)).collect() };
             // 团的正面：本团连所在行 ±2、战线往敌方 12 列以内
             let sector = |ids: &[usize]| -> Option<(i32, i32)> {
                 let rows: Vec<i32> = ids.iter().map(|&i| axial_to_offset(w.units[i].pos).1).collect();
@@ -961,7 +809,7 @@ impl Ai {
             // 这个连现在走得开吗：2 格内没有敌人（正在顶着的连不抽）
             let free = |i: usize| -> bool { !foe_cells.iter().any(|&c| hex_distance(g.pos(c), w.units[i].pos) <= 2) };
             self.assault_ids.retain(|id| own_idx.contains_key(id.as_str()));
-            // 收兵：到期 / 打掉四成 / 正面没敌人 → 抽来的连各回原建制（哨位一直记在原营名下）
+            // 收兵：到期 / 打掉四成 / 正面没敌人 → 出击的连回原哨位（编制一直没动）
             if let Some((lo, hi)) = self.assault_sec {
                 let now: f64 = self.assault_ids.iter().filter_map(|id| own_idx.get(id.as_str())).map(|&i| w.units[i].strength).sum();
                 if w.tick >= self.assault_until || now < 0.6 * self.assault_str0 || foe_str_in((lo, hi)) <= 0.0 || self.all_out || self.assault_ids.len() < 3 {
@@ -969,7 +817,7 @@ impl Ai {
                     self.assault_ids.clear();
                 }
             }
-            // 师：每 12 回合挑正面我方 / 敌方兵力比最高（≥ ASSAULT_RATIO）的团，在它正面抽调突击营
+            // 师：每 12 回合挑正面我方 / 敌方兵力比最高（≥ ASSAULT_RATIO）的团
             if self.assault_sec.is_none() && w.tick % 12 == 0 && !self.all_out {
                 let mut best: Option<(f64, usize, (i32, i32))> = None;
                 for r in 2..=5usize {
@@ -990,24 +838,19 @@ impl Ai {
                 }
                 if let Some((_, r, sec)) = best {
                     let center = offset_to_axial(self.line_col, (sec.0 + sec.1) / 2);
-                    // 抽调：先抽预备营闲着的，再从本团和邻团每个营抽最强的 1 个走得开的哨位连
+                    // 师令预备营加强：预备营拿出最近的 ASSAULT_N/2 个满编六成以上的连
                     let mut picked: Vec<usize> = self
-                        .reserve
+                        .org
+                        .members(8)
                         .iter()
                         .filter_map(|id| own_idx.get(id.as_str()).copied())
                         .filter(|&i| !decided[i] && w.units[i].strength >= 0.6 * tpl(w.units[i].kind).max_strength)
                         .collect();
                     picked.sort_by_key(|&i| (hex_distance(w.units[i].pos, center), i));
                     picked.truncate(ASSAULT_N / 2);
-                    // 团级突击：师只给这个团下「突击」，团让本团每个营拿出最多 REG_PER_BAT 个走得开的最强连（不跨团抽兵）
-                    let k = r - 2;
+                    // 团令本团各营：每营拿出最多 REG_PER_BAT 个走得开的最强连（不跨团抽兵）
                     for j in 0..3 {
-                        let mut cand: Vec<usize> = self.forms[10 + 3 * k + j]
-                            .units
-                            .iter()
-                            .filter_map(|id| own_idx.get(id.as_str()).copied())
-                            .filter(|&i| w.units[i].kind == UnitKind::Infantry && !decided[i] && free(i) && !picked.contains(&i))
-                            .collect();
+                        let mut cand: Vec<usize> = bat_inf(self, 10 + 3 * (r - 2) + j).into_iter().filter(|&i| !decided[i] && free(i) && !picked.contains(&i)).collect();
                         cand.sort_by(|&a, &b| w.units[b].strength.partial_cmp(&w.units[a].strength).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
                         for i in cand.into_iter().take(REG_PER_BAT) {
                             if picked.len() < ASSAULT_N + 2 {
@@ -1024,26 +867,28 @@ impl Ai {
                     }
                 }
             }
-            let active = self.assault_sec.is_some();
-            if active {
-                // 指令走指挥链：团 = 突击，出了兵的营 = 突击
-                if let Some(r) = self.assault_reg {
-                    self.forms[r].policy = Policy::Assault;
-                    let aset: std::collections::HashSet<&str> = self.assault_ids.iter().map(|x| x.as_str()).collect();
-                    for j in 0..3 {
-                        let bi = 10 + 3 * (r - 2) + j;
-                        if self.forms[bi].units.iter().any(|x| aset.contains(x.as_str())) {
-                            self.forms[bi].policy = Policy::Assault;
+            if let (Some(sec), Some(r)) = (self.assault_sec, self.assault_reg) {
+                // 指令逐级下达：师 → 团「突击」，团 → 出了兵的营「突击」
+                self.org.set_policy(0, r, Policy::Assault);
+                let aset: std::collections::HashSet<String> = self.assault_ids.iter().cloned().collect();
+                let units_of: Vec<usize> = (0..3).map(|j| 10 + 3 * (r - 2) + j).collect();
+                for &bi in &units_of {
+                    if self.org.members(bi).iter().any(|x| aset.contains(x)) {
+                        self.org.set_policy(r, bi, Policy::Assault);
+                    }
+                }
+                // 出击的连：本团各营 + 预备营（加强），各由自己的营领指挥权
+                let mut cos: Vec<Co> = Vec::new();
+                for f in units_of.iter().copied().chain(std::iter::once(8usize)) {
+                    let l = orders.leaf(f);
+                    for id in &self.assault_ids {
+                        if let Some(c) = l.co(&self.org, &own_idx, id) {
+                            if !decided[c.i()] {
+                                cos.push(c);
+                            }
                         }
                     }
                 }
-            }
-            if let Some(f) = self.forms.get_mut(25) {
-                f.policy = if active { Policy::Assault } else { Policy::Reserve };
-                f.units = self.assault_ids.clone();
-            }
-            if let Some(sec) = self.assault_sec {
-                let ids: Vec<usize> = self.assault_ids.iter().filter_map(|id| own_idx.get(id.as_str()).copied()).filter(|&i| !decided[i]).collect();
                 // 围歼：正面敌格，敌炮 / 残兵优先，每格最多 3 个连从不同方向围
                 let targets: Vec<(f64, Axial)> = foe_cells
                     .iter()
@@ -1056,86 +901,88 @@ impl Ai {
                     })
                     .collect();
                 let mut pairs: Vec<(i32, usize, usize)> = Vec::new();
-                for (ui, &i) in ids.iter().enumerate() {
+                for (ui, c) in cos.iter().enumerate() {
                     for (ti, &(sc, t)) in targets.iter().enumerate() {
-                        pairs.push((hex_distance(w.units[i].pos, t) * 20 - sc as i32, ui, ti));
+                        pairs.push((hex_distance(w.units[c.i()].pos, t) * 20 - sc as i32, ui, ti));
                     }
                 }
                 pairs.sort_unstable();
                 let mut load = vec![0usize; targets.len()];
-                let mut used_u = vec![false; ids.len()];
+                let mut used_u = vec![false; cos.len()];
                 for (_, ui, ti) in pairs {
                     if used_u[ui] || load[ti] >= 3 {
                         continue;
                     }
                     used_u[ui] = true;
                     load[ti] += 1;
-                    let i = ids[ui];
-                    decided[i] = true;
-                    let u = &w.units[i];
+                    let c = &cos[ui];
+                    decided[c.i()] = true;
+                    let u = &w.units[c.i()];
                     let t = targets[ti].1;
+                    let mut l = orders.by(c);
                     if hex_distance(u.pos, t) == 1 {
-                        order_attack(&mut orders, u, t);
+                        l.attack(w, c, t);
                     } else {
                         let dest = t
                             .neighbors()
                             .into_iter()
-                            .filter(|&b| g.cell(b).is_some_and(|c| foe_cnt[c] == 0))
+                            .filter(|&b| g.cell(b).is_some_and(|cc| foe_cnt[cc] == 0))
                             .min_by_key(|&b| (hex_distance(b, u.pos), b.q, b.r))
                             .unwrap_or(t);
                         let dd = field_get(&mut fields, g, &foe_cnt, &zoc, &threat, dest);
                         let p2 = route(g, dd, u.pos);
-                        order_go(&mut orders, u, &p2);
+                        l.go(w, c, &p2);
                     }
                 }
-                self.set_state(25, State::Assault, w.tick);
-                // 被抽走的哨位连：哨位由预备营派人临时接防
-                let idset: std::collections::HashSet<&str> = self.assault_ids.iter().map(|s| s.as_str()).collect();
+                self.set_state(r, State::Assault, w.tick);
+                // 出击连空出的哨位：预备营派自己的连临时顶上；派不出人就由 COVER_R 格内、4 格内没敌人的安静哨位所在营派自己的连收拢过来
                 let mut covered = 0;
                 for si in 0..self.slots.len() {
                     let Some(owner) = self.slots[si].owner.clone() else { continue };
-                    if !idset.contains(owner.as_str()) {
+                    if !aset.contains(&owner) {
                         continue;
                     }
                     let cell = self.slots[si].pos;
-                    let pick = self
-                        .reserve
-                        .iter()
-                        .filter_map(|id| own_idx.get(id.as_str()).copied())
-                        .filter(|&i| !decided[i])
-                        .min_by_key(|&i| (hex_distance(w.units[i].pos, cell), i));
-                    // 预备营派不出人：由邻近、4 格内没敌人的其他哨位连收拢过来接防（它自己的哨位在安静地段，先空着）
+                    let pick: Option<Co> = {
+                        let l = orders.leaf(8);
+                        l.cos(&self.org, &own_idx).into_iter().filter(|c| !decided[c.i()]).min_by_key(|c| (hex_distance(w.units[c.i()].pos, cell), c.i()))
+                    };
                     let pick = pick.or_else(|| {
-                        self.slots
-                            .iter()
-                            .filter_map(|sl| sl.owner.as_ref().map(|o| (sl.pos, o)))
-                            .filter(|(_, o)| !idset.contains(o.as_str()))
-                            .filter_map(|(sp, o)| own_idx.get(o.as_str()).map(|&i| (sp, i)))
-                            .filter(|&(sp, i)| {
-                                !decided[i]
-                                    && hex_distance(sp, cell) <= COVER_R
-                                    && !foe_cells.iter().any(|&c| hex_distance(g.pos(c), sp) <= 4)
-                            })
-                            .min_by_key(|&(sp, i)| (hex_distance(sp, cell), i))
-                            .map(|(_, i)| i)
+                        let mut best: Option<(i32, usize, Co)> = None;
+                        for (sj, sl) in self.slots.iter().enumerate() {
+                            let Some(o) = sl.owner.as_ref() else { continue };
+                            if aset.contains(o) {
+                                continue;
+                            }
+                            let sp = sl.pos;
+                            let bat = self.slot_bat.get(sj).copied().unwrap_or(0);
+                            let Some(c) = orders.leaf(bat).co(&self.org, &own_idx, o) else { continue };
+                            if decided[c.i()] || hex_distance(sp, cell) > COVER_R || foe_cells.iter().any(|&cc| hex_distance(g.pos(cc), sp) <= 4) {
+                                continue;
+                            }
+                            let key = (hex_distance(sp, cell), c.i());
+                            if best.as_ref().is_none_or(|b| (b.0, b.1) > key) {
+                                best = Some((key.0, key.1, c));
+                            }
+                        }
+                        best.map(|b| b.2)
                     });
-                    let Some(i) = pick else { continue };
-                    decided[i] = true;
+                    let Some(c) = pick else { continue };
+                    decided[c.i()] = true;
                     covered += 1;
-                    let u = &w.units[i];
+                    let u = &w.units[c.i()];
+                    let mut l = orders.by(&c);
                     if u.pos == cell {
-                        order_hold(&mut orders, u);
+                        l.hold(w, &c);
                     } else {
                         let dd = field_get(&mut fields, g, &foe_cnt, &zoc, &threat, cell);
                         let p2 = route(g, dd, u.pos);
-                        order_go(&mut orders, u, &p2);
+                        l.go(w, &c, &p2);
                     }
                 }
                 if covered > 0 {
                     self.set_state(8, State::Reinforce, w.tick);
                 }
-            } else {
-                self.set_state(25, State::Reserve, w.tick);
             }
         }
 
@@ -1145,19 +992,23 @@ impl Ai {
                 continue;
             }
             let cell = self.slots[k].pos;
+            let bat = self.slot_bat.get(k).copied().unwrap_or(10);
             let urgent = w.units.iter().any(|e| e.faction != me && e.strength > 0.0 && hex_distance(e.pos, cell) <= 6);
-            if !urgent && self.reserve.len() <= 1 {
+            if !urgent && self.org.members(8).len() <= 1 {
                 continue;
             }
-            let j = (0..self.reserve.len())
-                .filter(|&j| own_idx.get(self.reserve[j].as_str()).is_some_and(|&i| !decided[i]))
-                .min_by_key(|&j| {
-                    let ui = own_idx[self.reserve[j].as_str()];
-                    (hex_distance(w.units[ui].pos, cell), self.reserve[j].clone())
-                });
-            if let Some(j) = j {
-                let id = self.reserve.remove(j);
-                self.slots[k].owner = Some(id);
+            // 补哨位：师把预备营最近的连调进这个哨位所在的营
+            let j = self
+                .org
+                .members(8)
+                .iter()
+                .filter(|id| own_idx.get(id.as_str()).is_some_and(|&i| !decided[i]))
+                .min_by_key(|id| (hex_distance(w.units[own_idx[id.as_str()]].pos, cell), (*id).clone()))
+                .cloned();
+            if let Some(id) = j {
+                if self.org.transfer(0, &id, bat) {
+                    self.slots[k].owner = Some(id);
+                }
             } else if urgent {
                 // 预备营空了：从 COVER_R 格内、4 格内没敌人的安静哨位调一个连过来（邻营收拢接防）
                 let from = (0..self.slots.len())
@@ -1170,18 +1021,28 @@ impl Ai {
                     })
                     .min_by_key(|&o| (hex_distance(self.slots[o].pos, cell), o));
                 if let Some(o) = from {
-                    self.slots[k].owner = self.slots[o].owner.take();
+                    // 邻营收拢接防：由两个营的共同上级（同团 = 团，跨团 = 师）把连调过来
+                    let id = self.slots[o].owner.clone().unwrap();
+                    let src = self.slot_bat.get(o).copied().unwrap_or(10);
+                    let by = self.common_superior(src, bat);
+                    if self.org.transfer(by, &id, bat) {
+                        self.slots[o].owner = None;
+                        self.slots[k].owner = Some(id);
+                    }
                 }
             }
         }
-        let depth_owners: std::collections::HashSet<_> = self.forms.get(10..22).unwrap_or_default().iter()
-            .filter(|f| f.policy == Policy::DefenceInDepth && !f.dissolved)
-            .flat_map(|f| f.units.iter().cloned())
+        let depth_owners: std::collections::HashSet<String> = (10usize..22)
+            .filter(|&i| self.org.policy(i) == Policy::DefenceInDepth && !self.forms[i].dissolved)
+            .flat_map(|i| self.org.members(i).to_vec())
             .collect();
+        // 守哨位：每个哨位由它所在的营指挥守它的连
         for si in 0..self.slots.len() {
             let mut cell = self.slots[si].pos;
             let Some(id) = self.slots[si].owner.clone() else { continue };
-            let Some(&i) = own_idx.get(id.as_str()) else { continue };
+            let mut l = orders.leaf(self.slot_bat.get(si).copied().unwrap_or(10));
+            let Some(c) = l.co(&self.org, &own_idx, &id) else { continue };
+            let i = c.i();
             if decided[i] {
                 continue;
             }
@@ -1220,16 +1081,16 @@ impl Ai {
                     }
                 }
                 if let Some((_, tgt)) = pick {
-                    order_attack(&mut orders, u, tgt);
+                    l.attack(w, &c, tgt);
                 } else {
-                    order_hold(&mut orders, u);
+                    l.hold(w, &c);
                 }
             } else if foe_cnt[sc] > 0 {
-                order_attack(&mut orders, u, cell);
+                l.attack(w, &c, cell);
             } else {
                 let d = field_get(&mut fields, g, &foe_cnt, &zoc, &threat, cell);
                 let p = route(g, d, u.pos);
-                order_go(&mut orders, u, &p);
+                l.go(w, &c, &p);
             }
         }
 
@@ -1258,34 +1119,36 @@ impl Ai {
                 continue;
             }
             // 收拢：哨位连两两叠到隔行格上（叠 2 只降攻不降防，就地挖壕）
-            let mut owners: Vec<usize> = Vec::new();
-            for s in &self.slots {
+            // 收拢进阵地：每个哨位连由它所在的营指挥
+            let mut owners: Vec<Co> = Vec::new();
+            for (sj, s) in self.slots.iter().enumerate() {
                 let (_, sr) = axial_to_offset(s.pos);
                 if sr >= s_lo[si] && sr <= s_hi[si] {
                     if let Some(id) = &s.owner {
                         if depth_owners.contains(id) { continue; }
-                        if let Some(&i) = own_idx.get(id.as_str()) {
-                            if !decided[i] && w.units[i].strength > 0.0 {
-                                owners.push(i);
+                        if let Some(c) = orders.leaf(self.slot_bat.get(sj).copied().unwrap_or(10)).co(&self.org, &own_idx, id) {
+                            if !decided[c.i()] && w.units[c.i()].strength > 0.0 {
+                                owners.push(c);
                             }
                         }
                     }
                 }
             }
-            owners.sort_by_key(|&i| axial_to_offset(w.units[i].pos).1);
+            owners.sort_by_key(|c| axial_to_offset(w.units[c.i()].pos).1);
             for j in 0..owners.len() {
-                let i = owners[j];
-                let row = axial_to_offset(w.units[owners[(j / 2) * 2]].pos).1;
+                let c = &owners[j];
+                let row = axial_to_offset(w.units[owners[(j / 2) * 2].i()].pos).1;
                 let dest = offset_to_axial(self.line_col, row);
-                let u = &w.units[i];
-                decided[i] = true;
-                orders.retain(|o| o.unit != u.id);
+                let u = &w.units[c.i()];
+                decided[c.i()] = true;
+                let mut l = orders.by(c);
+                l.cancel(w, c);
                 if u.pos == dest {
-                    order_hold(&mut orders, u);
+                    l.hold(w, c);
                 } else {
                     let d = field_get(&mut fields, g, &foe_cnt, &zoc, &threat, dest);
                     let p = route(g, d, u.pos);
-                    order_go(&mut orders, u, &p);
+                    l.go(w, c, &p);
                 }
             }
         }
@@ -1301,13 +1164,16 @@ impl Ai {
             hq_row + 5,
             hq_row + half_sector,
         ];
-        for (si, id) in self.scouts.clone().iter().enumerate() {
-            let Some(&i) = own_idx.get(id.as_str()) else { continue };
+        // 侦察一营 / 二营：各指挥本营的连
+        let scout_cos: Vec<Co> = [6usize, 7].iter().flat_map(|&f| orders.leaf(f).cos(&self.org, &own_idx)).collect();
+        for (si, c) in scout_cos.iter().enumerate() {
+            let i = c.i();
             if decided[i] {
                 continue;
             }
             decided[i] = true;
             let u = &w.units[i];
+            let mut l = orders.by(c);
             let row = scout_rows[si % scout_rows.len()].clamp(1, w.rows - 2);
             let danger = foe_cells.iter().any(|&c| hex_distance(g.pos(c), u.pos) <= 6);
             let goal = if danger {
@@ -1316,11 +1182,11 @@ impl Ai {
                 offset_to_axial((self.line_col + 6).min(w.cols - 2), row)
             };
             if u.pos == goal {
-                order_hold(&mut orders, u);
+                l.hold(w, c);
             } else {
                 let d = field_get(&mut fields, g, &foe_cnt, &zoc, &threat, goal);
                 let p = route(g, d, u.pos);
-                order_go(&mut orders, u, &p);
+                l.go(w, c, &p);
             }
         }
 
@@ -1346,31 +1212,25 @@ impl Ai {
             self.all_out = true;
         }
         if self.all_out {
-            let mut squad: Vec<usize> = Vec::new();
-            for s in &self.slots {
-                if let Some(id) = &s.owner {
-                    if let Some(&i) = own_idx.get(id.as_str()) {
-                        if w.units[i].faction == me && w.units[i].strength > 0.0 && w.units[i].kind == UnitKind::Infantry {
-                            squad.push(i);
-                        }
-                    }
-                }
-            }
-            for id in self.reserve.iter().chain(self.scouts.iter()).chain(self.refit.iter()) {
-                if let Some(&i) = own_idx.get(id.as_str()) {
-                    if w.units[i].faction == me && w.units[i].strength > 0.0 && w.units[i].kind == UnitKind::Infantry {
-                        squad.push(i);
-                    }
-                }
-            }
+            // 总攻：师下总攻令，各营（守哨位的营、预备营、侦察营、休整营）指挥自己的步兵连一起打
             // 守备营不跟着总攻（迷雾下看不到的敌人会来偷大本营，实测出动守备营对 Hermes 1 胜 11 负）
-            squad.sort_unstable();
-            squad.dedup();
-            for &i in &squad {
-                decided[i] = true;
+            let slot_ids: std::collections::HashSet<String> = self.slots.iter().filter_map(|s| s.owner.clone()).collect();
+            let mut squad: Vec<Co> = Vec::new();
+            for f in (10usize..22).chain([8usize, 6, 7, 22]) {
+                for c in orders.leaf(f).cos(&self.org, &own_idx) {
+                    let u = &w.units[c.i()];
+                    let ok = u.strength > 0.0 && u.kind == UnitKind::Infantry && (f >= 10 && f < 22 && slot_ids.contains(&u.id) || f < 10 || f == 22);
+                    if ok {
+                        squad.push(c);
+                    }
+                }
             }
-            // 修 bug：第 3 节已经给这批单位下过 hold/路径，必须清掉，否则两套命令逐回合互相覆盖 → move_progress 清零、原地不动
-            orders.retain(|o| !squad.iter().any(|&i| w.units[i].id == o.unit));
+            squad.sort_by_key(|c| c.i());
+            for c in &squad {
+                decided[c.i()] = true;
+                // 第 3 节已经给这批连下过命令，清掉，否则两套命令逐回合互相覆盖
+                orders.by(c).cancel(w, c);
+            }
             if !squad.is_empty() {
                 let targets: Vec<Axial> = foe_cells
                     .iter()
@@ -1380,16 +1240,15 @@ impl Ai {
                 if targets.is_empty() {
                     self.hold_foe_hq(w, g, &foe_cnt, &zoc, &threat, &squad, &mut fields, &mut orders);
                 } else {
-                    self.assault_foe_hq(
-                        w, g, &own_cnt, &foe_cnt, &foe_units, &squad, &targets, &zoc, &threat, &mut fields, &mut orders,
-                    );
+                    self.assault_foe_hq(w, g, &own_cnt, &foe_cnt, &foe_units, &squad, &targets, &zoc, &threat, &mut fields, &mut orders);
                 }
             }
         }
 
         // =============== 3.9 休整营：退到大本营前当第二道防线，敌人贴脸才还手 ===============
-        for (k, id) in self.refit.clone().iter().enumerate() {
-            let Some(&i) = own_idx.get(id.as_str()) else { continue };
+        let mut l = orders.leaf(22);
+        for (k, c) in l.cos(&self.org, &own_idx).iter().enumerate() {
+            let i = c.i();
             if decided[i] {
                 continue;
             }
@@ -1400,24 +1259,26 @@ impl Ai {
                 (foe_units[&c].iter().map(|&j| w.units[j].strength as i64).max().unwrap_or(0), b.q, b.r)
             });
             if let Some(t) = adj {
-                order_attack(&mut orders, u, t);
+                l.attack(w, c, t);
                 continue;
             }
             let off = ((k as i32 + 1) / 2) * 3 * if k % 2 == 0 { 1 } else { -1 };
             let post = offset_to_axial((hq_col + fwd * REFIT_AHEAD).clamp(2, w.cols - 3), (hq_row + off).clamp(1, w.rows - 2));
             if u.pos == post {
-                order_hold(&mut orders, u);
+                l.hold(w, c);
             } else {
                 let d = field_get(&mut fields, g, &foe_cnt, &zoc, &threat, post);
                 let p = route(g, d, u.pos);
-                order_go(&mut orders, u, &p);
+                l.go(w, c, &p);
             }
         }
 
         // =============== 4.2 反炮兵突击营：师下令端掉没有步兵护着的敌炮 ===============
         {
-            // 师的判断：看得见、STRIKE_R 格内、身边 ESCORT_R 格内没有敌步兵的敌炮格
-            let mine: Vec<usize> = self.strike.iter().filter_map(|id| own_idx.get(id.as_str()).copied()).filter(|&i| !decided[i]).collect();
+            // 师的判断：看得见、STRIKE_R 格内、身边 ESCORT_R 格内没有敌步兵的敌炮格；反炮兵突击营指挥本营的连执行
+            let mut l = orders.leaf(24);
+            let mine_c: Vec<Co> = l.cos(&self.org, &own_idx).into_iter().filter(|c| !decided[c.i()]).collect();
+            let mine: Vec<usize> = mine_c.iter().map(|c| c.i()).collect();
             let targets: Vec<Axial> = foe_cells
                 .iter()
                 .copied()
@@ -1432,9 +1293,7 @@ impl Ai {
                 .filter(|&p| mine.iter().any(|&i| hex_distance(w.units[i].pos, p) <= STRIKE_R))
                 .collect();
             let go = !targets.is_empty() && !self.all_out;
-            if let Some(f) = self.forms.get_mut(24) {
-                f.policy = if go { Policy::StrikeBattery } else { Policy::Reserve };
-            }
+            self.org.set_policy(0, 24, if go { Policy::StrikeBattery } else { Policy::Reserve });
             if go {
                 // 每个目标最多 3 个连，按距离贪心分配
                 let mut load: Vec<usize> = vec![0; targets.len()];
@@ -1456,14 +1315,16 @@ impl Ai {
                     }
                     used_m[mi] = true;
                     load[ti] += 1;
-                    assign.push((mine[mi], ti));
+                    assign.push((mi, ti));
                 }
-                for (i, ti) in assign {
+                for (mi, ti) in assign {
+                    let c = &mine_c[mi];
+                    let i = c.i();
                     decided[i] = true;
                     let u = &w.units[i];
                     let t = targets[ti];
                     if hex_distance(u.pos, t) == 1 {
-                        order_attack(&mut orders, u, t);
+                        l.attack(w, c, t);
                     } else {
                         let dest = t
                             .neighbors()
@@ -1473,7 +1334,7 @@ impl Ai {
                             .unwrap_or(t);
                         let dd = field_get(&mut fields, g, &foe_cnt, &zoc, &threat, dest);
                         let p2 = route(g, dd, u.pos);
-                        order_go(&mut orders, u, &p2);
+                        l.go(w, c, &p2);
                     }
                 }
                 self.set_state(24, State::Assault, w.tick);
@@ -1481,7 +1342,8 @@ impl Ai {
                 self.set_state(24, State::Reserve, w.tick);
             }
             // 没分到目标的：当预备队用（交给下面的预备营逻辑之外的待命位：线后 3 列、正对敌重心）
-            for &i in &mine {
+            for c in &mine_c {
+                let i = c.i();
                 if decided[i] {
                     continue;
                 }
@@ -1490,25 +1352,22 @@ impl Ai {
                 let k = (i % 5) as i32 - 2;
                 let post = offset_to_axial((self.line_col - fwd * 3).clamp(1, w.cols - 2), (hq_row + k * 3).clamp(1, w.rows - 2));
                 if u.pos == post {
-                    order_hold(&mut orders, u);
+                    l.hold(w, c);
                 } else if let Some(near) = foe_cells.iter().map(|&c| g.pos(c)).filter(|&p| hex_distance(p, u.pos) == 1).min_by_key(|p| (p.q, p.r)) {
-                    order_attack(&mut orders, u, near);
+                    l.attack(w, c, near);
                 } else {
                     let dd = field_get(&mut fields, g, &foe_cnt, &zoc, &threat, post);
                     let p2 = route(g, dd, u.pos);
-                    order_go(&mut orders, u, &p2);
+                    l.go(w, c, &p2);
                 }
             }
         }
 
         // =============== 4. 预备营 ===============
-        let mut free_res: Vec<usize> = self
-            .reserve
-            .iter()
-            .filter_map(|id| own_idx.get(id.as_str()).copied())
-            .filter(|&i| !decided[i])
-            .collect();
-        free_res.sort_by_key(|&i| (hex_distance(w.units[i].pos, my_hq), i));
+        // 预备营指挥本营的连：补线 / 侧击贴线之敌 / 回援大本营，其余回待命点
+        let mut l = orders.leaf(8);
+        let mut free_res: Vec<Co> = l.cos(&self.org, &own_idx).into_iter().filter(|c| !decided[c.i()]).collect();
+        free_res.sort_by_key(|c| (hex_distance(w.units[c.i()].pos, my_hq), c.i()));
         let mut threats: Vec<(i32, Axial)> = self
             .intel
             .values()
@@ -1554,7 +1413,8 @@ impl Ai {
                 dirs.insert(t, d);
             }
             let mut claim: HashMap<Axial, i32> = HashMap::new();
-            for &i in &free_res {
+            for c in &free_res {
+                let i = c.i();
                 if used >= limit {
                     break;
                 }
@@ -1567,17 +1427,17 @@ impl Ai {
                 decided[i] = true;
                 used += 1;
                 if adj {
-                    order_attack(&mut orders, u, t);
+                    l.attack(w, c, t);
                     *dirs.entry(t).or_default() += 1;
                 } else {
                     *claim.entry(s).or_default() += 1;
                     *dirs.entry(t).or_default() += 1;
                     if s == u.pos {
-                        order_hold(&mut orders, u);
+                        l.hold(w, c);
                     } else {
                         let d = field_get(&mut fields, g, &foe_cnt, &zoc, &threat, s);
                         let p = route(g, d, u.pos);
-                        order_go(&mut orders, u, &p);
+                        l.go(w, c, &p);
                     }
                 }
             }
@@ -1597,7 +1457,8 @@ impl Ai {
             res_posts.push(offset_to_axial((self.line_col - fwd * 4).clamp(2, w.cols - 3), hq_row.clamp(1, w.rows - 2)));
         }
         let mut used_posts = vec![0usize; res_posts.len()];
-        for &i in &free_res {
+        for c in &free_res {
+            let i = c.i();
             if decided[i] {
                 continue;
             }
@@ -1607,15 +1468,16 @@ impl Ai {
             used_posts[k] += 1;
             let p = res_posts[k];
             if u.pos == p {
-                order_hold(&mut orders, u);
+                l.hold(w, c);
             } else {
                 let d = field_get(&mut fields, g, &foe_cnt, &zoc, &threat, p);
                 let path = route(g, d, u.pos);
-                order_go(&mut orders, u, &path);
+                l.go(w, c, &path);
             }
         }
 
         // =============== 4.5 反冲击预备队：敌穿到我方线后 → 抽预备营最近的 4 连，凑够 >=3 方向 + 炮火压制后同时打 ===============
+        // 预备营再从没派出去的连里抽人反冲击突破口
         {
             let mut breach: Option<(i32, Axial)> = None;
             for &ec in &foe_cells {
@@ -1630,17 +1492,14 @@ impl Ai {
             }
             self.breach_cell = breach.map(|(_, p)| p);
             if let Some((_, bp)) = breach {
-                let mut cand: Vec<(i32, usize)> = Vec::new();
-                if let Some(f) = self.forms.get(8) {
-                    for id in &f.units {
-                        if let Some(&i) = own_idx.get(id.as_str()) {
-                            if !decided[i] && w.units[i].strength > 0.0 && w.units[i].kind == UnitKind::Infantry {
-                                cand.push((hex_distance(w.units[i].pos, bp), i));
-                            }
-                        }
-                    }
-                }
-                cand.sort_by_key(|&(d, _)| d);
+                let mut l = orders.leaf(8);
+                let mut cand: Vec<(i32, Co)> = l
+                    .cos(&self.org, &own_idx)
+                    .into_iter()
+                    .filter(|c| !decided[c.i()] && w.units[c.i()].strength > 0.0 && w.units[c.i()].kind == UnitKind::Infantry)
+                    .map(|c| (hex_distance(w.units[c.i()].pos, bp), c))
+                    .collect();
+                cand.sort_by_key(|(d, _)| *d);
                 let adj_own = w
                     .units
                     .iter()
@@ -1648,15 +1507,16 @@ impl Ai {
                     .count();
                 // 3 方向夹击才是 25.2 > 防 24 的跳变：凑够就同回合压上，凑不够先就位
                 // 反冲击规模 4 → 8 连：4 连只够勉强凑 3 方向，被敌 4~6 路清格逐个吃掉。
-                let go = adj_own + cand.iter().take(8).filter(|&&(d, _)| d == 1).count() >= 3;
-                for &(d, i) in cand.iter().take(8) {
+                let go = adj_own + cand.iter().take(8).filter(|(d, _)| *d == 1).count() >= 3;
+                for (d, c) in cand.iter().take(8) {
+                    let (d, i) = (*d, c.i());
                     let u = &w.units[i];
                     decided[i] = true;
                     if d == 1 {
                         if go {
-                            order_attack(&mut orders, u, bp);
+                            l.attack(w, c, bp);
                         } else {
-                            order_hold(&mut orders, u);
+                            l.hold(w, c);
                         }
                     } else {
                         let dest = bp
@@ -1667,37 +1527,40 @@ impl Ai {
                             .unwrap_or(bp);
                         if dest == u.pos {
                             if go {
-                                order_attack(&mut orders, u, bp);
+                                l.attack(w, c, bp);
                             }
                         } else {
                             let dd = field_get(&mut fields, g, &foe_cnt, &zoc, &threat, dest);
                             let path = route(g, dd, u.pos);
-                            order_go(&mut orders, u, &path);
+                            l.go(w, c, &path);
                         }
                     }
                 }
             }
         }
 
-        // =============== 5.5 混编：炮兵营护卫连 + 步兵旅支援连 ===============
+        // =============== 5.5 炮兵护卫连：护卫连指挥本连守炮 ===============
         {
+            let gun_ids: Vec<String> = self.org.members(9).to_vec();
             let gun_row: i32 = {
-                let rows: Vec<i32> = self
-                    .guns
+                let rows: Vec<i32> = gun_ids
                     .iter()
                     .filter_map(|id| own_idx.get(id.as_str()))
                     .map(|&i| axial_to_offset(w.units[i].pos).1)
                     .collect();
                 if rows.is_empty() { hq_row } else { rows.iter().sum::<i32>() / rows.len() as i32 }
             };
-            for (idx, id) in self.gun_guard.clone().iter().chain(self.line_support.clone().iter()).enumerate() {
-                let Some(&i) = own_idx.get(id.as_str()) else { continue };
+            let mut l = orders.leaf(23);
+            let guards = l.cos(&self.org, &own_idx);
+            let ng = self.org.members(23).len().max(1);
+            for (idx, c) in guards.iter().enumerate() {
+                let i = c.i();
                 if decided[i] {
                     continue;
                 }
                 decided[i] = true;
                 let u = &w.units[i];
-                let is_guard = idx < self.gun_guard.len();
+                let is_guard = true;
                 let near = foe_cells
                     .iter()
                     .map(|&c| (hex_distance(g.pos(c), u.pos), g.pos(c)))
@@ -1705,11 +1568,7 @@ impl Ai {
                 let reach = if is_guard { 10 } else { 11 };
                 // 护卫连守炮：只打贴到炮群 5 格内（或贴到护卫自己 5 格内）的敌兵，别看见线前敌人就离开炮群
                 let near = if is_guard {
-                    let gun_pts: Vec<Axial> = self
-                        .guns
-                        .iter()
-                        .filter_map(|gid| own_idx.get(gid.as_str()).map(|&gi| w.units[gi].pos))
-                        .collect();
+                    let gun_pts: Vec<Axial> = gun_ids.iter().filter_map(|gid| own_idx.get(gid.as_str()).map(|&gi| w.units[gi].pos)).collect();
                     near.filter(|(d, tgt)| {
                         *d <= reach && (*d <= 5 || gun_pts.iter().any(|&gp| hex_distance(gp, *tgt) <= 5))
                     })
@@ -1718,7 +1577,7 @@ impl Ai {
                 };
                 if let Some((d, tgt)) = near {
                     if d == 1 {
-                        order_attack(&mut orders, u, tgt);
+                        l.attack(w, c, tgt);
                     } else {
                         let dest = tgt
                             .neighbors()
@@ -1728,18 +1587,17 @@ impl Ai {
                             .unwrap_or(tgt);
                         let dd = field_get(&mut fields, g, &foe_cnt, &zoc, &threat, dest);
                         let p2 = route(g, dd, u.pos);
-                        order_go(&mut orders, u, &p2);
+                        l.go(w, c, &p2);
                     }
                 } else {
                     let k = (idx % 3) as i32 - 1;
                     let post = if is_guard {
                         // 护卫连各对一门炮：站在那门炮靠前线一侧 2 格（炮挪到哪跟到哪）
-                        let gun_pts: Vec<Axial> = self.guns.iter().filter_map(|gid| own_idx.get(gid.as_str()).map(|&gi| w.units[gi].pos)).collect();
+                        let gun_pts: Vec<Axial> = gun_ids.iter().filter_map(|gid| own_idx.get(gid.as_str()).map(|&gi| w.units[gi].pos)).collect();
                         if gun_pts.is_empty() {
                             let gcol = (hq_col + fwd * (self.line_col_distance().max(6) - 8)).clamp(2, w.cols - 3);
                             offset_to_axial(gcol, (gun_row + k * 4).clamp(1, w.rows - 2))
                         } else {
-                            let ng = self.gun_guard.len().max(1);
                             let gp = gun_pts[(idx * gun_pts.len() / ng + gun_pts.len() / (2 * ng)).min(gun_pts.len() - 1)];
                             let (gc, gr) = axial_to_offset(gp);
                             offset_to_axial((gc + fwd * GUARD_AHEAD).clamp(1, w.cols - 2), gr)
@@ -1748,11 +1606,11 @@ impl Ai {
                         offset_to_axial((self.line_col - 2).clamp(1, w.cols - 2), (hq_row + k * 8).clamp(1, w.rows - 2))
                     };
                     if u.pos == post {
-                        order_hold(&mut orders, u);
+                        l.hold(w, c);
                     } else {
                         let dd = field_get(&mut fields, g, &foe_cnt, &zoc, &threat, post);
                         let p2 = route(g, dd, u.pos);
-                        order_go(&mut orders, u, &p2);
+                        l.go(w, c, &p2);
                     }
                 }
             }
@@ -1795,7 +1653,8 @@ impl Ai {
                 raw_focus_row
             }
         };
-        let gun_n = self.guns.len() as i32;
+        let gun_ids: Vec<String> = self.org.members(9).to_vec();
+        let gun_n = gun_ids.len() as i32;
                 // 被 2+ 路贴着的哨位格旁的敌人 = 本回合大概率要冲的突击群，炮兵优先压制
         let mut hot: std::collections::HashSet<usize> = std::collections::HashSet::new();
         for sl in &self.slots {
@@ -1844,7 +1703,7 @@ impl Ai {
         // 目标粘住不放（art_target），直到格内敌炮被打光/打不到；选「格内敌炮兵力最高、能打到的炮最多、离战线最近」的。
         let art_focus: Option<Axial> = {
             let reach_of = |epos: Axial| -> usize {
-                self.guns
+                gun_ids
                     .iter()
                     .filter(|id| {
                         own_idx.get(id.as_str()).is_some_and(|&gi| {
@@ -1896,14 +1755,14 @@ impl Ai {
         } else {
             Policy::FireSupport
         };
-        if let Some(gun_group) = self.forms.get_mut(9) {
-            gun_group.policy = gun_policy;
-        }
+        self.org.set_policy(0, 9, gun_policy);
         let mut remaining: HashMap<usize, f64> = HashMap::new();
         let mut bombarded: HashMap<Axial, i32> = HashMap::new();
         let mut any_bombard = false;
-        for (gk, id) in self.guns.clone().iter().enumerate() {
-            let Some(&gi) = own_idx.get(id.as_str()) else { continue };
+        // 炮兵群指挥本群的炮
+        let mut l = orders.leaf(9);
+        for (gk, c) in l.cos(&self.org, &own_idx).iter().enumerate() {
+            let gi = c.i();
             decided[gi] = true;
             let u = &w.units[gi];
             let inf_close = foe_cells.iter().any(|&ec| {
@@ -1919,9 +1778,7 @@ impl Ai {
                         min_e * 10 - hex_distance(b, my_hq)
                     });
                 if let Some(b) = back {
-                    if u.path.len() != 1 || u.path[0] != b {
-                        orders.push(Order { unit: u.id.clone(), path: Some(vec![b]), ..Default::default() });
-                    }
+                    l.step(w, c, b);
                     continue;
                 }
             }
@@ -2043,7 +1900,7 @@ impl Ai {
                     *remaining.entry(k).or_insert(t.strength) -= shot;
                 }
                 if u.bombard_target != Some(target) {
-                    orders.push(Order { unit: u.id.clone(), bombard: Some(target), ..Default::default() });
+                    l.bombard(w, c, target);
                 }
                 any_bombard = true;
             } else if let Some(step) = (|| {
@@ -2070,25 +1927,25 @@ impl Ai {
                 let mut p = route(g, d, u.pos);
                 let keep = p.iter().position(|&x| hex_distance(x, step) <= ARTILLERY.range).map(|k| k + 1).unwrap_or(p.len());
                 p.truncate(keep);
-                order_go(&mut orders, u, &p);
+                l.go(w, c, &p);
             } else if self.all_out && hex_distance(u.pos, foe_hq) > 8 {
                 // 总攻：射程内没目标就往敌方大本营推进，推到 8 格内开火
                 let d = field_get(&mut fields, g, &foe_cnt, &zoc, &threat, foe_hq);
                 let mut p = route(g, d, u.pos);
                 let keep = p.iter().position(|&x| hex_distance(x, foe_hq) <= 8).map(|k| k + 1).unwrap_or(p.len());
                 p.truncate(keep);
-                order_go(&mut orders, u, &p);
+                l.go(w, c, &p);
             } else {
                 let prow = (focus_row - gun_n / 2 + gk as i32).clamp(1, w.rows - 2);
                 let pcol = if gk % 2 == 0 { art_c } else { (art_c + fwd).clamp(2, w.cols - 3) };
                 let post = offset_to_axial(pcol, prow);
                 if u.pos == post || (u.deployed() && hex_distance(u.pos, post) <= 2) {
                     // 已展开且炮位就在脚边：别为 1~2 格挪窝（挪一步就掉展开、掉所在格工事）
-                    order_hold(&mut orders, u);
+                    l.hold(w, c);
                 } else {
                     let d = field_get(&mut fields, g, &foe_cnt, &zoc, &threat, post);
                     let p = route(g, d, u.pos);
-                    order_go(&mut orders, u, &p);
+                    l.go(w, c, &p);
                 }
             }
         }
@@ -2105,19 +1962,19 @@ impl Ai {
             }
         }
 
-        orders
+        orders.into_vec()
     }
 
-    /// 换编：把在建制里的连刷新成当前还活着的；步兵旅三个营按哨位所在行重新切（北/中/南 各 1/3），
-    /// 预备营 = 还没编进作战建制的活步兵连。
+    /// 整编（师令，每 12 回合）：哨位连按所在行重新切给四个团的 12 个营（北→南），不守哨位的营属连回预备营；
+    /// 护卫连、反炮兵突击营缺编从预备营补。所有调动都由师（共同上级）办。
     fn refresh_org(&mut self, w: &World, me: Faction) {
-        let alive: Vec<String> = w.units.iter().filter(|u| u.faction == me && u.strength > 0.0).map(|u| u.id.clone()).collect();
-        let is_alive = |id: &str| alive.iter().any(|a| a == id);
+        let alive: std::collections::HashSet<String> = w.units.iter().filter(|u| u.faction == me && u.strength > 0.0).map(|u| u.id.clone()).collect();
+        self.org.discharge(|id| alive.contains(id));
         // 哨位连按行序切给「还没解散」的营（每营至少 DISSOLVE_MIN 连，不够就从最北/最南的营开始撤编）
         let mut su: Vec<(i32, String)> = Vec::new();
         for s in &self.slots {
             if let Some(id) = &s.owner {
-                if is_alive(id.as_str()) {
+                if alive.contains(id) {
                     su.push((axial_to_offset(s.pos).1, id.clone()));
                 }
             }
@@ -2129,137 +1986,88 @@ impl Ai {
             let drop = if active.len() % 2 == 0 { active.remove(0) } else { active.pop().unwrap() };
             self.forms[drop].dissolved = true;
             self.forms[drop].state = State::Dissolved;
-            self.forms[drop].units.clear();
         }
         let m = active.len().max(1);
+        let mut id_bat: HashMap<String, usize> = HashMap::new();
         for (k, &idx) in active.iter().enumerate() {
             let a = k * n / m;
             let b = (k + 1) * n / m;
-            let units: Vec<String> = su[a..b].iter().map(|(_, id)| id.clone()).collect();
+            for (_, id) in &su[a..b] {
+                id_bat.insert(id.clone(), idx);
+            }
             let row = if a < b { su[(a + b) / 2].0 } else { axial_to_offset(self.forms[idx].anchor).1 };
-            self.forms[idx].units = units;
             self.forms[idx].anchor = offset_to_axial(self.line_col, row);
         }
-        // 团属炮（前 12 门）：本营还在就跟本营，否则跟锚点最近的营
-        for gk in 0..12usize {
-            let Some(gid) = self.guns.get(gk).cloned() else { continue };
-            if !is_alive(gid.as_str()) || active.is_empty() {
-                continue;
-            }
-            let own = 10 + gk;
-            let to = if active.contains(&own) {
-                own
-            } else {
-                let a = self.forms[own].anchor;
-                *active.iter().min_by_key(|&&i| (hex_distance(self.forms[i].anchor, a), i)).unwrap()
-            };
-            self.forms[to].units.push(gid);
+        for (_, id) in &su {
+            self.org.transfer(0, id, id_bat[id]);
         }
-        for k in 0..4 {
-            if let Some(f) = self.forms.get_mut(2 + k) {
-                f.units.clear();
+        // 营里不守哨位的连（哨位被撤掉了）回预备营
+        for b in 10usize..22 {
+            for id in self.org.members(b).to_vec() {
+                if !id_bat.contains_key(&id) {
+                    self.org.transfer(0, &id, 8);
+                }
             }
+        }
+        // 哨位归属：有人守的哨位归守它那个连的营；空哨位归同一列里行最近的有主哨位所在的营
+        let mut sb: Vec<usize> = self.slots.iter().map(|s| s.owner.as_ref().and_then(|o| id_bat.get(o).copied()).unwrap_or(usize::MAX)).collect();
+        for k in 0..sb.len() {
+            if sb[k] == usize::MAX {
+                let (c, r) = axial_to_offset(self.slots[k].pos);
+                sb[k] = (0..self.slots.len())
+                    .filter(|&o| self.slots[o].owner.as_ref().is_some_and(|x| id_bat.contains_key(x)) && axial_to_offset(self.slots[o].pos).0 == c)
+                    .min_by_key(|&o| ((axial_to_offset(self.slots[o].pos).1 - r).abs(), o))
+                    .map(|o| id_bat[self.slots[o].owner.as_ref().unwrap()])
+                    .or_else(|| active.first().copied())
+                    .unwrap_or(10);
+            }
+        }
+        self.slot_bat = sb;
+        for k in 0..4 {
             if (0..3).all(|j| self.forms[10 + 3 * k + j].dissolved) {
                 self.forms[2 + k].dissolved = true;
                 self.forms[2 + k].state = State::Dissolved;
             }
         }
-        for (ci, idx) in [6usize, 7].iter().enumerate() {
-            if let Some(f) = self.forms.get_mut(*idx) {
-                f.units = self.scouts.iter().skip(ci * 3).take(3).filter(|id| is_alive(id.as_str())).cloned().collect();
-            }
-        }
-        if let Some(f) = self.forms.get_mut(1) {
-            f.units.retain(|id| is_alive(id.as_str()));
-        }
-        if let Some(f) = self.forms.get_mut(9) {
-            f.units = self.guns.iter().skip(12).filter(|id| is_alive(id.as_str())).cloned().collect();
-        }
-        // 预备营 = 没编进其它建制的活步兵连
-        let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for (idx, f) in self.forms.iter().enumerate() {
-            if idx == 8 || idx == 23 || idx == 24 {
-                continue;
-            }
-            for id in &f.units {
-                used.insert(id.clone());
-            }
-        }
-        for id in &self.scouts {
-            used.insert(id.clone());
-        }
-        for id in &self.guns {
-            used.insert(id.clone());
-        }
-        let rest: Vec<String> = w
-            .units
-            .iter()
-            .filter(|u| u.faction == me && u.strength > 0.0 && u.kind == UnitKind::Infantry && !used.contains(&u.id))
-            .map(|u| u.id.clone())
-            .collect();
-        // 炮兵营护卫连：从预备营抽 2 个步兵连（缺编时补），编进 gun_guard 就不算预备营
-        let rest_set: std::collections::HashSet<String> = rest.iter().cloned().collect();
-        let mut guard: Vec<String> = self.gun_guard.iter().filter(|id| rest_set.contains(*id)).cloned().collect();
-        guard.truncate(GUARD_N);
-        let mut remain: Vec<String> = rest.iter().filter(|id| !guard.contains(*id)).cloned().collect();
-        if guard.len() < GUARD_N && !remain.is_empty() {
-            let gun_pos: Vec<Axial> = self
-                .guns
-                .iter()
-                .filter_map(|id| w.units.iter().find(|u| &u.id == id && u.strength > 0.0).map(|u| u.pos))
-                .collect();
+        // 炮兵护卫连：缺编时师从预备营调离炮群最近的连补齐 GUARD_N 个
+        let unit_of = |id: &str| w.units.iter().find(|u| u.id == id);
+        if self.org.members(23).len() < GUARD_N {
+            let gun_pos: Vec<Axial> = self.org.members(9).iter().filter_map(|id| unit_of(id).map(|u| u.pos)).collect();
             let center = if gun_pos.is_empty() {
                 self.my_hq
             } else {
                 let pts: Vec<(i32, i32)> = gun_pos.iter().map(|p| axial_to_offset(*p)).collect();
-                offset_to_axial(
-                    pts.iter().map(|p| p.0).sum::<i32>() / pts.len() as i32,
-                    pts.iter().map(|p| p.1).sum::<i32>() / pts.len() as i32,
-                )
+                offset_to_axial(pts.iter().map(|p| p.0).sum::<i32>() / pts.len() as i32, pts.iter().map(|p| p.1).sum::<i32>() / pts.len() as i32)
             };
-            while guard.len() < GUARD_N && !remain.is_empty() {
-                let k = remain
+            while self.org.members(23).len() < GUARD_N {
+                let res = self.org.members(8);
+                let Some(id) = res
                     .iter()
                     .enumerate()
-                    .min_by_key(|(k, id)| {
-                        w.units
-                            .iter()
-                            .find(|u| &u.id == *id)
-                            .map(|u| (hex_distance(u.pos, center), *k))
-                            .unwrap_or((999, *k))
-                    })
-                    .map(|(k, _)| k)
-                    .unwrap();
-                guard.push(remain.remove(k));
+                    .filter(|(_, id)| unit_of(id).is_some_and(|u| u.kind == UnitKind::Infantry))
+                    .min_by_key(|(k, id)| (unit_of(id).map(|u| hex_distance(u.pos, center)).unwrap_or(999), *k))
+                    .map(|(_, id)| id.clone())
+                else {
+                    break;
+                };
+                self.org.transfer(0, &id, 23);
             }
         }
-        // 编进护卫连的就不再是预备营的人（否则预备营先把它们派走，护卫连形同虚设）
-        self.reserve.retain(|id| !guard.contains(id));
-        if let Some(f) = self.forms.get_mut(23) {
-            f.units = guard.clone();
-        }
-        self.gun_guard = guard;
-        // 反炮兵突击营：保持 STRIKE_N 个连，缺了从预备营里挑最强的补
-        let mut strike: Vec<String> = self.strike.iter().filter(|id| remain.contains(*id)).cloned().collect();
-        strike.truncate(STRIKE_N);
-        remain.retain(|id| !strike.contains(id));
-        while strike.len() < STRIKE_N && !remain.is_empty() {
-            let k = (0..remain.len())
+        // 反炮兵突击营：缺编时师从预备营调最强的连补齐 STRIKE_N 个
+        while self.org.members(24).len() < STRIKE_N {
+            let res = self.org.members(8);
+            let Some(id) = (0..res.len())
+                .filter(|&k| unit_of(&res[k]).is_some_and(|u| u.kind == UnitKind::Infantry))
                 .max_by(|&a, &b| {
-                    let sa = w.units.iter().find(|u| u.id == remain[a]).map(|u| u.strength).unwrap_or(0.0);
-                    let sb = w.units.iter().find(|u| u.id == remain[b]).map(|u| u.strength).unwrap_or(0.0);
+                    let sa = unit_of(&res[a]).map(|u| u.strength).unwrap_or(0.0);
+                    let sb = unit_of(&res[b]).map(|u| u.strength).unwrap_or(0.0);
                     sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal).then(b.cmp(&a))
                 })
-                .unwrap();
-            strike.push(remain.remove(k));
-        }
-        self.reserve.retain(|id| !strike.contains(id));
-        if let Some(f) = self.forms.get_mut(24) {
-            f.units = strike.clone();
-        }
-        self.strike = strike;
-        if let Some(f) = self.forms.get_mut(8) {
-            f.units = remain;
+                .map(|k| res[k].clone())
+            else {
+                break;
+            };
+            self.org.transfer(0, &id, 24);
         }
     }
 
@@ -2274,10 +2082,7 @@ impl Ai {
             State::Engage => "接敌",
             State::Refit => "休整",
             State::CounterPush => "反击",
-            State::Flank => "迂回",
-            State::Stage => "集结",
             State::Assault => "强攻",
-            State::Regroup => "重整",
             State::Reserve => "预备",
             State::Reinforce => "增援",
             State::Counter => "反冲击",
@@ -2287,29 +2092,36 @@ impl Ai {
         }
     }
 
-    /// 指挥链快照（调试/展示用）：每行一个建制单位，带层级缩进、中文状态、
-    /// 包含的全部连里「活着/编制」的步兵与炮兵数。
-    /// 指令时间表用：每个编队（没解散的）的 (名字, 层级, 上级, 策略, 状态, 下属连 id)。只读，不影响决策。
+    /// 编制表里被拒绝的越级操作次数（应当永远是 0）
+    pub fn chain_refused(&self) -> u64 {
+        self.org.refused()
+    }
+
+    /// 指令时间表用：每个编队（没解散的）的 (名字, 层级, 上级, 策略, 状态, 直属连 id)。只读，不影响决策。
     pub fn formation_table(&self) -> Vec<(String, u8, Option<usize>, String, String, Vec<String>)> {
         self.forms
             .iter()
-            .filter(|f| !f.dissolved)
-            .map(|f| {
+            .enumerate()
+            .filter(|(_, f)| !f.dissolved)
+            .map(|(i, f)| {
                 (
                     f.name.to_string(),
                     f.level,
                     f.parent,
-                    f.policy.cn().to_string(),
+                    self.org.policy(i).cn().to_string(),
                     if f.sortie { "出击".to_string() } else { Ai::state_cn(f.state).to_string() },
-                    f.units.clone(),
+                    self.org.members(i).to_vec(),
                 )
             })
             .collect()
     }
 
+    /// 指挥链快照（调试/展示用）：每行一个建制单位，带层级缩进、中文状态、
+    /// 包含的全部连里「活着/编制」的步兵与炮兵数。
     pub fn chain_report(&self, w: &World) -> String {
-        fn tally(f: &Formation, forms: &[Formation], w: &World, acc: &mut [i32; 4]) {
-            for id in &f.units {
+        fn tally(i: usize, forms: &[Formation], org: &Org<Policy>, w: &World, acc: &mut [i32; 4]) {
+            let f = &forms[i];
+            for id in org.members(i) {
                 if let Some(u) = w.units.iter().find(|u| &u.id == id) {
                     let base = match u.kind {
                         UnitKind::Infantry => 0,
@@ -2323,17 +2135,17 @@ impl Ai {
             }
             for &c in &f.children {
                 if c < forms.len() {
-                    tally(&forms[c], forms, w, acc);
+                    tally(c, forms, org, w, acc);
                 }
             }
         }
-        fn walk(forms: &[Formation], i: usize, depth: usize, w: &World, out: &mut String) {
+        fn walk(forms: &[Formation], org: &Org<Policy>, i: usize, depth: usize, w: &World, out: &mut String) {
             let f = &forms[i];
             if f.dissolved {
                 return;
             }
             let mut acc = [0i32; 4]; // 步活, 步编, 炮活, 炮编
-            tally(f, forms, w, &mut acc);
+            tally(i, forms, org, w, &mut acc);
             out.push_str(&format!(
                 "{}{} (L{},上级{:?}) [{}] 步{}/{} 炮{}/{} 锚点({},{}) 策略={}\n",
                 "  ".repeat(depth),
@@ -2344,17 +2156,17 @@ impl Ai {
                 acc[0], acc[1], acc[2], acc[3],
                 axial_to_offset(f.anchor).0,
                 axial_to_offset(f.anchor).1,
-                f.policy.cn()
+                org.policy(i).cn()
             ));
             for &c in &f.children {
                 if c < forms.len() {
-                    walk(forms, c, depth + 1, w, out);
+                    walk(forms, org, c, depth + 1, w, out);
                 }
             }
         }
         let mut out = String::new();
         if !self.forms.is_empty() {
-            walk(&self.forms, 0, 0, w, &mut out);
+            walk(&self.forms, &self.org, 0, 0, w, &mut out);
         }
         out
     }
@@ -2362,25 +2174,20 @@ impl Ai {
     /// 师部每 12 回合根据预备兵力决定防御姿态，团部向各营下发。
     /// 固守期间，团部可令剩两连或更少的营撤下，由预备营顶替。
     fn directives(&mut self) {
-        let reserves = self.reserve.len();
-        let Some(division) = self.forms.first_mut() else { return };
-        let line_policy = if reserves < 4 {
-            division.policy = Policy::DefenceInDepth;
-            Policy::DefenceInDepth
-        } else {
-            division.policy = Policy::Command;
-            Policy::HoldLine
-        };
+        if self.forms.is_empty() {
+            return;
+        }
+        let reserves = self.org.members(8).len();
+        // 师定自己的姿态，并给四个团下令
+        let (div_policy, line_policy) = if reserves < 4 { (Policy::DefenceInDepth, Policy::DefenceInDepth) } else { (Policy::Command, Policy::HoldLine) };
+        self.org.set_policy(0, 0, div_policy);
         for regiment in 2..=5 {
-            self.forms[regiment].policy = line_policy;
-            let regiment_policy = self.forms[regiment].policy;
+            self.org.set_policy(0, regiment, line_policy);
+            // 团给自己的三个营下令：只剩 1 个连的营撤二线整补
+            let regiment_policy = self.org.policy(regiment);
             for battalion in self.forms[regiment].children.clone() {
-                let f = &mut self.forms[battalion];
-                f.policy = if regiment_policy == Policy::HoldLine && f.units.len() <= 2 {
-                    Policy::Refit
-                } else {
-                    regiment_policy
-                };
+                let p = if regiment_policy == Policy::HoldLine && self.org.members(battalion).len() <= 1 { Policy::Refit } else { regiment_policy };
+                self.org.set_policy(regiment, battalion, p);
             }
         }
     }
@@ -2397,9 +2204,7 @@ impl Ai {
     /// 每回合刷新指挥链状态（师、守备营、步兵旅三营、突击支队两营）。
     fn update_states(&mut self, w: &World, foe_units: &HashMap<usize, Vec<usize>>, own_idx: &HashMap<&str, usize>, my_hq: Axial, tick: i32) {
         let g = Grid::of(w);
-        for f in self.forms.iter_mut() {
-            f.units.retain(|id| own_idx.contains_key(id.as_str()));
-        }
+        self.org.discharge(|id| own_idx.contains_key(id));
         self.set_state(0, if self.all_out { State::AllOut } else { State::Command }, tick);
         let foe_pos: Vec<Axial> = foe_units.keys().map(|&c| g.pos(c)).collect();
         let hq_threat = foe_pos.iter().any(|&p| hex_distance(p, my_hq) <= 8);
@@ -2412,7 +2217,7 @@ impl Ai {
             if let Some(f) = self.forms.get(idx) {
                 cur = f.state;
                 since = f.since;
-                for id in &f.units {
+                for id in self.org.members(idx) {
                     if let Some(&ui) = own_idx.get(id.as_str()) {
                         let p = w.units[ui].pos;
                         if foe_pos.iter().any(|&e| hex_distance(e, p) <= 2) {
@@ -2422,7 +2227,6 @@ impl Ai {
                     }
                 }
             }
-            let under_force = self.forms.get(idx).is_some_and(|f| f.units.len() < f.full);
             let next = if contact {
                 if cur == State::Engage && tick - since >= 20 {
                     State::CounterPush
@@ -2434,7 +2238,6 @@ impl Ai {
             } else {
                 State::Hold
             };
-            let _ = under_force;
             if !self.forms.get(idx).is_some_and(|f| f.dissolved) {
                 self.set_state(idx, next, tick);
             }
@@ -2483,7 +2286,7 @@ impl Ai {
         s_lo: &[i32; 3],
         s_hi: &[i32; 3],
         fields: &mut HashMap<usize, Vec<i32>>,
-        orders: &mut Vec<Order>,
+        orders: &mut Orders,
     ) {
         for f in self.forms.iter_mut() {
             f.sortie = false;
@@ -2492,7 +2295,7 @@ impl Ai {
             self.slots.iter().filter_map(|s| s.owner.as_deref()).collect();
         let fwd = self.fwd;
         // 我方炮兵正在轰击的格子（上回合下的炮击命令）；炮兵是否稳固
-        let my_guns: Vec<usize> = self.guns.iter().filter_map(|id| own_idx.get(id.as_str()).copied()).collect();
+        let my_guns: Vec<usize> = self.org.members(9).iter().filter_map(|id| own_idx.get(id.as_str()).copied()).collect();
         let shelled_cells: std::collections::HashSet<Axial> = my_guns.iter().filter_map(|&i| w.units[i].bombard_target).collect();
         let guns_secure = !my_guns.is_empty()
             && !my_guns.iter().any(|&i| {
@@ -2503,7 +2306,7 @@ impl Ai {
         let mut taken: std::collections::HashSet<usize> = std::collections::HashSet::new();
         for idx in 10usize..22 {
             let Some(f) = self.forms.get(idx) else { continue };
-            if f.dissolved || f.policy != Policy::HoldLine {
+            if f.dissolved || self.org.policy(idx) != Policy::HoldLine {
                 continue;
             }
             // 团里三个营都没接敌 → 团「没事干」，看得更远
@@ -2511,8 +2314,11 @@ impl Ai {
             let idle_reg = self.forms.get(reg).is_some_and(|r| {
                 r.children.iter().all(|&c| self.forms.get(c).is_none_or(|b| b.dissolved || b.state == State::Hold))
             });
-            let mut comps: Vec<usize> = f
-                .units
+            // 营指挥本营的连出击
+            let mut l = orders.leaf(idx);
+            let mut comps: Vec<usize> = self
+                .org
+                .members(idx)
                 .iter()
                 .filter(|id| slot_owner.contains(id.as_str()))
                 .filter_map(|id| own_idx.get(id.as_str()).copied())
@@ -2603,17 +2409,18 @@ impl Ai {
                 for &i in &comps {
                     let u = &w.units[i];
                     let Some((t, s2, adj)) = self.best_attack_slot(w, g, own_cnt, foe_cnt, foe_units, &targets, &HashMap::new(), &HashMap::new(), center, 60.0, u) else { continue };
-                    orders.retain(|o| o.unit != u.id);
+                    let Some(c) = l.co(&self.org, own_idx, &u.id) else { continue };
+                    l.cancel(w, &c);
                     taken.insert(i);
                     self.forms[idx].sortie = true;
                     if adj {
-                        order_attack(orders, u, t);
+                        l.attack(w, &c, t);
                     } else if s2 != u.pos {
                         let d = field_get(fields, g, foe_cnt, zoc, threat, s2);
                         let p = route(g, d, u.pos);
-                        order_go(orders, u, &p);
+                        l.go(w, &c, &p);
                     } else {
-                        order_hold(orders, u);
+                        l.hold(w, &c);
                     }
                 }
                 continue;
@@ -2641,20 +2448,21 @@ impl Ai {
                 else {
                     continue;
                 };
-                orders.retain(|o| o.unit != u.id);
+                let Some(c) = l.co(&self.org, own_idx, &u.id) else { continue };
+                l.cancel(w, &c);
                 taken.insert(i);
                 sent = true;
                 *dirs.entry(t).or_default() += 1;
                 if adj {
-                    order_attack(orders, u, t);
+                    l.attack(w, &c, t);
                 } else {
                     *claim.entry(s).or_default() += 1;
                     if s == u.pos {
-                        order_hold(orders, u);
+                        l.hold(w, &c);
                     } else {
                         let d = field_get(fields, g, foe_cnt, zoc, threat, s);
                         let p = route(g, d, u.pos);
-                        order_go(orders, u, &p);
+                        l.go(w, &c, &p);
                     }
                 }
             }
@@ -2678,12 +2486,12 @@ impl Ai {
                 continue;
             }
             let kids: Vec<usize> = self.forms[reg].children.iter().copied().filter(|&b| self.forms.get(b).is_some_and(|f| !f.dissolved)).collect();
-            if kids.iter().any(|&b| self.forms[b].sortie || self.forms[b].policy != Policy::HoldLine) {
+            if kids.iter().any(|&b| self.forms[b].sortie || self.org.policy(b) != Policy::HoldLine) {
                 continue;
             }
             let mut comps: Vec<(usize, usize)> = Vec::new();
             for &b in &kids {
-                for id in &self.forms[b].units {
+                for id in self.org.members(b) {
                     if !slot_owner.contains(id.as_str()) {
                         continue;
                     }
@@ -2744,33 +2552,36 @@ impl Ai {
             let mut claim: HashMap<Axial, i32> = HashMap::new();
             for &(i, b) in free.iter().take(go_n) {
                 let u = &w.units[i];
+                // 团令本团的营派连去找敌：命令由各连所在的营下达
+                let mut l = orders.leaf(b);
+                let Some(c) = l.co(&self.org, own_idx, &u.id) else { continue };
                 if let Some(goal) = march_to {
-                    orders.retain(|o| o.unit != u.id);
+                    l.cancel(w, &c);
                     taken.insert(i);
                     self.forms[b].sortie = true;
                     let d = field_get(fields, g, foe_cnt, zoc, threat, goal);
                     let p = route(g, d, u.pos);
-                    order_go(orders, u, &p);
+                    l.go(w, &c, &p);
                     continue;
                 }
                 let Some((t, s, adj)) = self.best_attack_slot(w, g, own_cnt, foe_cnt, foe_units, &targets, &dirs, &claim, center, 60.0, u)
                 else {
                     continue;
                 };
-                orders.retain(|o| o.unit != u.id);
+                l.cancel(w, &c);
                 taken.insert(i);
                 self.forms[b].sortie = true;
                 *dirs.entry(t).or_default() += 1;
                 if adj {
-                    order_attack(orders, u, t);
+                    l.attack(w, &c, t);
                 } else {
                     *claim.entry(s).or_default() += 1;
                     if s == u.pos {
-                        order_hold(orders, u);
+                        l.hold(w, &c);
                     } else {
                         let d = field_get(fields, g, foe_cnt, zoc, threat, s);
                         let p = route(g, d, u.pos);
-                        order_go(orders, u, &p);
+                        l.go(w, &c, &p);
                     }
                 }
             }
@@ -2780,24 +2591,45 @@ impl Ai {
     /// 解散：活步兵连 < DISSOLVE_MIN 的营撤销番号，剩下的连（含团属炮）编进锚点最近的营（不限本团）。
     fn dissolve_small(&mut self, w: &World, own_idx: &HashMap<&str, usize>, tick: i32) {
         loop {
-            let inf_alive = |f: &Formation| {
-                f.units.iter().filter(|id| own_idx.get(id.as_str()).is_some_and(|&i| w.units[i].kind == UnitKind::Infantry)).count()
+            let inf_alive = |b: usize| {
+                self.org.members(b).iter().filter(|id| own_idx.get(id.as_str()).is_some_and(|&i| w.units[i].kind == UnitKind::Infantry)).count()
             };
             let active: Vec<usize> = (10usize..22).filter(|&i| self.forms.get(i).is_some_and(|f| !f.dissolved)).collect();
             if active.len() <= 1 {
                 return;
             }
-            let Some(&small) = active.iter().find(|&&i| inf_alive(&self.forms[i]) < DISSOLVE_MIN) else { return };
+            let Some(&small) = active.iter().find(|&&i| inf_alive(i) < DISSOLVE_MIN) else { return };
             let anchor = self.forms[small].anchor;
             let to = *active
                 .iter()
                 .filter(|&&i| i != small)
                 .min_by_key(|&&i| (hex_distance(self.forms[i].anchor, anchor), i))
                 .unwrap();
-            let moved = std::mem::take(&mut self.forms[small].units);
+            // 撤销番号：师把剩下的连调给锚点最近的营，原来归它的哨位也划过去
+            for id in self.org.members(small).to_vec() {
+                self.org.transfer(0, &id, to);
+            }
+            for b in self.slot_bat.iter_mut() {
+                if *b == small {
+                    *b = to;
+                }
+            }
             self.forms[small].dissolved = true;
             self.set_state(small, State::Dissolved, tick);
-            self.forms[to].units.extend(moved);
+        }
+    }
+
+    /// 两个编队的共同上级（同团两营 = 团；否则一路往上找）
+    fn common_superior(&self, a: Fid, b: Fid) -> Fid {
+        let mut x = a;
+        loop {
+            if self.org.above_or_self(x, b) {
+                return x;
+            }
+            match self.org.parent(x) {
+                Some(p) => x = p,
+                None => return 0,
+            }
         }
     }
 
@@ -2865,11 +2697,13 @@ impl Ai {
         foe_cnt: &[i32],
         zoc: &[bool],
         threat: &[i32],
-        members: &[usize],
+        squad: &[Co],
         fields: &mut HashMap<usize, Vec<i32>>,
-        orders: &mut Vec<Order>,
+        orders: &mut Orders,
     ) {
         let foe_hq = self.foe_hq;
+        let members: Vec<usize> = squad.iter().map(|c| c.i()).collect();
+        let co_of: HashMap<usize, &Co> = squad.iter().map(|c| (c.i(), c)).collect();
         let mut on_hq: Vec<usize> = members.iter().copied().filter(|&i| w.units[i].pos == foe_hq).collect();
         on_hq.sort_by_key(|&i| w.units[i].id.clone());
         let keep: Vec<usize> = on_hq.iter().take(2).copied().collect();
@@ -2896,25 +2730,25 @@ impl Ai {
             }
         }
         for &i in &keep {
-            order_hold(orders, &w.units[i]);
+            { let c = co_of[&i]; orders.by(c).hold(w, c); }
         }
         for &i in &extra {
             let u = &w.units[i];
             if u.pos == foe_hq {
-                order_hold(orders, u);
+                { let c = co_of[&i]; orders.by(c).hold(w, c); }
             } else if u.pos.neighbors().contains(&foe_hq) && g.cell(foe_hq).is_some_and(|c| foe_cnt[c] == 0) {
-                order_attack(orders, u, foe_hq);
+                { let c = co_of[&i]; orders.by(c).attack(w, c, foe_hq); }
             } else {
                 let d = field_get(fields, g, foe_cnt, zoc, threat, foe_hq);
                 let p = route(g, d, u.pos);
-                order_go(orders, u, &p);
+                { let c = co_of[&i]; orders.by(c).go(w, c, &p); }
             }
         }
         rest.sort_by_key(|&i| (hex_distance(w.units[i].pos, foe_hq), i));
         for &i in &rest {
             let u = &w.units[i];
             if posts.contains(&u.pos) && claim[&u.pos] <= 2 {
-                order_hold(orders, u);
+                { let c = co_of[&i]; orders.by(c).hold(w, c); }
                 continue;
             }
             let pick = posts
@@ -2932,14 +2766,14 @@ impl Ai {
             if let Some(p) = pick {
                 *claim.entry(p).or_default() += 1;
                 if u.pos == p {
-                    order_hold(orders, u);
+                    { let c = co_of[&i]; orders.by(c).hold(w, c); }
                 } else {
                     let d = field_get(fields, g, foe_cnt, zoc, threat, p);
                     let path = route(g, d, u.pos);
-                    order_go(orders, u, &path);
+                    { let c = co_of[&i]; orders.by(c).go(w, c, &path); }
                 }
             } else {
-                order_hold(orders, u);
+                { let c = co_of[&i]; orders.by(c).hold(w, c); }
             }
         }
     }
@@ -2952,14 +2786,16 @@ impl Ai {
         own_cnt: &[i32],
         foe_cnt: &[i32],
         foe_units: &HashMap<usize, Vec<usize>>,
-        members: &[usize],
+        squad: &[Co],
         targets: &[Axial],
         zoc: &[bool],
         threat: &[i32],
         fields: &mut HashMap<usize, Vec<i32>>,
-        orders: &mut Vec<Order>,
+        orders: &mut Orders,
     ) {
         let foe_hq = self.foe_hq;
+        let members: Vec<usize> = squad.iter().map(|c| c.i()).collect();
+        let co_of: HashMap<usize, &Co> = squad.iter().map(|c| (c.i(), c)).collect();
         let hq_free = g.cell(foe_hq).is_some_and(|c| foe_cnt[c] == 0);
         let mut pinned: Vec<usize> = Vec::new();
         if hq_free {
@@ -2981,7 +2817,7 @@ impl Ai {
         let mut free: Vec<usize> = members.iter().copied().filter(|&i| !pinned.contains(&i)).collect();
         free.sort_by_key(|&i| (hex_distance(w.units[i].pos, foe_hq), i));
         for &i in &pinned {
-            order_hold(orders, &w.units[i]);
+            { let c = co_of[&i]; orders.by(c).hold(w, c); }
         }
         for &i in &free {
             let u = &w.units[i];
@@ -2990,21 +2826,21 @@ impl Ai {
             else {
                 let d = field_get(fields, g, foe_cnt, zoc, threat, foe_hq);
                 let p = route(g, d, u.pos);
-                order_go(orders, u, &p);
+                { let c = co_of[&i]; orders.by(c).go(w, c, &p); }
                 continue;
             };
             if adj {
-                order_attack(orders, u, t);
+                { let c = co_of[&i]; orders.by(c).attack(w, c, t); }
                 *dirs.entry(t).or_default() += 1;
             } else {
                 *claim.entry(s).or_default() += 1;
                 *dirs.entry(t).or_default() += 1;
                 if s == u.pos {
-                    order_hold(orders, u);
+                    { let c = co_of[&i]; orders.by(c).hold(w, c); }
                 } else {
                     let d = field_get(fields, g, foe_cnt, zoc, threat, s);
                     let p = route(g, d, u.pos);
-                    order_go(orders, u, &p);
+                    { let c = co_of[&i]; orders.by(c).go(w, c, &p); }
                 }
             }
         }
