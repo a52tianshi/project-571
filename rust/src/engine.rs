@@ -1693,16 +1693,26 @@ impl World {
         }
 
         self.check_ranged_standoff();
-        self.update_entrenchment();
+        let dig = self.plan_entrenchment();
         self.rebuild_occupancy();
 
         let mut engaged = vec![false; self.units.len()];
         let mut suppressed = vec![false; self.units.len()];
         let mut slowed = vec![false; self.units.len()];
+        let before: Vec<f64> = self.units.iter().map(|u| u.strength).collect();
         self.resolve_ranged_bombardments(&mut engaged, &mut suppressed, &mut slowed);
         self.refresh_unit_entrench(); // 炮击拆掉的工事本回合近战就生效
         self.resolve_melee_combats(&mut engaged, &suppressed);
+        // 交战的格本回合不挖：这一回合有己方连掉了兵力（打了近战、挨了步兵直射或炮击）
+        let fought: std::collections::HashSet<(usize, bool)> = self
+            .units
+            .iter()
+            .zip(before.iter())
+            .filter(|(u, b)| u.strength < **b)
+            .filter_map(|(u, _)| self.tile_idx(u.pos).map(|ti| (ti, u.faction == Faction::Blue)))
+            .collect();
         self.prune_destroyed_units(&mut engaged, &mut suppressed, &mut slowed);
+        self.dig_entrenchment(&dig, &fought);
         self.rebuild_occupancy();
         self.resolve_movement(&engaged, &suppressed, &slowed);
         self.rebuild_occupancy();
@@ -1711,11 +1721,12 @@ impl World {
 
     /// 战壕（地图属性、有朝向）：格子里有部队停着不动（没有行军路线），就朝最近的敌军方向
     /// （看不到敌军就朝敌方大本营）往深里挖，每回合每格 +1。跟谁占着无关，易手不清零。
-    fn update_entrenchment(&mut self) {
+    /// 本回合交战的格不挖（见 `dig_entrenchment`）：这里只记下停着的连、要挖哪格朝哪面。
+    fn plan_entrenchment(&mut self) -> Vec<(usize, usize, Faction)> {
         for u in self.units.iter_mut() {
             u.still = if u.path.is_empty() { (u.still + 1).min(1_000_000) } else { 0 };
         }
-        let cap = ENTRENCH_MAX;
+        let mut plan = Vec::new();
         let mut digging: Vec<Option<Faction>> = vec![None; self.tiles.len()];
         for u in self.units.iter().filter(|u| u.strength > 0.0 && u.path.is_empty()) {
             if let Some(ti) = self.tile_idx(u.pos) {
@@ -1733,9 +1744,20 @@ impl World {
                 .map(|e| e.pos)
                 .unwrap_or_else(|| headquarters(self.cols, self.rows, f.enemy()));
             if let Some(d) = hex_dir_toward(pos, foe) {
-                let t = &mut self.tiles[ti];
-                t.dug[d] = (t.dug[d] + 1).min(cap);
+                plan.push((ti, d, f));
             }
+        }
+        plan
+    }
+
+    /// 近战、直射、炮击都结算完以后再挖：本回合这一格有己方连掉了兵力（交战中）就不挖。
+    fn dig_entrenchment(&mut self, plan: &[(usize, usize, Faction)], fought: &std::collections::HashSet<(usize, bool)>) {
+        for &(ti, d, f) in plan {
+            if fought.contains(&(ti, f == Faction::Blue)) {
+                continue;
+            }
+            let t = &mut self.tiles[ti];
+            t.dug[d] = (t.dug[d] + 1).min(ENTRENCH_MAX);
         }
         self.refresh_unit_entrench();
     }

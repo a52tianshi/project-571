@@ -25,8 +25,8 @@ fn each_company_uses_its_own_attack_and_defense() {
     assert!(w.apply_orders(Faction::Blue, &orders).is_empty());
     w.advance();
     let r = w.units.iter().find(|u| u.id == "r").unwrap();
-    // 守方停着，这一回合朝一个方向挖出 1 点工事（近战满值减 45%），只护正面 3 个方向来的攻方
-    let want = 5.0 * 0.9828 - 3.0 * 0.9828 * 0.45 / 240.0;
+    // 守方挨近战的这一回合不挖工事（交战时不挖），5 路都按没有工事算
+    let want = 5.0 * 0.9828;
     assert!((100.0 - r.strength - want).abs() < 1e-6, "守方掉 {}", 100.0 - r.strength);
     for k in 0..5 {
         let b = w.units.iter().find(|u| u.id == format!("b{k}")).unwrap();

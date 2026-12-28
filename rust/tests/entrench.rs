@@ -1,4 +1,5 @@
-//! 战壕（地图属性、有朝向、数值 0～240）：有部队停着就朝敌方向每回合 +1；同格共享、换防的连立刻享有；易手不清零；只护正面。
+//! 战壕（地图属性、有朝向、数值 0～240）：有部队停着就朝敌方向每回合 +1，交战（近战、挨直射或炮击）的回合不挖；
+//! 同格共享、换防的连立刻享有；易手不清零；只护正面。
 use project571_rs::engine::*;
 
 fn unit(id: &str, f: Faction, kind: UnitKind, pos: Axial) -> Unit {
@@ -62,8 +63,8 @@ fn trench_reduces_damage() {
         w.fortify(c, v); // 四面都挖到 v
         w.advance();
         let r = w.units.iter().find(|u| u.id == "r1").unwrap();
-        assert_eq!(r.entrench, (v + 1).min(ENTRENCH_MAX));
-        // 守军本回合先朝最近的敌人挖了 1，结算用的是挖过之后的工事：按每路来袭方向取平均
+        assert_eq!(r.entrench, v, "挨近战的回合不挖");
+        // 结算按每路来袭方向的工事取平均
         let dug = w.tiles.iter().find(|t| t.pos == c).unwrap().dug;
         let mult = c.neighbors().iter().take(3).map(|&n| entrench_factor(trench_from(&dug, hex_dir_toward(c, n).unwrap()))).sum::<f64>() / 3.0;
         (INFANTRY.max_strength - r.strength, mult)
@@ -123,8 +124,8 @@ fn trench_only_covers_its_front() {
     let side = loss(1);
     let rear = loss(3);
     assert!((front - side).abs() < 1e-6, "相邻方向也在正面 120° 内：{front} vs {side}");
-    // 背面：守军本回合朝来敌（背面）刚挖了 1
-    assert!((front / entrench_factor(ENTRENCH_MAX) - rear / entrench_factor(1)).abs() < 1e-6, "front {front} rear {rear}");
+    // 背面没有工事（挨近战的回合也不挖）
+    assert!((front / entrench_factor(ENTRENCH_MAX) - rear / entrench_factor(0)).abs() < 1e-6, "front {front} rear {rear}");
 }
 
 #[test]
@@ -136,4 +137,44 @@ fn captured_trench_stays_and_faces_the_old_way() {
     w.units[0].faction = Faction::Red;
     w.advance();
     assert_eq!(w.units[0].entrench, ENTRENCH_MAX, "易手后工事仍在");
+}
+
+#[test]
+fn no_digging_while_in_melee() {
+    // 守军停着，被贴脸的敌连每回合冲一次：这几回合守军所在格一点都不挖
+    let c = offset_to_axial(30, 20);
+    let e = c.neighbors()[0];
+    let mut atk = unit("r1", Faction::Red, UnitKind::Infantry, e);
+    atk.strength = 200.0;
+    let mut w = world(vec![unit("b1", Faction::Blue, UnitKind::Infantry, c), atk]);
+    for _ in 0..3 {
+        if let Some(r) = w.units.iter_mut().find(|u| u.id == "r1") {
+            r.path = vec![c];
+            r.move_required = HEX_MOVE_COST;
+        }
+        w.advance();
+        let b = w.units.iter().find(|u| u.id == "b1").expect("守军还在");
+        assert_eq!(b.entrench, 0, "近战中的格不该挖");
+    }
+}
+
+#[test]
+fn no_digging_under_bombardment() {
+    // 守军停着挨炮：挨炮的回合不挖；炮撤走了才开始挖
+    let c = offset_to_axial(30, 20);
+    let gun_pos = offset_to_axial(36, 20);
+    let mut w = world(vec![unit("b1", Faction::Blue, UnitKind::Infantry, c), unit("r1", Faction::Red, UnitKind::Artillery, gun_pos)]);
+    for _ in 0..3 {
+        if let Some(r) = w.units.iter_mut().find(|u| u.id == "r1") {
+            r.bombard_target = Some(c);
+        }
+        w.advance();
+        let b = w.units.iter().find(|u| u.id == "b1").unwrap();
+        assert!(b.strength < INFANTRY.max_strength, "应当挨了炮");
+        assert_eq!(b.entrench, 0, "挨炮的格不该挖");
+    }
+    // 炮撤走（炮兵没有指定目标也会自动打射程内的敌人，所以直接撤出战场）
+    w.units.retain(|u| u.id != "r1");
+    w.advance();
+    assert_eq!(w.units.iter().find(|u| u.id == "b1").unwrap().entrench, 1, "不挨炮了就开始挖");
 }
