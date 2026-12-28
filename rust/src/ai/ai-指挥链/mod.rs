@@ -29,6 +29,8 @@ const LINE_AHEAD: i32 = 16;
 const GUARD_N: usize = 4;
 /// 开局组建时师就给炮兵群配满护卫连（离炮群最近的连），不等预备营有人再补（预备营整局常是空的，炮被摸掉一多半）
 const GUARD_AT_START: bool = true;
+/// 清剿线后之敌：敌步兵越过一线、待在某团防区后面 → 师令该团清剿，团令各营从第二线抽最多 MOP_N 个没交战的连去打
+const MOP_N: usize = 1;
 /// 护卫连站在所护那门炮靠前线一侧几格
 const GUARD_AHEAD: i32 = 2;
 /// 反炮兵突击营的连数
@@ -271,6 +273,8 @@ enum Policy {
     GunGuard,
     StrikeBattery,
     Assault,
+    /// 团：清剿越过本团一线、待在防区后面的敌步兵（各营从第二线抽连去打）
+    Mopup,
     /// 师：判明敌军没有急冲中路（稳步全宽压上）→ 展开两翼
     WideFront,
     /// 师：判明敌军全军急冲 → 收拢中路、留大预备队反冲击
@@ -291,6 +295,7 @@ impl Policy {
             Policy::GunGuard => "护炮",
             Policy::StrikeBattery => "反炮兵突击",
             Policy::Assault => "突击",
+            Policy::Mopup => "清剿线后之敌",
             Policy::WideFront => "展开两翼",
             Policy::CenterHold => "收拢中路",
         }
@@ -1000,6 +1005,97 @@ impl Ai {
                 }
                 if covered > 0 {
                     self.set_state(8, State::Reinforce, w.tick);
+                }
+            }
+        }
+
+        // =============== 2.6 清剿线后之敌：师见敌步兵越过一线、待在某团防区后面 → 令该团清剿；
+        //                  团令本团各营从第二线抽最多 MOP_N 个没交战的连，营指挥自己的连多面围打，一线照常固守 ===============
+        if !self.all_out && MOP_N > 0 {
+            let back_c = (self.line_col - fwd * 4).clamp(3, w.cols - 4);
+            // 越过一线（一线后 1 列及更深）的敌步兵格
+            let intruders: Vec<Axial> = foe_cells
+                .iter()
+                .copied()
+                .filter(|c| foe_units[c].iter().any(|&k| w.units[k].kind == UnitKind::Infantry))
+                .map(|c| g.pos(c))
+                .filter(|&p| (axial_to_offset(p).0 - self.line_col) * fwd <= -1)
+                .collect();
+            if !intruders.is_empty() {
+                // 各团防区：本团哨位行的范围（最北的团往北、最南的团往南一直延伸到地图边）
+                let mut bands: Vec<(usize, i32, i32)> = Vec::new();
+                for r in 2..=5usize {
+                    if self.forms[r].dissolved {
+                        continue;
+                    }
+                    let rows: Vec<i32> = (0..self.slots.len())
+                        .filter(|&k| self.forms.get(self.slot_bat.get(k).copied().unwrap_or(0)).is_some_and(|_| self.org.parent(self.slot_bat[k]) == Some(r)))
+                        .map(|k| axial_to_offset(self.slots[k].pos).1)
+                        .collect();
+                    if let (Some(&lo), Some(&hi)) = (rows.iter().min(), rows.iter().max()) {
+                        bands.push((r, lo, hi));
+                    }
+                }
+                bands.sort_by_key(|b| b.1);
+                let nb = bands.len();
+                for (bi, &(r, lo, hi)) in bands.iter().enumerate() {
+                    let lo = if bi == 0 { 0 } else { lo };
+                    let hi = if bi + 1 == nb { w.rows } else { hi };
+                    let mine: Vec<Axial> = intruders.iter().copied().filter(|&p| { let rr = axial_to_offset(p).1; rr >= lo && rr <= hi }).collect();
+                    if mine.is_empty() {
+                        continue;
+                    }
+                    // 师 → 团：清剿
+                    self.org.set_policy(0, r, Policy::Mopup);
+                    let mut dirs: HashMap<Axial, i32> = HashMap::new();
+                    for &t in &mine {
+                        dirs.insert(t, t.neighbors().iter().filter(|&&nb| g.cell(nb).is_some_and(|c| own_cnt[c] > 0)).count() as i32);
+                    }
+                    let mut claim: HashMap<Axial, i32> = HashMap::new();
+                    let center = offset_to_axial(back_c, (lo.max(1) + hi.min(w.rows - 2)) / 2);
+                    // 团 → 各营：从第二线抽连；营指挥自己的连
+                    for b in self.forms[r].children.clone() {
+                        if self.forms[b].dissolved {
+                            continue;
+                        }
+                        let mut l = orders.leaf(b);
+                        let mut cand: Vec<Co> = Vec::new();
+                        for (k, sl) in self.slots.iter().enumerate() {
+                            if self.slot_bat.get(k) != Some(&b) || axial_to_offset(sl.pos).0 != back_c {
+                                continue;
+                            }
+                            let Some(o) = sl.owner.as_ref() else { continue };
+                            let Some(c) = l.co(&self.org, &own_idx, o) else { continue };
+                            let u = &w.units[c.i()];
+                            if decided[c.i()] || u.strength < SORTIE_MIN_RATIO * tpl(u.kind).max_strength {
+                                continue;
+                            }
+                            // 正在顶着敌人的不抽
+                            if u.pos.neighbors().iter().any(|&nb| g.cell(nb).is_some_and(|cc| foe_cnt[cc] > 0) && !mine.contains(&nb)) {
+                                continue;
+                            }
+                            cand.push(c);
+                        }
+                        cand.sort_by_key(|c| (mine.iter().map(|&t| hex_distance(t, w.units[c.i()].pos)).min().unwrap_or(99), c.i()));
+                        for c in cand.into_iter().take(MOP_N) {
+                            let u = &w.units[c.i()];
+                            let Some((t, s2, adj)) = self.best_attack_slot(w, g, &own_cnt, &foe_cnt, &foe_units, &mine, &dirs, &claim, center, 60.0, u) else { continue };
+                            decided[c.i()] = true;
+                            *dirs.entry(t).or_default() += 1;
+                            if adj {
+                                l.attack(w, &c, t);
+                            } else {
+                                *claim.entry(s2).or_default() += 1;
+                                if s2 == u.pos {
+                                    l.hold(w, &c);
+                                } else {
+                                    let d = field_get(&mut fields, g, &foe_cnt, &zoc, &threat, s2);
+                                    let p = route(g, d, u.pos);
+                                    l.go(w, &c, &p);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
