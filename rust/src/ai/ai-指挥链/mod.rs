@@ -26,7 +26,9 @@ pub const NAME: &str = "ai-指挥链（DeepSeek-V4.1-Flash）";
 /// 战线在大本营前方多少列。
 const LINE_AHEAD: i32 = 16;
 /// 炮兵营护卫连数（师从预备营抽调，编进炮兵群名下）
-const GUARD_N: usize = 2;
+const GUARD_N: usize = 4;
+/// 开局组建时师就给炮兵群配满护卫连（离炮群最近的连），不等预备营有人再补（预备营整局常是空的，炮被摸掉一多半）
+const GUARD_AT_START: bool = true;
 /// 护卫连站在所护那门炮靠前线一侧几格
 const GUARD_AHEAD: i32 = 2;
 /// 反炮兵突击营的连数
@@ -406,6 +408,22 @@ impl Ai {
             }
         }
 
+        // ---- 炮兵护卫连：开局就从离炮群最近的连里配满 GUARD_N 个（两道防线少几个连，缺口交战时再补）
+        let mut guards: Vec<String> = Vec::new();
+        if GUARD_AT_START {
+            let gp: Vec<(i32, i32)> = (0..w.units.len())
+                .filter(|&i| w.units[i].faction == me && w.units[i].strength > 0.0 && w.units[i].kind == UnitKind::Artillery)
+                .map(|i| axial_to_offset(w.units[i].pos))
+                .collect();
+            if !gp.is_empty() {
+                let center = offset_to_axial(gp.iter().map(|p| p.0).sum::<i32>() / gp.len() as i32, gp.iter().map(|p| p.1).sum::<i32>() / gp.len() as i32);
+                for _ in 0..GUARD_N {
+                    let Some(k) = (0..inf.len()).min_by_key(|&k| (hex_distance(w.units[inf[k]].pos, center), w.units[inf[k]].id.clone())) else { break };
+                    guards.push(w.units[inf.remove(k)].id.clone());
+                }
+            }
+        }
+
         // ---- 两道防线：前沿 + 第二线（线后 4 列、行错开 1 格）
         let half = if w.rows >= 56 { WIDE_HALF } else { w.rows / 3 };
         let mut rows: Vec<i32> = Vec::new();
@@ -516,9 +534,9 @@ impl Ai {
         forms.push(mk("休整营", 2, Some(0), vec![], 0, offset_to_axial((hq_col + fwd * REFIT_AHEAD).clamp(2, w.cols - 3), hq_row)));
         members.push(vec![]);
         forms[22].state = State::Refit;
-        // 23：炮兵护卫连（师从预备营调给炮兵群：只打摸到炮位附近的敌步兵）
-        forms.push(mk("炮兵护卫连", 2, Some(9), vec![], 0, offset_to_axial((hq_col + fwd * 8).clamp(2, w.cols - 3), hq_row)));
-        members.push(vec![]);
+        // 23：炮兵护卫连（师调给炮兵群：只打摸到炮位附近的敌步兵）
+        forms.push(mk("炮兵护卫连", 2, Some(9), vec![], guards.len(), offset_to_axial((hq_col + fwd * 8).clamp(2, w.cols - 3), hq_row)));
+        members.push(guards);
         // 24：反炮兵突击营（师直属，平时线后待命，发现无人护的敌炮就由师下令出击）
         forms.push(mk("反炮兵突击营", 2, Some(0), vec![], 0, offset_to_axial((self.line_col - fwd * 3).clamp(2, w.cols - 3), hq_row)));
         members.push(vec![]);
