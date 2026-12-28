@@ -31,6 +31,7 @@
 //!   --solo <AI>：启动直接进单机模式（你亲手指挥，对手是这个 AI；--view red 打红方，--size 规模）
 //!   --solo-me <AI>：配合 --solo，单机观战：我方也交给这个 AI（全知画面 + 右边显示双方指挥链）
 //!   --replay-tick <回合>：配合 --replay，打开后跳到该回合并暂停（配合 --screenshot 截关键回合）
+//!   --chain-pick <编队名>：启动后在指挥链面板里选中蓝方的这个编队，地图上高亮它的部队（右边面板也可以直接点）
 //!   --rules：启动时打开规则窗口（规则页编译在程序里，不联网也能看）
 //!   --local：跳过大厅，直接本机对战（给了 --play / --demo / --record / --connect / --blue-cmd 等本机参数时也是）
 
@@ -70,6 +71,8 @@ const ART: Color32 = Color32::from_rgb(253, 186, 116);
 const ORANGE: Color32 = Color32::from_rgb(249, 115, 22);
 const YELLOW: Color32 = Color32::from_rgb(250, 204, 21);
 const SELECT: Color32 = Color32::from_rgb(253, 224, 71);
+/// 指挥链面板里点中的编队：地图上高亮它的全部部队
+const CHAIN_HL: Color32 = Color32::from_rgb(90, 225, 255);
 const ERROR: Color32 = Color32::from_rgb(255, 120, 120);
 
 // ---------------------------------------------------------------- 补间动画
@@ -517,6 +520,10 @@ struct App {
     autoplay: bool,
     /// 回放侧车指挥链：tick -> 该回合的指挥链树文本行（读 `<复盘>.chain.txt`）
     chain_blocks: Option<std::collections::BTreeMap<i32, Vec<String>>>,
+    /// 指挥链面板里点中的编队：(第几方的块, 编队名)；为空就不高亮
+    chain_pick: Option<(usize, String)>,
+    /// 当前回合点中编队的全部连 id（地图上高亮）
+    chain_hl: std::collections::HashSet<String>,
 }
 
 impl App {
@@ -626,6 +633,8 @@ impl App {
             solo: None,
             autoplay: opts.autoplay,
             chain_blocks: opts.replay.as_deref().and_then(|p| load_chain(std::path::Path::new(p))),
+            chain_pick: opts.chain_pick.clone().map(|n| (1, n)),
+            chain_hl: Default::default(),
         };
         if let (false, Some(room)) = (local, opts.watch.clone()) {
             app.enter_room_as(&room, opts.view.unwrap_or(Faction::Blue), &ctx);
@@ -889,24 +898,58 @@ impl App {
             let tick = self.frame.as_ref().map(|f| f.tick).unwrap_or(0);
             ui.heading(format!("指挥链 · 回合 {tick}"));
             let lines = self.chain_lines_at(tick);
+            if self.chain_pick.is_some() {
+                ui.weak("点编队名高亮它的部队，再点一次取消");
+            } else {
+                ui.weak("点编队名：地图上高亮它的全部部队");
+            }
+            let mut hl: std::collections::HashSet<String> = Default::default();
+            let mut clicked: Option<(usize, String)> = None;
             egui::ScrollArea::vertical().id_salt("chainscroll").max_height(340.0).show(ui, |ui| {
+                let mut block = 0usize;
                 for line in &lines {
-                    let depth = line.chars().take_while(|c| *c == ' ').count() / 2;
-                    let body = line.trim_start();
+                    // 「【蓝方 …】」「【红方 …】」分出两方的块
+                    if line.trim_start().starts_with('【') {
+                        block += 1;
+                    }
+                    // 行尾「｜连:a,b,c」是这个编队（含下属）的全部连，显示时藏起来
+                    let (shown, ids) = match line.split_once("｜连:") {
+                        Some((a, b)) => (a, b),
+                        None => (line.as_str(), ""),
+                    };
+                    let depth = shown.chars().take_while(|c| *c == ' ').count() / 2;
+                    let body = shown.trim_start();
                     let parts: Vec<&str> = body.splitn(2, " (L").collect();
                     let (name, rest) = if parts.len() == 2 { (parts[0], parts[1]) } else { (body, "") };
                     // rest: "0,上级None) [固守] 步15/15 炮0/0 锚点(69,19)"
                     let st = rest.split('[').nth(1).and_then(|x| x.split(']').next()).unwrap_or("");
                     let cnt = rest.split(']').nth(1).unwrap_or("").split("锚点").next().unwrap_or("").trim();
                     let color = state_color(st);
+                    let picked = self.chain_pick.as_ref().is_some_and(|(b, n)| *b == block && n == name);
+                    if picked {
+                        hl.extend(ids.split(',').filter(|x| !x.is_empty()).map(|x| x.to_string()));
+                    }
                     ui.horizontal(|ui| {
                         ui.add_space(depth as f32 * 14.0);
-                        ui.label(egui::RichText::new(name).size(12.0).strong());
+                        let text = egui::RichText::new(name).size(12.0).strong();
+                        let text = if picked { text.color(CHAIN_HL) } else { text };
+                        if !ids.is_empty() {
+                            let r = ui.selectable_label(picked, text).on_hover_text("点一下：地图上高亮这个编队的全部部队");
+                            if r.clicked() {
+                                clicked = Some((block, name.to_string()));
+                            }
+                        } else {
+                            ui.label(text);
+                        }
                         ui.label(egui::RichText::new(st).size(11.0).color(color));
                         ui.label(egui::RichText::new(cnt).size(11.0).color(egui::Color32::from_rgb(150, 165, 180)));
                     });
                 }
             });
+            if let Some(c) = clicked {
+                self.chain_pick = if self.chain_pick.as_ref() == Some(&c) { None } else { Some(c) };
+            }
+            self.chain_hl = hl;
         }
         egui::ScrollArea::vertical().show(ui, |ui| {
             if let Some(err) = &self.error {
@@ -1410,6 +1453,17 @@ impl App {
             }
             if stack.len() > 1 && px > 10.0 {
                 painter.text(Pos2::new(body.right(), body.top()), Align2::RIGHT_BOTTOM, format!("×{}", stack.len()), FontId::proportional((px * 0.55).clamp(8.0, 14.0)), YELLOW);
+            }
+        }
+
+        // ---- 指挥链面板点中的编队：它的部队所在格画青色圈
+        if !self.chain_hl.is_empty() {
+            let mut cells: Vec<Axial> = disp.iter().filter(|d| self.chain_hl.contains(&d.u.id)).map(|d| d.u.pos).collect();
+            cells.sort_by_key(|a| (a.q, a.r));
+            cells.dedup();
+            for a in cells {
+                let pts: Vec<Pos2> = (0..6).map(|k| cam.to_screen(rect, hex_center(a) + corner(k) * HEX * 0.92)).collect();
+                painter.add(Shape::closed_line(pts, Stroke::new(2.2, CHAIN_HL)));
             }
         }
 
@@ -1939,6 +1993,7 @@ struct Opts {
     autoplay: bool,
     solo_me: Option<String>,
     replay_tick: Option<i32>,
+    chain_pick: Option<String>,
 }
 
 impl Opts {
@@ -1949,7 +2004,7 @@ impl Opts {
 }
 
 fn parse_opts() -> Opts {
-    let mut o = Opts { size: 100, blue: "hard".into(), red: "medium".into(), speed_ms: 1000.0, play: false, blue_cmd: None, red_cmd: None, connect: None, flat: false, view: None, demo: false, record: None, record_size: None, record_until_end: false, window: None, cam_zoom: 1.0, cam_yaw: 0.0, cam_hq: false, screenshot: None, server: None, local: false, watch: None, replay: None, rules: false, solo: None, autoplay: false, solo_me: None, replay_tick: None };
+    let mut o = Opts { size: 100, blue: "hard".into(), red: "medium".into(), speed_ms: 1000.0, play: false, blue_cmd: None, red_cmd: None, connect: None, flat: false, view: None, demo: false, record: None, record_size: None, record_until_end: false, window: None, cam_zoom: 1.0, cam_yaw: 0.0, cam_hq: false, screenshot: None, server: None, local: false, watch: None, replay: None, rules: false, solo: None, autoplay: false, solo_me: None, replay_tick: None, chain_pick: None };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -1969,6 +2024,7 @@ fn parse_opts() -> Opts {
             "--autoplay" => o.autoplay = v != "0",
             "--solo-me" => o.solo_me = Some(v),
             "--replay-tick" => o.replay_tick = v.parse().ok(),
+            "--chain-pick" => o.chain_pick = Some(v),
             "--rules" => {
                 o.rules = true;
                 i += 1;

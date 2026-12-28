@@ -2137,9 +2137,10 @@ impl Ai {
     /// 指挥链快照（调试/展示用）：每行一个建制单位，带层级缩进、中文状态、
     /// 包含的全部连里「活着/编制」的步兵与炮兵数。
     pub fn chain_report(&self, w: &World) -> String {
-        fn tally(i: usize, forms: &[Formation], org: &Org<Policy>, w: &World, acc: &mut [i32; 4]) {
+        fn tally(i: usize, forms: &[Formation], org: &Org<Policy>, w: &World, acc: &mut [i32; 4], ids: &mut Vec<String>) {
             let f = &forms[i];
             for id in org.members(i) {
+                ids.push(id.clone());
                 if let Some(u) = w.units.iter().find(|u| &u.id == id) {
                     let base = match u.kind {
                         UnitKind::Infantry => 0,
@@ -2153,7 +2154,7 @@ impl Ai {
             }
             for &c in &f.children {
                 if c < forms.len() {
-                    tally(c, forms, org, w, acc);
+                    tally(c, forms, org, w, acc, ids);
                 }
             }
         }
@@ -2163,9 +2164,11 @@ impl Ai {
                 return;
             }
             let mut acc = [0i32; 4]; // 步活, 步编, 炮活, 炮编
-            tally(i, forms, org, w, &mut acc);
+            let mut ids: Vec<String> = Vec::new();
+            tally(i, forms, org, w, &mut acc, &mut ids);
+            // 行尾「｜连:」列出本编队及全部下属编队的连（客户端点选编队时高亮这些部队，显示时藏起来）
             out.push_str(&format!(
-                "{}{} (L{},上级{:?}) [{}] 步{}/{} 炮{}/{} 锚点({},{}) 策略={}\n",
+                "{}{} (L{},上级{:?}) [{}] 步{}/{} 炮{}/{} 锚点({},{}) 策略={}｜连:{}\n",
                 "  ".repeat(depth),
                 f.name,
                 f.level,
@@ -2174,7 +2177,8 @@ impl Ai {
                 acc[0], acc[1], acc[2], acc[3],
                 axial_to_offset(f.anchor).0,
                 axial_to_offset(f.anchor).1,
-                org.policy(i).cn()
+                org.policy(i).cn(),
+                ids.join(",")
             ));
             for &c in &f.children {
                 if c < forms.len() {

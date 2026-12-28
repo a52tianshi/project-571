@@ -830,6 +830,15 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
     if let Some(a) = app.selected {
         ring(a, SELECT, 2.4);
     }
+    // 指挥链面板点中的编队：它的部队所在格画青色圈
+    if !app.chain_hl.is_empty() {
+        let mut cells: Vec<Axial> = disp.iter().filter(|d| app.chain_hl.contains(&d.u.id)).map(|d| d.u.pos).collect();
+        cells.sort_by_key(|a| (a.q, a.r));
+        cells.dedup();
+        for a in cells {
+            ring(a, CHAIN_HL, 2.2);
+        }
+    }
     // 亲手指挥：选中部队到目的地的连线与目标格
     if commanding {
         let mut m = Mesh::default();
