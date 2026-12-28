@@ -86,6 +86,27 @@ const RA_TICKS: i32 = 36;
 const GUARD_NEAR_GUN: bool = false;
 /// 【会诊 4】迟滞优先拦摸炮通路：每个团的第一个迟滞连优先挡「已越线且离我方活炮 ≤5 格」的敌连
 const DELAY_PRIO: bool = true;
+/// 【会诊二 1】突击营端炮账：师记突击营累计自损 L 和端炮当量 G（突击连贴着的敌炮掉的兵力 ×5）；
+/// L > LEDGER_B + G 就把突击营转「预备」、连调回预备营，暂停 LEDGER_PAUSE 回合（期间 2.8 段不抽兵、整编不补员）；
+/// 暂停结束清账，下一轮额度 LEDGER_B2。只在展开两翼时记账。LEDGER_PAUSE = 0 表示永久停
+const LEDGER: bool = true;
+const LEDGER_B: f64 = 400.0;
+const LEDGER_B2: f64 = 200.0;
+const LEDGER_PAUSE: i32 = 240;
+/// 突击连分格进场：同一敌炮的进攻邻格不重复（原来绑在 WAVE 上）
+const STRIKE_SPREAD: bool = true;
+/// 【会诊二 2】逐门反炮兵：展开两翼时，炮打不到全群反炮兵目标、本来要打步兵，但射程内有（还没被打够的）敌炮 → 改打那门炮；
+/// 步兵目标是 hot / 突破口 / 大本营 13 格内威胁的照打步兵
+const PER_GUN_CB: bool = false;
+/// 【会诊二 3】炮不叠格：撤退防叠（GUN_RETREAT_SPREAD）+ 叠格的炮不享受「炮位 2 格内不挪窝」
+const GUN_UNSTACK: bool = false;
+/// 【会诊二 4】收官按状态：END_TICK 回合后、敌全军 ≤ END_FOE 连、我大本营 20 格内连续 END_QUIET 回合无敌 → 提前总攻
+const END_EARLY: bool = true;
+const END_TICK: i32 = 600;
+const END_FOE: usize = 3;
+const END_QUIET: i32 = 96;
+/// 总攻时非守备步兵 < 6 连 → 守备营外环也出，大本营留 3 连
+const END_GUARD: bool = true;
 /// 反炮兵突击营也打孤立的敌残兵（格里最强的敌连兵力 < STRIKE_WEAK、身边没有别的敌格）；0 = 只打敌炮
 const STRIKE_WEAK: f64 = 0.0;
 /// 富余兵力突击只为离我方哨位 SURPLUS_REACH 格内的目标抽兵（别追太深）
@@ -95,7 +116,7 @@ const SURPLUS_PER_REG: usize = 2;
 /// 清剿 / 盯人按「实际前沿」算：全线纵深防御时一线哨位后撤 2 列，越线判断和盯人范围跟着后移
 const EFF_LINE: bool = false;
 /// 炮撤退时不挤进已有己方部队 / 本回合别的炮选过的格（一格叠几门会被一锅端）
-const GUN_RETREAT_SPREAD: bool = false;
+const GUN_RETREAT_SPREAD: bool = false || GUN_UNSTACK;
 /// 护卫连站在所护那门炮靠前线一侧几格
 const GUARD_AHEAD: i32 = 2;
 /// 反炮兵突击营的连数
@@ -446,6 +467,15 @@ pub struct Ai {
     seen_foe_art: HashMap<String, Axial>,
     /// 首次接敌回合（任何敌军到我方哨位 3 格内），0 = 还没接敌
     first_contact: i32,
+    /// 端炮账：突击营累计自损 / 端炮当量 / 暂停到哪回合 / 当前额度；上回合突击连兵力、可见敌炮（位置, 兵力）
+    led_l: f64,
+    led_g: f64,
+    led_pause: i32,
+    led_b: f64,
+    led_prev_strike: HashMap<String, f64>,
+    led_prev_art: HashMap<String, (Axial, f64)>,
+    /// 我大本营 20 格内最后一次有敌的回合
+    hq_threat_t: i32,
     /// 每个哨位归哪个营（forms 下标）：哨位上的连必须编在这个营
     slot_bat: Vec<usize>,
     /// 师部敌情判断：0 未判明 / 1 展开两翼 / 2 收拢中路
@@ -1399,7 +1429,7 @@ impl Ai {
         }
 
         // =============== 2.8 富余兵力突击：看得见没人护的敌炮（或孤立残兵）时，师把第二线周围安静的连调给反炮兵突击营 ===============
-        let wave_gate = !WAVE || (self.posture == 1 && !self.wave_on && w.tick >= self.wave_cool);
+        let wave_gate = (!WAVE || (self.posture == 1 && !self.wave_on && w.tick >= self.wave_cool)) && !(LEDGER && self.led_pause > 0);
         if SURPLUS && !self.all_out && self.org.members(24).len() < STRIKE_N && (!SURPLUS_WIDE_ONLY || self.posture == 1) && wave_gate {
             let back_c = (self.line_col - fwd * 4).clamp(3, w.cols - 4);
             let tg: Vec<Axial> = strike_targets(w, g, &foe_cells, &foe_units, &foe_cnt)
@@ -1680,6 +1710,12 @@ impl Ai {
             .iter()
             .filter(|u| u.faction == me && u.strength > 0.0 && u.kind == UnitKind::Infantry)
             .count();
+        if foe_cells.iter().any(|&c| hex_distance(g.pos(c), my_hq) <= 20) {
+            self.hq_threat_t = w.tick;
+        }
+        if END_EARLY && !self.all_out && w.tick >= END_TICK && vis_foe_units <= END_FOE && w.tick - self.hq_threat_t >= END_QUIET && own_str_total >= ALLOUT_ODDS * vis_foe_str {
+            self.all_out = true;
+        }
         if !self.all_out
             && w.tick >= ALLOUT_TICK
             && vis_foe_units <= ALLOUT_FOE_MAX
@@ -1701,6 +1737,11 @@ impl Ai {
                         squad.push(c);
                     }
                 }
+            }
+            if END_GUARD && squad.len() < 6 {
+                let mut gd: Vec<Co> = orders.leaf(1).cos(&self.org, &own_idx).into_iter().filter(|c| w.units[c.i()].kind == UnitKind::Infantry && w.units[c.i()].strength > 0.0).collect();
+                gd.sort_by_key(|c| (hex_distance(w.units[c.i()].pos, my_hq), c.i()));
+                squad.extend(gd.into_iter().skip(3));
             }
             squad.sort_by_key(|c| c.i());
             for c in &squad {
@@ -1763,6 +1804,39 @@ impl Ai {
             let go = !targets.is_empty() && !self.all_out;
             // 富余兵力突击：久没目标，师把突击营的连调回预备营
             self.strike_idle = if go { 0 } else { self.strike_idle + 1 };
+            // 端炮账
+            if LEDGER && self.posture == 1 && !self.all_out {
+                if self.led_b == 0.0 {
+                    self.led_b = LEDGER_B;
+                }
+                let strike_pos: Vec<Axial> = self.org.members(24).iter().filter_map(|id| own_idx.get(id.as_str())).map(|&i| w.units[i].pos).collect();
+                for (id, &(p, s0)) in self.led_prev_art.iter() {
+                    let s1 = w.units.iter().find(|u| &u.id == id && u.strength > 0.0).map(|u| u.strength).unwrap_or(0.0);
+                    if s1 < s0 && strike_pos.iter().any(|&q| hex_distance(q, p) <= 1) {
+                        self.led_g += (s0 - s1) * 5.0;
+                    }
+                }
+                for (id, &s0) in self.led_prev_strike.iter() {
+                    let s1 = own_idx.get(id.as_str()).map(|&i| w.units[i].strength).unwrap_or(0.0);
+                    if s1 < s0 {
+                        self.led_l += s0 - s1;
+                    }
+                }
+                if self.led_pause > 0 && w.tick >= self.led_pause {
+                    self.led_pause = 0;
+                    self.led_l = 0.0;
+                    self.led_g = 0.0;
+                    self.led_b = LEDGER_B2;
+                }
+                if self.led_pause == 0 && self.led_l > self.led_b + self.led_g {
+                    self.led_pause = if LEDGER_PAUSE > 0 { w.tick + LEDGER_PAUSE } else { i32::MAX };
+                    for id in self.org.members(24).to_vec() {
+                        self.org.transfer(0, &id, 8);
+                    }
+                }
+                self.led_prev_strike = self.org.members(24).iter().filter_map(|id| own_idx.get(id.as_str()).map(|&i| (id.clone(), w.units[i].strength))).collect();
+                self.led_prev_art = w.units.iter().filter(|u| u.faction != me && u.strength > 0.0 && u.kind == UnitKind::Artillery).map(|u| (u.id.clone(), (u.pos, u.strength))).collect();
+            }
             // 定额波次：记端炮战果，到条件就收兵算账
             if WAVE && self.wave_on {
                 let now_ids: std::collections::HashSet<&str> = w.units.iter().filter(|u| u.faction != me && u.strength > 0.0).map(|u| u.id.as_str()).collect();
@@ -1836,7 +1910,7 @@ impl Ai {
                         let dest = t
                             .neighbors()
                             .into_iter()
-                            .filter(|&b| g.cell(b).is_some_and(|c| foe_cnt[c] == 0) && !(WAVE && strike_claim.contains(&b)))
+                            .filter(|&b| g.cell(b).is_some_and(|c| foe_cnt[c] == 0) && !((WAVE || STRIKE_SPREAD) && strike_claim.contains(&b)))
                             .min_by_key(|&b| (hex_distance(b, u.pos), b.q, b.r))
                             .unwrap_or(t);
                         strike_claim.push(dest);
@@ -2307,6 +2381,8 @@ impl Ai {
             let stack_f = stack_attack_efficiency(g.cell(u.pos).map(|c| own_cnt[c]).unwrap_or(1));
             let my_atk = tpl(u.kind).attack * ratio(u) * stack_f;
             let mut best: Option<(f64, Axial)> = None;
+            let mut best_art: Option<(f64, Axial)> = None;
+            let mut urgent: Vec<Axial> = Vec::new();
             for &ec in &foe_cells {
                 let epos = g.pos(ec);
                 let d = hex_distance(u.pos, epos);
@@ -2371,6 +2447,12 @@ impl Ai {
                 if self.all_out && hex_distance(epos, foe_hq) <= 3 {
                     sc += 40.0;
                 }
+                if hot.contains(&ec) || self.breach_cell == Some(epos) || d_hq <= 13 {
+                    urgent.push(epos);
+                }
+                if has_art && best_art.is_none_or(|(b, _)| sc > b) {
+                    best_art = Some((sc, epos));
+                }
                 if best.is_none_or(|(b, _)| sc > b) {
                     best = Some((sc, epos));
                 }
@@ -2399,6 +2481,15 @@ impl Ai {
                     Some((1.0, af))
                 }
                 _ => best,
+            };
+            // 逐门反炮兵：本来要打步兵、射程内又有没打够的敌炮 → 打炮（紧急步兵目标除外）
+            let best = match (best, best_art) {
+                (Some((_, t)), Some((sa, ta)))
+                    if PER_GUN_CB && self.posture == 1 && !self.all_out && t != ta && !urgent.contains(&t) && !g.cell(t).is_some_and(|c| foe_units.get(&c).is_some_and(|v| v.iter().any(|&k| w.units[k].kind == UnitKind::Artillery))) =>
+                {
+                    Some((sa, ta))
+                }
+                (b, _) => b,
             };
             if std::env::var("DS_ART_DBG").is_ok() && w.tick % 50 == 0 {
                 if let Some((_, t)) = best {
@@ -2474,7 +2565,8 @@ impl Ai {
                 let par = if FIX_GUN_SLOT { self.gun_slot.get(&u.id).copied().unwrap_or(gk as i32) as usize } else { gk };
                 let pcol = if par % 2 == 0 { art_c } else { (art_c + fwd).clamp(2, w.cols - 3) };
                 let post = offset_to_axial(pcol, prow);
-                if u.pos == post || (u.deployed() && hex_distance(u.pos, post) <= 2) {
+                let stacked = GUN_UNSTACK && w.units.iter().filter(|o| o.faction == me && o.strength > 0.0 && o.kind == UnitKind::Artillery && o.pos == u.pos).count() > 1;
+                if u.pos == post || (u.deployed() && hex_distance(u.pos, post) <= 2 && !stacked) {
                     // 已展开且炮位就在脚边：别为 1~2 格挪窝（挪一步就掉展开、掉所在格工事）
                     l.hold(w, c);
                 } else {
@@ -2593,7 +2685,7 @@ impl Ai {
             }
         }
         // 反炮兵突击营：缺编时师从预备营调最强的连补齐 STRIKE_N 个
-        while self.org.members(24).len() < STRIKE_N && !(WAVE && self.posture == 1) {
+        while self.org.members(24).len() < STRIKE_N && !(WAVE && self.posture == 1) && !(LEDGER && self.led_pause > 0 && self.posture == 1) {
             let res = self.org.members(8);
             let Some(id) = (0..res.len())
                 .filter(|&k| unit_of(&res[k]).is_some_and(|u| u.kind == UnitKind::Infantry))
