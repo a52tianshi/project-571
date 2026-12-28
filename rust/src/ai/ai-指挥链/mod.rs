@@ -50,12 +50,12 @@ const MARK_MAX: usize = 4;
 const MARK_FRONT_ADJ_ONLY: bool = true;
 /// 富余兵力突击：看得见没人护的敌炮时，师把第二线周围安静的连调给反炮兵突击营（补到 STRIKE_N），
 /// 连续 SURPLUS_RETURN 回合没目标就调回预备营（再去补空哨位）；开了它整编就不再从预备营给突击营补人
-const SURPLUS: bool = false;
+const SURPLUS: bool = true;
 const SURPLUS_RETURN: i32 = 24;
 const SURPLUS_QUIET: i32 = 4;
 /// 富余兵力突击给第二线留底：每个营第二线至少留 SURPLUS_KEEP 个连不抽；SURPLUS_WIDE_ONLY 时只在师判明「展开两翼」后才抽
-const SURPLUS_KEEP: usize = 0;
-const SURPLUS_WIDE_ONLY: bool = false;
+const SURPLUS_KEEP: usize = 2;
+const SURPLUS_WIDE_ONLY: bool = true;
 /// 护卫连追击范围：离护卫连 GUARD_REACH 格内、且离它自己或某门炮 GUARD_GUN_R 格内的敌兵才去打
 const GUARD_REACH: i32 = 10;
 const GUARD_GUN_R: i32 = 5;
@@ -65,6 +65,14 @@ const FIX_GUN_SLOT: bool = true;
 const GUARD_ENDS: bool = true;
 /// 反炮兵突击营也打孤立的敌残兵（格里最强的敌连兵力 < STRIKE_WEAK、身边没有别的敌格）；0 = 只打敌炮
 const STRIKE_WEAK: f64 = 0.0;
+/// 富余兵力突击只为离我方哨位 SURPLUS_REACH 格内的目标抽兵（别追太深）
+const SURPLUS_REACH: i32 = 14;
+/// 富余兵力突击按团均匀抽：每个团最多抽 SURPLUS_PER_REG 个连（0 = 不限），免得在同一段连抽出一大块空当
+const SURPLUS_PER_REG: usize = 2;
+/// 清剿 / 盯人按「实际前沿」算：全线纵深防御时一线哨位后撤 2 列，越线判断和盯人范围跟着后移
+const EFF_LINE: bool = false;
+/// 炮撤退时不挤进已有己方部队 / 本回合别的炮选过的格（一格叠几门会被一锅端）
+const GUN_RETREAT_SPREAD: bool = false;
 /// 护卫连站在所护那门炮靠前线一侧几格
 const GUARD_AHEAD: i32 = 2;
 /// 反炮兵突击营的连数
@@ -1082,6 +1090,12 @@ impl Ai {
             }
         }
 
+        // 实际前沿：全线纵深防御时一线哨位后撤 2 列
+        let eff_line = if EFF_LINE && (10usize..22).any(|i| !self.forms[i].dissolved && self.org.policy(i) == Policy::DefenceInDepth) {
+            self.line_col - fwd * 2
+        } else {
+            self.line_col
+        };
         // =============== 2.6 清剿线后之敌：师见敌步兵越过一线、待在某团防区后面 → 令该团清剿；
         //                  团令本团各营从第二线抽最多 MOP_N 个没交战的连，营指挥自己的连多面围打，一线照常固守 ===============
         if !self.all_out && MOP_N > 0 {
@@ -1092,7 +1106,7 @@ impl Ai {
                 .copied()
                 .filter(|c| foe_units[c].iter().any(|&k| w.units[k].kind == UnitKind::Infantry))
                 .map(|c| g.pos(c))
-                .filter(|&p| (axial_to_offset(p).0 - self.line_col) * fwd <= -1)
+                .filter(|&p| (axial_to_offset(p).0 - eff_line) * fwd <= -1)
                 .collect();
             if !intruders.is_empty() {
                 // 各团防区：本团哨位行的范围（最北的团往北、最南的团往南一直延伸到地图边）
@@ -1226,6 +1240,7 @@ impl Ai {
                 .map(|&c| g.pos(c))
                 .filter(|&p| {
                     let d = (axial_to_offset(p).0 - self.line_col) * fwd;
+                    let d = d + (self.line_col - eff_line) * fwd;
                     d >= 0 && d <= MARK_AHEAD
                 })
                 .collect();
@@ -1326,7 +1341,7 @@ impl Ai {
             let back_c = (self.line_col - fwd * 4).clamp(3, w.cols - 4);
             let tg: Vec<Axial> = strike_targets(w, g, &foe_cells, &foe_units, &foe_cnt)
                 .into_iter()
-                .filter(|&p| self.slots.iter().any(|sl| hex_distance(sl.pos, p) <= STRIKE_R))
+                .filter(|&p| self.slots.iter().any(|sl| hex_distance(sl.pos, p) <= SURPLUS_REACH))
                 .collect();
             if !tg.is_empty() {
                 let mut pool: Vec<(i32, usize, String)> = Vec::new();
@@ -1353,6 +1368,7 @@ impl Ai {
                     }
                 }
                 let mut taken = 0;
+                let mut per_reg: HashMap<usize, usize> = HashMap::new();
                 for (_, k, id) in pool {
                     if taken >= need {
                         break;
@@ -1361,6 +1377,11 @@ impl Ai {
                     if back_left.get(&b).copied().unwrap_or(0) <= SURPLUS_KEEP {
                         continue;
                     }
+                    let reg = self.org.parent(b).unwrap_or(0);
+                    if SURPLUS_PER_REG > 0 && per_reg.get(&reg).copied().unwrap_or(0) >= SURPLUS_PER_REG {
+                        continue;
+                    }
+                    *per_reg.entry(reg).or_default() += 1;
                     if self.org.transfer(0, &id, 24) {
                         self.slots[k].owner = None;
                         *back_left.entry(b).or_default() -= 1;
@@ -1671,7 +1692,7 @@ impl Ai {
             let go = !targets.is_empty() && !self.all_out;
             // 富余兵力突击：久没目标，师把突击营的连调回预备营
             self.strike_idle = if go { 0 } else { self.strike_idle + 1 };
-            if SURPLUS && self.strike_idle >= SURPLUS_RETURN {
+            if SURPLUS && self.strike_idle >= SURPLUS_RETURN && self.posture == 1 {
                 for id in self.org.members(24).to_vec() {
                     self.org.transfer(0, &id, 8);
                 }
@@ -2150,6 +2171,7 @@ impl Ai {
         // 炮兵群指挥本群的炮
         // 炮兵群指挥本群的炮，各团指挥团属炮（同一套选目标 / 集火逻辑，各自领指挥权）
         let gun_cos: Vec<Co> = [9usize, 2, 3, 4, 5].iter().flat_map(|&f| orders.leaf(f).cos(&self.org, &own_idx)).collect();
+        let mut gun_retreat: Vec<Axial> = Vec::new();
         for (gk, c) in gun_cos.iter().enumerate() {
             let mut l = orders.by(c);
             let gi = c.i();
@@ -2165,9 +2187,15 @@ impl Ai {
                     .filter(|&b| g.cell(b).is_some_and(|c| foe_cnt[c] == 0))
                     .max_by_key(|&b| {
                         let min_e = foe_cells.iter().map(|&ec| hex_distance(g.pos(ec), b)).min().unwrap_or(10);
-                        min_e * 10 - hex_distance(b, my_hq)
+                        let crowd = if GUN_RETREAT_SPREAD {
+                            40 * (g.cell(b).map(|c| own_cnt[c]).unwrap_or(0) + gun_retreat.iter().filter(|&&x| x == b).count() as i32)
+                        } else {
+                            0
+                        };
+                        min_e * 10 - hex_distance(b, my_hq) - crowd
                     });
                 if let Some(b) = back {
+                    gun_retreat.push(b);
                     l.step(w, c, b);
                     continue;
                 }
@@ -2461,7 +2489,7 @@ impl Ai {
             }
         }
         // 反炮兵突击营：缺编时师从预备营调最强的连补齐 STRIKE_N 个
-        while !SURPLUS && self.org.members(24).len() < STRIKE_N {
+        while self.org.members(24).len() < STRIKE_N {
             let res = self.org.members(8);
             let Some(id) = (0..res.len())
                 .filter(|&k| unit_of(&res[k]).is_some_and(|u| u.kind == UnitKind::Infantry))
