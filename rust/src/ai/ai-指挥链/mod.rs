@@ -94,6 +94,8 @@ const RUSH_COLS: i32 = 10;
 const RUSH_MASS: f64 = 3000.0;
 const WIDE_HALF: i32 = 18;
 const NARROW_HALF: i32 = 6;
+/// 团级突击：本团每个营最多拿出几个连（师另可拨预备营 ASSAULT_N/2 连加强）
+const REG_PER_BAT: usize = 2;
 
 fn casualties(atk: f64, def: f64) -> f64 {
     if atk <= 0.0 {
@@ -392,6 +394,8 @@ pub struct Ai {
     assault_ids: Vec<String>,
     assault_until: i32,
     assault_str0: f64,
+    /// 团级突击：哪个团在突击
+    assault_reg: Option<usize>,
     /// 师部敌情判断：0 未判明 / 1 展开两翼 / 2 收拢中路
     posture: i32,
     /// 步兵旅直属支援连（3 个，随时补口/侧击）
@@ -995,19 +999,18 @@ impl Ai {
                         .collect();
                     picked.sort_by_key(|&i| (hex_distance(w.units[i].pos, center), i));
                     picked.truncate(ASSAULT_N / 2);
-                    for rr in [r, r.saturating_sub(1).max(2), (r + 1).min(5)] {
-                        let k = rr - 2;
-                        for j in 0..3 {
-                            if picked.len() >= ASSAULT_N {
-                                break;
-                            }
-                            let cand = self.forms[10 + 3 * k + j]
-                                .units
-                                .iter()
-                                .filter_map(|id| own_idx.get(id.as_str()).copied())
-                                .filter(|&i| w.units[i].kind == UnitKind::Infantry && !decided[i] && free(i) && !picked.contains(&i))
-                                .max_by(|&a, &b| w.units[a].strength.partial_cmp(&w.units[b].strength).unwrap_or(std::cmp::Ordering::Equal).then(b.cmp(&a)));
-                            if let Some(i) = cand {
+                    // 团级突击：师只给这个团下「突击」，团让本团每个营拿出最多 REG_PER_BAT 个走得开的最强连（不跨团抽兵）
+                    let k = r - 2;
+                    for j in 0..3 {
+                        let mut cand: Vec<usize> = self.forms[10 + 3 * k + j]
+                            .units
+                            .iter()
+                            .filter_map(|id| own_idx.get(id.as_str()).copied())
+                            .filter(|&i| w.units[i].kind == UnitKind::Infantry && !decided[i] && free(i) && !picked.contains(&i))
+                            .collect();
+                        cand.sort_by(|&a, &b| w.units[b].strength.partial_cmp(&w.units[a].strength).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
+                        for i in cand.into_iter().take(REG_PER_BAT) {
+                            if picked.len() < ASSAULT_N + 2 {
                                 picked.push(i);
                             }
                         }
@@ -1016,11 +1019,25 @@ impl Ai {
                         self.assault_str0 = picked.iter().map(|&i| w.units[i].strength).sum();
                         self.assault_ids = picked.iter().map(|&i| w.units[i].id.clone()).collect();
                         self.assault_sec = Some(sec);
+                        self.assault_reg = Some(r);
                         self.assault_until = w.tick + ASSAULT_TICKS;
                     }
                 }
             }
             let active = self.assault_sec.is_some();
+            if active {
+                // 指令走指挥链：团 = 突击，出了兵的营 = 突击
+                if let Some(r) = self.assault_reg {
+                    self.forms[r].policy = Policy::Assault;
+                    let aset: std::collections::HashSet<&str> = self.assault_ids.iter().map(|x| x.as_str()).collect();
+                    for j in 0..3 {
+                        let bi = 10 + 3 * (r - 2) + j;
+                        if self.forms[bi].units.iter().any(|x| aset.contains(x.as_str())) {
+                            self.forms[bi].policy = Policy::Assault;
+                        }
+                    }
+                }
+            }
             if let Some(f) = self.forms.get_mut(25) {
                 f.policy = if active { Policy::Assault } else { Policy::Reserve };
                 f.units = self.assault_ids.clone();
@@ -2272,6 +2289,24 @@ impl Ai {
 
     /// 指挥链快照（调试/展示用）：每行一个建制单位，带层级缩进、中文状态、
     /// 包含的全部连里「活着/编制」的步兵与炮兵数。
+    /// 指令时间表用：每个编队（没解散的）的 (名字, 层级, 上级, 策略, 状态, 下属连 id)。只读，不影响决策。
+    pub fn formation_table(&self) -> Vec<(String, u8, Option<usize>, String, String, Vec<String>)> {
+        self.forms
+            .iter()
+            .filter(|f| !f.dissolved)
+            .map(|f| {
+                (
+                    f.name.to_string(),
+                    f.level,
+                    f.parent,
+                    f.policy.cn().to_string(),
+                    if f.sortie { "出击".to_string() } else { Ai::state_cn(f.state).to_string() },
+                    f.units.clone(),
+                )
+            })
+            .collect()
+    }
+
     pub fn chain_report(&self, w: &World) -> String {
         fn tally(f: &Formation, forms: &[Formation], w: &World, acc: &mut [i32; 4]) {
             for id in &f.units {
