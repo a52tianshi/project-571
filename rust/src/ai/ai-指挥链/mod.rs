@@ -63,6 +63,29 @@ const GUARD_GUN_R: i32 = 5;
 const FIX_GUN_SLOT: bool = true;
 /// 护卫连守炮线两端：第 k 个护卫连轮流配给最北 / 最南的炮（Claude 从中翼进来，正对炮线两端）
 const GUARD_ENDS: bool = true;
+/// 【会诊 1】反炮兵突击按定额波次（只在展开两翼时）：一波 WAVE_N0 连、波内不补员；波满 WAVE_TICKS 回合 / 连续 WAVE_IDLE 回合没目标 /
+/// 损失 ≥ 出发兵力 WAVE_LOSS 或死 WAVE_DEAD 连就收兵归建。收兵时端炮 < 2 门 → 冷却 WAVE_COOL 回合、下一波仍 WAVE_N0；
+/// 端炮 ≥2 门且每门代价 ≤ WAVE_COST → 下一波扩到 STRIKE_N。展开两翼时整编不再从预备营给突击营补人。每个敌炮格最多 WAVE_PER_TGT 连、从不同邻格上
+const WAVE: bool = false;
+const WAVE_N0: usize = 4;
+const WAVE_TICKS: i32 = 48;
+const WAVE_IDLE: i32 = 12;
+const WAVE_LOSS: f64 = 0.35;
+const WAVE_DEAD: usize = 2;
+const WAVE_COOL: i32 = 144;
+const WAVE_COST: f64 = 100.0;
+const WAVE_PER_TGT: usize = 2;
+/// 【会诊 2】展开两翼时团级突击只做浅反击：首次接敌 RA_WAIT 回合后、兵力比 ≥ RA_RATIO、只打线前 RA_DEPTH 列内、最长 RA_TICKS 回合；
+/// 本团防区有敌步兵到我方活炮 5 格内就收兵
+const RA_SHALLOW: bool = true;
+const RA_WAIT: i32 = 24;
+const RA_RATIO: f64 = 1.8;
+const RA_DEPTH: i32 = 4;
+const RA_TICKS: i32 = 36;
+/// 【会诊 3】护卫连只追离某门活炮 GUARD_GUN_R 格内的敌兵（不再因为「离护卫自己近」就追到线前）
+const GUARD_NEAR_GUN: bool = false;
+/// 【会诊 4】迟滞优先拦摸炮通路：每个团的第一个迟滞连优先挡「已越线且离我方活炮 ≤5 格」的敌连
+const DELAY_PRIO: bool = true;
 /// 反炮兵突击营也打孤立的敌残兵（格里最强的敌连兵力 < STRIKE_WEAK、身边没有别的敌格）；0 = 只打敌炮
 const STRIKE_WEAK: f64 = 0.0;
 /// 富余兵力突击只为离我方哨位 SURPLUS_REACH 格内的目标抽兵（别追太深）
@@ -411,6 +434,18 @@ pub struct Ai {
     /// 固定炮位：每门炮开局时的序号，和开局炮数
     gun_slot: HashMap<String, i32>,
     gun_n0: i32,
+    /// 定额波次：本波是否在进行、开始回合、出发兵力、出发连数、端掉的敌炮数、冷却到哪回合、下一波连数
+    wave_on: bool,
+    wave_start: i32,
+    wave_str0: f64,
+    wave_n: usize,
+    wave_kills: i32,
+    wave_cool: i32,
+    wave_next: usize,
+    /// 上回合看得见的敌炮（id → 位置），用来给突击营记端炮战果
+    seen_foe_art: HashMap<String, Axial>,
+    /// 首次接敌回合（任何敌军到我方哨位 3 格内），0 = 还没接敌
+    first_contact: i32,
     /// 每个哨位归哪个营（forms 下标）：哨位上的连必须编在这个营
     slot_bat: Vec<usize>,
     /// 师部敌情判断：0 未判明 / 1 展开两翼 / 2 收拢中路
@@ -784,6 +819,9 @@ impl Ai {
         let mut foe_cells: Vec<usize> = foe_units.keys().copied().collect();
         foe_cells.sort_unstable();
 
+        if self.first_contact == 0 && foe_cells.iter().any(|&c| self.slots.iter().any(|sl| hex_distance(sl.pos, g.pos(c)) <= 3)) {
+            self.first_contact = w.tick.max(1);
+        }
         // ---- 换编/整编 + 师/团两级编制调整：每 12 回合
         if w.tick % 12 == 0 {
             if self.line_spacing == 0 {
@@ -905,7 +943,7 @@ impl Ai {
             let in_front = |p: Axial, (lo, hi): (i32, i32)| -> bool {
                 let (c, rr) = axial_to_offset(p);
                 let ahead = (c - self.line_col) * fwd;
-                rr >= lo && rr <= hi && ahead >= -2 && ahead <= 12
+                rr >= lo && rr <= hi && ahead >= -2 && ahead <= if RA_SHALLOW && self.posture == 1 { RA_DEPTH } else { 12 }
             };
             let foe_str_in = |sec: (i32, i32)| -> f64 {
                 foe_cells.iter().filter(|&&c| in_front(g.pos(c), sec)).flat_map(|c| foe_units[c].iter()).map(|&k| w.units[k].strength).sum()
@@ -916,7 +954,16 @@ impl Ai {
             // 收兵：到期 / 打掉四成 / 正面没敌人 → 出击的连回原哨位（编制一直没动）
             if let Some((lo, hi)) = self.assault_sec {
                 let now: f64 = self.assault_ids.iter().filter_map(|id| own_idx.get(id.as_str())).map(|&i| w.units[i].strength).sum();
-                if w.tick >= self.assault_until || now < 0.6 * self.assault_str0 || foe_str_in((lo, hi)) <= 0.0 || self.all_out || self.assault_ids.len() < 3 {
+                // 浅反击：本团防区有敌步兵摸到我方活炮 5 格内就收兵
+                let gun_threat = RA_SHALLOW && self.posture == 1 && {
+                    let gp: Vec<Axial> = self.all_guns().iter().filter_map(|id| own_idx.get(id.as_str()).map(|&i| w.units[i].pos)).collect();
+                    foe_cells.iter().any(|&c| {
+                        let p = g.pos(c);
+                        let rr = axial_to_offset(p).1;
+                        rr >= lo && rr <= hi && foe_units[&c].iter().any(|&k| w.units[k].kind == UnitKind::Infantry) && gp.iter().any(|&q| hex_distance(q, p) <= 5)
+                    })
+                };
+                if w.tick >= self.assault_until || now < 0.6 * self.assault_str0 || foe_str_in((lo, hi)) <= 0.0 || self.all_out || self.assault_ids.len() < 3 || gun_threat {
                     self.assault_sec = None;
                     self.assault_ids.clear();
                 }
@@ -936,7 +983,12 @@ impl Ai {
                     }
                     let own: f64 = ids.iter().map(|&i| w.units[i].strength).sum();
                     let ratio = own / foe;
-                    if ratio >= ASSAULT_RATIO && best.is_none_or(|(b, _, _)| ratio > b) {
+                    let (need_ratio, ready) = if RA_SHALLOW && self.posture == 1 {
+                        (RA_RATIO, self.first_contact > 0 && w.tick - self.first_contact >= RA_WAIT)
+                    } else {
+                        (ASSAULT_RATIO, true)
+                    };
+                    if ready && ratio >= need_ratio && best.is_none_or(|(b, _, _)| ratio > b) {
                         best = Some((ratio, r, sec));
                     }
                 }
@@ -967,7 +1019,7 @@ impl Ai {
                         self.assault_ids = picked.iter().map(|&i| w.units[i].id.clone()).collect();
                         self.assault_sec = Some(sec);
                         self.assault_reg = Some(r);
-                        self.assault_until = w.tick + ASSAULT_TICKS;
+                        self.assault_until = w.tick + if RA_SHALLOW && self.posture == 1 { RA_TICKS } else { ASSAULT_TICKS };
                     }
                 }
             }
@@ -1136,6 +1188,7 @@ impl Ai {
                     self.org.set_policy(0, r, Policy::Mopup);
                     let mut blocked: Vec<Axial> = Vec::new();
                     let mut delaying = false;
+                    let mut prio_used = false;
                     let gun_pts_all: Vec<Axial> = self.all_guns().iter().filter_map(|id| own_idx.get(id.as_str()).map(|&i| w.units[i].pos)).collect();
                     let mut dirs: HashMap<Axial, i32> = HashMap::new();
                     for &t in &mine {
@@ -1172,7 +1225,16 @@ impl Ai {
                         // 迟滞：挡在最近的越线敌连和我方炮阵地 / 大本营之间，离敌 2 格展开固守
                         for c in &delay_cos {
                             let u = &w.units[c.i()];
-                            let Some(&t) = mine.iter().min_by_key(|&&t| (hex_distance(t, u.pos), t.q, t.r)) else { continue };
+                            // 每团第一个迟滞连优先挡已越线、离我方活炮 ≤5 格的敌连
+                            let prio = if DELAY_PRIO && !prio_used {
+                                mine.iter().copied().filter(|&t| gun_pts_all.iter().any(|&gp| hex_distance(gp, t) <= 5)).min_by_key(|&t| (gun_pts_all.iter().map(|&gp| hex_distance(gp, t)).min().unwrap_or(99), t.q, t.r))
+                            } else {
+                                None
+                            };
+                            if prio.is_some() {
+                                prio_used = true;
+                            }
+                            let Some(t) = prio.or_else(|| mine.iter().copied().min_by_key(|&t| (hex_distance(t, u.pos), t.q, t.r))) else { continue };
                             let guard_pt = gun_pts_all.iter().copied().min_by_key(|&gp| (hex_distance(gp, t), gp.q, gp.r)).unwrap_or(my_hq);
                             let block = (-2..=2)
                                 .flat_map(|dq| (-2..=2).map(move |dr| Axial { q: t.q + dq, r: t.r + dr }))
@@ -1337,7 +1399,8 @@ impl Ai {
         }
 
         // =============== 2.8 富余兵力突击：看得见没人护的敌炮（或孤立残兵）时，师把第二线周围安静的连调给反炮兵突击营 ===============
-        if SURPLUS && !self.all_out && self.org.members(24).len() < STRIKE_N && (!SURPLUS_WIDE_ONLY || self.posture == 1) {
+        let wave_gate = !WAVE || (self.posture == 1 && !self.wave_on && w.tick >= self.wave_cool);
+        if SURPLUS && !self.all_out && self.org.members(24).len() < STRIKE_N && (!SURPLUS_WIDE_ONLY || self.posture == 1) && wave_gate {
             let back_c = (self.line_col - fwd * 4).clamp(3, w.cols - 4);
             let tg: Vec<Axial> = strike_targets(w, g, &foe_cells, &foe_units, &foe_cnt)
                 .into_iter()
@@ -1359,7 +1422,8 @@ impl Ai {
                     pool.push((d, k, o.clone()));
                 }
                 pool.sort();
-                let need = STRIKE_N - self.org.members(24).len();
+                let cap = if WAVE { if self.wave_next == 0 { WAVE_N0 } else { self.wave_next } } else { STRIKE_N };
+                let need = cap.saturating_sub(self.org.members(24).len());
                 // 每个营第二线还有几个连在岗
                 let mut back_left: HashMap<usize, usize> = HashMap::new();
                 for (k, sl) in self.slots.iter().enumerate() {
@@ -1389,6 +1453,13 @@ impl Ai {
                     }
                 }
                 self.strike_idle = 0;
+                if WAVE && self.org.members(24).len() > 0 {
+                    self.wave_on = true;
+                    self.wave_start = w.tick;
+                    self.wave_n = self.org.members(24).len();
+                    self.wave_str0 = self.org.members(24).iter().filter_map(|id| own_idx.get(id.as_str())).map(|&i| w.units[i].strength).sum();
+                    self.wave_kills = 0;
+                }
             }
         }
 
@@ -1692,6 +1763,37 @@ impl Ai {
             let go = !targets.is_empty() && !self.all_out;
             // 富余兵力突击：久没目标，师把突击营的连调回预备营
             self.strike_idle = if go { 0 } else { self.strike_idle + 1 };
+            // 定额波次：记端炮战果，到条件就收兵算账
+            if WAVE && self.wave_on {
+                let now_ids: std::collections::HashSet<&str> = w.units.iter().filter(|u| u.faction != me && u.strength > 0.0).map(|u| u.id.as_str()).collect();
+                for (id, p) in self.seen_foe_art.iter() {
+                    if !now_ids.contains(id.as_str()) && mine.iter().any(|&i| hex_distance(w.units[i].pos, *p) <= 1) {
+                        self.wave_kills += 1;
+                    }
+                }
+                let now_str: f64 = mine_c.iter().map(|c| w.units[c.i()].strength).sum::<f64>()
+                    + self.org.members(24).iter().filter_map(|id| own_idx.get(id.as_str())).filter(|&&i| decided[i]).map(|&i| w.units[i].strength).sum::<f64>();
+                let alive = self.org.members(24).len();
+                let lost = self.wave_str0 - now_str;
+                let dead = self.wave_n.saturating_sub(alive);
+                if w.tick - self.wave_start >= WAVE_TICKS || self.strike_idle >= WAVE_IDLE || lost >= WAVE_LOSS * self.wave_str0 || dead >= WAVE_DEAD || self.posture != 1 {
+                    let cost = if self.wave_kills > 0 { lost / self.wave_kills as f64 } else { f64::MAX };
+                    if self.wave_kills >= 2 && cost <= WAVE_COST {
+                        self.wave_next = STRIKE_N;
+                        self.wave_cool = w.tick + 24;
+                    } else {
+                        self.wave_next = WAVE_N0;
+                        self.wave_cool = w.tick + if self.wave_kills >= 1 { WAVE_COOL / 2 } else { WAVE_COOL };
+                    }
+                    self.wave_on = false;
+                    for id in self.org.members(24).to_vec() {
+                        self.org.transfer(0, &id, 8);
+                    }
+                }
+            }
+            if WAVE {
+                self.seen_foe_art = w.units.iter().filter(|u| u.faction != me && u.strength > 0.0 && u.kind == UnitKind::Artillery).map(|u| (u.id.clone(), u.pos)).collect();
+            }
             if SURPLUS && self.strike_idle >= SURPLUS_RETURN && self.posture == 1 {
                 for id in self.org.members(24).to_vec() {
                     self.org.transfer(0, &id, 8);
@@ -1714,13 +1816,14 @@ impl Ai {
                 pairs.sort_unstable();
                 let mut used_m = vec![false; mine.len()];
                 for (_, mi, ti) in pairs {
-                    if used_m[mi] || load[ti] >= 3 {
+                    if used_m[mi] || load[ti] >= if WAVE { WAVE_PER_TGT } else { 3 } {
                         continue;
                     }
                     used_m[mi] = true;
                     load[ti] += 1;
                     assign.push((mi, ti));
                 }
+                let mut strike_claim: Vec<Axial> = Vec::new();
                 for (mi, ti) in assign {
                     let c = &mine_c[mi];
                     let i = c.i();
@@ -1733,9 +1836,10 @@ impl Ai {
                         let dest = t
                             .neighbors()
                             .into_iter()
-                            .filter(|&b| g.cell(b).is_some_and(|c| foe_cnt[c] == 0))
+                            .filter(|&b| g.cell(b).is_some_and(|c| foe_cnt[c] == 0) && !(WAVE && strike_claim.contains(&b)))
                             .min_by_key(|&b| (hex_distance(b, u.pos), b.q, b.r))
                             .unwrap_or(t);
+                        strike_claim.push(dest);
                         let dd = field_get(&mut fields, g, &foe_cnt, &zoc, &threat, dest);
                         let p2 = route(g, dd, u.pos);
                         l.go(w, c, &p2);
@@ -1974,7 +2078,7 @@ impl Ai {
                 let near = if is_guard {
                     let gun_pts: Vec<Axial> = gun_ids.iter().filter_map(|gid| own_idx.get(gid.as_str()).map(|&gi| w.units[gi].pos)).collect();
                     near.filter(|(d, tgt)| {
-                        *d <= reach && (*d <= GUARD_GUN_R || gun_pts.iter().any(|&gp| hex_distance(gp, *tgt) <= GUARD_GUN_R))
+                        *d <= reach && ((!GUARD_NEAR_GUN && *d <= GUARD_GUN_R) || (GUARD_NEAR_GUN && *d <= 1) || gun_pts.iter().any(|&gp| hex_distance(gp, *tgt) <= GUARD_GUN_R))
                     })
                 } else {
                     near.filter(|(d, _)| *d <= reach)
@@ -2489,7 +2593,7 @@ impl Ai {
             }
         }
         // 反炮兵突击营：缺编时师从预备营调最强的连补齐 STRIKE_N 个
-        while self.org.members(24).len() < STRIKE_N {
+        while self.org.members(24).len() < STRIKE_N && !(WAVE && self.posture == 1) {
             let res = self.org.members(8);
             let Some(id) = (0..res.len())
                 .filter(|&k| unit_of(&res[k]).is_some_and(|u| u.kind == UnitKind::Infantry))
