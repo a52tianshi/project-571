@@ -86,6 +86,14 @@ const SORTIE_DEPTH: i32 = 11;
 const HUNT_DEPTH: i32 = 0;
 /// 自动找敌时至少留在哨位上的比例。
 const HOLD_MIN: f64 = 0.5;
+/// 开局两道防线铺宽到大本营行 ±WIDE_HALF（防敌全宽压上包两翼）。
+/// 师部敌情判断：JUDGE_TICK 回合前，线前 RUSH_COLS 列内看到的敌兵力到 RUSH_MASS → 判敌全军急冲中路，
+/// 收拢中路：只留 ±NARROW_HALF 行的哨位，两翼的连撤回预备营做反冲击；到 JUDGE_TICK 没看到急冲 → 保持宽正面
+const JUDGE_TICK: i32 = 52;
+const RUSH_COLS: i32 = 10;
+const RUSH_MASS: f64 = 3000.0;
+const WIDE_HALF: i32 = 18;
+const NARROW_HALF: i32 = 6;
 
 fn casualties(atk: f64, def: f64) -> f64 {
     if atk <= 0.0 {
@@ -311,6 +319,10 @@ enum Policy {
     GunGuard,
     StrikeBattery,
     Assault,
+    /// 师：判明敌军没有急冲中路（稳步全宽压上）→ 展开两翼
+    WideFront,
+    /// 师：判明敌军全军急冲 → 收拢中路、留大预备队反冲击
+    CenterHold,
 }
 impl Policy {
     fn cn(self) -> &'static str {
@@ -327,6 +339,8 @@ impl Policy {
             Policy::GunGuard => "护炮",
             Policy::StrikeBattery => "反炮兵突击",
             Policy::Assault => "突击",
+            Policy::WideFront => "展开两翼",
+            Policy::CenterHold => "收拢中路",
         }
     }
 }
@@ -378,6 +392,8 @@ pub struct Ai {
     assault_ids: Vec<String>,
     assault_until: i32,
     assault_str0: f64,
+    /// 师部敌情判断：0 未判明 / 1 展开两翼 / 2 收拢中路
+    posture: i32,
     /// 步兵旅直属支援连（3 个，随时补口/侧击）
     line_support: Vec<String>,
     /// 三个扇区（北/中/南）是否已判明敌军集火 → 收拢进阵地
@@ -454,7 +470,7 @@ impl Ai {
 
         // ---- 两道防线：前沿 12 哨位（line_col 一行一个连）+ 第二线 12 哨位（线后 3 列、行错开 1 格）
         //      前沿被突破后第二线还在，敌人得再打穿一遍；预备营仍有 40+ 连，够排两道线。
-        let half = if w.rows >= 56 { 6 } else { w.rows / 3 }; // B: 前沿只留 12 个哨位当薄幕，其余进预备营做纵深/反冲击 // 小图(68x56)纵队太薄：48→32 个哨位，空出 16 连做预备/反冲击
+        let half = if w.rows >= 56 { WIDE_HALF } else { w.rows / 3 }; // B: 前沿只留 12 个哨位当薄幕，其余进预备营做纵深/反冲击 // 小图(68x56)纵队太薄：48→32 个哨位，空出 16 连做预备/反冲击
         let mut rows: Vec<i32> = Vec::new();
         for r in (hq_row - half).max(1)..=(hq_row + half - 1).min(w.rows - 2) {
             rows.push(r);
@@ -877,6 +893,41 @@ impl Ai {
                         );
                     }
                 }
+            }
+        }
+
+        // =============== 2.4 师部敌情判断：开局两翼铺宽；JUDGE_TICK 前见敌全军急冲 → 收拢中路，否则定为展开两翼 ===============
+        if self.posture == 0 && !self.slots.is_empty() {
+            let rush: f64 = w
+                .units
+                .iter()
+                .filter(|u| u.faction != me && u.strength > 0.0 && (axial_to_offset(u.pos).0 - self.line_col) * fwd <= RUSH_COLS)
+                .map(|u| u.strength)
+                .sum();
+            if rush >= RUSH_MASS {
+                self.posture = 2;
+                // 收拢中路：两翼哨位撤编，人回预备营
+                let (lo, hi) = (hq_row - NARROW_HALF, hq_row + NARROW_HALF);
+                let mut keep: Vec<Slot> = Vec::new();
+                for sl in self.slots.drain(..) {
+                    let r = axial_to_offset(sl.pos).1;
+                    if r >= lo && r <= hi + 1 {
+                        keep.push(sl);
+                    } else if let Some(id) = sl.owner {
+                        self.reserve.push(id);
+                    }
+                }
+                self.slots = keep;
+                self.refresh_org(w, me);
+            } else if w.tick >= JUDGE_TICK {
+                self.posture = 1;
+            }
+        }
+        if let Some(f) = self.forms.get_mut(0) {
+            match self.posture {
+                1 => f.policy = Policy::WideFront,
+                2 => f.policy = Policy::CenterHold,
+                _ => {}
             }
         }
 
