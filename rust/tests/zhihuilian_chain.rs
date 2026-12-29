@@ -30,3 +30,19 @@ fn chain_never_skips_levels() {
         assert_eq!(refused_in(foe, side, 700), 0, "对 {foe} 时编制表拒绝了越级操作");
     }
 }
+
+/// 骑兵单独编成师直属的骑兵营，不再拆进守哨位的步兵营
+#[test]
+fn cavalry_has_its_own_battalion() {
+    for side in [Faction::Blue, Faction::Red] {
+        let mut w = World::new_scaled_seeded(GameMode::Ext, Doctrine::Spearhead, Doctrine::Spearhead, 100, 1001, 10);
+        w.ai_external = true;
+        let mut b = brain_by_id("ai-指挥链").unwrap();
+        b.plan(&mut fogged_world(&w, side, 3), side);
+        let text = b.chain(&w).unwrap();
+        for line in text.lines().filter(|l| l.contains("｜连:") && !l.trim_start().starts_with("师 ")) {
+            let n = line.matches("-cav-").count();
+            assert_eq!(n, if line.contains("骑兵营") { 4 } else { 0 }, "{side:?}: {line}");
+        }
+    }
+}

@@ -1,6 +1,7 @@
 //! AI 擂台循环赛：每对 AI 各执蓝红打若干局（同一组种子，双方迷雾），多线程并行。
 //! 用法：cargo run --release --example lab_tournament -- [--games 3] [--size 100] [--max-ticks 2688]
 //!       [--players ai-claude,ai-gpt,ai-gemini,ai-hermes,encircle,spearhead,counter] [--focus ai-gpt]
+//! --seed0 N：种子从 N 开始（调参用一批种子，验收换一批没见过的）。
 //! --focus X：只打 X 参与的对局（自测用，快）。--no-variance：关掉伤害随机浮动（A/B 快筛用，每局只剩地图种子不同）。积分：胜 1、平 0.5、负 0。
 //! 输出：积分榜、两两胜负矩阵、每个 AI 每回合出招的平均耗时（预算 20 ms）。
 //! --first-to 4：抢四赛制。每对 AI 一轮打两局（主客场：各执一次蓝），一轮打完有一方赢满 4 局就结束，
@@ -109,6 +110,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let get = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
     let games: u64 = get("--games").and_then(|v| v.parse().ok()).unwrap_or(3);
+    let seed0: u64 = get("--seed0").and_then(|v| v.parse().ok()).unwrap_or(0);
     let size: i32 = get("--size").and_then(|v| v.parse().ok()).unwrap_or(100);
     let max_ticks: i32 = get("--max-ticks").and_then(|v| v.parse().ok()).unwrap_or(MATCH_MAX_TICKS);
     let players: Vec<String> = get("--players")
@@ -121,7 +123,7 @@ fn main() {
     let first_to: Option<usize> = get("--first-to").and_then(|v| v.parse().ok());
     let max_rounds: u64 = get("--max-rounds").and_then(|v| v.parse().ok()).unwrap_or(8);
     if let Some(n) = first_to {
-        return series_main(&players, focus.as_deref(), n, max_rounds, size, max_ticks, no_var);
+        return series_main(seed0, &players, focus.as_deref(), n, max_rounds, size, max_ticks, no_var);
     }
     let mut queue = Vec::new();
     for (i, a) in players.iter().enumerate() {
@@ -132,8 +134,8 @@ fn main() {
                 }
             }
             for s in 0..games {
-                queue.push(Game { blue: a.clone(), red: b.clone(), seed: s });
-                queue.push(Game { blue: b.clone(), red: a.clone(), seed: s });
+                queue.push(Game { blue: a.clone(), red: b.clone(), seed: seed0 + s });
+                queue.push(Game { blue: b.clone(), red: a.clone(), seed: seed0 + s });
             }
         }
     }
@@ -268,7 +270,7 @@ fn main() {
 }
 
 /// 抢 N 赛制：每对一轮主客场两局，打完一轮有人满 N 胜就停（最多 max_rounds 轮）。
-fn series_main(players: &[String], focus: Option<&str>, first_to: usize, max_rounds: u64, size: i32, max_ticks: i32, no_var: bool) {
+fn series_main(seed0: u64, players: &[String], focus: Option<&str>, first_to: usize, max_rounds: u64, size: i32, max_ticks: i32, no_var: bool) {
     let mut pairs: Vec<(String, String)> = Vec::new();
     for (i, a) in players.iter().enumerate() {
         for b in players.iter().skip(i + 1) {
@@ -294,7 +296,7 @@ fn series_main(players: &[String], focus: Option<&str>, first_to: usize, max_rou
                 let (mut wa, mut wb, mut dr, mut n) = (0usize, 0usize, 0usize, 0usize);
                 for round in 0..max_rounds {
                     for (blue, red) in [(&a, &b), (&b, &a)] {
-                        let o = play(&Game { blue: blue.clone(), red: red.clone(), seed: round }, size, max_ticks, no_var);
+                        let o = play(&Game { blue: blue.clone(), red: red.clone(), seed: seed0 + round }, size, max_ticks, no_var);
                         n += 1;
                         match o.winner {
                             Some(Faction::Blue) if blue == &a => wa += 1,
