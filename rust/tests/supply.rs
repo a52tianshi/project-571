@@ -400,3 +400,21 @@ fn idle_transports_do_not_shield_hq() {
     }
     assert!(entered, "3 个步兵连 60 回合攻不进只有运输队守的大本营");
 }
+
+/// 部队站在己方大本营或紧挨着的格子里，直接补满补给
+#[test]
+fn unit_resupplies_at_own_hq() {
+    let mut w = duel();
+    let hq = hq_blue(&w);
+    w.units.push(unit("on", Faction::Blue, hq));
+    w.units.push(unit("adj", Faction::Blue, hq.neighbors()[0]));
+    let (hc, hr) = axial_to_offset(hq);
+    w.units.push(unit("far", Faction::Blue, offset_to_axial(hc + 3, hr)));
+    for id in ["on", "adj", "far"] {
+        get_mut(&mut w, id).supply = 10.0;
+    }
+    w.advance();
+    assert_eq!(get(&w, "on").unwrap().supply, 100.0);
+    assert_eq!(get(&w, "adj").unwrap().supply, 100.0);
+    assert!(get(&w, "far").unwrap().supply < 11.0);
+}

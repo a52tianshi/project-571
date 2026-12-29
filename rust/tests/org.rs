@@ -250,3 +250,34 @@ fn org_is_clamped_to_cap() {
     w.advance();
     assert_eq!(get(&w, "c").unwrap().morale, INFANTRY.max_morale);
 }
+
+/// 溃退的连撤到安全处也不停，一直往己方大本营跑
+#[test]
+fn routing_unit_keeps_running_to_hq() {
+    let mut w = duel();
+    let c = offset_to_axial(40, 30);
+    w.units.push(unit("b", Faction::Blue, c));
+    get_mut(&mut w, "b").morale = 0.0;
+    w.routing.insert("b".into());
+    w.advance();
+    let hq = headquarters(w.cols, w.rows, Faction::Blue);
+    let b = get(&w, "b").unwrap();
+    assert_eq!(b.path.last(), Some(&hq), "安全处的溃退连也该继续往大本营跑");
+}
+
+/// 溃退的连移动速度是原来的 1.5 倍：步兵 4 回合走 3 格（平时 2 格）
+#[test]
+fn routing_moves_one_and_a_half_times_faster() {
+    let mut w = duel();
+    let c = offset_to_axial(40, 30);
+    w.units.push(unit("b", Faction::Blue, c));
+    get_mut(&mut w, "b").morale = 0.0;
+    w.routing.insert("b".into());
+    for _ in 0..4 {
+        w.advance();
+    }
+    assert_eq!(hex_distance(get(&w, "b").unwrap().pos, c), 3);
+    assert_eq!(rout_speed(UnitKind::Artillery, 1), 3);
+    assert_eq!(rout_speed(UnitKind::Infantry, 1) + rout_speed(UnitKind::Infantry, 2), 9);
+    assert_eq!(rout_speed(UnitKind::Cavalry, 1), HEX_MOVE_COST);
+}

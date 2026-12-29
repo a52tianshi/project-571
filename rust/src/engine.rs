@@ -239,6 +239,12 @@ pub fn is_combat(kind: UnitKind) -> bool {
     kind != UnitKind::Transport
 }
 
+/// 溃退时的行军速度：原来的 1.5 倍（步兵 4、5 交替，炮兵 3），但一回合最多走 1 格（不超过 HEX_MOVE_COST）。
+pub fn rout_speed(kind: UnitKind, tick: i32) -> i32 {
+    let base = tpl(kind).speed;
+    ((base * 3 + if tick % 2 == 0 { 1 } else { 0 }) / 2).min(HEX_MOVE_COST)
+}
+
 /// 这一回合的行军速度：运输队奇数回合 4、偶数回合 5（平均 4.5 = 步兵 1.5 倍），其他兵种按模板。
 pub fn move_speed(kind: UnitKind, tick: i32) -> i32 {
     if kind == UnitKind::Transport {
@@ -2017,7 +2023,23 @@ impl World {
     fn set_rout_path(&mut self, i: usize, dist: &[i32]) -> Option<String> {
         match self.rout_path(i, dist) {
             None => Some(self.give_up(i)),
-            Some(p) => {
+            Some(escape) => {
+                // 有退路就一直往己方大本营跑（撤到安全处也不停）：先按退路脱离接触，脱离后直奔大本营
+                let (pos, faction) = (self.units[i].pos, self.units[i].faction);
+                let hq = headquarters(self.cols, self.rows, faction);
+                let p = if !escape.is_empty() {
+                    escape
+                } else if pos == hq {
+                    Vec::new()
+                } else if self.units[i].path.last() == Some(&hq) && !self.units[i].path.iter().any(|&a| self.faction_count_at(a, faction.enemy()) > 0) {
+                    self.units[i].path.clone()
+                } else {
+                    let mut p = self.find_route(pos, faction, hq);
+                    if let Some(k) = p.iter().position(|&a| self.faction_count_at(a, faction.enemy()) > 0) {
+                        p.truncate(k);
+                    }
+                    p
+                };
                 let u = &mut self.units[i];
                 if u.path.first() != p.first() {
                     u.move_progress = 0;
@@ -2248,6 +2270,13 @@ impl World {
                 SupplyState::Rest
             };
             u.supply = f64::max(0.0, u.supply - supply_use_per_hour(u.kind, st) * hours);
+        }
+        // 大本营是无限仓库：站在己方大本营或紧挨着的格子里，直接补满
+        let hqs = [headquarters(self.cols, self.rows, Faction::Blue), headquarters(self.cols, self.rows, Faction::Red)];
+        for u in self.units.iter_mut().filter(|u| u.strength > 0.0 && is_combat(u.kind)) {
+            if hex_distance(u.pos, hqs[if u.faction == Faction::Blue { 0 } else { 1 }]) <= 1 {
+                u.supply = tpl(u.kind).max_supply;
+            }
         }
     }
 
@@ -2951,7 +2980,7 @@ impl World {
             let u = &mut self.units[i];
             u.move_required = cost;
             // 炮火压制、展开步兵的火力：减速而不钉死（步兵 3→2，炮兵 2→1）
-            let speed = move_speed(kind, self.tick);
+            let speed = if self.routing.contains(&u.id) { rout_speed(kind, self.tick) } else { move_speed(kind, self.tick) };
             u.move_progress += if suppressed[i] || slowed[i] { speed - 1 } else { speed };
             if u.move_progress >= cost {
                 moves.push((i, next, grid_cell(next, self.cols, self.rows)));
@@ -2966,7 +2995,7 @@ impl World {
         for (i, next, cell) in moves {
             let faction = self.units[i].faction;
             if claim.get(&cell).copied() == Some(3) {
-                let speed = move_speed(self.units[i].kind, self.tick);
+                let speed = if self.routing.contains(&self.units[i].id) { rout_speed(self.units[i].kind, self.tick) } else { move_speed(self.units[i].kind, self.tick) };
                 self.units[i].move_progress = self.units[i].move_required - speed;
                 continue;
             }
