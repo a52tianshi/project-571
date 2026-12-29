@@ -43,6 +43,18 @@ fn rules_doc_matches_constants() {
         ("ROUT_RETURN_FIRE", ROUT_RETURN_FIRE),
         ("ROUT_SAFE", ROUT_SAFE as f64),
         ("ROUT_SEARCH", ROUT_SEARCH as f64),
+        ("CAVALRY.speed", CAVALRY.speed as f64),
+        ("CAVALRY.max_supply", CAVALRY.max_supply),
+        ("TRANSPORT.speed", TRANSPORT.speed as f64),
+        ("TRANSPORT.defense", TRANSPORT.defense),
+        ("TRANSPORT.max_supply", TRANSPORT.max_supply),
+        ("INFANTRY.max_supply", INFANTRY.max_supply),
+        ("ARTILLERY.max_supply", ARTILLERY.max_supply),
+        ("SUPPLY_FULL_ATTACK", SUPPLY_FULL_ATTACK),
+        ("SUPPLY_MIN_ATTACK", SUPPLY_MIN_ATTACK),
+        ("TRANSPORT_FLEE_RANGE", TRANSPORT_FLEE_RANGE as f64),
+        ("TRANSPORT_MIN_NEED", TRANSPORT_MIN_NEED),
+        ("SUPPLY_SCOUT_RANGE", SUPPLY_SCOUT_RANGE as f64),
     ];
     let mut seen = 0;
     for line in body.lines() {
