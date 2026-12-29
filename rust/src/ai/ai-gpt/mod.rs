@@ -167,6 +167,10 @@ fn ratio(u: &Unit) -> f64 {
     (u.strength / tpl(u.kind).max_strength).max(0.25)
 }
 
+fn logistics(u: &Unit) -> f64 {
+    supply_factor(u.supply, tpl(u.kind).max_supply)
+}
+
 fn trench(u: &Unit, dug: &[i32; 6], from: Axial) -> i32 {
     if u.entrench > 0 {
         hex_dir_toward(u.pos, from).map_or(0, |d| trench_from(dug, d))
@@ -207,11 +211,17 @@ impl<'a> Front<'a> {
         for (i, u) in w.units.iter().enumerate().filter(|(_, u)| u.strength > 0.0) {
             let c = f.location[i];
             if u.faction == me {
+                if !is_combat(u.kind) {
+                    continue;
+                }
                 f.cells[c].friends += 1;
-                if u.kind == UnitKind::Infantry {
-                    f.infantry.push(i);
-                } else {
-                    f.guns.push(i);
+                if w.is_routing(&u.id) {
+                    continue;
+                }
+                match u.kind {
+                    UnitKind::Infantry | UnitKind::Cavalry => f.infantry.push(i),
+                    UnitKind::Artillery => f.guns.push(i),
+                    UnitKind::Transport => {}
                 }
             } else {
                 if f.cells[c].foes.is_empty() {
@@ -220,8 +230,10 @@ impl<'a> Front<'a> {
                 }
                 f.cells[c].foes.push(i);
                 if u.kind == UnitKind::Artillery {
-                    f.cells[c].enemy_guns += ratio(u);
-                } else {
+                    if !w.is_routing(&u.id) {
+                        f.cells[c].enemy_guns += ratio(u) * logistics(u);
+                    }
+                } else if is_combat(u.kind) && !w.is_routing(&u.id) {
                     f.cells[c].enemy_inf += ratio(u);
                     if u.deployed() {
                         for &n in board.neighbors[c].iter().flatten() {
@@ -249,7 +261,9 @@ impl<'a> Front<'a> {
             }
             let home = board.distance(c, board.home);
             let depth = board.depth[c] - board.depth[board.home];
-            f.priority[c] = if c == board.home {
+            f.priority[c] = if !f.cells[c].foes.iter().any(|&i| is_combat(w.units[i].kind)) {
+                0.0
+            } else if c == board.home {
                 52.0
             } else if home <= 13 {
                 28.0 - f64::from(home) * 0.8
@@ -382,10 +396,19 @@ impl<'a> Front<'a> {
 
     fn mark_vision(&mut self) {
         let mut observers = self
-            .infantry
+            .w
+            .units
             .iter()
-            .chain(&self.guns)
-            .map(|&i| self.location[i])
+            .zip(&self.location)
+            .filter(|(u, _)| {
+                u.faction
+                    == if self.board.blue {
+                        Faction::Blue
+                    } else {
+                        Faction::Red
+                    }
+            })
+            .map(|(_, &cell)| cell)
             .collect::<Vec<_>>();
         observers.sort_unstable();
         observers.dedup();
@@ -412,11 +435,19 @@ impl<'a> Front<'a> {
             }
             let (weight, horizon) = if e.kind == UnitKind::Artillery {
                 (5.2, 16.0)
+            } else if e.kind == UnitKind::Transport {
+                (0.38, 13.0)
             } else {
                 (1.0, 13.0)
             };
             let projected = amount * horizon;
-            let completion = (self.damage[j] * horizon / e.strength).min(1.0);
+            let completion = (self.damage[j] * horizon
+                / if is_combat(e.kind) {
+                    e.morale.max(1.0)
+                } else {
+                    e.strength
+                })
+            .min(1.0);
             value += weight
                 * (amount.min(left) * (1.0 + 0.8 * completion)
                     + 0.27 * amount * (projected / left.max(0.2)).min(2.0));
@@ -440,7 +471,10 @@ impl<'a> Front<'a> {
 
     fn assault_groups(&self, locked: &[bool]) -> Vec<Vec<usize>> {
         let mut groups = vec![Vec::new(); self.hostile.len()];
-        for &i in self.infantry.iter().filter(|&&i| !locked[i]) {
+        for &i in self.infantry.iter().filter(|&&i| {
+            !locked[i]
+                && self.w.units[i].morale >= ORG_ATTACK_MIN_FRAC * org_max(self.w.units[i].kind)
+        }) {
             for &n in self.board.neighbors[self.location[i]].iter().flatten() {
                 if let Some(target) = self.cells[n].hostile_index {
                     groups[target].push(i);
@@ -453,11 +487,11 @@ impl<'a> Front<'a> {
     fn melee(&self, target: usize, units: &[usize]) -> (f64, f64) {
         let defenders = &self.cells[target].foes;
         let remaining = |j: usize| self.w.units[j].strength - self.damage[j];
-        let Some(lead) = defenders
-            .iter()
-            .copied()
-            .max_by(|&a, &b| remaining(a).total_cmp(&remaining(b)))
-        else {
+        let Some(lead) = defenders.iter().copied().max_by(|&a, &b| {
+            is_combat(self.w.units[a].kind)
+                .cmp(&is_combat(self.w.units[b].kind))
+                .then_with(|| remaining(a).total_cmp(&remaining(b)))
+        }) else {
             return (0.0, 0.0);
         };
         if remaining(lead) <= 0.0 {
@@ -472,7 +506,10 @@ impl<'a> Front<'a> {
             directions[dir] = true;
         }
         let flank = 0.8 + 0.2 * directions.into_iter().filter(|&d| d).count() as f64;
-        let alive = defenders.iter().filter(|&&j| remaining(j) > 0.0).count();
+        let alive = defenders
+            .iter()
+            .filter(|&&j| remaining(j) > 0.0 && is_combat(self.w.units[j].kind))
+            .count();
         let suppression = if self.shot_count[target] > 0 {
             SUPPRESSED_RETURN_FIRE
         } else {
@@ -488,13 +525,23 @@ impl<'a> Front<'a> {
             let u = &self.w.units[i];
             let atk = INFANTRY.attack
                 * ratio(u)
+                * logistics(u)
                 * stack_attack_efficiency(self.cells[self.location[i]].friends);
             dealt += damage(atk * flank, defense) * entrench_factor(trench(enemy, &dug, u.pos));
             let own_defense = INFANTRY.defense * ratio(u);
             for &j in defenders {
-                if remaining(j) > 0.0 {
-                    let t = tpl(self.w.units[j].kind);
-                    let atk = t.attack * (remaining(j) / t.max_strength).max(0.25);
+                let defender = &self.w.units[j];
+                if remaining(j) > 0.0 && is_combat(defender.kind) {
+                    let t = tpl(defender.kind);
+                    let routed = if self.w.is_routing(&defender.id) {
+                        ROUT_RETURN_FIRE
+                    } else {
+                        1.0
+                    };
+                    let atk = t.attack
+                        * (remaining(j) / t.max_strength).max(0.25)
+                        * logistics(defender)
+                        * routed;
                     received += damage(atk * counter_factor, own_defense);
                 }
             }
@@ -567,8 +614,8 @@ impl Ai {
             let distance = b.distance(b.home, c);
             let behind = b.depth[c] <= b.depth[b.home] + 25;
             let flank = (b.row[c] - b.row[b.home]).abs() >= b.rows / 4;
-            if distance <= 20 || behind && flank && distance <= 38 {
-                let mass = f.cells[c].enemy_inf + 0.8 * f.cells[c].enemy_guns;
+            let mass = f.cells[c].enemy_inf + 0.8 * f.cells[c].enemy_guns;
+            if mass > 0.0 && (distance <= 20 || behind && flank && distance <= 38) {
                 strength += mass * if distance <= 20 { 1.0 } else { 0.48 };
                 f.priority[c] = f.priority[c].max(12.0 + f64::from((26 - distance).max(0)) * 0.78);
                 close |= distance <= 13;
@@ -753,6 +800,10 @@ impl Ai {
         let mut support = Vec::new();
         for target in enemies {
             let e = &f.cells[target];
+            let transports_only = e.foes.iter().all(|&i| !is_combat(f.w.units[i].kind));
+            if transports_only && e.cover < 0.65 && target != b.objective {
+                continue;
+            }
             let close = e.cover >= 0.65;
             let importance = f.priority[target]
                 + 6.0 * e.enemy_guns.min(2.0)
@@ -769,7 +820,7 @@ impl Ai {
                     .map(|&i| trench(&f.w.units[i], &f.w.tiles[target].dug, b.positions[n]))
                     .max()
                     .unwrap_or(0);
-                let base = 22.0 + importance
+                let base = if transports_only { 9.0 } else { 22.0 } + importance
                     - 2.4 * danger
                     - 0.7 * e.shell
                     - 2.5 * f64::from(load[n])
@@ -996,7 +1047,12 @@ impl Ai {
                     value += 15.0;
                 }
                 if combat {
-                    value += 5.0 * ratio(&f.w.units[i]) - 0.6 * f.cells[slot.cell].shell;
+                    let u = &f.w.units[i];
+                    value += 5.0 * ratio(u) + 0.22 * u.morale + 2.0 * logistics(u)
+                        - 0.6 * f.cells[slot.cell].shell;
+                    if u.kind == UnitKind::Cavalry {
+                        value += 0.35 * f64::from(d);
+                    }
                 }
                 candidates.push(((100.0 * value) as i32, Reverse(k), Reverse(s)));
             }
@@ -1178,8 +1234,10 @@ impl Ai {
             let c = f.location[i];
             let u = &f.w.units[i];
             let goal = goals.get(&u.id).copied().unwrap_or(c);
-            let atk =
-                ARTILLERY.attack * ratio(u).max(0.30) * stack_attack_efficiency(f.cells[c].friends);
+            let atk = ARTILLERY.attack
+                * ratio(u).max(0.30)
+                * logistics(u)
+                * stack_attack_efficiency(f.cells[c].friends);
             let mut target = None;
             let mut best = 0.0;
             for &n in &f.hostile {

@@ -10,7 +10,10 @@
 //!   所以任何编队都没法给不归自己直接指挥的连下命令。
 //! - 每回合的命令只能经 [`Leaf`] 写进 [`Orders`]，最后由 [`Orders::into_vec`] 交给游戏。
 
-use crate::engine::{Axial, Order, Unit, World};
+use crate::engine::{is_combat, tpl, Axial, Order, Unit, UnitKind, World};
+
+/// 组织度低于上限的这个比例就不再主动发起近战（只守不攻）
+pub const ATTACK_ORG: f64 = 0.5;
 use std::collections::HashMap;
 
 /// 编队编号（Ai::forms 的下标）
@@ -184,10 +187,32 @@ impl<'a> Leaf<'a> {
         c.f == self.f
     }
 
+    /// 能不能给这个连下令：溃退中的连引擎接管、运输队不受令，都不发
+    fn can(&self, w: &World, c: &Co) -> bool {
+        let u = &w.units[c.i];
+        self.mine(c) && is_combat(u.kind) && !w.is_routing(&u.id)
+    }
+
+    /// 组织度够不够主动发起近战（不够就改为原地固守）
+    fn fit(w: &World, c: &Co) -> bool {
+        let u = &w.units[c.i];
+        let m = tpl(u.kind).max_morale;
+        m <= 0.0 || u.morale >= ATTACK_ORG * m
+    }
+
+    /// 这一步是不是走进敌占格（= 发起近战）
+    fn hostile(w: &World, c: &Co, to: Axial) -> bool {
+        let me = w.units[c.i].faction;
+        w.units.iter().any(|e| e.faction != me && e.strength > 0.0 && e.pos == to && is_combat(e.kind))
+    }
+
     /// 沿路线行军（路线为空或与现有路线相同则不发）
     pub fn go(&mut self, w: &World, c: &Co, path: &[Axial]) {
-        if !self.mine(c) || path.is_empty() {
+        if !self.can(w, c) || path.is_empty() {
             return;
+        }
+        if !Self::fit(w, c) && Self::hostile(w, c, path[0]) {
+            return self.hold(w, c);
         }
         let u: &Unit = &w.units[c.i];
         if u.path.as_slice() == path {
@@ -198,7 +223,7 @@ impl<'a> Leaf<'a> {
 
     /// 原地固守（清掉行军和炮击）
     pub fn hold(&mut self, w: &World, c: &Co) {
-        if !self.mine(c) {
+        if !self.can(w, c) {
             return;
         }
         let u = &w.units[c.i];
@@ -209,8 +234,11 @@ impl<'a> Leaf<'a> {
 
     /// 打相邻格
     pub fn attack(&mut self, w: &World, c: &Co, target: Axial) {
-        if !self.mine(c) {
+        if !self.can(w, c) {
             return;
+        }
+        if !Self::fit(w, c) && Self::hostile(w, c, target) {
+            return self.hold(w, c);
         }
         let u = &w.units[c.i];
         if u.path.len() != 1 || u.path[0] != target || u.bombard_target.is_some() {
@@ -220,8 +248,11 @@ impl<'a> Leaf<'a> {
 
     /// 走一步（不比较现有路线，原样下发）
     pub fn step(&mut self, w: &World, c: &Co, to: Axial) {
-        if !self.mine(c) {
+        if !self.can(w, c) {
             return;
+        }
+        if !Self::fit(w, c) && Self::hostile(w, c, to) {
+            return self.hold(w, c);
         }
         let u = &w.units[c.i];
         if u.path.len() != 1 || u.path[0] != to {
@@ -231,7 +262,7 @@ impl<'a> Leaf<'a> {
 
     /// 炮击
     pub fn bombard(&mut self, w: &World, c: &Co, target: Axial) {
-        if !self.mine(c) {
+        if !self.can(w, c) || w.units[c.i].kind != UnitKind::Artillery {
             return;
         }
         let u = &w.units[c.i];

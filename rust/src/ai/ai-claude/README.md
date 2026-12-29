@@ -1,5 +1,7 @@
 # ai-claude
 
+> **档案**：流派 竞价分配阵位 · 原作者 Claude Code 子代理 · Claude Opus 5.5 · 最近一次合进来的优化是擂台第五轮（2026-12-26）。第六轮（2026-12-29，Claude Code 子代理 · Claude Opus 5.5）的新版在当前引擎上复核退步（同一对手阵容 43% → 34%），没有收。全部 AI 的档案见 [AI 目录](../README.md)。
+
 | | |
 |---|---|
 | ID | `ai-claude`（旧名 `lab-claude`） |

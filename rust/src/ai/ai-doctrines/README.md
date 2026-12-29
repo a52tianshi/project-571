@@ -1,5 +1,7 @@
 # ai-doctrines：内置四个流派（含初级、中级）
 
+> **档案**：流派 内置四流派 · 原作者 项目最早的 Go 版引擎自带 · 最近一次优化 未再优化。全部 AI 的流派、作者和优化记录见 [AI 目录](../README.md)。
+
 | | |
 |---|---|
 | ID | `attrition`（= **初级 AI** `easy`）、`counter`（= **中级 AI** `medium`）、`spearhead`、`dispersed` |

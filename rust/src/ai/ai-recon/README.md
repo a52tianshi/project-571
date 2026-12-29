@@ -1,5 +1,7 @@
 # ai-recon：侦察集中
 
+> **档案**：流派 侦察集中 · 原作者 Claude Code · Claude Opus 5.5 · 最近一次优化 —。全部 AI 的流派、作者和优化记录见 [AI 目录](../README.md)。
+
 | | |
 |---|---|
 | ID | `recon` |

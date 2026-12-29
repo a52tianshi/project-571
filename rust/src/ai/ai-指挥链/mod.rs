@@ -35,7 +35,7 @@ const MOP_N: usize = 1;
 const DELAY_N: usize = 2;
 /// 炮位离一线几列：有敌炮可打时前出到 GUN_BACK_FWD 列，否则退到 GUN_BACK_REAR 列
 const GUN_BACK_FWD: i32 = 6;
-const GUN_BACK_REAR: i32 = 9;
+const GUN_BACK_REAR: i32 = 6;
 /// 团属炮：开局把前 12 门炮（按行从北到南）编给四个团、每团 3 门，由团指挥，站在本团防区中段后方；其余归炮兵群
 const REG_GUNS: bool = false;
 /// 盯人：师把贴近我方一线（线前 0..=MARK_AHEAD 列）的敌连按行分给负责那段的团，团再分给离它最近的营；
@@ -97,7 +97,9 @@ const LEDGER_PAUSE: i32 = 240;
 const STRIKE_SPREAD: bool = true;
 /// 【会诊二 2】逐门反炮兵：展开两翼时，炮打不到全群反炮兵目标、本来要打步兵，但射程内有（还没被打够的）敌炮 → 改打那门炮；
 /// 步兵目标是 hot / 突破口 / 大本营 13 格内威胁的照打步兵
-const PER_GUN_CB: bool = false;
+const PER_GUN_CB: bool = true;
+/// 反炮兵目标的粘滞加分（原 1000：粘在只有 1 门炮够得着的目标上，别的炮全去打步兵）
+const ART_STICK: f64 = 15.0;
 /// 【会诊二 3】炮不叠格：撤退防叠（GUN_RETREAT_SPREAD）+ 叠格的炮不享受「炮位 2 格内不挪窝」
 const GUN_UNSTACK: bool = false;
 /// 【会诊二 4】收官按状态：END_TICK 回合后、敌全军 ≤ END_FOE 连、我大本营 20 格内连续 END_QUIET 回合无敌 → 提前总攻
@@ -2320,13 +2322,7 @@ impl Ai {
                 let near_line = (col - self.line_col).abs();
                 let mut sc = reach as f64 * 5.0 + art_str * 3.0 - near_line as f64;
                 if self.art_target == Some(epos) {
-                    sc += 1000.0; // 粘住上一回合的反炮兵目标
-                }
-                if std::env::var("DS_ART_DBG").is_ok() && w.tick % 50 == 0 {
-                    eprintln!(
-                        "[dbg t{}] art cell {:?} art_str={:.0} reach={} near_line={} sc={:.0}",
-                        w.tick, axial_to_offset(epos), art_str, reach, near_line, sc
-                    );
+                    sc += ART_STICK; // 粘住上一回合的反炮兵目标
                 }
                 if cand.is_none_or(|(b, _)| sc > b) {
                     cand = Some((sc, epos));
@@ -2485,22 +2481,12 @@ impl Ai {
             // 逐门反炮兵：本来要打步兵、射程内又有没打够的敌炮 → 打炮（紧急步兵目标除外）
             let best = match (best, best_art) {
                 (Some((_, t)), Some((sa, ta)))
-                    if PER_GUN_CB && self.posture == 1 && !self.all_out && t != ta && !urgent.contains(&t) && !g.cell(t).is_some_and(|c| foe_units.get(&c).is_some_and(|v| v.iter().any(|&k| w.units[k].kind == UnitKind::Artillery))) =>
+                    if PER_GUN_CB && !self.all_out && t != ta && hex_distance(t, my_hq) > 3 && !g.cell(t).is_some_and(|c| foe_units.get(&c).is_some_and(|v| v.iter().any(|&k| w.units[k].kind == UnitKind::Artillery))) =>
                 {
                     Some((sa, ta))
                 }
                 (b, _) => b,
             };
-            if std::env::var("DS_ART_DBG").is_ok() && w.tick % 50 == 0 {
-                if let Some((_, t)) = best {
-                    eprintln!(
-                        "[dbg t{}] gun {} pos {:?} -> target {:?} art_focus={:?}",
-                        w.tick, u.id, axial_to_offset(u.pos), axial_to_offset(t), art_focus.map(axial_to_offset)
-                    );
-                } else {
-                    eprintln!("[dbg t{}] gun {} pos {:?} -> none art_focus={:?}", w.tick, u.id, axial_to_offset(u.pos), art_focus.map(axial_to_offset));
-                }
-            }
             if let Some((_, target)) = best {
                 *bombarded.entry(target).or_default() += 1;
                 let ec = g.cell(target).unwrap();
@@ -2579,7 +2565,7 @@ impl Ai {
 
         self.set_state(9, if any_bombard { State::Support } else { State::FirePrep }, w.tick);
 
-        // 指挥链快照（调试/回放用）：设了 DS_CHAIN_FILE 就每 8 回合把整棵树写进文件
+        // 指挥链快照（回放用，桌面客户端的指挥链面板读它）：设了 DS_CHAIN_FILE 就每 8 回合把整棵树写进文件
         if w.tick % 8 == 0 {
             if let Ok(path) = std::env::var("DS_CHAIN_FILE") {
                 if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {

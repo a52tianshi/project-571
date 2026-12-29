@@ -1,4 +1,4 @@
-//! AI 擂台：四个大模型各写一个 AI，互相对战、各自改进。一个 AI 一个文件夹（`ai-<名字>/`），
+//! AI 擂台：几个大模型（Claude / GPT / Gemini / DeepSeek）各写各的 AI，互相对战、各自改进；每个 AI 的流派、作者和优化记录见同目录 README.md。一个 AI 一个文件夹（`ai-<名字>/`），
 //! 里面 `mod.rs` 是代码、`README.md` 是说明（谁写的、打法、成绩）。
 //!
 //! | ID | 写它的模型 | 文件夹 |
@@ -7,7 +7,7 @@
 //! | `ai-gpt` | gpt-6.2-sol | `ai-gpt/` |
 //! | `ai-gemini` | Gemini 4 Carbon | `ai-gemini/` |
 //! | `ai-hermes` | DeepSeek V4.1 Flash（Hermes Agent） | `ai-hermes/` |
-//! | `ai-指挥链` | DeepSeek-V4.1-Flash | `ai-指挥链/` |
+//! | `ai-指挥链` | DeepSeek-V4.1-Flash（之后由 Claude Opus 5.5 优化） | `ai-指挥链/` |
 //! | `ai-炮台` | Claude Opus 5.5（用户出的打法：护卫炮团 + 骚扰队） | `ai-炮台/` |
 //!
 //! 旧 ID `lab-claude` / `lab-gpt` / `lab-gemini` / `lab-hermes` 仍然认。比赛：`examples/lab_tournament.rs`。
@@ -18,7 +18,7 @@ pub mod encircle;
 pub mod recon;
 // 四个流派（含初级、中级）在 ai-doctrines/，作为 engine 的子模块编译，见 engine.rs
 
-// ---- 擂台选手（四个大模型各写一个）
+// ---- 擂台选手（各大模型各写一个，外加用户出打法的 ai-炮台）
 #[path = "ai-claude/mod.rs"]
 pub mod claude;
 #[path = "ai-gemini/mod.rs"]

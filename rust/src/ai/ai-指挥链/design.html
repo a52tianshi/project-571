@@ -63,7 +63,7 @@
 <div class="card"><b>换编 / 整编（每 12 回合）</b><br>refresh_org：各建制的连刷新为活着的；哨位按行序切 4 团、每团切 3 营（各 4 连），每营挂 1 门团属炮；侦察营各 3 连；预备营 = 其余活步兵连。<br>整编：步兵 &lt;45 连 → 隔行守（2 行 1 连，空出哨位连进预备营）；&lt;30 连 → 3 行 1 连。</div>
 <div class="card"><b>迷雾记忆</b><br>只吃 <code>plan()</code> 传入的迷雾局面；记住 60 回合内见过的敌军位置/兵力用于威胁判断。</div>
 <div class="card"><b>总攻 AllOut</b><br>tick ≥1200、可见敌 ≤4 连、我方强度 ≥1100 且步兵 ≥8、≥5 倍可见敌 → 取消哨位全军压向敌大本营；炮兵对敌大本营 3 格内目标 +40 分。</div>
-<div class="card"><b>指挥链导出</b><br>环境变量 <code>DS_CHAIN_FILE=&lt;路径&gt;</code> 时每 8 回合把整棵 Formation 树追加写入；回放 HTML 侧栏 / 桌面客户端侧栏（读 <code>&lt;复盘&gt;.chain.txt</code>）显示。</div>
+<div class="card"><b>指挥链导出</b>（2026-12-29 已移除：擂台规则不许用 std::env / std::fs；<code>chain_report(w)</code> 仍可由调用方取用）<br>原先环境变量 <code>DS_CHAIN_FILE=&lt;路径&gt;</code> 时每 8 回合把整棵 Formation 树追加写入；回放 HTML 侧栏 / 桌面客户端侧栏（读 <code>&lt;复盘&gt;.chain.txt</code>）显示。</div>
 </div>
 
 <h2>5. 实测记录（11 家两两，每对每边 7 局 = 140 局，2026-12-26）</h2>

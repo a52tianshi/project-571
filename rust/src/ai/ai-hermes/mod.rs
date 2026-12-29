@@ -1,33 +1,33 @@
-//! AI 擂台选手「Hermes」（id: `ai-hermes`）第四轮（小地图 68×56）：统一竞价调度 + 多方向合击 + 端炮 + 炮火压制。
+//! AI 擂台选手「Hermes」（id: `ai-hermes`）。
 //! 只用 `plan()` 传进来的（迷雾还原的）局面，不看任何隐藏信息。
 //!
-//! 这一轮的规则（`docs/rules.md` 4.3）把近战改成了三件事，整套打法就是照着这三件事设计的：
+//! 新规则（组织度 4.5 + 补给/骑兵/运输队 4.6）下的适配：
+//! 1. **兵种分类修正**：以前“不是步兵就归炮兵”，会把骑兵派去炮击、给运输队下命令（全被拒收）。
+//!    现在 步兵+骑兵 → 近战编组（骑兵当快步兵，速度 6 每回合 1 格），只有炮兵吃炮击命令，
+//!    **运输队一律不下命令**（引擎自动调度），也不计入堆叠/威胁/友军掩护。
+//! 2. **溃退 / 低组织度**：`World::is_routing(id)` 的连不下命令、不进战斗编组；组织度低于上限 30%
+//!    （引擎不让发起近战）的连排进 `resting`，撤到 8 格内最近的「4 格内无敌军」的格子休整，
+//!    组织度回到 30% 以上自动归队。实测「原地待命」明显更差（62% vs 83%），必须后撤。
+//! 3. **补给进估算**：`supply_factor` 乘进近战攻方/守方反击和炮兵火力；补给<50% 攻击打折，
+//!    敌方运输队不计入 `enemy_inf`（它是 4 防的软目标，也不是威胁）。近战主守军只在战斗单位里挑。
+//! 4. **失联搜索**：第 1000 回合后若既看不到敌方战斗单位也没有 48 回合内的情报，全军按 12 格网格
+//!    撒出去搜索（专治残敌躲角落拖到 3000 回合和局）；情报记忆不再记录运输队；我军少于 5 个连时
+//!    不再留大本营守备（原来最后一个连会被锁死在老家）。
 //!
-//! 1. **守军反击按攻方连数平分、每个攻方各算一份** → 围上去的人越多，每个攻方挨得越少；
-//!    多一个方向还多 +20% 攻击。所以近战估算按“每个攻方连各自一份、对主守军防御（用本回合炮击后的残血）、
-//!    按自己那一面算工事（含炮击拆掉的壕），守军反击除以攻方连数再乘 1.37”逐项复刻，
-//!    只有杀伤/损失比过线（`RATIO`，1.60）的仗才打；已经咬住的续战按 1.45 略微放宽，别松手。
-//! 2. **攻方反击 ×1.37、被压制的守军反击减半** → 炮火先压制再上步兵。炮兵目标会把“这格守军还有没有
-//!    反击能力”算进去（首轮炮压制才值钱），步兵估算里也用 `shot_count` 判断目标这回合是否已被压制；
-//!    这个回合就要压上去的格子，额外值一门压制炮（`assault_support`）。
-//! 3. **攻防方（先手）** → 先动手的一方把对方压成守方（守方不能走、不能主动进攻）。所以只要
-//!    算得过来就抢先咬住，不留在原地被对面先手钉死。
+//! 第 4 轮（旧规则）的核心没变：`RATIO`=1.60 只有杀伤/损失比过线的仗才打（1.45/1.40 在无随机浮动
+//! 屏幕里更亮眼，但带随机浮动的正式赛掉点，仍固定 1.60）；炮兵端炮优先（敌炮权重 8.5）、贴着友军
+//! 站（cover ×1.6）、大本营刺猬阵 + 隔行战线 + 双翼钳击；近战估算按规则 4.3 逐项复刻，含炮击拆壕、
+//! 压制减半、夹击 +20%、反击按攻方连数平摊 ×1.37。曾试过给敌运输队加炮兵目标权重（-13%）、
+//! 炮火省弹（-4%）、骑兵专截运输队（-4%）、提前到 45% 组织度换防（-27%）、补给<50% 换防（-50%）：
+//! 都被数据否掉，已退回。
 //!
 //! 结构：
 //! - **统一竞价**：每 4 回合重新生成“进攻位 / 2 格外火力位 / 大本营守备 / 散兵侦察位 / 战线推进位 /
-//!   敌方大本营抢占位”，每个连按“价值 − 距离”竞标一格，保证每个连都有活干、不扎堆、不掉队。
-//! - **端炮优先**（本轮最大的一处提升，循环赛 88%→98%）：小地图上 10 格射程覆盖的比例大得多，
-//!   一门炮一回合打 10 点、炮兵只有 20 兵 10 防，被步兵贴住就废；所以步兵进攻位的价值里敌方炮兵
-//!   （`importance` 里 9.0×门数）远高于普通步兵格，炮兵自己也优先砸敌炮（`volley` 权重 8.5）。
-//! - **炮兵贴着自己人站**：炮位评分里“周围我方步兵兵力”（`cover`）权重 1.6，宁可少打几门也要有人挡着——
-//!   敌炮优先派系（自由猎杀、真人）最爱端炮。老家永远留 2 门炮看门（前 315 回合留到 7 门）。
-//! - **进攻位偏好工事薄的一面**：工事只护正面 120°，从侧后打进去守军减伤少一半。每个守军连的壕
-//!   按它实际挖的方向算（没展开的就是 0）。
-//! - **大本营守备**：3 个连叠在老家格上（两个连一起反击时反击量 1.64 倍），有人踩上老家格就全员反攻；
-//!   敌人在老家 3 格内（`breach`）立刻重新招标、守备加到 5 个连。
-//! - **后方告警**：敌军逼近老家（可见或情报记忆）时提高那些格子的价值、抽调后方兵力回援，
-//!   并留出“散兵侦察位”盯住敌人可能绕过来的走廊，专治真人“偷大本营”。
-//! - **迷雾**：只用看得见的部队 + 最近 48 回合的情报记忆（`contacts`），不读隐藏信息。
+//!   敌方大本营抢占位”，每个连按“价值 − 距离”竞标一格。
+//! - **端炮优先**：步兵进攻位的价值里敌方炮兵按 9.0×门数计，炮兵目标权重敌炮 8.5。
+//! - **炮兵贴着自己人站**：炮位评分里“周围我方步兵兵力”（cover）权重 1.6；老家留 2 门炮看门。
+//! - **进攻位偏好工事薄的一面**；**大本营守备** 3 个连（敌人在老家 3 格内加到 5 个连）。
+//! - **迷雾**：只用看得见的部队 + 最近 48 回合的情报记忆（`contacts`，只记战斗单位）。
 
 use crate::engine::*;
 use std::cmp::Reverse;
@@ -157,6 +157,7 @@ struct Front<'a> {
     cells: Vec<Cell>,
     location: Vec<usize>,
     infantry: Vec<usize>,
+    resting: Vec<usize>,
     guns: Vec<usize>,
     hostile: Vec<usize>,
     damage: Vec<f64>,
@@ -198,6 +199,16 @@ fn ratio(u: &Unit) -> f64 {
     (u.strength / tpl(u.kind).max_strength).max(0.25)
 }
 
+/// 补给对攻击的倍率（1 / 0.25..1），只影响攻击不影响防御。
+fn supply_mult(u: &Unit) -> f64 {
+    supply_factor(u.supply, tpl(u.kind).max_supply)
+}
+
+/// 组织度低于上限 30% 的连不能发起近战（引擎会拦住），别给它排进攻任务。
+fn can_attack(u: &Unit) -> bool {
+    u.morale >= tpl(u.kind).max_morale * ORG_ATTACK_MIN_FRAC
+}
+
 #[derive(Clone, Copy)]
 struct Slot {
     cell: usize,
@@ -215,6 +226,7 @@ impl<'a> Front<'a> {
             cells: (0..n).map(|_| Cell::default()).collect(),
             location: w.units.iter().map(|u| board.cell(u.pos).unwrap()).collect(),
             infantry: Vec::new(),
+            resting: Vec::new(),
             guns: Vec::new(),
             hostile: Vec::new(),
             damage: vec![0.0; count],
@@ -230,24 +242,30 @@ impl<'a> Front<'a> {
         for (i, u) in w.units.iter().enumerate().filter(|(_, u)| u.strength > 0.0) {
             let c = f.location[i];
             if u.faction == me {
+                // 运输队由引擎调度、溃退中的连不听指挥：两者都不下命令、也不算进战斗编组。
+                if !is_combat(u.kind) || w.is_routing(&u.id) {
+                    continue;
+                }
                 f.cells[c].friends += 1;
-                if u.kind == UnitKind::Infantry {
-                    f.infantry.push(i);
-                } else {
-                    f.guns.push(i);
+                match u.kind {
+                    UnitKind::Artillery => f.guns.push(i),
+                    _ if can_attack(u) => f.infantry.push(i),
+                    _ => f.resting.push(i),
                 }
             } else {
                 if f.cells[c].foes.is_empty() {
                     f.hostile.push(c);
                 }
                 f.cells[c].foes.push(i);
-                if u.kind == UnitKind::Artillery {
-                    f.cells[c].enemy_guns += ratio(u);
-                } else {
-                    f.cells[c].enemy_inf += ratio(u);
-                    if u.deployed() {
-                        for &n in board.neighbors[c].iter().flatten() {
-                            f.cells[n].zoc = true;
+                match u.kind {
+                    UnitKind::Artillery => f.cells[c].enemy_guns += ratio(u),
+                    UnitKind::Transport => {}
+                    kind => {
+                        f.cells[c].enemy_inf += ratio(u);
+                        if u.deployed() && is_combat(kind) {
+                            for &n in board.neighbors[c].iter().flatten() {
+                                f.cells[n].zoc = true;
+                            }
                         }
                     }
                 }
@@ -468,10 +486,17 @@ impl<'a> Front<'a> {
     /// - 守军每个连的反击**按攻方连数平分**，攻方再多挨 1.37 倍；被炮火压制的守军反击减半。
     fn melee(&self, target: usize, units: &[usize]) -> (f64, f64) {
         let defenders = &self.cells[target].foes;
-        let Some(lead) = defenders.iter().copied().max_by(|&a, &b| {
-            (self.w.units[a].strength - self.damage[a])
-                .total_cmp(&(self.w.units[b].strength - self.damage[b]))
-        }) else {
+        let pick = |combat_only: bool| {
+            defenders
+                .iter()
+                .copied()
+                .filter(|&j| !combat_only || is_combat(self.w.units[j].kind))
+                .max_by(|&a, &b| {
+                    (self.w.units[a].strength - self.damage[a])
+                        .total_cmp(&(self.w.units[b].strength - self.damage[b]))
+                })
+        };
+        let Some(lead) = pick(true).or_else(|| pick(false)) else {
             return (0.0, 0.0);
         };
         let enemy = &self.w.units[lead];
@@ -489,6 +514,7 @@ impl<'a> Front<'a> {
                 } else {
                     tpl(u.kind).attack
                         * ratio(u)
+                        * supply_mult(u)
                         * stack_attack_efficiency(def_cnt)
                         * if suppressed { SUPPRESSED_RETURN_FIRE } else { 1.0 }
                 }
@@ -516,6 +542,7 @@ impl<'a> Front<'a> {
             let c = self.location[i];
             let atk = tpl(u.kind).attack
                 * ratio(u)
+                * supply_mult(u)
                 * stack_attack_efficiency(self.cells[c].friends)
                 * flank;
             let tv = hex_dir_toward(enemy.pos, u.pos).map_or(0, |d| trench_from(&dug, d));
@@ -625,6 +652,9 @@ impl Ai {
                 .retain(|_, rec| w.tick - rec.tick <= 48 && !f.cells[rec.cell].seen);
             for &c in &f.hostile {
                 for &i in &f.cells[c].foes {
+                    if !is_combat(w.units[i].kind) {
+                        continue;
+                    }
                     self.contacts.insert(
                         w.units[i].id.clone(),
                         Contact {
@@ -636,16 +666,25 @@ impl Ai {
             }
         }
 
+        let hunt = w.tick >= 1000
+            && f.hostile
+                .iter()
+                .all(|&c| f.cells[c].enemy_inf == 0.0 && f.cells[c].enemy_guns == 0.0)
+            && self.contacts.is_empty();
         let mut locked = vec![false; w.units.len()];
         self.guard
             .retain(|id| f.infantry.iter().any(|&i| w.units[i].id == *id));
-        let guard_size = if f.infantry.len() >= 25 {
+        let guard_size = if hunt {
+            0
+        } else if f.infantry.len() >= 25 {
             if breach { 5 } else { 3 }
         } else {
             usize::from(f.infantry.len() >= 5)
         };
         self.guard.truncate(guard_size.max(1));
-        if self.guard.len() < guard_size {
+        if hunt || guard_size == 0 {
+            self.guard.clear();
+        } else if self.guard.len() < guard_size {
             let nearest = f
                 .infantry
                 .iter()
@@ -662,6 +701,7 @@ impl Ai {
 
         let in_danger = rear > 0.0;
         let keep_watch = f.infantry.len() >= 18
+            && !hunt
             && (w.tick < 450
                 || f.hostile
                     .iter()
@@ -703,6 +743,9 @@ impl Ai {
             2
         };
         occupiers.sort_by_key(|&i| Reverse(w.units[i].strength as i32));
+        if hunt {
+            occupiers.clear();
+        }
         occupiers.truncate(defense);
         // 大本营守备：3 个连叠在老家格上（两个连一起反击时反击量 1.64 倍，要打穿得先啃掉 300 兵），
         // 老家格被人踩了就走下面的 assaults（`c == b.home` 是强制进攻），成员一定会去夺回来。
@@ -737,6 +780,25 @@ impl Ai {
             Self::infantry_goals(&f, &locked, rear, &self.contacts, &mut self.goals);
             Self::gun_goals(&f, rear, &self.contacts, &mut self.goals);
         }
+        if hunt {
+            // 失联（敌人躲起来拖和局）：全图分格搜索，别原地蹲到 3000 回合。
+            let cols_n = ((f.board.cols - 1) / 12).max(1);
+            let rows_n = ((f.board.rows - 1) / 12).max(1);
+            let posts = cols_n * rows_n;
+            let phase = (w.tick / 60) as usize;
+            for (k, &i) in f.infantry.iter().enumerate() {
+                if locked[i] {
+                    continue;
+                }
+                let idx = (phase * 7 + k * 13 + k * k) % posts as usize;
+                let depth = 6 + (idx % cols_n as usize) as i32 * 12;
+                let row = 6 + (idx / cols_n as usize) as i32 * 12;
+                let cell = f.board.at(depth, row);
+                if f.cells[cell].foes.is_empty() {
+                    self.goals.insert(w.units[i].id.clone(), cell);
+                }
+            }
+        }
         Self::fire(&mut f, &locked, &self.goals, &mut out);
         Self::assaults(&mut f, &locked, &self.goals);
         for i in f.infantry.clone() {
@@ -745,6 +807,31 @@ impl Ai {
                 let goal = self.goals.get(&w.units[i].id).copied().unwrap_or(from);
                 f.go(i, goal);
             }
+        }
+        // 组织度过低不能进攻的连撤到安静处休整，组织度回到 30% 以上自然归队。
+        for i in f.resting.clone() {
+            let c = f.location[i];
+            if f.cells[c].enemy_near < 0.3 {
+                f.reserve_step(i, c);
+                continue;
+            }
+            let mut best = c;
+            let mut best_score = f64::INFINITY;
+            f.board.disk(c, 8, |n, d| {
+                let cell = &f.cells[n];
+                if !cell.foes.is_empty() || cell.enemy_near >= 0.3 || n == home {
+                    return;
+                }
+                let score = f64::from(d) * 10.0
+                    + f64::from(f.board.distance(n, home)) * 0.4
+                    + cell.enemy_near * 30.0
+                    + cell.shell * 1.5;
+                if score < best_score {
+                    best_score = score;
+                    best = n;
+                }
+            });
+            f.go(i, best);
         }
         for (i, next) in f.order.into_iter().enumerate() {
             if let Some(next) = next {
@@ -1220,8 +1307,10 @@ impl Ai {
             let c = f.location[i];
             let u = &f.w.units[i];
             let goal = goals.get(&u.id).copied().unwrap_or(c);
-            let atk =
-                ARTILLERY.attack * ratio(u).max(0.30) * stack_attack_efficiency(f.cells[c].friends);
+            let atk = ARTILLERY.attack
+                * ratio(u).max(0.30)
+                * supply_mult(u)
+                * stack_attack_efficiency(f.cells[c].friends);
             let mut target = None;
             let mut best = 0.0;
             for &n in &f.hostile {

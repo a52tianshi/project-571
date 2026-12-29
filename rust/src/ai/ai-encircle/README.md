@@ -1,5 +1,7 @@
 # ai-encircle：合围歼灭（高级 AI）
 
+> **档案**：流派 合围歼灭（高级 AI） · 原作者 Claude Code · Claude Opus 5.5 · 最近一次优化 2026-12-21～22 · Claude Code · Claude Opus 5.5。全部 AI 的流派、作者和优化记录见 [AI 目录](../README.md)。
+
 | | |
 |---|---|
 | ID | `encircle`（= **高级 AI** `hard`） |

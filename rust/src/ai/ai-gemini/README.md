@@ -1,5 +1,7 @@
 # ai-gemini
 
+> **档案**：流派 雷达网 + 步炮一体重锤 + 局部推演 · 原作者 Antigravity CLI（agy）· Gemini 4 Carbon · 最近一次优化 2026-12-29 第六轮 · agy · Gemini Neon (Medium)（未收回）。全部 AI 的流派、作者和优化记录见 [AI 目录](../README.md)。
+
 | | |
 |---|---|
 | ID | `ai-gemini`（旧名 `lab-gemini`） |
