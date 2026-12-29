@@ -28,6 +28,12 @@ struct Outcome {
     surrendered: i32,
     rout_strength: f64,
     lost: i32,
+    /// 补给统计（每回合采样累计）：步兵、炮兵补给比例之和与样本数；补给低于一半的连·回合数；
+    /// 运输队在途（有路线）的队·回合数与运输队·回合总数；被歼灭的运输队数
+    sup: [(f64, u64); 2],
+    low: (u64, u64),
+    trn: (u64, u64),
+    trn_lost: i32,
 }
 
 fn play(g: &Game, size: i32, max_ticks: i32, no_var: bool) -> Outcome {
@@ -37,6 +43,7 @@ fn play(g: &Game, size: i32, max_ticks: i32, no_var: bool) -> Outcome {
     let mut b = brain_by_id(&g.blue).unwrap_or_else(|| panic!("未知 AI {}", g.blue));
     let mut r = brain_by_id(&g.red).unwrap_or_else(|| panic!("未知 AI {}", g.red));
     let (mut tb, mut tr) = (0.0, 0.0);
+    let (mut sup, mut low, mut trn) = ([(0.0f64, 0u64); 2], (0u64, 0u64), (0u64, 0u64));
     while w.winner.is_none() && w.tick < max_ticks {
         let t0 = Instant::now();
         let ob = b.plan(&mut fogged_world(&w, Faction::Blue, 11 + g.seed), Faction::Blue);
@@ -48,6 +55,32 @@ fn play(g: &Game, size: i32, max_ticks: i32, no_var: bool) -> Outcome {
         w.apply_orders(Faction::Blue, &ob);
         w.apply_orders(Faction::Red, &or);
         w.advance();
+        for u in &w.units {
+            let max = tpl(u.kind).max_supply;
+            match u.kind {
+                UnitKind::Transport => {
+                    trn.1 += 1;
+                    if !u.path.is_empty() {
+                        trn.0 += 1;
+                    }
+                }
+                k => {
+                    let r = u.supply / max;
+                    let slot = match k {
+                        UnitKind::Artillery => 1,
+                        _ => 0,
+                    };
+                    if k != UnitKind::Cavalry {
+                        sup[slot].0 += r;
+                        sup[slot].1 += 1;
+                    }
+                    low.1 += 1;
+                    if r < SUPPLY_FULL_ATTACK {
+                        low.0 += 1;
+                    }
+                }
+            }
+        }
     }
     let n = w.tick.max(1) as f64;
     Outcome {
@@ -62,6 +95,10 @@ fn play(g: &Game, size: i32, max_ticks: i32, no_var: bool) -> Outcome {
         surrendered: w.surrendered[0] + w.surrendered[1],
         rout_strength: w.rout_strength_sum[0] + w.rout_strength_sum[1],
         lost: w.blue_lost + w.red_destroyed,
+        sup,
+        low,
+        trn,
+        trn_lost: w.transports_lost[0] + w.transports_lost[1],
     }
 }
 
@@ -171,6 +208,25 @@ fn main() {
         surr as f64 / games_n,
         100.0 * surr as f64 / lost.max(1) as f64,
         rstr / routs.max(1) as f64
+    );
+    let mut sup = [(0.0f64, 0u64); 2];
+    let (mut low, mut trn, mut trn_lost) = ((0u64, 0u64), (0u64, 0u64), 0i64);
+    for o in results.iter() {
+        for k in 0..2 {
+            sup[k].0 += o.sup[k].0;
+            sup[k].1 += o.sup[k].1;
+        }
+        low = (low.0 + o.low.0, low.1 + o.low.1);
+        trn = (trn.0 + o.trn.0, trn.1 + o.trn.1);
+        trn_lost += o.trn_lost as i64;
+    }
+    println!(
+        "补给：平均补给比例 步兵 {:.0}% / 炮兵 {:.0}%，补给低于一半的连·回合 {:.1}%，运输队在途 {:.0}%，每局被歼灭运输队 {:.1}",
+        100.0 * sup[0].0 / sup[0].1.max(1) as f64,
+        100.0 * sup[1].0 / sup[1].1.max(1) as f64,
+        100.0 * low.0 as f64 / low.1.max(1) as f64,
+        100.0 * trn.0 as f64 / trn.1.max(1) as f64,
+        trn_lost as f64 / games_n
     );
     println!("| 名次 | AI | 得分率 | 胜 | 负 | 平 | 其中攻占大本营 | 出招耗时 ms/回合 |");
     println!("|---:|---|---:|---:|---:|---:|---:|---:|");
