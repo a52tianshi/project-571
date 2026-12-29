@@ -2756,7 +2756,7 @@ impl Ai {
                 ids.push(id.clone());
                 if let Some(u) = w.units.iter().find(|u| &u.id == id) {
                     let base = match u.kind {
-                        UnitKind::Infantry => 0,
+                        UnitKind::Infantry | UnitKind::Cavalry | UnitKind::Transport => 0,
                         UnitKind::Artillery => 2,
                     };
                     acc[base + 1] += 1;

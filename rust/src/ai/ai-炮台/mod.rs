@@ -208,7 +208,7 @@ impl Ai {
                 let u = &w.units[e];
                 let (v, lim) = match u.kind {
                     UnitKind::Artillery => (30.0 + (20.0 - u.strength), 5),
-                    UnitKind::Infantry => (if intruders.contains(&e) { 20.0 } else { 10.0 } + (100.0 - u.strength) * 0.05, 6),
+                    UnitKind::Infantry | UnitKind::Cavalry | UnitKind::Transport => (if intruders.contains(&e) { 20.0 } else { 10.0 } + (100.0 - u.strength) * 0.05, 6),
                 };
                 let ent = m.entry(u.pos).or_insert((0.0, 0));
                 ent.0 += v;

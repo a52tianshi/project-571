@@ -2,7 +2,7 @@
 use project571_rs::engine::*;
 
 fn unit(id: &str, faction: Faction, pos: Axial) -> Unit {
-    Unit { id: id.into(), name: id.into(), faction, kind: UnitKind::Infantry, pos, strength: 100.0, morale: 100.0, path: vec![], bombard_target: None, move_progress: 0, move_required: 0, attack_penalty: 1.0, entrench: 0, dug_ticks: 0, still: 0 }
+    Unit { id: id.into(), name: id.into(), faction, kind: UnitKind::Infantry, pos, strength: 100.0, morale: 100.0, supply: 100.0, path: vec![], bombard_target: None, move_progress: 0, move_required: 0, attack_penalty: 1.0, entrench: 0, dug_ticks: 0, still: 0 }
 }
 
 /// 5 个连从 5 个方向围攻一个没有工事的连：

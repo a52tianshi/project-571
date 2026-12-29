@@ -11,6 +11,7 @@ fn unit(id: &str, f: Faction, kind: UnitKind, pos: Axial) -> Unit {
         pos,
         strength: tpl(kind).max_strength,
         morale: 100.0,
+        supply: tpl(kind).max_supply,
         path: Vec::new(),
         bombard_target: None,
         move_progress: 0,
@@ -29,7 +30,7 @@ fn fog_hides_enemies_beyond_vision() {
     for me in [Faction::Blue, Faction::Red] {
         let obs = observe(&w, me, Vec::new());
         assert!(obs.units.iter().all(|u| u.faction == me), "开局不应看见任何敌军");
-        assert_eq!(obs.units.len(), 100);
+        assert_eq!(obs.units.len(), 124, "己方 80 步兵 + 20 炮兵 + 4 骑兵 + 20 运输队");
     }
     // 视野边界：恰好 10 格可见，11 格不可见
     let (cols, rows) = (60, 40);

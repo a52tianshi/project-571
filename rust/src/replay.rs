@@ -253,7 +253,12 @@ fn sample(f: &WatchFrame) -> Sample {
     let mut side = [(0, 0, 0.0); 2];
     for u in &f.units {
         let s = &mut side[if u.faction == Faction::Blue { 0 } else { 1 }];
-        if u.kind == UnitKind::Infantry { s.0 += 1 } else { s.1 += 1 }
+        // 战报只统计战斗单位：骑兵算进步兵，运输队不计
+        match u.kind {
+            UnitKind::Infantry | UnitKind::Cavalry => s.0 += 1,
+            UnitKind::Artillery => s.1 += 1,
+            UnitKind::Transport => continue,
+        }
         s.2 += u.strength;
     }
     Sample { tick: f.tick, side }

@@ -78,7 +78,8 @@ fn faction(v: i32) -> Option<Faction> {
 
 fn kind(k: UnitKind) -> i32 {
     match k {
-        UnitKind::Infantry => pb::UnitKind::Infantry as i32,
+        // 骑兵、运输队在协议 4 里补上（暂按步兵发）
+        UnitKind::Infantry | UnitKind::Cavalry | UnitKind::Transport => pb::UnitKind::Infantry as i32,
         UnitKind::Artillery => pb::UnitKind::Artillery as i32,
     }
 }

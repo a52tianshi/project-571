@@ -228,6 +228,24 @@ pub const INFANTRY_FIRE_FACTOR: f64 = 0.5;
 pub enum UnitKind {
     Infantry,
     Artillery,
+    /// 骑兵：属性同步兵，只是快（每回合 1 格）、补给上限 150。
+    Cavalry,
+    /// 运输队：没有攻击、组织度和自身消耗，由引擎自动在大本营和各连之间运补给。
+    Transport,
+}
+
+/// 是不是战斗单位（运输队不是：不算堆叠、不算全歼、不能攻占大本营）。
+pub fn is_combat(kind: UnitKind) -> bool {
+    kind != UnitKind::Transport
+}
+
+/// 这一回合的行军速度：运输队奇数回合 4、偶数回合 5（平均 4.5 = 步兵 1.5 倍），其他兵种按模板。
+pub fn move_speed(kind: UnitKind, tick: i32) -> i32 {
+    if kind == UnitKind::Transport {
+        if tick % 2 == 0 { 5 } else { 4 }
+    } else {
+        tpl(kind).speed
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -241,6 +259,8 @@ pub struct UnitTemplate {
     pub defense: f64,
     pub range: i32,
     pub speed: i32,
+    /// 补给上限（运输队是载重）。
+    pub max_supply: f64,
 }
 
 pub const INFANTRY: UnitTemplate = UnitTemplate {
@@ -254,6 +274,7 @@ pub const INFANTRY: UnitTemplate = UnitTemplate {
     defense: 24.0,
     range: 2, // 约 1 km：2 格距离可火力压制，相邻格仍为近战
     speed: 3,
+    max_supply: 100.0,
 };
 pub const ARTILLERY: UnitTemplate = UnitTemplate {
     id: UnitKind::Artillery,
@@ -265,12 +286,39 @@ pub const ARTILLERY: UnitTemplate = UnitTemplate {
     defense: 10.0,
     range: 10, // 约 5 km（1 格约 0.5 km）
     speed: 2,
+    max_supply: 500.0,
+};
+pub const CAVALRY: UnitTemplate = UnitTemplate {
+    id: UnitKind::Cavalry,
+    name: "骑兵",
+    icon: "cav",
+    max_strength: 100.0,
+    max_morale: 20.0,
+    attack: 18.0,
+    defense: 24.0,
+    range: 2,
+    speed: 6, // 每回合 1 格，步兵的 2 倍
+    max_supply: 150.0,
+};
+pub const TRANSPORT: UnitTemplate = UnitTemplate {
+    id: UnitKind::Transport,
+    name: "运输队",
+    icon: "trn",
+    max_strength: 100.0,
+    max_morale: 0.0, // 没有组织度
+    attack: 0.0,
+    defense: 4.0,
+    range: 0,
+    speed: 4, // 实际按 move_speed：4、5 交替
+    max_supply: 500.0, // 载重
 };
 
 pub fn tpl(kind: UnitKind) -> &'static UnitTemplate {
     match kind {
         UnitKind::Infantry => &INFANTRY,
         UnitKind::Artillery => &ARTILLERY,
+        UnitKind::Cavalry => &CAVALRY,
+        UnitKind::Transport => &TRANSPORT,
     }
 }
 
@@ -303,6 +351,9 @@ pub struct Unit {
     pub pos: Axial,
     pub strength: f64,
     pub morale: f64,
+    /// 补给（0..=模板 max_supply）；运输队是车上的货。只影响攻击。
+    #[serde(default)]
+    pub supply: f64,
     pub path: Vec<Axial>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bombard_target: Option<Axial>,
@@ -926,6 +977,8 @@ struct ScenarioLayout {
     per_side: i32,
     inf: i32,
     art: i32,
+    cav: i32,
+    trn: i32,
     dep_rows: i32,
     inf_cols: i32,
     art_cols: i32,
@@ -953,6 +1006,8 @@ fn scenario_layout(per_side: i32) -> ScenarioLayout {
         per_side,
         inf,
         art,
+        cav: per_side / 25,
+        trn: per_side / 5,
         dep_rows,
         inf_cols,
         art_cols,
@@ -1077,6 +1132,25 @@ impl World {
                     art_no += 1;
                 }
             }
+            // 骑兵、运输队：紧挨炮兵后面的后方列，先骑兵后运输队，排满一列（dep_rows 个）往后挪一列。
+            // 最大规模（每方 10000）时正好填满 rear_cols 列。
+            let mut extra = 0;
+            for (kind, n, short, label) in [(UnitKind::Cavalry, lay.cav, "cav", "骑兵连"), (UnitKind::Transport, lay.trn, "trn", "运输队")] {
+                let width = (n.to_string().len()).max(2);
+                for k in 0..n {
+                    let c = lay.rear_cols - 1 - extra / lay.dep_rows;
+                    let row = lay.flank_rows + extra % lay.dep_rows;
+                    extra += 1;
+                    w.spawn(
+                        format!("{}-{}-{:0width$}", id_prefix, short, k + 1, width = width),
+                        format!("{}{} #{:0width$}", tag, label, k + 1, width = width),
+                        faction,
+                        kind,
+                        col_of(c),
+                        row_of(row),
+                    );
+                }
+            }
         }
 
         w.rebuild_occupancy();
@@ -1105,6 +1179,7 @@ impl World {
             pos: offset_to_axial(col, row),
             strength: t.max_strength,
             morale: t.max_morale,
+            supply: t.max_supply,
             path: Vec::new(),
             bombard_target: None,
             move_progress: 0,
@@ -1169,11 +1244,10 @@ impl World {
                 continue;
             }
             let idx = idx as usize;
-            self.units[i].attack_penalty = if self.units[i].faction == Faction::Blue {
-                stack_attack_efficiency(self.blue_count[idx])
-            } else {
-                stack_attack_efficiency(self.red_count[idx])
-            };
+            // 堆叠效率只按同格的战斗单位算（运输队不挤占）
+            let list = if self.units[i].faction == Faction::Blue { &self.blue_units[idx] } else { &self.red_units[idx] };
+            let n = list.iter().filter(|&&k| is_combat(self.units[k].kind)).count() as i32;
+            self.units[i].attack_penalty = stack_attack_efficiency(n);
         }
     }
 
@@ -1887,7 +1961,7 @@ impl World {
         let mut dists: [Option<Vec<i32>>; 2] = [None, None];
         for i in 0..self.units.len() {
             let u = &self.units[i];
-            if u.strength <= 0.0 || u.morale > 0.0 || self.routing.contains(&u.id) {
+            if u.strength <= 0.0 || u.morale > 0.0 || self.routing.contains(&u.id) || !is_combat(u.kind) {
                 continue;
             }
             let (side, f) = if u.faction == Faction::Blue { (0, Faction::Blue) } else { (1, Faction::Red) };
@@ -1934,7 +2008,8 @@ impl World {
     /// 组织度：本回合实际掉了多少兵力，就扣多少组织度；没挨打就恢复（行军中减半）。
     fn apply_org(&mut self, before: &[f64]) {
         for (u, &b) in self.units.iter_mut().zip(before.iter()) {
-            if u.strength <= 0.0 {
+            // 运输队没有组织度
+            if u.strength <= 0.0 || !is_combat(u.kind) {
                 continue;
             }
             let loss = b - u.strength;
@@ -2587,7 +2662,7 @@ impl World {
         // 控制区：展开的步兵连相邻 6 格（本格不算，本格有它就是敌占格），按阵营记
         let n = (self.cols * self.rows) as usize;
         let mut zoc = [vec![false; n], vec![false; n]];
-        for u in self.units.iter().filter(|u| u.strength > 0.0 && u.kind == UnitKind::Infantry && u.deployed()) {
+        for u in self.units.iter().filter(|u| u.strength > 0.0 && matches!(u.kind, UnitKind::Infantry | UnitKind::Cavalry) && u.deployed()) {
             let side = if u.faction == Faction::Blue { 0 } else { 1 };
             for d in AXIAL_DIRS.iter() {
                 let c = grid_cell(Axial { q: u.pos.q + d.q, r: u.pos.r + d.r }, self.cols, self.rows);
@@ -2620,7 +2695,6 @@ impl World {
             if self.faction_count_at(next, faction.enemy()) > 0 {
                 continue;
             }
-            let t = tpl(kind);
             // 在敌方控制区里挪到另一个敌方控制区格：要挤过去，行军进度翻倍
             let foe = if faction == Faction::Blue { 1 } else { 0 };
             let in_zoc = |a: Axial| {
@@ -2631,7 +2705,8 @@ impl World {
             let u = &mut self.units[i];
             u.move_required = cost;
             // 炮火压制、展开步兵的火力：减速而不钉死（步兵 3→2，炮兵 2→1）
-            u.move_progress += if suppressed[i] || slowed[i] { t.speed - 1 } else { t.speed };
+            let speed = move_speed(kind, self.tick);
+            u.move_progress += if suppressed[i] || slowed[i] { speed - 1 } else { speed };
             if u.move_progress >= cost {
                 moves.push((i, next, grid_cell(next, self.cols, self.rows)));
             }
@@ -2645,7 +2720,7 @@ impl World {
         for (i, next, cell) in moves {
             let faction = self.units[i].faction;
             if claim.get(&cell).copied() == Some(3) {
-                let speed = tpl(self.units[i].kind).speed;
+                let speed = move_speed(self.units[i].kind, self.tick);
                 self.units[i].move_progress = self.units[i].move_required - speed;
                 continue;
             }
@@ -2673,8 +2748,8 @@ impl World {
         // 攻占大本营：有部队站在敌方大本营上（守军被清空后才能开进去），并连续守满 HQ_HOLD_TICKS 回合
         let hq_b = headquarters(self.cols, self.rows, Faction::Blue);
         let hq_r = headquarters(self.cols, self.rows, Faction::Red);
-        let blue_on = self.units.iter().any(|u| u.faction == Faction::Blue && u.pos == hq_r);
-        let red_on = self.units.iter().any(|u| u.faction == Faction::Red && u.pos == hq_b);
+        let blue_on = self.units.iter().any(|u| u.faction == Faction::Blue && u.pos == hq_r && is_combat(u.kind));
+        let red_on = self.units.iter().any(|u| u.faction == Faction::Red && u.pos == hq_b && is_combat(u.kind));
         for (k, on, who, whose) in [(0usize, blue_on, "蓝方", "红方"), (1, red_on, "红方", "蓝方")] {
             let before = self.hq_hold[k];
             self.hq_hold[k] = if on { before + 1 } else { 0 };
@@ -2696,7 +2771,8 @@ impl World {
         }
         let mut blue_alive = 0;
         let mut red_alive = 0;
-        for u in &self.units {
+        // 全歼只数战斗单位：只剩运输队也算被全歼
+        for u in self.units.iter().filter(|u| is_combat(u.kind)) {
             match u.faction {
                 Faction::Blue => blue_alive += 1,
                 Faction::Red => red_alive += 1,

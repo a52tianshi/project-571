@@ -10,6 +10,7 @@ fn unit(id: &str, f: Faction, kind: UnitKind, pos: Axial) -> Unit {
         pos,
         strength: tpl(kind).max_strength,
         morale: 100.0,
+        supply: tpl(kind).max_supply,
         path: Vec::new(),
         bombard_target: None,
         move_progress: 0,

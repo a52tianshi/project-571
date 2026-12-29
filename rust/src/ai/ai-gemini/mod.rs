@@ -2521,6 +2521,7 @@ fn sim_anchor_unit(id: &str, faction: Faction, pos: Axial) -> Unit {
         pos,
         strength: 100.0,
         morale: 100.0,
+        supply: INFANTRY.max_supply,
         path: Vec::new(),
         bombard_target: None,
         move_progress: 0,
@@ -2671,7 +2672,7 @@ fn evaluate_micro_rollout(sim: &World, me: Faction, my_hq: Axial, foe_hq: Axial)
             let e = own_stacks.entry((u.pos.q, u.pos.r)).or_insert((u.pos, 0));
             e.1 += 1;
             score += match u.kind {
-                UnitKind::Infantry => {
+                UnitKind::Infantry | UnitKind::Cavalry | UnitKind::Transport => {
                     u.strength + 36.0 + if u.deployed() { 1.6 } else { 0.0 }
                 }
                 UnitKind::Artillery => u.strength * 6.6 + 150.0,
@@ -2684,7 +2685,7 @@ fn evaluate_micro_rollout(sim: &World, me: Faction, my_hq: Axial, foe_hq: Axial)
                 foe_guns.push(u.pos);
             }
             score -= match u.kind {
-                UnitKind::Infantry => u.strength * 1.05 + 40.0,
+                UnitKind::Infantry | UnitKind::Cavalry | UnitKind::Transport => u.strength * 1.05 + 40.0,
                 UnitKind::Artillery => u.strength * 6.8 + 155.0,
             };
             if u.pos == my_hq {

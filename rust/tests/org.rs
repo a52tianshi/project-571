@@ -2,7 +2,7 @@
 use project571_rs::engine::*;
 
 fn unit(id: &str, faction: Faction, pos: Axial) -> Unit {
-    Unit { id: id.into(), name: id.into(), faction, kind: UnitKind::Infantry, pos, strength: 100.0, morale: INFANTRY.max_morale, path: vec![], bombard_target: None, move_progress: 0, move_required: 0, attack_penalty: 1.0, entrench: 0, dug_ticks: 0, still: 0 }
+    Unit { id: id.into(), name: id.into(), faction, kind: UnitKind::Infantry, pos, strength: 100.0, morale: INFANTRY.max_morale, supply: INFANTRY.max_supply, path: vec![], bombard_target: None, move_progress: 0, move_required: 0, attack_penalty: 1.0, entrench: 0, dug_ticks: 0, still: 0 }
 }
 
 /// 远离对方的两个连（防止一方没兵直接判负）

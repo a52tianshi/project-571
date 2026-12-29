@@ -9,7 +9,7 @@ pub const POLICIES: [&str; 18] = [
 
 fn mk(id: &str, f: Faction, k: UnitKind, c: i32, r: i32) -> Unit {
     Unit {
-        id: id.into(), name: id.into(), faction: f, kind: k, pos: offset_to_axial(c, r), strength: 100.0, morale: 100.0,
+        id: id.into(), name: id.into(), faction: f, kind: k, pos: offset_to_axial(c, r), strength: 100.0, morale: 100.0, supply: tpl(k).max_supply,
         path: vec![], bombard_target: None, move_progress: 0, move_required: 0, attack_penalty: 1.0,
         entrench: 0, dug_ticks: 0, still: 0,
     }

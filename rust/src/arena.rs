@@ -453,6 +453,7 @@ pub fn world_from_observation(obs: &Observation, cols: i32, rows: i32, per_side:
             pos: v.pos,
             strength: v.strength,
             morale: v.org,
+            supply: tpl(v.kind).max_supply,
             path: v.path.clone(),
             bombard_target: v.bombard_target,
             move_progress: v.move_progress,

@@ -12,6 +12,7 @@ fn unit(id: &str, faction: Faction, kind: UnitKind, pos: Axial, strength: f64) -
         pos,
         strength,
         morale: 100.0,
+        supply: tpl(kind).max_supply,
         path: vec![],
         bombard_target: None,
         move_progress: 0,
@@ -62,9 +63,9 @@ fn standard_scenario_is_company_level_division_100v100() {
 
 #[test]
 fn scaled_scenarios_are_point_symmetric_at_every_size() {
-    for n in [10, 50, 100, 250, 400, 1000, 2500] {
+    for n in [10, 50, 100, 250, 400, 1000, 2500, 10000] {
         let w = World::new_scaled(GameMode::Eve, Doctrine::Spearhead, Doctrine::Spearhead, n);
-        assert_eq!(w.units.len() as i32, 2 * n, "n={n}");
+        assert_eq!(w.units.len() as i32, 2 * (n + n / 25 + n / 5), "n={n}: 每方 n 个步炮 + n/25 骑兵 + n/5 运输队");
         assert_eq!(w.rows % 2, 0, "n={n}: 行数必须为偶数才能中心对称");
         let mut seen = HashSet::new();
         let mut ids = HashSet::new();
