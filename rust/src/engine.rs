@@ -953,7 +953,7 @@ pub const GROUP_SLOT_CAP: i32 = 2;
 /// 右键敌占格时整组进攻的敌军范围。
 pub const GROUP_ASSAULT_RADIUS: i32 = 3;
 
-/// 内置四个流派（初级 = 消耗护炮、中级 = 机动防御）的战术 AI：代码在 `src/ai/ai-doctrines/`，
+/// 内置四个流派的战术 AI：代码在 `src/ai/ai-doctrines/`，
 /// 作为本模块的子模块编进来（要直接读 `World` 的内部状态）。
 #[path = "ai/ai-doctrines/mod.rs"]
 mod doctrines;

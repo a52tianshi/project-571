@@ -1,6 +1,6 @@
-//! 任意自带 AI 两两对打（双方都在迷雾下，各执蓝红，固定种子），打印胜率矩阵。用来给难度分档。
+//! 任意自带 AI 两两对打（双方都在迷雾下，各执蓝红，固定种子），打印胜率矩阵。
 //! 用法：cargo run --release --example ai_matrix -- [每方连数=100] [每组局数=4] [AI id ...]
-use project571_rs::arena::{brain_by_id, builtin_ais, fogged_world};
+use project571_rs::arena::{brain_by_id, all_builtin_ais, fogged_world};
 use project571_rs::engine::*;
 
 fn play(a: &str, b: &str, a_side: Faction, n: i32, seed: u64) -> Option<bool> {
@@ -21,7 +21,7 @@ fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let n: i32 = a.first().and_then(|s| s.parse().ok()).unwrap_or(100);
     let games: u64 = a.get(1).and_then(|s| s.parse().ok()).unwrap_or(4);
-    let ids: Vec<String> = if a.len() > 2 { a[2..].to_vec() } else { builtin_ais().iter().map(|(i, _)| i.to_string()).collect() };
+    let ids: Vec<String> = if a.len() > 2 { a[2..].to_vec() } else { all_builtin_ais().iter().map(|(i, _)| i.to_string()).collect() };
     print!("{:>10}", "");
     for b in &ids { print!("{:>10}", b); }
     println!("   总胜率");

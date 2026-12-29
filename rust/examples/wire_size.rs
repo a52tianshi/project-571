@@ -8,7 +8,7 @@ fn main() {
     let n: i32 = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(100);
     let mut w = World::new_scaled_seeded(GameMode::Ext, Doctrine::Spearhead, Doctrine::Spearhead, n, 7, 3);
     w.ai_external = true;
-    let (mut blue, mut red) = (brain_by_id("hard").unwrap(), brain_by_id("medium").unwrap());
+    let (mut blue, mut red) = (brain_by_id("encircle").unwrap(), brain_by_id("counter").unwrap());
     let (mut enc_obs, mut enc_frame) = (ServerEncoder::new(), ServerEncoder::new());
     let (mut j_obs, mut p_obs, mut d_obs, mut j_fr, mut p_fr, mut d_fr, mut ticks) = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
     let mut logs: Vec<String> = Vec::new();

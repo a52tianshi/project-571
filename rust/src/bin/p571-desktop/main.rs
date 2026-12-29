@@ -17,7 +17,7 @@
 //! 亲手指挥（单机模式或坐进服务器座位）：左键点选 / 框选己方部队，选中后右键下命令；没选中时右键拖动照样转镜头。
 //!
 //! 启动参数（都可省略）：
-//!   --size 100 --blue hard --red medium（easy / medium / hard 三档难度） --speed 100（每回合毫秒）--play（启动即开始）
+//!   --size 100 --blue encircle --red counter（自带 AI 的 ID） --speed 100（每回合毫秒）--play（启动即开始）
 //!   --blue-cmd "<命令>" / --red-cmd "<命令>"：该方改由你自己的指挥官程序指挥
 //!   --2d：启动时用 2D 视图
 //!   --view blue|red：以某一方视角（战争迷雾）启动，默认全知
@@ -36,7 +36,7 @@
 //!   --local：跳过大厅，直接本机对战（给了 --play / --demo / --record / --connect / --blue-cmd 等本机参数时也是）
 
 use eframe::egui::{self, epaint::Mesh, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2};
-use project571_rs::arena::{builtin_ai_name, builtin_ais, ClientMsg, Control, ServerMsg, WatchFrame, WatchUnit};
+use project571_rs::arena::{all_builtin_ais, builtin_ai_name, ClientMsg, Control, ServerMsg, WatchFrame, WatchUnit};
 use project571_rs::engine::*;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Write};
@@ -258,12 +258,10 @@ fn sight_mask(w: &WatchFrame, persp: Option<Faction>) -> Option<Vec<bool>> {
     Some(project571_rs::arena::vision_mask(w.cols, w.rows, w.units.iter().filter(|u| u.faction == f).map(|u| u.pos), range))
 }
 
-/// 指挥官的显示名：自带 AI 写具体是哪个（难度档写成“机动防御（中级 AI）”），外部指挥官写它自报的名字。
+/// 指挥官的显示名：自带 AI 写它的原名，外部指挥官写它自报的名字。
 fn commander_name(id: &str, reported: &str) -> String {
-    let concrete = project571_rs::arena::resolve_ai(id);
-    match (builtin_ai_name(id), builtin_ai_name(concrete)) {
-        (Some(tier), Some(real)) if tier != real => format!("{real}（{tier}）"),
-        (Some(name), _) => name.to_string(),
+    match builtin_ai_name(id) {
+        Some(name) => name.to_string(),
         _ if !reported.is_empty() => builtin_ai_name(reported).unwrap_or(reported).to_string(),
         _ => "未连接".to_string(),
     }
@@ -277,9 +275,9 @@ mod commander_name_tests {
     fn shows_concrete_commander() {
         // 外部指挥官：写自报的名字，不写“自定义指挥官”
         assert_eq!(commander_name("", "Gemini"), "Gemini");
-        // 难度档：写明背后是哪个 AI
-        let medium = commander_name("medium", "");
-        assert!(medium.ends_with("（中级 AI）") && medium.len() > "（中级 AI）".len(), "{medium}");
+        // 自带 AI 写原名；旧难度档 ID 也显示原名
+        assert_eq!(commander_name("counter", ""), "机动防御·集火反击");
+        assert_eq!(commander_name("hard", ""), "合围歼灭");
         assert_eq!(commander_name("", ""), "未连接");
     }
 }
@@ -1102,7 +1100,7 @@ impl App {
                         return;
                     }
                     egui::ComboBox::from_id_salt(label).selected_text(text).width(200.0).show_ui(ui, |ui| {
-                        for (aid, _) in builtin_ais() {
+                        for (aid, _) in all_builtin_ais() {
                             if ui.selectable_label(aid == id.as_str(), commander_name(aid, "")).clicked() && aid != id.as_str() {
                                 change = Some((side, aid));
                             }
@@ -2168,7 +2166,7 @@ impl Opts {
 }
 
 fn parse_opts() -> Opts {
-    let mut o = Opts { size: 100, blue: "hard".into(), red: "medium".into(), speed_ms: 1000.0, play: false, blue_cmd: None, red_cmd: None, connect: None, flat: false, view: None, demo: false, record: None, record_size: None, record_until_end: false, window: None, cam_zoom: 1.0, cam_yaw: 0.0, cam_hq: false, screenshot: None, server: None, local: false, watch: None, replay: None, rules: false, solo: None, autoplay: false, solo_me: None, replay_tick: None, chain_pick: None };
+    let mut o = Opts { size: 100, blue: "encircle".into(), red: "counter".into(), speed_ms: 1000.0, play: false, blue_cmd: None, red_cmd: None, connect: None, flat: false, view: None, demo: false, record: None, record_size: None, record_until_end: false, window: None, cam_zoom: 1.0, cam_yaw: 0.0, cam_hq: false, screenshot: None, server: None, local: false, watch: None, replay: None, rules: false, solo: None, autoplay: false, solo_me: None, replay_tick: None, chain_pick: None };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {

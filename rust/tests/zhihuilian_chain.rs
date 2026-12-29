@@ -26,7 +26,7 @@ fn refused_in(foe: &str, side: Faction, ticks: i32) -> u64 {
 
 #[test]
 fn chain_never_skips_levels() {
-    for (foe, side) in [("ai-claude", Faction::Blue), ("spearhead", Faction::Red), ("hard", Faction::Blue)] {
+    for (foe, side) in [("ai-claude", Faction::Blue), ("spearhead", Faction::Red), ("encircle", Faction::Blue)] {
         assert_eq!(refused_in(foe, side, 700), 0, "对 {foe} 时编制表拒绝了越级操作");
     }
 }

@@ -17,10 +17,9 @@ pub fn speed_label(ms: u64) -> String {
     SPEEDS.iter().find(|s| s.1 == ms).map(|s| s.0.to_string()).unwrap_or_else(|| format!("{ms} ms/回合"))
 }
 
-/// 可以当对手的自带 AI：三档难度 + 各家具体 AI（难度档背后那三个不重复列）。
+/// 可以当对手的自带 AI：全部列出，用原名。
 pub fn opponent_ais() -> Vec<(&'static str, &'static str)> {
-    let behind: Vec<&str> = project571_rs::arena::DIFFICULTY_TIERS.iter().map(|t| t.2).collect();
-    project571_rs::arena::all_builtin_ais().into_iter().filter(|(id, _)| !behind.contains(id)).collect()
+    project571_rs::arena::all_builtin_ais()
 }
 
 /// 座位选择（本机程序在服务器看来也是“等人连入”，由房间面板里的“启动”按钮在本机启动）。
@@ -158,7 +157,7 @@ impl LobbyUi {
             new_speed: 200,
             local_cmd: [String::new(), String::new()],
             children: Vec::new(),
-            solo_ai: "hard".into(),
+            solo_ai: "encircle".into(),
             solo_side: Faction::Blue,
             solo_size: 100,
             solo_deploy: true,

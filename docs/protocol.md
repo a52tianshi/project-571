@@ -2,7 +2,7 @@
 
 游戏本体（`p571-match`，或公网上的对战服务器 `p571-server`）只负责规则与推进回合；开战后，蓝红双方各由一个**独立进程**指挥。指挥官可以用任何语言写，只要会开 TCP 连接、收发 **protobuf** 消息。这样就能：
 
-- **人机**：你写的程序 vs 自带 AI（`p571-bot --doctrine easy|medium|hard`）；
+- **人机**：你写的程序 vs 自带 AI（`p571-bot --doctrine encircle`）；
 - **PvP**：两个人各写一个程序互打；
 - **机机**：自带 AI 互打。
 
@@ -24,16 +24,16 @@ pip install protobuf          # Python 示例需要
 
 # 自带 AI 互打（游戏本体会自动启动两个指挥官进程）
 ./target/release/p571-match --port 0 \
-  --blue "./target/release/p571-bot --doctrine hard" \
-  --red  "./target/release/p571-bot --doctrine medium"
+  --blue "./target/release/p571-bot --doctrine encircle" \
+  --red  "./target/release/p571-bot --doctrine counter"
 
 # 你的 Python 程序 vs 自带 AI
 ./target/release/p571-match --port 0 \
   --blue "python3 ../bots/python/charge_bot.py" \
-  --red  "./target/release/p571-bot --doctrine medium"
+  --red  "./target/release/p571-bot --doctrine counter"
 
-# 连 571 对战服务器，跟服务器的高级 AI 打
-P571_ADDR=157.10.162.210:5710 python3 ../bots/python/charge_bot.py --vs hard
+# 连 571 对战服务器，跟服务器的合围歼灭 AI 打
+P571_ADDR=157.10.162.210:5710 python3 ../bots/python/charge_bot.py --vs encircle
 ```
 
 `p571-match` 参数：
@@ -49,7 +49,7 @@ P571_ADDR=157.10.162.210:5710 python3 ../bots/python/charge_bot.py --vs hard
 - `P571_SIDE`：`blue` / `red`；
 - `P571_ROOM`：仅对战服务器，要进的房间。
 
-自带 AI（`p571-bot --doctrine`）：三档难度 `easy` / `medium` / `hard`。也可以直接写具体 AI 的 ID：`encircle`、`recon`、`spearhead`、`dispersed`、`attrition`、`counter`。
+自带 AI（`p571-bot --doctrine`）：写 AI 的 ID：`encircle`、`recon`、`spearhead`、`dispersed`、`attrition`、`counter`，以及擂台选手 `ai-claude`、`ai-gpt`、`ai-gemini`、`ai-hermes`、`ai-指挥链`、`ai-炮台`。
 
 ---
 
@@ -92,7 +92,7 @@ P571_ADDR=157.10.162.210:5710 python3 ../bots/python/charge_bot.py --vs hard
 | 字段 | 含义 |
 |---|---|
 | `room` | 进指定房间。房间不存在就新开一个，等别人用同一个房间名进来。 |
-| `vs` | 新开房间，请服务器派自带 AI 当对手：`easy` / `medium` / `hard`。 |
+| `vs` | 新开房间，请服务器派自带 AI 当对手：AI 的 ID，如 `encircle`。 |
 | `size` | 新开房间时的每方连数，服务器会限制在 50～250。 |
 
 三个都不带时自动配对：进一个正在等人的公开房间，没有就新开一个等人。房间满了、或服务器房间数到了上限时，服务器直接回一条 `End`，`reason` 写明原因，然后断开。
@@ -196,7 +196,7 @@ for msg in conn.messages():
 `p571-match --host` 以主机模式运行：本体自己启动双方指挥官，常驻运行，并在 `--port` 上接受**观众**。对战服务器上的房间也接受观众，见 [server.md](./server.md)。
 
 ```bash
-./target/release/p571-match --host --port 5800 --size 100 --blue-ai hard --red-ai medium --tick-ms 100 --play
+./target/release/p571-match --host --port 5800 --size 100 --blue-ai encircle --red-ai counter --tick-ms 100 --play
 # 换成自己的程序：--blue "python3 ../bots/python/charge_bot.py"
 ```
 

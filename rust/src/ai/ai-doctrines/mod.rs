@@ -1,5 +1,5 @@
 //! 内置四个流派（引擎自带的战术 AI，最早的 Go 版移植过来）：每回合给一方全部部队下命令。
-//! 初级 AI = `attrition`（稳扎护炮·集火残血），中级 AI = `counter`（机动防御·集火反击）；
+//! `attrition`（稳扎护炮·集火残血），`counter`（机动防御·集火反击）；
 //! 另外两个 `spearhead` / `dispersed` 只能在命令行或对战设置里按 ID 选（原来的 `balanced` 已删掉）。
 //!
 //! 这是 `engine` 的子模块（`engine.rs` 里用 `#[path]` 引进来），所以能直接读写 `World` 的内部状态。

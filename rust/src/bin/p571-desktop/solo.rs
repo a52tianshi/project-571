@@ -416,7 +416,7 @@ mod tests {
 
     #[test]
     fn deploy_then_fight() {
-        let (mut link, mut seat, sh) = start("medium", Faction::Blue, 50, 5, true, "测试", None, egui::Context::default()).unwrap();
+        let (mut link, mut seat, sh) = start("counter", Faction::Blue, 50, 5, true, "测试", None, egui::Context::default()).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(300));
         let f0 = latest(&link);
         assert_eq!(f0.tick, 0);
@@ -479,7 +479,7 @@ mod tests {
                     (p[0].to_string(), st, ip)
                 })
                 .collect(),
-            Err(_) => ["medium", "hard", "ai-gpt"].iter().flat_map(|ai| [Stance::Pursue, Stance::Hunt].into_iter().flat_map(move |s| InfPriority::ALL.into_iter().map(move |p| (ai.to_string(), s, p)))).collect(),
+            Err(_) => ["counter", "encircle", "ai-gpt"].iter().flat_map(|ai| [Stance::Pursue, Stance::Hunt].into_iter().flat_map(move |s| InfPriority::ALL.into_iter().map(move |p| (ai.to_string(), s, p)))).collect(),
         };
         for (ai, st, ip) in combos.iter().flat_map(|c| std::iter::repeat_n(c.clone(), n)) {
             let ai = ai.as_str();

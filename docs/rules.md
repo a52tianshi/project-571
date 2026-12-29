@@ -246,9 +246,6 @@ A > D：  损失 = max(1.5, 0.14·D + 0.38·(A−D)) × 0.15
 
 | ID | 名称 | 说明 |
 |---|---|---|
-| `easy` | 初级 AI | 即 `attrition` |
-| `medium` | 中级 AI | 即 `counter` |
-| `hard` | 高级 AI | 即 `encircle` |
 | `encircle` | 合围歼灭 | 正面挖壕牵制，两翼包抄合围 |
 | `recon` | 侦察集中 | 先侦察找薄弱处，再集中兵力 |
 | `spearhead` | 弱点突破 | 找敌军最薄的地段集中打穿 |
@@ -260,6 +257,7 @@ A > D：  损失 = max(1.5, 0.14·D + 0.38·(A−D)) × 0.15
 | `ai-gemini` | ai-gemini（Gemini 4 Carbon） | 擂台选手：隔格控制网 + 侦察哨 + 双机动预备队，克隆局面推演 8 回合选方案 |
 | `ai-hermes` | ai-hermes（DeepSeek V4.1 Flash） | 擂台选手：大本营刺猬阵 + 隔行控制区战线 + 双翼极边钳击 |
 | `ai-指挥链` | ai-指挥链（DeepSeek-V4.1-Flash） | 擂台选手：编队整编派（守备营+一线团+突击旅+预备营+炮兵群）独立实现，11 家快跑 68% |
+| `ai-炮台` | ai-炮台（护卫炮团） | 擂台选手：20 门炮编组、步兵护卫，多余步兵组成骚扰队 |
 
 每个 AI 一个文件夹（`rust/src/ai/ai-*/`，各有 README），总表和最新成绩见 [AI 目录](../rust/src/ai/README.md)；更早的设计与实测见 [AI](./ai-opponent.md)。
 

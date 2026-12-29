@@ -122,7 +122,7 @@ message Lobby {
   string name = 1;
 }
 
-// 大厅：新建房间（自己当房主）。blue / red 是座位：不填 = 等人连入，否则为自带 AI 的 ID（easy / medium / hard）。
+// 大厅：新建房间（自己当房主）。blue / red 是座位：不填 = 等人连入，否则为自带 AI 的 ID（如 encircle，见 docs/rules.md 第 10 节）。
 message CreateRoom {
   optional string room = 1;
   optional int32 size = 2;

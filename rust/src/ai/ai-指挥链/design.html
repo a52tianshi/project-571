@@ -77,8 +77,8 @@
 <tr><td>v6 混编</td><td>78%</td><td>炮兵群护卫连 2 步 + 旅直属支援连 3 步；侦察连敌进 6 格就撤</td></tr>
 <tr><td><b>v7 当前（新编制）</b></td><td class="bad">68%（73-24-43）</td><td>取消步兵旅/突击支队；4 团 × 3 营（每营 4 步 1 炮）；侦察营 ×2；预备营 18；炮兵群 8 + 团属 12（编制挂营，射击仍集中）</td></tr>
 </table>
-<p class="mut">各版对比（7 局每边）：v6：gpt 0-7-7、gemini 0-6-8、claude 0-0-14、recon 12-1-1、hermes 11-0-3、hard 13-0-1、内置 4 家全 14-0-0。
-v7：gpt 0-13-1、gemini 3-11-0、claude/recon/hermes 0-0-14、hard 及内置 4 家 14-0-0。</p>
+<p class="mut">各版对比（7 局每边）：v6：gpt 0-7-7、gemini 0-6-8、claude 0-0-14、recon 12-1-1、hermes 11-0-3、encircle 13-0-1、内置 4 家全 14-0-0。
+v7：gpt 0-13-1、gemini 3-11-0、claude/recon/hermes 0-0-14、encircle 及内置 4 家 14-0-0。</p>
 
 <h2>6. 师/团两级编制调整 + Policy（默认作战策略）</h2>
 <p>编制（80 步 + 20 炮 = 100 连）：</p>
@@ -112,7 +112,7 @@ v7：gpt 0-13-1、gemini 3-11-0、claude/recon/hermes 0-0-14、hard 及内置 4 
 （外加 出击 / 强攻 / 重整 / 迂回 / 集结）。Policy = 上级给的授权与意图，State = 下级实况；指挥链每行显示 <code>[State] … 策略=Policy</code>。</p>
 <div class="card">
 <p><b>实现状态</b>：Policy 已写入每个建制、每 12 回合由师/团下发、指挥链可显示；<b>出招逻辑还没读 Policy</b>（仍按老的 State/条件逻辑打），
-配对跑分与加之前相同（对 hermes/claude/gpt/gemini/spearhead 0-6，对 hard/recon 6-0）。<br>
+配对跑分与加之前相同（对 hermes/claude/gpt/gemini/spearhead 0-6，对 encircle/recon 6-0）。<br>
 <b>营级策略小实验</b>（<code>rust/examples/bn_eval.rs</code>，1 营 = 4 步 + 1 炮，12 策略两两，264 局）：
 整补 82% &gt; 炮火协同 61% &gt; 弹性防御/迟滞撤退/侦察/屏护炮兵 55% &gt; 固守哨位/反冲击/伏击 43% &gt; 刺猬/渗透/集火3方向 36%。
 保留意见：实验没有夺城/大本营目标，谁前进谁吃炮，「站住不动」占便宜。</p>
@@ -121,7 +121,7 @@ v7：gpt 0-13-1、gemini 3-11-0、claude/recon/hermes 0-0-14、hard 及内置 4 
 <h2>7. 复现</h2>
 <pre>cd rust
 cargo run --release --example lab_tournament -- --games 7 --max-ticks 3000 \
-  --players ai-指挥链,ai-hermes,ai-claude,ai-gpt,ai-gemini,hard,recon,medium,easy,spearhead,dispersed \
+  --players ai-指挥链,ai-hermes,ai-claude,ai-gpt,ai-gemini,encircle,recon,counter,attrition,spearhead,dispersed \
   --focus ai-指挥链
 
 # 单局 + 指挥链导出 + 复盘（桌面客户端可放）

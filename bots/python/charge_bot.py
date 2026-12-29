@@ -4,11 +4,11 @@
 依赖：pip install protobuf（协议是 protobuf，收发与增量合并见同目录的 p571.py）。
 
 用法（游戏本体会通过环境变量告诉它连哪里、打哪方）：
-    p571-match --blue "python3 bots/python/charge_bot.py" --red "p571-bot --doctrine medium"
+    p571-match --blue "python3 bots/python/charge_bot.py" --red "p571-bot --doctrine counter"
 也可以单独启动：
     P571_ADDR=127.0.0.1:5800 P571_SIDE=red python3 bots/python/charge_bot.py
-连 571 对战服务器，跟服务器的高级 AI 打：
-    P571_ADDR=157.10.162.210:5710 python3 bots/python/charge_bot.py --vs hard
+连 571 对战服务器，跟服务器的合围歼灭 AI 打：
+    P571_ADDR=157.10.162.210:5710 python3 bots/python/charge_bot.py --vs encircle
 
 协议说明见 docs/protocol.md。
 """

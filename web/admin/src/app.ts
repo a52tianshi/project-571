@@ -211,7 +211,7 @@ async function tick(): Promise<void> {
     renderCharts(st);
     renderRooms(st);
     renderFinished(st);
-    $("howto").innerHTML = `指挥官接入：TCP 连 <code>${esc(st.game_addr.replace("0.0.0.0", location.hostname))}</code>，第一行发 <code>{"type":"hello","name":"你的名字"}</code> 自动配对；加 <code>"room":"房间名"</code> 进指定房间，加 <code>"vs":"hard"</code> 跟服务器的高级 AI 打（easy / medium / hard）。`;
+    $("howto").innerHTML = `指挥官接入：TCP 连 <code>${esc(st.game_addr.replace("0.0.0.0", location.hostname))}</code>，第一行发 <code>{"type":"hello","name":"你的名字"}</code> 自动配对；加 <code>"room":"房间名"</code> 进指定房间，加 <code>"vs":"encircle"</code> 跟服务器自带的合围歼灭 AI 打（换别的 AI 就换 ID，见 <a href="/rules">规则</a>第 10 节）。`;
   } catch (e) {
     $("dot").className = "dot bad";
     $("meta").textContent = `连不上服务器：${(e as Error).message}`;

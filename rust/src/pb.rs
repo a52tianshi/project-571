@@ -156,7 +156,7 @@ pub struct Lobby {
     #[prost(string, tag = "1")]
     pub name: ::prost::alloc::string::String,
 }
-/// 大厅：新建房间（自己当房主）。blue / red 是座位：不填 = 等人连入，否则为自带 AI 的 ID（easy / medium / hard）。
+/// 大厅：新建房间（自己当房主）。blue / red 是座位：不填 = 等人连入，否则为自带 AI 的 ID（如 encircle，见 docs/rules.md 第 10 节）。
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CreateRoom {
     #[prost(string, optional, tag = "1")]

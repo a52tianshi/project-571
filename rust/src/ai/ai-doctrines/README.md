@@ -1,10 +1,10 @@
-# ai-doctrines：内置四个流派（含初级、中级）
+# ai-doctrines：内置四个流派
 
 > **档案**：流派 内置四流派 · 原作者 项目最早的 Go 版引擎自带 · 最近一次优化 2026-12-29 第七轮 · Hermes Agent · deepseek/deepseek-v4.1-flash-1017。全部 AI 的流派、作者和优化记录见 [AI 目录](../README.md)。
 
 | | |
 |---|---|
-| ID | `attrition`（= **初级 AI** `easy`）、`counter`（= **中级 AI** `medium`）、`spearhead`、`dispersed` |
+| ID | `attrition`、`counter`、`spearhead`、`dispersed` |
 | 来历 | 项目最早的 Go 版引擎自带的战术 AI，移植到 Rust 时与 Go 版同种子逐回合一致；之后数值规则改过很多次，这部分代码没有再动 |
 | 代码 | [mod.rs](./mod.rs)（`engine` 的子模块，`World::run_faction_ai`） |
 
@@ -14,12 +14,12 @@
 |---|---|---|
 | `spearhead` | 弱点突破 | 找敌军最薄的地段（`BREACH_*`）集中打穿 |
 | `dispersed` | 严禁堆叠·扇形包抄 | 避免同格拥挤，两翼散开多路夹击 |
-| `attrition` | 稳扎护炮·集火残血（初级） | 步兵贴着己方炮阵防守反击，优先收割残血 |
-| `counter` | 机动防御·集火反击（中级） | 敌军逼近炮阵 12 格内（`COUNTER_HOLD_RADIUS`）前原地待命，炮兵专轰扎堆的格子（`COUNTER_DENSITY_BONUS`） |
+| `attrition` | 稳扎护炮·集火残血 | 步兵贴着己方炮阵防守反击，优先收割残血 |
+| `counter` | 机动防御·集火反击 | 敌军逼近炮阵 12 格内（`COUNTER_HOLD_RADIUS`）前原地待命，炮兵专轰扎堆的格子（`COUNTER_DENSITY_BONUS`） |
 
 每回合：步兵给每个敌占格旁的空格（“攻击位”）打分（距离、敌方残血、是否敌炮、拥挤程度），分配后寻路过去发起近战；炮兵选射程内的目标格（残血、扎堆、威胁）炮击，没有目标就跟着步兵前移。
 
-成绩见 [AI 目录](../README.md#现在谁强)：在现在的规则下 `spearhead` 56%、中级 24%、`dispersed` 17%、初级 4%。原来还有第五个 `balanced`（均衡协同），2026-12-25 删掉了。它们不会主动守大本营，也不懂工事和展开。
+成绩见 [AI 目录](../README.md#现在谁强)：在现在的规则下 `spearhead` 56%、机动防御 24%、`dispersed` 17%、稳扎护炮 4%。原来还有第五个 `balanced`（均衡协同），2026-12-25 删掉了。它们不会主动守大本营，也不懂工事和展开。
 
 ## 第七轮：适配新规则（2026-12-29，Hermes Agent · deepseek-v4.1-flash）
 
@@ -32,4 +32,4 @@
 - **残局收尾**：看不见敌方战斗单位时全军开向敌方大本营；剩最后约 256 回合且兵力 > 已见敌军 1.5 倍时，步兵改去打大本营、守满 96 回合（规则 7）。
 - 骑兵本来就按步兵分支处理（只有 `kind == Artillery` 才算炮兵），这轮未改。
 
-成绩（`lab_tournament`，同 10 个对手）：`medium` 42%→68%（--games 2）→66%（--games 4）；`spearhead` 7%→18%→28%；`dispersed` 33%→58%→57%；`easy` 15%→38%→29%。四个流派全部上升，性格差别保留。
+成绩（`lab_tournament`，同 10 个对手）：`counter` 42%→68%（--games 2）→66%（--games 4）；`spearhead` 7%→18%→28%；`dispersed` 33%→58%→57%；`attrition` 15%→38%→29%。四个流派全部上升，性格差别保留。

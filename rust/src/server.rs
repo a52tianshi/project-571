@@ -373,7 +373,7 @@ fn route(s: &Arc<Shared>, room: Option<String>, vs: Option<String>, size: Option
     }
     if let Some(id) = &vs {
         if brain_by_id(id).is_none() {
-            return Err(format!("未知 AI {id}，可选 easy / medium / hard"));
+            return Err(unknown_ai(id));
         }
     }
     // 新开自动开打的房间：请了 AI 就把 AI 放在另一边
@@ -388,6 +388,11 @@ fn route(s: &Arc<Shared>, room: Option<String>, vs: Option<String>, size: Option
     Ok(tx)
 }
 
+fn unknown_ai(id: &str) -> String {
+    let ids: Vec<&str> = crate::arena::all_builtin_ais().iter().map(|a| a.0).collect();
+    format!("未知 AI {id}，可选 {}", ids.join(" / "))
+}
+
 fn side_idx(f: Faction) -> usize {
     if f == Faction::Blue { 0 } else { 1 }
 }
@@ -397,7 +402,7 @@ fn side_idx(f: Faction) -> usize {
 fn open_room(s: &Arc<Shared>, wanted: Option<String>, size: Option<i32>, tick_ms: Option<u64>, seats: [Option<String>; 2], owner: String, manual: bool, public: bool) -> Result<(String, String, mpsc::Sender<RoomEvent>), String> {
     for id in seats.iter().flatten() {
         if brain_by_id(id).is_none() {
-            return Err(format!("未知 AI {id}，可选 easy / medium / hard"));
+            return Err(unknown_ai(id));
         }
     }
     let mut lobby = s.lobby.lock().unwrap();

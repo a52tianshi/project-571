@@ -8,7 +8,7 @@
 //! 每局结束后存一份复盘（.p571，全知画面），后台端口上 GET /replays 列出、GET /replays/<文件> 下载。
 //! --wait：房间多久没动静自动关闭（秒）：没人开局 / 没人操作，或对局中双方都没下命令。
 //! 后台密码：环境变量 P571_ADMIN_PASSWORD 或 --password-file 指定的文件（第一行）；都没有就不设密码。
-//! 自带 AI 对手由同目录的 p571-bot 进程提供（hello 里带 "vs": "easy" / "medium" / "hard"）。
+//! 自带 AI 对手由同目录的 p571-bot 进程提供（hello 里带 "vs": "encircle"，可选 ID 见 docs/rules.md 第 10 节）。
 use project571_rs::server::{run_server, ServerConfig};
 
 fn main() {

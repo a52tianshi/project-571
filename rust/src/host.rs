@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 /// 一方的指挥官。
 #[derive(Clone, Debug)]
 pub enum Commander {
-    /// 自带 AI：与本程序同目录的 `p571-bot --doctrine <id>`，id 见 `arena::builtin_ais()`
+    /// 自带 AI：与本程序同目录的 `p571-bot --doctrine <id>`，id 见 `arena::all_builtin_ais()`
     Builtin(String),
     /// 自定义命令（`sh -c`，带 P571_ADDR / P571_SIDE 环境变量），如你自己写的 AI
     Cmd(String),
@@ -40,8 +40,8 @@ impl Default for HostConfig {
     fn default() -> Self {
         HostConfig {
             units_per_side: DEFAULT_UNITS_PER_SIDE,
-            blue: Commander::Builtin("hard".to_string()),
-            red: Commander::Builtin("medium".to_string()),
+            blue: Commander::Builtin("encircle".to_string()),
+            red: Commander::Builtin("counter".to_string()),
             tick_ms: 1000,
             max_ticks: i32::MAX,
             start_paused: true,
@@ -53,14 +53,14 @@ impl Default for HostConfig {
 /// 世界里记录的流派（只用于开局战报等文字；新 AI 不属于五个流派，记为均衡）。
 fn doctrine_of(c: &Commander) -> Doctrine {
     match c {
-        Commander::Builtin(id) => Doctrine::parse(crate::arena::resolve_ai(id)).unwrap_or(Doctrine::Spearhead),
+        Commander::Builtin(id) => Doctrine::parse(crate::ai::canonical_id(id)).unwrap_or(Doctrine::Spearhead),
         Commander::Cmd(_) => Doctrine::Spearhead,
     }
 }
 
 /// 校验并规范化自带 AI 的 ID；未知 ID 沿用 `fallback`。
 pub fn ai_id(s: &str, fallback: &str) -> String {
-    if builtin_ai_name(s).is_some() { s.to_string() } else { fallback.to_string() }
+    if builtin_ai_name(s).is_some() { crate::ai::canonical_id(s).to_string() } else { fallback.to_string() }
 }
 
 fn builtin_id(c: &Commander) -> &str {
@@ -199,7 +199,7 @@ pub fn run_host(listener: TcpListener, mut cfg: HostConfig) -> io::Result<()> {
                     paused = true;
                 }
                 Control::Doctrine { side, doctrine } => {
-                    let d = ai_id(&doctrine, "medium");
+                    let d = ai_id(&doctrine, "counter");
                     if side == Faction::Blue {
                         cfg.blue = Commander::Builtin(d.clone());
                     } else {

@@ -29,7 +29,7 @@ pub enum ClientMsg {
         /// 仅对战服务器（`p571-server`）使用：要进的房间名。不给就自动配对（进一个正在等人的房间，没有就新开一个）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         room: Option<String>,
-        /// 仅对战服务器使用：新开房间时请服务器派自带 AI 当对手（`easy` / `medium` / `hard` 或具体 AI ID）。
+        /// 仅对战服务器使用：新开房间时请服务器派自带 AI 当对手（AI ID，见 `all_builtin_ais()`）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         vs: Option<String>,
         /// 仅对战服务器使用：新开房间时的每方连数（服务器会限制在允许范围内）。
@@ -58,7 +58,7 @@ pub enum ClientMsg {
     },
     /// 对战服务器大厅：连上后的第一条。之后服务器每秒推一次房间列表 `rooms`，客户端可发下面几条大厅命令。
     Lobby { name: String },
-    /// 大厅：新建房间，自己当房主。`blue` / `red` 是两边的座位：省略 = 等人连入，或自带 AI 的 ID（easy / medium / hard）。
+    /// 大厅：新建房间，自己当房主。`blue` / `red` 是两边的座位：省略 = 等人连入，或自带 AI 的 ID（见 `all_builtin_ais()`）。
     CreateRoom {
         #[serde(default)]
         room: Option<String>,
@@ -1120,7 +1120,7 @@ impl Session {
         Ok(format!("{name}（进程 {pid}）"))
     }
 
-    /// 启动一个自带 AI 指挥官进程（与本程序同目录的 `p571-bot`）指挥 `side`。`ai` 为 `builtin_ais()` 里的 ID。
+    /// 启动一个自带 AI 指挥官进程（与本程序同目录的 `p571-bot`）指挥 `side`。`ai` 为 `all_builtin_ais()` 里的 ID。
     pub fn launch_builtin(&mut self, side: Faction, ai: &str) -> io::Result<String> {
         let bot = bot_path()?;
         let name = builtin_ai_name(ai).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("未知 AI {ai}")))?;
@@ -1480,23 +1480,9 @@ impl From<Doctrine> for Brain {
     }
 }
 
-/// 界面与默认配置里可选的自带 AI：三档难度（ID, 名称）。
-/// 难度按 `examples/ai_matrix` 实测的两两胜率分档（100 档、迷雾下，平局记半胜）：
-/// 初级 = 消耗（对其余 AI 总胜率 8%），中级 = 机动防御（44%），高级 = 合围歼灭（92%）。
-pub const DIFFICULTY_TIERS: [(&str, &str, &str); 3] = [
-    ("easy", "初级 AI", "attrition"),
-    ("medium", "中级 AI", "counter"),
-    ("hard", "高级 AI", crate::ai::encircle::ID),
-];
-
-/// 界面下拉框列出的自带 AI：只有三档难度。
-pub fn builtin_ais() -> Vec<(&'static str, &'static str)> {
-    DIFFICULTY_TIERS.iter().map(|&(id, name, _)| (id, name)).collect()
-}
-
-/// 全部自带 AI（三档难度 + 具体实现：合围歼灭、侦察集中、内置四个流派、擂台四家）。命令行 `--doctrine` 都认。
+/// 全部自带 AI（ID, 名称）：合围歼灭、侦察集中、内置四个流派、擂台选手。界面下拉框和命令行 `--doctrine` 都用这一份。
 pub fn all_builtin_ais() -> Vec<(&'static str, &'static str)> {
-    let mut v = builtin_ais();
+    let mut v = Vec::new();
     v.push((crate::ai::encircle::ID, crate::ai::encircle::NAME));
     v.push((crate::ai::recon::ID, crate::ai::recon::NAME));
     v.push((crate::ai::claude::ID, crate::ai::claude::NAME));
@@ -1509,15 +1495,9 @@ pub fn all_builtin_ais() -> Vec<(&'static str, &'static str)> {
     v
 }
 
-/// 难度档 ID 换成它背后的具体 AI ID；其它 ID 原样返回。
-pub fn resolve_ai(id: &str) -> &str {
-    let id = crate::ai::canonical_id(id);
-    DIFFICULTY_TIERS.iter().find(|t| t.0 == id).map(|t| t.2).unwrap_or(id)
-}
-
 /// 按 ID 取自带 AI 的大脑；未知 ID 返回 None。
 pub fn brain_by_id(id: &str) -> Option<Brain> {
-    let id = resolve_ai(id);
+    let id = crate::ai::canonical_id(id);
     if id == crate::ai::encircle::ID {
         return Some(Brain::Encircle(crate::ai::encircle::Encircle::new()));
     }

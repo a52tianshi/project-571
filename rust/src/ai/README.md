@@ -8,8 +8,8 @@
 
 | 文件夹 / ID | 流派 | 思路 | 原作者（agent · 模型） | 优化记录（日期 · agent · 模型） |
 |---|---|---|---|---|
-| [ai-doctrines/](./ai-doctrines/) `easy` `medium` `spearhead` `dispersed` `attrition` `counter` | 内置四流派（初级 = 稳扎护炮 attrition、中级 = 机动防御 counter、弱点突破 spearhead、扇形包抄 dispersed） | 同一套打法、四组权重：找弱点突击 / 守炮 / 机动反击 / 分路包抄 | 项目最早的 Go 版引擎自带，后移植 Rust | **2026-12-29 第七轮 · Hermes Agent · deepseek/deepseek-v4.1-flash-1017**（medium 41% → 71%、spearhead 22% → 40%、dispersed 39% → 64%、easy 16% → 28%） |
-| [ai-encircle/](./ai-encircle/) `hard` | 合围歼灭（高级 AI） | 主力在射程外整队后同步压上；抢敌格周围的攻击位自然形成包围；步炮协同，挖壕守家 + 偷袭 | Claude Code · Claude Opus 5.5（2026-12-21） | 2026-12-21～22 · Claude Code · Claude Opus 5.5（加工事、步炮协同、偷袭）；**2026-12-29 第七轮 · Hermes Agent · deepseek/deepseek-v4.1-flash-1017**（26% → 45%） |
+| [ai-doctrines/](./ai-doctrines/) `attrition` `counter` `spearhead` `dispersed` | 内置四流派（稳扎护炮 attrition、机动防御 counter、弱点突破 spearhead、扇形包抄 dispersed） | 同一套打法、四组权重：找弱点突击 / 守炮 / 机动反击 / 分路包抄 | 项目最早的 Go 版引擎自带，后移植 Rust | **2026-12-29 第七轮 · Hermes Agent · deepseek/deepseek-v4.1-flash-1017**（counter 41% → 71%、spearhead 22% → 40%、dispersed 39% → 64%、attrition 16% → 28%） |
+| [ai-encircle/](./ai-encircle/) `encircle` | 合围歼灭 | 主力在射程外整队后同步压上；抢敌格周围的攻击位自然形成包围；步炮协同，挖壕守家 + 偷袭 | Claude Code · Claude Opus 5.5（2026-12-21） | 2026-12-21～22 · Claude Code · Claude Opus 5.5（加工事、步炮协同、偷袭）；**2026-12-29 第七轮 · Hermes Agent · deepseek/deepseek-v4.1-flash-1017**（26% → 45%） |
 | [ai-recon/](./ai-recon/) `recon` | 侦察集中 | 抽 1/15 步兵当侦察兵摸清敌军，全军集中打最薄的地段，留预备队守家 | Claude Code · Claude Opus 5.5（2026-12-22） | **2026-12-29 第七轮 · Hermes Agent · deepseek/deepseek-v4.1-flash-1017**（与合围同时换，30% → 30% 持平） |
 | [ai-claude/](./ai-claude/) `ai-claude` | 竞价分配阵位（借鉴 ai-gpt 骨架） | 每 4 回合给每个连竞价分配任务格（攻击 / 支援 / 守备 / 推进 / 哨位）；近战逐连估算交换比；抄没人护的敌炮 | Claude Code 子代理 · Claude Opus 5.5（2026-12 擂台第一轮） | 擂台第一～五轮（2026-12-23～26）· Claude Code 子代理 · Claude Opus 5.5；2026-12-29 第六轮 · Claude Code 子代理 · Claude Opus 5.5——复核退步（43% → 34%），**没收**；**2026-12-29 第七轮 · Hermes Agent · deepseek/deepseek-v4.1-flash-1017**（51% → 55%） |
 | [ai-gpt/](./ai-gpt/) `ai-gpt` | 警戒线掩护机动兵团 | 前沿警戒线隔行占格拖慢接敌，后方阵位留补位纵深；炮兵反炮兵 + 集火扎堆；按实际进攻方向和工事估算合击 | Codex CLI · gpt-6.2-sol | 擂台第一～五轮 · Codex CLI · gpt-6.2-sol；**2026-12-29 第六轮 · Codex CLI（`codex exec`）· gpt-6.2-sol**；**2026-12-29 第七轮 · Hermes Agent · deepseek/deepseek-v4.1-flash-1017**（67% → 70%） |
@@ -18,11 +18,11 @@
 | [ai-指挥链/](./ai-指挥链/) `ai-指挥链` | 编队整编派（严格指挥链） | 师 → 团 → 营 → 连逐级下令、代码上杜绝越级；守备营刺猬环 + 隔行步兵旅 + 预备营 + 师属炮兵群 | DeepSeek-V4.1-Flash（2026-12-14 起） | 2026-12-27～29 · Claude Code · Claude Opus 5.5（多次四家会诊：codex / agy / hermes 出主意）；**2026-12-29 第六轮 · Claude Code 子代理 · Claude Opus 5.5**（反炮兵改逐门、炮不再后撤丢工事、不给溃退连 / 运输队下令）；**2026-12-29 第七轮 · Hermes Agent · deepseek/deepseek-v4.1-flash-1017**（89% → 95%） |
 | [ai-炮台/](./ai-炮台/) `ai-炮台` | 护卫炮团 + 骚扰队（用户出的打法） | 20 门炮两排一格一门、以逸待劳；护卫挡摸炮的步兵；多余步兵 3 连一组骚扰敌炮逼它挪窝，有被围风险就撤 | Claude Code · Claude Opus 5.5（2026-12-29，打法由用户提出） | **2026-12-29 第七轮 · Hermes Agent · deepseek/deepseek-v4.1-flash-1017**（69% → 84%） |
 
-ID 的旧名 `lab-claude` / `lab-gpt` / `lab-gemini` / `lab-hermes` 仍然认。界面下拉框只列初级 / 中级 / 高级三档，其它 AI 用 ID 选。
+ID 的旧名 `lab-claude` / `lab-gpt` / `lab-gemini` / `lab-hermes` 仍然认。初级 / 中级 / 高级三档难度已取消（2026-12-30），界面直接列全部 AI 的原名；旧档位 ID 仍然认，对应关系见 [AI](../../../docs/ai-opponent.md#三档难度已取消2026-12-30)。
 
 **第六轮怎么做的（2026-12-29）**：规则大改（组织度、补给、骑兵、运输队）后，用户让各家模型各自优化自己的 AI。每家在自己的 git 工作区（`p571-lab-<名字>`）里只改自己的文件夹，用循环赛自测，涨分才留；收回后在主仓库编译、跑全量测试、重跑循环赛复核再合并。
 
-**第七轮怎么做的（2026-12-29）**：用户让 Hermes 调用 DeepSeek 把所有 AI 简单适配新规则，保留原有风格：不给溃退的连和运输队下令、骑兵当快步兵、敌方运输队不算威胁、低组织度休整、交换比乘补给系数、残局主动收尾。主仓库复核：只换这一个 AI，对手固定为第六轮的其余 11 家，88 局（表里的百分比就是这个口径）。recon 与 hard 共用战术层：recon 单独换是 28% → 25%，和 hard 一起换则新旧都是 30%，按持平收下。
+**第七轮怎么做的（2026-12-29）**：用户让 Hermes 调用 DeepSeek 把所有 AI 简单适配新规则，保留原有风格：不给溃退的连和运输队下令、骑兵当快步兵、敌方运输队不算威胁、低组织度休整、交换比乘补给系数、残局主动收尾。主仓库复核：只换这一个 AI，对手固定为第六轮的其余 11 家，88 局（表里的百分比就是这个口径）。recon 与 encircle 共用战术层：recon 单独换是 28% → 25%，和 encircle 一起换则新旧都是 30%，按持平收下。
 
 ## 现在谁强
 
@@ -36,41 +36,40 @@ ID 的旧名 `lab-claude` / `lab-gpt` / `lab-gemini` / `lab-hermes` 仍然认。
 | 2 | [ai-炮台](./ai-炮台/) | 护卫炮团 + 骚扰队 | 10 | 10-1-0 | 43-6 |
 | 3 | [ai-gemini](./ai-gemini/) | 雷达网 + 步炮一体重锤 + 局部推演 | 9 | 9-2-0 | 38-10 |
 | 4 | [ai-gpt](./ai-gpt/) | 警戒线掩护机动兵团 | 8 | 8-3-0 | 34-18 |
-| 5 | [medium](./ai-doctrines/) 中级 = 机动防御 | 内置流派 | 6 | 6-5-0 | 28-22 |
+| 5 | [counter](./ai-doctrines/) 机动防御 | 内置流派 | 6 | 6-5-0 | 28-22 |
 | 6 | [dispersed](./ai-doctrines/) 扇形包抄 | 内置流派 | 6 | 6-5-0 | 32-28 |
 | 7 | [ai-hermes](./ai-hermes/) | 交换比门槛派 | 5.5 | 5-5-1 | 30-30 |
-| 8 | [hard](./ai-encircle/) 高级 = 合围歼灭 | 合围歼灭 | 4 | 4-7-0 | 17-34 |
+| 8 | [encircle](./ai-encircle/) | 合围歼灭 | 4 | 4-7-0 | 17-34 |
 | 9 | [ai-claude](./ai-claude/) | 竞价分配阵位 | 3 | 3-8-0 | 21-35 |
-| 10 | [easy](./ai-doctrines/) 初级 = 稳扎护炮 | 内置流派 | 2.5 | 2-8-1 | 12-39 |
+| 10 | [attrition](./ai-doctrines/) 稳扎护炮 | 内置流派 | 2.5 | 2-8-1 | 12-39 |
 | 11 | [spearhead](./ai-doctrines/) 弱点突破 | 内置流派 | 1 | 1-10-0 | 7-42 |
 | 12 | [recon](./ai-recon/) | 侦察集中 | 1 | 1-10-0 | 6-42 |
 
 两两比分（行对列，胜场-胜场；括号里是平局数）：
 
-| | ai-指挥链 | ai-炮台 | ai-gemini | ai-gpt | medium | dispersed | ai-hermes | hard | ai-claude | easy | spearhead | recon |
+| | ai-指挥链 | ai-炮台 | ai-gemini | ai-gpt | counter | dispersed | ai-hermes | encircle | ai-claude | attrition | spearhead | recon |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | ai-指挥链 | · | 4-0 | 5-1 | 4-0 | 4-0 | 2-4 | 4-0 | 4-0 | 4-0 | 4-0 | 4-0 | 4-0 |
 | ai-炮台 | 0-4 | · | 4-0 | 4-0 | 4-0（平2）| 4-0 | 4-0 | 5-0（平1）| 4-2 | 5-0（平1）| 5-0（平5）| 4-0 |
 | ai-gemini | 1-5 | 0-4 | · | 4-0 | 4-0 | 4-0 | 5-1 | 4-0 | 4-0 | 4-0 | 4-0 | 4-0 |
 | ai-gpt | 0-4 | 0-4 | 0-4 | · | 4-2 | 4-2 | 5-1 | 4-0 | 5-1 | 4-0 | 4-0 | 4-0 |
-| medium | 0-4 | 0-4（平2）| 0-4 | 2-4 | · | 4-0 | 1-5 | 4-0 | 4-0 | 4-0 | 4-0 | 5-1 |
+| counter | 0-4 | 0-4（平2）| 0-4 | 2-4 | · | 4-0 | 1-5 | 4-0 | 4-0 | 4-0 | 4-0 | 5-1 |
 | dispersed | 4-2 | 0-4 | 0-4 | 2-4 | 0-4 | · | 5-3 | 3-5 | 5-1 | 4-0 | 4-0 | 5-1 |
 | ai-hermes | 0-4 | 0-4 | 1-5 | 1-5 | 5-1 | 3-5 | · | 4-0 | 4-2 | 4-4 | 4-0 | 4-0 |
-| hard | 0-4 | 0-5（平1）| 0-4 | 0-4 | 0-4 | 5-3 | 0-4 | · | 0-4 | 4-0 | 4-2 | 4-0 |
+| encircle | 0-4 | 0-5（平1）| 0-4 | 0-4 | 0-4 | 5-3 | 0-4 | · | 0-4 | 4-0 | 4-2 | 4-0 |
 | ai-claude | 0-4 | 2-4 | 0-4 | 1-5 | 0-4 | 1-5 | 2-4 | 4-0 | · | 2-4 | 5-1 | 4-0 |
-| easy | 0-4 | 0-5（平1）| 0-4 | 0-4 | 0-4 | 0-4 | 4-4 | 0-4 | 4-2 | · | 4-0 | 0-4 |
+| attrition | 0-4 | 0-5（平1）| 0-4 | 0-4 | 0-4 | 0-4 | 4-4 | 0-4 | 4-2 | · | 4-0 | 0-4 |
 | spearhead | 0-4 | 0-5（平5）| 0-4 | 0-4 | 0-4 | 0-4 | 0-4 | 2-4 | 1-5 | 0-4 | · | 4-0 |
 | recon | 0-4 | 0-4 | 0-4 | 0-4 | 1-5 | 1-5 | 0-4 | 0-4 | 0-4 | 4-0 | 0-4 | · |
 
 要点：
 - **ai-指挥链** 和 **ai-炮台** 都是 10 胜 1 负，按局数排先后。指挥链直接对话 4-0 赢炮台，但 2-4 输给了 dispersed。
-- **ai-炮台** 会收尾了：第六轮对 recon、hard 打出 31 局平局，现在分别是 4-0 和 5-0（平 1）。
+- **ai-炮台** 会收尾了：第六轮对 recon、encircle 打出 31 局平局，现在分别是 4-0 和 5-0（平 1）。
 - **ai-gemini** 从第 1 掉到第 3：自己没变弱，是输给了变强的指挥链（1-5）和炮台（0-4）。
 - **ai-claude** 从第 6 掉到第 9：对原来那批对手略涨（51% → 55%），但内置流派涨得更多，把它超过了。
-- **内置三档难度和实力仍对不上**：中级（medium）第 5，高级（hard）第 8，初级（easy）第 10。
 - 旧规则（没有组织度和补给）下的历史成绩见各 AI 文件夹的 README。
 
-复现：`cd rust && cargo run --release --example lab_tournament -- --first-to 4 --players ai-指挥链,ai-gpt,ai-hermes,ai-gemini,ai-claude,ai-炮台,spearhead,hard,recon,medium,dispersed,easy`（老的固定局数赛制把 `--first-to 4` 换成 `--games 3`）
+复现：`cd rust && cargo run --release --example lab_tournament -- --first-to 4 --players ai-指挥链,ai-gpt,ai-hermes,ai-gemini,ai-claude,ai-炮台,spearhead,encircle,recon,counter,dispersed,attrition`（老的固定局数赛制把 `--first-to 4` 换成 `--games 3`）
 
 ## 代码怎么组织
 
