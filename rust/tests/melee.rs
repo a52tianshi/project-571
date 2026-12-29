@@ -67,6 +67,10 @@ fn attacker_pays_one_and_a_half() {
             t.dug = [0; 6];
         }
         let ri = w.units.iter().position(|u| u.id == "r").unwrap();
+        // 测的是伤害公式：补给每回合补满，不让长时间近战耗光补给、攻击打折
+        for u in w.units.iter_mut() {
+            u.supply = tpl(u.kind).max_supply;
+        }
         w.units[ri].path = vec![d]; // 原地的“路线”：不算停着，不挖工事；下一步就是自己脚下，不算进攻
         w.advance();
         w.units.iter_mut().find(|u| u.id == "r").unwrap().path.clear();
