@@ -3,6 +3,9 @@
 //!       [--players ai-claude,ai-gpt,ai-gemini,ai-hermes,hard,spearhead,medium] [--focus ai-gpt]
 //! --focus X：只打 X 参与的对局（自测用，快）。--no-variance：关掉伤害随机浮动（A/B 快筛用，每局只剩地图种子不同）。积分：胜 1、平 0.5、负 0。
 //! 输出：积分榜、两两胜负矩阵、每个 AI 每回合出招的平均耗时（预算 20 ms）。
+//! --first-to 4：抢四赛制。每对 AI 一轮打两局（主客场：各执一次蓝），一轮打完有一方赢满 4 局就结束，
+//!   否则再打一轮；所以比分可能是 4-0、4-2、5-1、5-3、4-4 等。平局不算胜场。最多打 --max-rounds 轮（默认 8）。
+//!   系列赛积分：赢 1、两边一样多胜场（含 4-4）0.5、输 0；另出系列赛积分榜和两两比分表。
 use project571_rs::arena::{brain_by_id, fogged_world};
 use project571_rs::engine::*;
 use std::collections::HashMap;
@@ -115,6 +118,11 @@ fn main() {
         .collect();
     let focus = get("--focus");
     let no_var = args.iter().any(|a| a == "--no-variance");
+    let first_to: Option<usize> = get("--first-to").and_then(|v| v.parse().ok());
+    let max_rounds: u64 = get("--max-rounds").and_then(|v| v.parse().ok()).unwrap_or(8);
+    if let Some(n) = first_to {
+        return series_main(&players, focus.as_deref(), n, max_rounds, size, max_ticks, no_var);
+    }
     let mut queue = Vec::new();
     for (i, a) in players.iter().enumerate() {
         for b in players.iter().skip(i + 1) {
@@ -253,6 +261,126 @@ fn main() {
             match cell.get(&(*a, *b)) {
                 Some(c) if a != b => print!(" {}-{}-{} |", c.0, c.1, c.2),
                 _ => print!(" · |"),
+            }
+        }
+        println!();
+    }
+}
+
+/// 抢 N 赛制：每对一轮主客场两局，打完一轮有人满 N 胜就停（最多 max_rounds 轮）。
+fn series_main(players: &[String], focus: Option<&str>, first_to: usize, max_rounds: u64, size: i32, max_ticks: i32, no_var: bool) {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for (i, a) in players.iter().enumerate() {
+        for b in players.iter().skip(i + 1) {
+            if focus.is_some_and(|f| a != f && b != f) {
+                continue;
+            }
+            pairs.push((a.clone(), b.clone()));
+        }
+    }
+    eprintln!("{} 对，抢 {} 赛制（一轮主客场两局，最多 {} 轮），{} 档，上限 {} 回合", pairs.len(), first_to, max_rounds, size, max_ticks);
+    let total = pairs.len();
+    let queue = Arc::new(Mutex::new(pairs));
+    // 每对：(a, b, a 胜, b 胜, 平, 局数)
+    let series: Arc<Mutex<Vec<(String, String, usize, usize, usize, usize)>>> = Arc::new(Mutex::new(Vec::new()));
+    let games: Arc<Mutex<Vec<Outcome>>> = Arc::new(Mutex::new(Vec::new()));
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let start = Instant::now();
+    let handles: Vec<_> = (0..threads)
+        .map(|_| {
+            let (q, sr, gr) = (queue.clone(), series.clone(), games.clone());
+            std::thread::spawn(move || loop {
+                let Some((a, b)) = q.lock().unwrap().pop() else { break };
+                let (mut wa, mut wb, mut dr, mut n) = (0usize, 0usize, 0usize, 0usize);
+                for round in 0..max_rounds {
+                    for (blue, red) in [(&a, &b), (&b, &a)] {
+                        let o = play(&Game { blue: blue.clone(), red: red.clone(), seed: round }, size, max_ticks, no_var);
+                        n += 1;
+                        match o.winner {
+                            Some(Faction::Blue) if blue == &a => wa += 1,
+                            Some(Faction::Red) if red == &a => wa += 1,
+                            Some(_) => wb += 1,
+                            None => dr += 1,
+                        }
+                        gr.lock().unwrap().push(o);
+                    }
+                    if wa >= first_to || wb >= first_to {
+                        break;
+                    }
+                }
+                let mut s = sr.lock().unwrap();
+                s.push((a.clone(), b.clone(), wa, wb, dr, n));
+                eprintln!("  {}/{} {} {}-{} {}", s.len(), total, a, wa, wb, b);
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    let series = series.lock().unwrap();
+    let games = games.lock().unwrap();
+    // 系列赛积分榜
+    let mut pts: HashMap<&str, (f64, usize, usize, usize, usize, usize)> = HashMap::new(); // 积分, 系列胜, 系列负, 系列平, 局胜, 局负
+    for (a, b, wa, wb, _, _) in series.iter() {
+        let (ra, rb) = if wa > wb { (1.0, 0.0) } else if wb > wa { (0.0, 1.0) } else { (0.5, 0.5) };
+        for (me, r, w, l) in [(a.as_str(), ra, *wa, *wb), (b.as_str(), rb, *wb, *wa)] {
+            let e = pts.entry(me).or_default();
+            e.0 += r;
+            if r == 1.0 {
+                e.1 += 1;
+            } else if r == 0.0 {
+                e.2 += 1;
+            } else {
+                e.3 += 1;
+            }
+            e.4 += w;
+            e.5 += l;
+        }
+    }
+    let mut rank: Vec<&str> = players.iter().map(|s| s.as_str()).filter(|p| pts.contains_key(p)).collect();
+    rank.sort_by(|x, y| {
+        let (a, b) = (pts[x], pts[y]);
+        b.0.partial_cmp(&a.0).unwrap().then((b.4 as i64 - b.5 as i64).cmp(&(a.4 as i64 - a.5 as i64)))
+    });
+    let avg_ticks = games.iter().map(|o| o.ticks as f64).sum::<f64>() / games.len().max(1) as f64;
+    println!("\n系列赛积分榜（抢 {} 赛制，{} 档，{} 对、共 {} 局，平均 {:.0} 回合，用时 {:.0} 秒）", first_to, size, series.len(), games.len(), avg_ticks, start.elapsed().as_secs_f64());
+    println!("| 名次 | AI | 系列赛积分 | 系列 胜-负-平 | 局 胜-负 |");
+    println!("|---:|---|---:|---:|---:|");
+    for (k, p) in rank.iter().enumerate() {
+        let e = pts[p];
+        println!("| {} | {} | {} | {}-{}-{} | {}-{} |", k + 1, p, e.0, e.1, e.2, e.3, e.4, e.5);
+    }
+    println!("\n两两比分（行对列，胜场-胜场；括号里是平局数）");
+    print!("| |");
+    for p in &rank {
+        print!(" {} |", p);
+    }
+    println!();
+    print!("|---|");
+    for _ in &rank {
+        print!("---|");
+    }
+    println!();
+    for x in &rank {
+        print!("| {} |", x);
+        for y in &rank {
+            if x == y {
+                print!(" · |");
+                continue;
+            }
+            let cell = series.iter().find_map(|(a, b, wa, wb, d, _)| {
+                if a == x && b == y {
+                    Some((*wa, *wb, *d))
+                } else if a == y && b == x {
+                    Some((*wb, *wa, *d))
+                } else {
+                    None
+                }
+            });
+            match cell {
+                Some((w, l, 0)) => print!(" {w}-{l} |"),
+                Some((w, l, d)) => print!(" {w}-{l}（平{d}）|"),
+                None => print!(" |"),
             }
         }
         println!();
