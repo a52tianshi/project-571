@@ -35,6 +35,14 @@ fn rules_doc_matches_constants() {
         ("HQ_HOLD_TICKS", HQ_HOLD_TICKS as f64),
         ("DEFAULT_UNITS_PER_SIDE", DEFAULT_UNITS_PER_SIDE as f64),
         ("MAX_UNITS_PER_SIDE", MAX_UNITS_PER_SIDE as f64),
+        ("INFANTRY.max_morale", INFANTRY.max_morale),
+        ("ARTILLERY.max_morale", ARTILLERY.max_morale),
+        ("ORG_REGAIN_FRAC", ORG_REGAIN_FRAC),
+        ("ORG_ATTACK_MIN_FRAC", ORG_ATTACK_MIN_FRAC),
+        ("ORG_RALLY_FRAC", ORG_RALLY_FRAC),
+        ("ROUT_RETURN_FIRE", ROUT_RETURN_FIRE),
+        ("ROUT_SAFE", ROUT_SAFE as f64),
+        ("ROUT_SEARCH", ROUT_SEARCH as f64),
     ];
     let mut seen = 0;
     for line in body.lines() {
