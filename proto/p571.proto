@@ -220,7 +220,7 @@ message UnitDelta {
   optional int32 entrench = 11;    // 所在格工事数值（0～240，取最深的一面）
   uint32 path_pop = 12;            // 路线从头去掉这么多格（走完了几步；有 path 字段时不用）
   optional bool deployed = 13;     // 已展开（停满 4 回合）：有控制区、直射使目标减速、挨炮伤害 ×0.7
-  optional float org = 14;         // 组织度（0～100）；首次下发没有这个字段 = 满
+  optional float org = 14;         // 组织度（步兵 0～20、炮兵 0～10）；首次下发没有这个字段 = 满
   optional bool routing = 15;      // 组织度归零、溃退中（引擎接管，不听指挥）
 }
 

@@ -1725,10 +1725,25 @@ impl World {
         self.rebuild_occupancy();
 
         if !self.ai_external && self.mode != GameMode::Ext {
+            // 内置 AI 直接改路线、不走 apply_orders：溃退中的连不听它的，跑完 AI 把它们的行军状态还原
+            let keep: Vec<(String, Vec<Axial>, i32, i32, Option<Axial>)> = self
+                .units
+                .iter()
+                .filter(|u| self.routing.contains(&u.id))
+                .map(|u| (u.id.clone(), u.path.clone(), u.move_progress, u.move_required, u.bombard_target))
+                .collect();
             if self.mode == GameMode::Eve {
                 self.run_faction_ai(Faction::Blue, self.blue_ai);
             }
             self.run_faction_ai(Faction::Red, self.red_ai);
+            for (id, path, mp, mr, bt) in keep {
+                if let Some(u) = self.units.iter_mut().find(|u| u.id == id) {
+                    u.path = path;
+                    u.move_progress = mp;
+                    u.move_required = mr;
+                    u.bombard_target = bt;
+                }
+            }
         }
 
         let mut surrendered_now = self.update_routing();
@@ -1925,8 +1940,8 @@ impl World {
             let loss = b - u.strength;
             let cap = org_max(u.kind);
             if loss > 0.0 {
-                u.morale = f64::max(0.0, u.morale - loss);
-            } else if u.morale < cap {
+                u.morale = f64::max(0.0, f64::min(cap, u.morale) - loss);
+            } else {
                 let regain = cap * ORG_REGAIN_FRAC * if u.path.is_empty() { 1.0 } else { 0.5 };
                 u.morale = f64::min(cap, u.morale + regain);
             }

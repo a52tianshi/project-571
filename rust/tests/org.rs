@@ -141,10 +141,8 @@ fn routing_unit_moves_even_when_attacked() {
         }
         w.advance();
     }
-    match get(&w, "b") {
-        Some(b) => assert_ne!(b.pos, a, "溃退的连 6 回合都没挪窝"),
-        None => {}
-    }
+    let b = get(&w, "b").expect("这个场景里 b 不该被打光（6 回合单连进攻伤害有限）");
+    assert_ne!(b.pos, a, "溃退的连 6 回合都没挪窝");
 }
 
 #[test]
@@ -222,4 +220,33 @@ fn rout_at_map_edge_does_not_panic() {
         w.advance();
     }
     assert!(w.is_routing("b") || w.surrendered[0] == 1);
+}
+
+/// 引擎内置 AI（不走 apply_orders，直接改路线）不能把溃退的连钉在原地
+#[test]
+fn builtin_ai_does_not_freeze_routing_unit() {
+    let mut w = World::new_battle(GameMode::Eve, Doctrine::Spearhead, Doctrine::Spearhead);
+    w.disable_variance = true;
+    let (a, d) = (offset_to_axial(26, 30), offset_to_axial(27, 30));
+    w.units = vec![unit("b-far", Faction::Blue, offset_to_axial(2, 2)), unit("r-far", Faction::Red, offset_to_axial(60, 50))];
+    w.units.push(unit("r", Faction::Red, a));
+    w.units.push(unit("b", Faction::Blue, d));
+    get_mut(&mut w, "r").morale = 0.0;
+    w.routing.insert("r".into());
+    for _ in 0..10 {
+        w.advance();
+    }
+    if let Some(r) = get(&w, "r") {
+        assert_ne!(r.pos, a, "内置 AI 每回合改写路线，溃退的连 10 回合没动");
+    }
+}
+
+/// 组织度不会高于兵种上限（旧代码里手写 morale: 100 的连也按上限算）
+#[test]
+fn org_is_clamped_to_cap() {
+    let mut w = duel();
+    w.units.push(unit("c", Faction::Blue, offset_to_axial(10, 10)));
+    get_mut(&mut w, "c").morale = 100.0;
+    w.advance();
+    assert_eq!(get(&w, "c").unwrap().morale, INFANTRY.max_morale);
 }

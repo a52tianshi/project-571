@@ -99,7 +99,7 @@ P571_ADDR=157.10.162.210:5710 python3 ../bots/python/charge_bot.py --vs hard
 
 ### Welcome（本体 → 指挥官）
 
-内容：`protocol`（当前为 2）、`side`、`opponent`、`cols`、`rows`、`units_per_side`，以及规则参数 `rules`：
+内容：`protocol`（当前为 3）、`side`、`opponent`、`cols`、`rows`、`units_per_side`，以及规则参数 `rules`：
 - `hex_move_cost`：走一格的行军点数；
 - `infantry` / `artillery`：兵种模板，包括兵力上限、攻、防、射程、速度；
 - `max_ticks`、`tick_ms`；
@@ -114,6 +114,7 @@ P571_ADDR=157.10.162.210:5710 python3 ../bots/python/charge_bot.py --vs hard
 **只发变化**：
 - 每个单位在本连接里有一个 `handle`（编号）。
 - 第一次出现，或离开视野后再出现时，`UnitDelta` 带上 `id`（如 `b-inf-001`）和全部字段；之后只带变了的字段，没带的沿用上一次的值。
+- `org`：组织度（步兵上限 20、炮兵 10）。**满组织度时不发这个字段**，所以第一次出现时没带 `org` = 满值（按兵种）。`routing`：组织度归零、溃退中，由引擎接管撤退，给它下的命令会被拒收（理由「溃退中，不听指挥」）。规则见 [规则总览 4.5 节](./rules.md#45-组织度参考钢铁雄心)。
 - 路线有两种更新方式：`path` 给出新路线；`path_pop = k` 表示沿原路线走掉了开头 k 格。
 - `clear_bombard` 表示炮击目标被清除。
 - `removed` 列出离开视野或被消灭的单位。

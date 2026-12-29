@@ -40,6 +40,10 @@ def _hexes(lst) -> list:
     return [Hex(qr[i], qr[i + 1]) for i in range(0, len(qr) - 1, 2)]
 
 
+# 各兵种组织度上限（满组织度时协议里不发 org 字段）
+ORG_MAX = {"infantry": 20.0, "artillery": 10.0}
+
+
 @dataclass
 class Unit:
     id: str
@@ -51,6 +55,9 @@ class Unit:
     bombard_target: object = None
     move_progress: int = 0
     entrench: int = 0
+    deployed: bool = False
+    org: float = -1.0  # 组织度；-1 = 还没定（首次下发没带 org 表示满，等兵种确定后填满值）
+    routing: bool = False  # 溃退中：引擎接管，下命令会被拒收
 
 
 class State:
@@ -98,6 +105,14 @@ class State:
                 u.move_progress = d.move_progress
             if d.HasField("entrench"):
                 u.entrench = d.entrench
+            if d.HasField("deployed"):
+                u.deployed = d.deployed
+            if d.HasField("org"):
+                u.org = d.org
+            elif u.org < 0:
+                u.org = ORG_MAX.get(u.kind, 20.0)
+            if d.HasField("routing"):
+                u.routing = d.routing
 
     def mine(self):
         return [u for u in self.units.values() if u.faction == self.you]
