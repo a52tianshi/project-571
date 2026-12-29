@@ -338,7 +338,10 @@ impl App {
                             }
                             ui.label(egui::RichText::new(st).size(11.0).color(status_color(st)));
                             ui.label(egui::RichText::new(format!("{:.0}/{:.0}", u.strength, tpl(u.kind).max_strength)).size(11.0).weak());
-                            ui.label(egui::RichText::new(format!("组织 {:.1}", u.org)).size(11.0).color(ORG_GREEN));
+                            if org_max(u.kind) > 0.0 {
+                                ui.label(egui::RichText::new(format!("组织 {:.1}", u.org)).size(11.0).color(ORG_GREEN));
+                            }
+                            ui.label(egui::RichText::new(format!("补给 {:.0}", u.supply)).size(11.0).color(SUPPLY_YELLOW));
                             if u.routing {
                                 ui.label(egui::RichText::new("溃退").size(11.0).color(Color32::WHITE).strong());
                             }

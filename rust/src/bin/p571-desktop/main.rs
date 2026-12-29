@@ -73,6 +73,8 @@ const YELLOW: Color32 = Color32::from_rgb(250, 204, 21);
 const SELECT: Color32 = Color32::from_rgb(253, 224, 71);
 /// 组织度条的绿色。
 const ORG_GREEN: Color32 = Color32::from_rgb(74, 222, 128);
+/// 补给条的黄色。
+const SUPPLY_YELLOW: Color32 = Color32::from_rgb(234, 179, 8);
 /// 指挥链面板里点中的编队：地图上高亮它的全部部队
 const CHAIN_HL: Color32 = Color32::from_rgb(90, 225, 255);
 const ERROR: Color32 = Color32::from_rgb(255, 120, 120);
@@ -1116,7 +1118,8 @@ impl App {
                             "待命".to_string()
                         };
                         let rout = if u.routing { "  【溃退】" } else { "" };
-                        ui.colored_label(color, format!("{}  {:.0}/{:.0}  组织 {:.1}/{:.0}  {}{}", u.name, u.strength, t.max_strength, u.org, t.max_morale, doing, rout));
+                        let org = if t.max_morale > 0.0 { format!("  组织 {:.1}/{:.0}", u.org, t.max_morale) } else { String::new() };
+                        ui.colored_label(color, format!("{}  {:.0}/{:.0}{}  补给 {:.0}/{:.0}  {}{}", u.name, u.strength, t.max_strength, org, u.supply, t.max_supply, doing, rout));
                     }
                 }
             }
@@ -1445,25 +1448,50 @@ impl App {
             painter.rect_filled(body, px * 0.12, if blue { blue_body } else { red_body });
             let picked = stack.iter().any(|d| self.cmd.picked.contains(&d.u.id));
             painter.rect_stroke(body, px * 0.12, if picked { Stroke::new(2.2, SELECT) } else { Stroke::new(1.0, if blue { blue_edge } else { red_edge }) }, egui::StrokeKind::Inside);
-            if top.kind == UnitKind::Artillery {
-                painter.circle_filled(c + Vec2::new(0.0, -px * 0.15), px * 0.14, ART);
-            } else {
+            {
                 let (dx, dy) = (px * 0.34, px * 0.28);
                 let o = c + Vec2::new(0.0, -px * 0.1);
                 let st = Stroke::new(1.0, Color32::from_rgb(226, 232, 240));
-                painter.line_segment([o + Vec2::new(-dx, -dy), o + Vec2::new(dx, dy)], st);
-                painter.line_segment([o + Vec2::new(dx, -dy), o + Vec2::new(-dx, dy)], st);
+                match top.kind {
+                    UnitKind::Artillery => {
+                        painter.circle_filled(c + Vec2::new(0.0, -px * 0.15), px * 0.14, ART);
+                    }
+                    UnitKind::Infantry => {
+                        painter.line_segment([o + Vec2::new(-dx, -dy), o + Vec2::new(dx, dy)], st);
+                        painter.line_segment([o + Vec2::new(dx, -dy), o + Vec2::new(-dx, dy)], st);
+                    }
+                    // 骑兵：北约骑兵符号，左下到右上一道斜线
+                    UnitKind::Cavalry => {
+                        painter.line_segment([o + Vec2::new(-dx, dy), o + Vec2::new(dx, -dy)], st);
+                    }
+                    // 运输队：一道横线（车身）加两个小轮子
+                    UnitKind::Transport => {
+                        painter.line_segment([o + Vec2::new(-dx, 0.0), o + Vec2::new(dx, 0.0)], st);
+                        painter.circle_filled(o + Vec2::new(-dx * 0.5, dy * 0.6), px * 0.07, st.color);
+                        painter.circle_filled(o + Vec2::new(dx * 0.5, dy * 0.6), px * 0.07, st.color);
+                    }
+                }
             }
             if stack.len() > 1 && px > 10.0 {
                 painter.text(Pos2::new(body.right(), body.top()), Align2::RIGHT_BOTTOM, format!("×{}", stack.len()), FontId::proportional((px * 0.55).clamp(8.0, 14.0)), YELLOW);
             }
             // 组织度条（兵牌下沿，按最上面那个连）；溃退中的连插白旗
+            // 组织度条（绿，运输队没有）+ 补给条（黄，运输队是车上的货）
             if px > 8.0 {
-                let bar = Rect::from_min_size(Pos2::new(body.left(), body.bottom() + 1.0), Vec2::new(body.width(), (px * 0.12).clamp(2.0, 4.0)));
-                painter.rect_filled(bar, 0.0, Color32::from_gray(40).gamma_multiply(fade));
-                let mut f = bar;
-                f.set_width(bar.width() * (top.org / org_max(top.kind)).clamp(0.0, 1.0) as f32);
-                painter.rect_filled(f, 0.0, ORG_GREEN.gamma_multiply(fade));
+                let h = (px * 0.12).clamp(2.0, 4.0);
+                let mut y = body.bottom() + 1.0;
+                let mut bar = |ratio: f64, col: Color32| {
+                    let r = Rect::from_min_size(Pos2::new(body.left(), y), Vec2::new(body.width(), h));
+                    painter.rect_filled(r, 0.0, Color32::from_gray(40).gamma_multiply(fade));
+                    let mut f = r;
+                    f.set_width(r.width() * ratio.clamp(0.0, 1.0) as f32);
+                    painter.rect_filled(f, 0.0, col.gamma_multiply(fade));
+                    y += h + 1.0;
+                };
+                if org_max(top.kind) > 0.0 {
+                    bar(top.org / org_max(top.kind), ORG_GREEN);
+                }
+                bar(top.supply / tpl(top.kind).max_supply, SUPPLY_YELLOW);
             }
             if stack.iter().any(|d| d.u.routing) {
                 painter.text(Pos2::new(body.left(), body.top()), Align2::LEFT_BOTTOM, "⚑", FontId::proportional((px * 0.7).clamp(9.0, 18.0)), Color32::WHITE.gamma_multiply(fade));

@@ -364,16 +364,28 @@ fn counter(m: &mut Mesh, pr: &Proj, ax: &CounterAxes, base: V3, u: &WatchUnit, f
         for (p, q) in [(a, b), (b, c), (c, d), (d, a)] {
             seg(m, p, q, lw, ink);
         }
-        if u.kind == UnitKind::Infantry {
-            seg(m, a, c, lw, ink);
-            seg(m, b, d, lw, ink);
-        } else {
-            let (cx, cy, rr) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5, (y1 - y0) * 0.26);
+        let dot = |m: &mut Mesh, rr: f32| {
+            let (cx, cy) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
             let ring: Vec<Pos2> = (0..16).filter_map(|k| {
                 let t = k as f32 / 16.0 * std::f32::consts::TAU;
                 s(cx + rr * t.cos(), cy + rr * t.sin())
             }).collect();
             fan(m, &ring, ink);
+        };
+        match u.kind {
+            // 步兵 ╳、骑兵 ╱（北约骑兵）、炮兵实心圆点、运输队一道横线加小圆点
+            UnitKind::Infantry => {
+                seg(m, a, c, lw, ink);
+                seg(m, b, d, lw, ink);
+            }
+            UnitKind::Cavalry => seg(m, d, b, lw, ink),
+            UnitKind::Artillery => dot(m, (y1 - y0) * 0.26),
+            UnitKind::Transport => {
+                if let (Some(l), Some(r)) = (s(x0, (y0 + y1) * 0.5), s(x1, (y0 + y1) * 0.5)) {
+                    seg(m, l, r, lw, ink);
+                }
+                dot(m, (y1 - y0) * 0.14);
+            }
         }
         // 连级标记：符号框上方一道竖线
         if let (Some(p), Some(q)) = (s((x0 + x1) * 0.5, y1 + CH * 0.06), s((x0 + x1) * 0.5, CH * 0.93)) {
@@ -953,11 +965,21 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
                         let ir = rr.shrink2(Vec2::new(sz.x * 0.18, sz.y * 0.2));
                         let st = Stroke::new(1.0, SYMBOL_LINE);
                         painter.rect_stroke(ir, 0.0, st, egui::StrokeKind::Middle);
-                        if v[0].u.kind == UnitKind::Infantry {
-                            painter.line_segment([ir.left_top(), ir.right_bottom()], st);
-                            painter.line_segment([ir.right_top(), ir.left_bottom()], st);
-                        } else {
-                            painter.circle_filled(ir.center(), ir.height() * 0.25, SYMBOL_LINE);
+                        match v[0].u.kind {
+                            UnitKind::Infantry => {
+                                painter.line_segment([ir.left_top(), ir.right_bottom()], st);
+                                painter.line_segment([ir.right_top(), ir.left_bottom()], st);
+                            }
+                            UnitKind::Cavalry => {
+                                painter.line_segment([ir.left_bottom(), ir.right_top()], st);
+                            }
+                            UnitKind::Artillery => {
+                                painter.circle_filled(ir.center(), ir.height() * 0.25, SYMBOL_LINE);
+                            }
+                            UnitKind::Transport => {
+                                painter.line_segment([ir.left_center(), ir.right_center()], st);
+                                painter.circle_filled(ir.center(), ir.height() * 0.15, SYMBOL_LINE);
+                            }
                         }
                     }
                     continue;
