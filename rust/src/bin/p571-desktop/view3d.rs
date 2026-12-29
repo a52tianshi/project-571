@@ -979,6 +979,12 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
                 for l in labels {
                     painter.text(l.at, Align2::CENTER_CENTER, l.text, FontId::proportional(l.size), l.color);
                 }
+                // 溃退中的连：在这摞上方插白旗
+                if v.iter().any(|d| d.u.routing) {
+                    if let Some(p) = pr.s(base + v3(0.0, 0.0, ax.lift + shown as f32 * LAYER + 2.0)) {
+                        painter.text(p, Align2::CENTER_BOTTOM, "⚑", FontId::proportional((hpx * 0.6).clamp(10.0, 20.0)), Color32::WHITE);
+                    }
+                }
                 if v.len() > 1 && hpx >= 14.0 {
                     let top = (shown - 1) as f32;
                     if let Some(p) = pr.s(base + v3(0.0, 0.0, ax.lift + top * LAYER) + ax.a * (CW * 0.5 + top * 0.7) + ax.wv * (CH * 0.5 + top * 0.9)) {

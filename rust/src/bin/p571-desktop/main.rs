@@ -71,6 +71,8 @@ const ART: Color32 = Color32::from_rgb(253, 186, 116);
 const ORANGE: Color32 = Color32::from_rgb(249, 115, 22);
 const YELLOW: Color32 = Color32::from_rgb(250, 204, 21);
 const SELECT: Color32 = Color32::from_rgb(253, 224, 71);
+/// 组织度条的绿色。
+const ORG_GREEN: Color32 = Color32::from_rgb(74, 222, 128);
 /// 指挥链面板里点中的编队：地图上高亮它的全部部队
 const CHAIN_HL: Color32 = Color32::from_rgb(90, 225, 255);
 const ERROR: Color32 = Color32::from_rgb(255, 120, 120);
@@ -1113,7 +1115,8 @@ impl App {
                         } else {
                             "待命".to_string()
                         };
-                        ui.colored_label(color, format!("{}  {:.0}/{:.0}  {}", u.name, u.strength, t.max_strength, doing));
+                        let rout = if u.routing { "  【溃退】" } else { "" };
+                        ui.colored_label(color, format!("{}  {:.0}/{:.0}  组织 {:.1}/{:.0}  {}{}", u.name, u.strength, t.max_strength, u.org, t.max_morale, doing, rout));
                     }
                 }
             }
@@ -1453,6 +1456,17 @@ impl App {
             }
             if stack.len() > 1 && px > 10.0 {
                 painter.text(Pos2::new(body.right(), body.top()), Align2::RIGHT_BOTTOM, format!("×{}", stack.len()), FontId::proportional((px * 0.55).clamp(8.0, 14.0)), YELLOW);
+            }
+            // 组织度条（兵牌下沿，按最上面那个连）；溃退中的连插白旗
+            if px > 8.0 {
+                let bar = Rect::from_min_size(Pos2::new(body.left(), body.bottom() + 1.0), Vec2::new(body.width(), (px * 0.12).clamp(2.0, 4.0)));
+                painter.rect_filled(bar, 0.0, Color32::from_gray(40).gamma_multiply(fade));
+                let mut f = bar;
+                f.set_width(bar.width() * (top.org / org_max(top.kind)).clamp(0.0, 1.0) as f32);
+                painter.rect_filled(f, 0.0, ORG_GREEN.gamma_multiply(fade));
+            }
+            if stack.iter().any(|d| d.u.routing) {
+                painter.text(Pos2::new(body.left(), body.top()), Align2::LEFT_BOTTOM, "⚑", FontId::proportional((px * 0.7).clamp(9.0, 18.0)), Color32::WHITE.gamma_multiply(fade));
             }
         }
 
