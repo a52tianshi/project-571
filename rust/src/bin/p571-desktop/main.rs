@@ -50,6 +50,7 @@ mod hud;
 mod lobby;
 mod replay;
 mod commentary_ui;
+mod overlay;
 mod rules;
 mod solo;
 mod view3d;
@@ -1625,6 +1626,12 @@ impl App {
             let pts: Vec<Pos2> = (0..6).map(|k| cam.to_screen(rect, center + corner(k) * HEX * 0.92)).collect();
             painter.add(Shape::closed_line(pts, Stroke::new(2.0, SELECT)));
         }
+
+        // ---- 浮窗：选中部队的属性卡片、复盘解说弹框
+        overlay::draw(self, ui, rect, &w, &|a: Axial| {
+            let p = cam.to_screen(rect, hex_center(a));
+            rect.contains(p).then_some(p)
+        });
 
         // ---- 悬停坐标
         if let Some(h) = resp.hover_pos() {

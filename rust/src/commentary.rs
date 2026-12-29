@@ -858,6 +858,8 @@ impl Commentator {
             None if !self.win_reason.is_empty() => (format!("终局：{}", self.win_reason), self.map_center()),
             None => ("录像结束：尚未分出胜负。".to_string(), self.action_near(t).unwrap_or(self.map_center())),
         };
+        // 胜负说明末尾没有标点时补一个句号，免得和后面的“历时……”连在一起
+        let head = if head.ends_with(['。', '！', '？', '.', '!']) { head } else { format!("{head}。") };
         self.add(t, Importance::Critical, "终局", self.winner, at, format!("{head}{rest}"));
     }
 }

@@ -1139,6 +1139,9 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
         ui.ctx().request_repaint(); // 弹着点 / 接战标记有呼吸动画
     }
 
+    // ---- 浮窗：选中部队的属性卡片、复盘解说弹框
+    overlay::draw(app, ui, rect, &w, &|a: Axial| pr.s(ground(a)).filter(|p| rect.contains(*p)));
+
     // ---- 角落提示
     let hint = match hover_hex {
         Some(h) if inside(axial_to_offset(h).0, axial_to_offset(h).1) => {

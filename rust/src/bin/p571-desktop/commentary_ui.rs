@@ -32,6 +32,14 @@ impl CommentaryView {
         CommentaryView { pending: Some(rx), ..Default::default() }
     }
 
+    /// 算好的解说（还没算好或出错时为 None）。
+    pub fn entries(&self) -> Option<&[Entry]> {
+        match &self.entries {
+            Some(Ok(v)) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
     fn poll(&mut self) {
         if let Some(rx) = &self.pending {
             match rx.try_recv() {

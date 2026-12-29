@@ -1323,8 +1323,8 @@ impl Session {
             reason: self.reason(),
             blue: stats(0),
             red: stats(1),
-            blue_left: self.world.units.iter().filter(|u| u.faction == Faction::Blue).count(),
-            red_left: self.world.units.iter().filter(|u| u.faction == Faction::Red).count(),
+            blue_left: self.world.units.iter().filter(|u| u.faction == Faction::Blue && is_combat(u.kind)).count(),
+            red_left: self.world.units.iter().filter(|u| u.faction == Faction::Red && is_combat(u.kind)).count(),
             timing: self.timing.clone(),
         }
     }
