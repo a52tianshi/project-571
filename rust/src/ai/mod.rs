@@ -8,6 +8,7 @@
 //! | `ai-gemini` | Gemini 4 Carbon | `ai-gemini/` |
 //! | `ai-hermes` | DeepSeek V4.1 Flash（Hermes Agent） | `ai-hermes/` |
 //! | `ai-指挥链` | DeepSeek-V4.1-Flash | `ai-指挥链/` |
+//! | `ai-炮台` | Claude Opus 5.5（用户出的打法：护卫炮团 + 骚扰队） | `ai-炮台/` |
 //!
 //! 旧 ID `lab-claude` / `lab-gpt` / `lab-gemini` / `lab-hermes` 仍然认。比赛：`examples/lab_tournament.rs`。
 // ---- 内置 AI（随游戏发布，界面里的初级 / 中级 / 高级就是它们）
@@ -28,6 +29,8 @@ pub mod gpt;
 pub mod hermes;
 #[path = "ai-指挥链/mod.rs"]
 pub mod zhihuilian;
+#[path = "ai-炮台/mod.rs"]
+pub mod paotai;
 
 /// 旧 ID（第一、二轮叫 `lab-*`）换成现在的 ID；其它原样返回。
 pub fn canonical_id(id: &str) -> &str {
