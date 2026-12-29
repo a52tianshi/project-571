@@ -61,6 +61,64 @@ const SQRT3: f32 = 1.732_050_8;
 const BG: Color32 = Color32::from_rgb(13, 17, 23);
 const TILE_BLUE: Color32 = Color32::from_rgb(33, 54, 82);
 const TILE_RED: Color32 = Color32::from_rgb(62, 36, 44);
+/// 谁的势力范围都不算（离双方都太远、或两边一样近）的格子。
+const TILE_NEUTRAL: Color32 = Color32::from_rgb(40, 42, 46);
+/// 势力范围（像领海）：每方从自己的战斗单位向外辐射这么多格；两边都够得着的格子归更近的一方，一样近算中间线。
+const TERRITORY_RANGE: i32 = VISION_RANGE;
+
+/// 地图归属按「领海」算，不看谁踩过：每格到双方最近战斗单位的距离，近的一方占，等距或都超出 TERRITORY_RANGE 为中立。
+/// 视角模式下只用这一方看得见的敌军。返回每格 b'b' / b'r'、b't'（两边一样近的中间线）、b'n'（谁都够不着）。
+fn territory(w: &WatchFrame, mask: &Option<Vec<bool>>, persp: Option<Faction>) -> Vec<u8> {
+    let (cols, rows) = (w.cols, w.rows);
+    let n = (cols * rows).max(0) as usize;
+    let cap = TERRITORY_RANGE + 1;
+    let mut dist = [vec![cap; n], vec![cap; n]];
+    for (k, f) in [Faction::Blue, Faction::Red].into_iter().enumerate() {
+        let mut q = std::collections::VecDeque::new();
+        for u in w.units.iter().filter(|u| u.faction == f && is_combat(u.kind) && unit_shown(mask, persp, cols, rows, u)) {
+            let (c, r) = axial_to_offset(u.pos);
+            if c >= 0 && r >= 0 && c < cols && r < rows {
+                let i = (r * cols + c) as usize;
+                if dist[k][i] != 0 {
+                    dist[k][i] = 0;
+                    q.push_back(u.pos);
+                }
+            }
+        }
+        while let Some(p) = q.pop_front() {
+            let (c, r) = axial_to_offset(p);
+            let d = dist[k][(r * cols + c) as usize];
+            if d + 1 >= cap {
+                continue;
+            }
+            for nb in p.neighbors() {
+                let (nc, nr) = axial_to_offset(nb);
+                if nc < 0 || nr < 0 || nc >= cols || nr >= rows {
+                    continue;
+                }
+                let i = (nr * cols + nc) as usize;
+                if dist[k][i] > d + 1 {
+                    dist[k][i] = d + 1;
+                    q.push_back(nb);
+                }
+            }
+        }
+    }
+    (0..n)
+        .map(|i| {
+            let (b, r) = (dist[0][i], dist[1][i]);
+            if b < r && b < cap {
+                b'b'
+            } else if r < b && r < cap {
+                b'r'
+            } else if b == r && b < cap {
+                b't'
+            } else {
+                b'n'
+            }
+        })
+        .collect()
+}
 const GRID: Color32 = Color32::from_rgb(40, 54, 72);
 const FRONT: Color32 = Color32::from_rgb(248, 250, 252);
 const BLUE_BODY: Color32 = Color32::from_rgb(29, 77, 140);
@@ -555,12 +613,9 @@ impl App {
         }
     }
 
-    /// 当前视角下显示的地图归属。
+    /// 当前视角下显示的地图归属：按双方单位辐射的势力范围（领海式），不是谁踩过。
     fn ctrl_view(&self, w: &WatchFrame) -> Vec<u8> {
-        match self.perspective {
-            Some(f) if self.ctrl_memory[if f == Faction::Blue { 0 } else { 1 }].len() == w.tile_ctrl.len() => self.ctrl_memory[if f == Faction::Blue { 0 } else { 1 }].clone(),
-            _ => w.tile_ctrl.as_bytes().to_vec(),
-        }
+        territory(w, &sight_mask(w, self.perspective), self.perspective)
     }
     fn new(cc: &eframe::CreationContext<'_>, opts: &Opts) -> App {
         install_cjk_font(&cc.egui_ctx);
@@ -1306,7 +1361,11 @@ impl App {
         }
         for r in row_lo..=row_hi {
             for c in col_lo..=col_hi {
-                let color = if blue_at(c, r) { TILE_BLUE } else { TILE_RED };
+                let color = match ctrl[(r * cols + c) as usize] {
+                    b'b' => TILE_BLUE,
+                    b'r' => TILE_RED,
+                    _ => TILE_NEUTRAL,
+                };
                 let color = if seen_at(&mask, cols, rows, offset_to_axial(c, r)) { color } else { fogged(color) };
                 let base = mesh.vertices.len() as u32;
                 let center = hex_center(offset_to_axial(c, r));
@@ -1373,7 +1432,8 @@ impl App {
                     if nc < 0 || nc >= cols || nr < 0 || nr >= rows {
                         continue;
                     }
-                    if !blue_at(nc, nr) {
+                    // 战线画在蓝方势力范围和红方（或两边等距的中间线）相接的地方；谁都够不着的空白处不画
+                    if matches!(ctrl[(nr * cols + nc) as usize], b'r' | b't') {
                         let center = hex_center(pos);
                         let a = cam.to_screen(rect, center + corner(k) * HEX);
                         let b = cam.to_screen(rect, center + corner((k + 1) % 6) * HEX);

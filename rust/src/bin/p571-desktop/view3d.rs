@@ -737,9 +737,13 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
                 continue;
             }
             let pts: Vec<Pos2> = pts.into_iter().flatten().collect();
-            let tint = if blue_at(c, r) { TINT_BLUE } else { TINT_RED };
+            let own = ctrl[(r * cols + c) as usize];
             let nz = noise(c, r);
-            let base = scale(mix(TERRAIN, tint, 0.42), 0.9 + 0.16 * nz);
+            let base = match own {
+                b'b' => scale(mix(TERRAIN, TINT_BLUE, 0.42), 0.9 + 0.16 * nz),
+                b'r' => scale(mix(TERRAIN, TINT_RED, 0.42), 0.9 + 0.16 * nz),
+                _ => scale(TERRAIN, 0.9 + 0.16 * nz),
+            };
             let base = if seen(offset_to_axial(c, r)) { base } else { fogged(base) };
             fan(&mut tiles, &pts, pr.fog(base, depth, dist));
             if tpx > 7.0 {
@@ -765,7 +769,8 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
                 for (k, (dq, dr)) in EDGE_DIRS.iter().enumerate() {
                     let nb = Axial { q: pos.q + dq, r: pos.r + dr };
                     let (nc, nr) = axial_to_offset(nb);
-                    if !inside(nc, nr) || blue_at(nc, nr) {
+                    // 战线画在蓝方势力范围和红方（或两边等距的中间线）相接的地方
+                    if !inside(nc, nr) || !matches!(ctrl[(nr * cols + nc) as usize], b'r' | b't') {
                         continue;
                     }
                     let center = ground(pos);
