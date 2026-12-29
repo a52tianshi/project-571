@@ -353,6 +353,23 @@ pub const SUPPRESSED_RETURN_FIRE: f64 = 0.5;
 /// 打到进攻方折损一半时累计战损比约 1.5 : 1（兵力相等时每回合 1.37 : 1，进攻方越打越弱、比例逐渐上升）。
 pub const ATTACKER_LOSS_FACTOR: f64 = 1.37;
 
+/// 组织度（钢铁雄心式，存在 `Unit::morale` 里）：满值。
+pub const ORG_MAX: f64 = 100.0;
+/// 每实际掉 1 点兵力，同时掉这么多点组织度（炮击、直射、近战一样）。
+pub const ORG_DMG_RATIO: f64 = 5.0;
+/// 本回合没挨打：停着每回合恢复这么多组织度，行军中减半。
+pub const ORG_REGAIN: f64 = 1.5;
+/// 组织度低于它不能发起近战进攻。
+pub const ORG_ATTACK_MIN: f64 = 30.0;
+/// 溃退的连组织度回到它以上、附近没有敌军就归队。
+pub const ORG_RALLY: f64 = 30.0;
+/// 溃退的连挨近战时的反击系数。
+pub const ROUT_RETURN_FIRE: f64 = 0.5;
+/// 溃退要撤到这么多格内没有敌军的地方。
+pub const ROUT_SAFE: i32 = 4;
+/// 撤退路线最多搜这么多步；搜不到就算被围、投降。
+pub const ROUT_SEARCH: i32 = 10;
+
 fn trench_frac(v: i32) -> f64 {
     v.clamp(0, ENTRENCH_MAX) as f64 / ENTRENCH_MAX as f64
 }
@@ -1711,12 +1728,29 @@ impl World {
             .filter(|(u, b)| u.strength < **b)
             .filter_map(|(u, _)| self.tile_idx(u.pos).map(|ti| (ti, u.faction == Faction::Blue)))
             .collect();
+        self.apply_org(&before);
         self.prune_destroyed_units(&mut engaged, &mut suppressed, &mut slowed);
         self.dig_entrenchment(&dig, &fought);
         self.rebuild_occupancy();
         self.resolve_movement(&engaged, &suppressed, &slowed);
         self.rebuild_occupancy();
         self.check_victory();
+    }
+
+    /// 组织度：本回合实际掉了多少兵力，就掉 ORG_DMG_RATIO 倍的组织度；没挨打就恢复（行军中减半）。
+    fn apply_org(&mut self, before: &[f64]) {
+        for (u, &b) in self.units.iter_mut().zip(before.iter()) {
+            if u.strength <= 0.0 {
+                continue;
+            }
+            let loss = b - u.strength;
+            if loss > 0.0 {
+                u.morale = f64::max(0.0, u.morale - loss * ORG_DMG_RATIO);
+            } else {
+                let regain = if u.path.is_empty() { ORG_REGAIN } else { ORG_REGAIN / 2.0 };
+                u.morale = f64::min(ORG_MAX, u.morale + regain);
+            }
+        }
     }
 
     /// 战壕（地图属性、有朝向）：格子里有部队停着不动（没有行军路线），就朝最近的敌军方向
@@ -2083,7 +2117,8 @@ impl World {
 
         for i in 0..self.units.len() {
             let u = &self.units[i];
-            if u.strength <= 0.0 || u.path.is_empty() {
+            // 组织度太低：不能发起（或继续）近战进攻
+            if u.strength <= 0.0 || u.path.is_empty() || u.morale < ORG_ATTACK_MIN {
                 continue;
             }
             let next = u.path[0];
