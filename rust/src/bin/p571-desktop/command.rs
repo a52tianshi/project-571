@@ -992,7 +992,7 @@ mod tests {
         let mut w = WatchFrame { cols: 92, rows: 64, hq_blue: offset_to_axial(6, 32), hq_red: offset_to_axial(85, 31), ..Default::default() };
         for i in 0..inf + art {
             let kind = if i < inf { UnitKind::Infantry } else { UnitKind::Artillery };
-            w.units.push(WatchUnit { id: format!("u{i}"), name: format!("u{i}"), faction: Faction::Blue, kind, pos: offset_to_axial(10 + (i % 5) as i32, 20 + (i / 5) as i32), strength: 100.0, next: None, path_len: 0, bombard_target: None, move_progress: 0, entrench: 0, deployed: false });
+            w.units.push(WatchUnit { id: format!("u{i}"), name: format!("u{i}"), faction: Faction::Blue, kind, pos: offset_to_axial(10 + (i % 5) as i32, 20 + (i / 5) as i32), strength: 100.0, next: None, path_len: 0, bombard_target: None, move_progress: 0, entrench: 0, deployed: false, org: org_max(kind), routing: false });
         }
         w
     }
@@ -1066,7 +1066,7 @@ mod tests {
     }
 
     fn unit(id: &str, f: Faction, kind: UnitKind, c: i32, r: i32, st: f64) -> WatchUnit {
-        WatchUnit { id: id.into(), name: id.into(), faction: f, kind, pos: offset_to_axial(c, r), strength: st, next: None, path_len: 0, bombard_target: None, move_progress: 0, entrench: 0, deployed: false }
+        WatchUnit { id: id.into(), name: id.into(), faction: f, kind, pos: offset_to_axial(c, r), strength: st, next: None, path_len: 0, bombard_target: None, move_progress: 0, entrench: 0, deployed: false, org: org_max(kind), routing: false }
     }
 
     fn world(units: Vec<WatchUnit>) -> WatchFrame {

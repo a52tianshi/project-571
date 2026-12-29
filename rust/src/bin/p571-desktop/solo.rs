@@ -136,6 +136,8 @@ fn full_frame(w: &World, names: &[String; 2], ids: &[String; 2], tick_ms: u64, p
                 move_progress: u.move_progress,
                 entrench: u.entrench,
                 deployed: u.deployed(),
+                org: u.morale,
+                routing: w.is_routing(&u.id),
             })
             .collect(),
         tile_ctrl: w.tiles.iter().map(|t| if t.controller == Faction::Blue { 'b' } else { 'r' }).collect(),

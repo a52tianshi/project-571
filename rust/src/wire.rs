@@ -413,6 +413,12 @@ impl ServerEncoder {
                     if u.deployed {
                         d.deployed = Some(true);
                     }
+                    if f32_ne(org_max(u.kind), u.org) {
+                        d.org = Some(u.org as f32);
+                    }
+                    if u.routing {
+                        d.routing = Some(true);
+                    }
                     deltas.push(d);
                 }
                 Some(p) => {
@@ -452,6 +458,14 @@ impl ServerEncoder {
                     }
                     if p.deployed != u.deployed {
                         d.deployed = Some(u.deployed);
+                        changed = true;
+                    }
+                    if f32_ne(p.org, u.org) {
+                        d.org = Some(u.org as f32);
+                        changed = true;
+                    }
+                    if p.routing != u.routing {
+                        d.routing = Some(u.routing);
                         changed = true;
                     }
                     if changed {
@@ -528,6 +542,12 @@ impl ServerEncoder {
                     if u.deployed {
                         d.deployed = Some(true);
                     }
+                    if f32_ne(org_max(u.kind), u.org) {
+                        d.org = Some(u.org as f32);
+                    }
+                    if u.routing {
+                        d.routing = Some(true);
+                    }
                     out.units.push(d);
                 }
                 Some(p) => {
@@ -568,6 +588,14 @@ impl ServerEncoder {
                     }
                     if p.deployed != u.deployed {
                         d.deployed = Some(u.deployed);
+                        changed = true;
+                    }
+                    if f32_ne(p.org, u.org) {
+                        d.org = Some(u.org as f32);
+                        changed = true;
+                    }
+                    if p.routing != u.routing {
+                        d.routing = Some(u.routing);
                         changed = true;
                     }
                     if p.name != u.name {
@@ -685,7 +713,7 @@ impl ServerDecoder {
                 Some(u) => u,
                 None => {
                     let id = self.obs_ids.get(&d.handle).cloned().ok_or_else(|| bad(format!("未知单位编号 {}", d.handle)))?;
-                    self.obs_units.entry(d.handle).or_insert(UnitView { id, faction: Faction::Blue, kind: UnitKind::Infantry, pos: Axial::default(), strength: 0.0, path: Vec::new(), bombard_target: None, move_progress: 0, entrench: 0, deployed: false })
+                    self.obs_units.entry(d.handle).or_insert(UnitView { id, faction: Faction::Blue, kind: UnitKind::Infantry, pos: Axial::default(), strength: 0.0, path: Vec::new(), bombard_target: None, move_progress: 0, entrench: 0, deployed: false, org: f64::NAN, routing: false })
                 }
             };
             if let Some(f) = d.faction.and_then(faction) {
@@ -693,6 +721,10 @@ impl ServerDecoder {
             }
             if let Some(k) = d.kind {
                 u.kind = unit_kind(k);
+            }
+            // 首次下发不带 org = 满组织度（满值看兵种，所以等兵种定了再填）
+            if u.org.is_nan() {
+                u.org = org_max(u.kind);
             }
             if let Some(p) = &d.pos {
                 u.pos = axial(p);
@@ -721,6 +753,12 @@ impl ServerDecoder {
             if let Some(dp) = d.deployed {
                 u.deployed = dp;
             }
+            if let Some(o) = d.org {
+                u.org = o as f64;
+            }
+            if let Some(r) = d.routing {
+                u.routing = r;
+            }
         }
         Ok(Observation {
             tick: o.tick,
@@ -744,7 +782,7 @@ impl ServerDecoder {
                 Some(u) => u,
                 None => {
                     let id = self.frame_ids.get(&d.handle).cloned().ok_or_else(|| bad(format!("未知单位编号 {}", d.handle)))?;
-                    self.frame_units.entry(d.handle).or_insert(WatchUnit { id, name: String::new(), faction: Faction::Blue, kind: UnitKind::Infantry, pos: Axial::default(), strength: 0.0, next: None, path_len: 0, bombard_target: None, move_progress: 0, entrench: 0, deployed: false })
+                    self.frame_units.entry(d.handle).or_insert(WatchUnit { id, name: String::new(), faction: Faction::Blue, kind: UnitKind::Infantry, pos: Axial::default(), strength: 0.0, next: None, path_len: 0, bombard_target: None, move_progress: 0, entrench: 0, deployed: false, org: f64::NAN, routing: false })
                 }
             };
             if let Some(n) = d.name {
@@ -755,6 +793,10 @@ impl ServerDecoder {
             }
             if let Some(k) = d.kind {
                 u.kind = unit_kind(k);
+            }
+            // 首次下发不带 org = 满组织度（满值看兵种，所以等兵种定了再填）
+            if u.org.is_nan() {
+                u.org = org_max(u.kind);
             }
             if let Some(p) = &d.pos {
                 u.pos = axial(p);
@@ -785,6 +827,12 @@ impl ServerDecoder {
             }
             if let Some(dp) = d.deployed {
                 u.deployed = dp;
+            }
+            if let Some(o) = d.org {
+                u.org = o as f64;
+            }
+            if let Some(r) = d.routing {
+                u.routing = r;
             }
         }
         let w = &mut self.frame;

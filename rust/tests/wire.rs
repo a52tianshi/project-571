@@ -19,6 +19,7 @@ fn same_obs(a: &Observation, b: &Observation) {
         assert_eq!(p.id, q.id);
         assert_eq!((p.faction, p.kind, p.pos, &p.path, p.bombard_target, p.move_progress, p.entrench), (q.faction, q.kind, q.pos, &q.path, q.bombard_target, q.move_progress, q.entrench), "{}", p.id);
         assert_eq!(round(p.strength), q.strength, "{}", p.id);
+        assert_eq!((round(p.org), p.routing), (q.org, q.routing), "{} 组织度", p.id);
     }
     assert_eq!(a.events.len(), b.events.len());
     assert_eq!(a.rejected, b.rejected);
@@ -38,8 +39,16 @@ fn observation_deltas_roundtrip_even_when_ticks_are_skipped() {
     let mut sent = 0;
     let mut mem = vec![0u64; w.tiles.len()];
     let mut dug_seen = 0;
+    let mut routed_seen = false;
     while w.winner.is_none() && w.tick < 400 {
         w.advance();
+        if w.tick == 50 {
+            // 保证测到非满组织度和溃退状态
+            let u = w.units.iter_mut().find(|u| u.faction == Faction::Blue).unwrap();
+            u.morale = 2.0; // 低于归队门槛 6，保证下一份局面里还在溃退
+            let id = u.id.clone();
+            w.routing.insert(id);
+        }
         // 模拟读得慢：每 7 回合里跳过 3 回合
         if w.tick % 7 < 3 {
             continue;
@@ -51,6 +60,7 @@ fn observation_deltas_roundtrip_even_when_ticks_are_skipped() {
         match decode_one(&mut dec, bytes) {
             ServerMsg::Observe(got) => {
                 same_obs(&obs, &got);
+                routed_seen |= got.units.iter().any(|u| u.routing && u.org < org_max(u.kind));
                 // 工事：视野内的实时更新，视野外保持上次看到的
                 for (m, &c) in mem.iter_mut().zip(&obs.trench) {
                     if c != TRENCH_UNKNOWN {
@@ -67,6 +77,7 @@ fn observation_deltas_roundtrip_even_when_ticks_are_skipped() {
         sent += 1;
     }
     assert!(sent > 100);
+    assert!(routed_seen, "应该传过溃退中、组织度不满的连");
     assert!(dug_seen > 0, "应该看到过工事");
     // 只发变化应明显更小
     assert!(delta_bytes * 3 < full_bytes, "增量 {delta_bytes} 字节，全量 {full_bytes} 字节");
@@ -93,7 +104,7 @@ fn watch_frame_deltas_roundtrip() {
             blue_name: "蓝".into(),
             red_name: if w.tick > 100 { "红（换人）".into() } else { "红".into() },
             winner: w.winner,
-            units: w.units.iter().filter(|u| u.strength > 0.0).map(|u| WatchUnit { id: u.id.clone(), name: u.name.clone(), faction: u.faction, kind: u.kind, pos: u.pos, strength: u.strength, next: u.path.first().copied(), path_len: u.path.len(), bombard_target: u.bombard_target, move_progress: u.move_progress, entrench: u.entrench, deployed: u.deployed() }).collect(),
+            units: w.units.iter().filter(|u| u.strength > 0.0).map(|u| WatchUnit { id: u.id.clone(), name: u.name.clone(), faction: u.faction, kind: u.kind, pos: u.pos, strength: u.strength, next: u.path.first().copied(), path_len: u.path.len(), bombard_target: u.bombard_target, move_progress: u.move_progress, entrench: u.entrench, deployed: u.deployed(), org: u.morale, routing: w.is_routing(&u.id) }).collect(),
             tile_ctrl: w.tiles.iter().map(|t| if t.controller == Faction::Blue { 'b' } else { 'r' }).collect(),
             tile_trench: w.tiles.iter().map(|t| trench_code(&t.dug)).collect(),
             logs: logs.clone(),
@@ -116,6 +127,7 @@ fn watch_frame_deltas_roundtrip() {
         for (p, q) in a.iter().zip(&b) {
             assert_eq!((&p.id, &p.name, p.pos, p.next, p.path_len, p.bombard_target, p.move_progress, p.entrench), (&q.id, &q.name, q.pos, q.next, q.path_len, q.bombard_target, q.move_progress, q.entrench));
             assert_eq!(round(p.strength), q.strength);
+            assert_eq!((round(p.org), p.routing), (q.org, q.routing), "{} 组织度", p.id);
         }
     }
 }
@@ -134,5 +146,23 @@ fn client_messages_roundtrip() {
         let f = take_frame(&mut bytes).unwrap().unwrap();
         let back = decode_client(&f).unwrap();
         assert_eq!(format!("{m:?}"), format!("{back:?}"));
+    }
+}
+
+/// 旧录像（协议 2）里没有组织度字段：读出来按满组织度、不在溃退。满组织度的连编码时也不发这个字段，等同旧格式。
+#[test]
+fn old_frame_without_org_defaults_full() {
+    let u = WatchUnit { id: "u".into(), name: "u".into(), faction: Faction::Blue, kind: UnitKind::Infantry, pos: Axial::default(), strength: 100.0, next: None, path_len: 0, bombard_target: None, move_progress: 0, entrench: 0, deployed: false, org: INFANTRY.max_morale, routing: false };
+    let frame = WatchFrame { tick: 1, cols: 4, rows: 4, units: vec![u], ..Default::default() };
+    let bytes = ServerEncoder::new().encode_frame(&frame);
+    let full = {
+        let mut v = frame.clone();
+        v.units[0].org = 7.5;
+        ServerEncoder::new().encode_frame(&v).len()
+    };
+    assert!(bytes.len() < full, "满组织度不应下发 org 字段");
+    match decode_one(&mut ServerDecoder::new(), bytes) {
+        ServerMsg::Frame(f) => assert_eq!((f.units[0].org, f.units[0].routing), (INFANTRY.max_morale, false)),
+        other => panic!("{other:?}"),
     }
 }

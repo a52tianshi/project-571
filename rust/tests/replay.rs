@@ -36,7 +36,7 @@ fn record(reset_at: i32) -> (Tape, Vec<(i32, usize, usize)>, usize) {
             red_name: "红".into(),
             winner: w.winner,
             win_reason: w.win_reason.clone(),
-            units: w.units.iter().filter(|u| u.strength > 0.0).map(|u| WatchUnit { id: u.id.clone(), name: u.name.clone(), faction: u.faction, kind: u.kind, pos: u.pos, strength: u.strength, next: u.path.first().copied(), path_len: u.path.len(), bombard_target: u.bombard_target, move_progress: u.move_progress, entrench: u.entrench, deployed: u.deployed() }).collect(),
+            units: w.units.iter().filter(|u| u.strength > 0.0).map(|u| WatchUnit { id: u.id.clone(), name: u.name.clone(), faction: u.faction, kind: u.kind, pos: u.pos, strength: u.strength, next: u.path.first().copied(), path_len: u.path.len(), bombard_target: u.bombard_target, move_progress: u.move_progress, entrench: u.entrench, deployed: u.deployed(), org: u.morale, routing: w.is_routing(&u.id) }).collect(),
             tile_ctrl: w.tiles.iter().map(|t| if t.controller == Faction::Blue { 'b' } else { 'r' }).collect(),
             tile_trench: w.tiles.iter().map(|t| trench_code(&t.dug)).collect(),
             logs: logs.clone(),

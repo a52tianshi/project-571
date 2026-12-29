@@ -336,6 +336,12 @@ pub struct UnitDelta {
     /// 已展开（停满 4 回合）：有控制区、直射使目标减速、挨炮伤害 ×0.7
     #[prost(bool, optional, tag = "13")]
     pub deployed: ::core::option::Option<bool>,
+    /// 组织度（0～100）；首次下发没有这个字段 = 满
+    #[prost(float, optional, tag = "14")]
+    pub org: ::core::option::Option<f32>,
+    /// 组织度归零、溃退中（引擎接管，不听指挥）
+    #[prost(bool, optional, tag = "15")]
+    pub routing: ::core::option::Option<bool>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Event {
@@ -418,6 +424,12 @@ pub struct WatchUnitDelta {
     /// 同上
     #[prost(bool, optional, tag = "15")]
     pub deployed: ::core::option::Option<bool>,
+    /// 同上
+    #[prost(float, optional, tag = "16")]
+    pub org: ::core::option::Option<f32>,
+    /// 同上
+    #[prost(bool, optional, tag = "17")]
+    pub routing: ::core::option::Option<bool>,
 }
 /// 观众看到的完整局面（增量）。optional 的文字字段只在变化时发。
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -495,8 +507,10 @@ pub struct AiClock {
     pub avg_ms: f64,
     #[prost(double, tag = "3")]
     pub max_ms: f64,
+    /// 最近一批命令比它依据的局面晚了几回合
     #[prost(int32, tag = "4")]
     pub lag: i32,
+    /// 指挥官有没有自报计算时间（自己写的指挥官可能不报）
     #[prost(bool, tag = "5")]
     pub reported: bool,
 }

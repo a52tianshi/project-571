@@ -13,7 +13,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 // ---------------------------------------------------------------- 消息
 
@@ -287,6 +287,12 @@ pub struct WatchUnit {
     /// 已展开（停满 DEPLOY_TICKS 回合）。
     #[serde(default)]
     pub deployed: bool,
+    /// 组织度（0..=兵种上限，步兵 20、炮兵 10）；旧录像没有这个字段，按满算。
+    #[serde(default = "full_org")]
+    pub org: f64,
+    /// 组织度归零、溃退中（引擎接管，不听指挥）。
+    #[serde(default)]
+    pub routing: bool,
 }
 
 /// 固定规则参数，开局发一次，方便指挥官自己估算。
@@ -403,6 +409,12 @@ pub struct UnitView {
     /// 已展开（停满 DEPLOY_TICKS 回合）。
     #[serde(default)]
     pub deployed: bool,
+    /// 组织度（0..=兵种上限，步兵 20、炮兵 10）；旧录像没有这个字段，按满算。
+    #[serde(default = "full_org")]
+    pub org: f64,
+    /// 组织度归零、溃退中（引擎接管，不听指挥）。
+    #[serde(default)]
+    pub routing: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -412,6 +424,11 @@ pub struct EventView {
     pub from: Vec<Axial>,
     pub summary: String,
     pub destroyed: i32,
+}
+
+/// JSON 里缺 org 时的默认值（看不到兵种，按步兵满值）。
+fn full_org() -> f64 {
+    INFANTRY.max_morale
 }
 
 fn tpl_view(t: &UnitTemplate) -> TemplateView {
@@ -435,7 +452,7 @@ pub fn world_from_observation(obs: &Observation, cols: i32, rows: i32, per_side:
             kind: v.kind,
             pos: v.pos,
             strength: v.strength,
-            morale: 100.0,
+            morale: v.org,
             path: v.path.clone(),
             bombard_target: v.bombard_target,
             move_progress: v.move_progress,
@@ -447,6 +464,7 @@ pub fn world_from_observation(obs: &Observation, cols: i32, rows: i32, per_side:
         })
         .collect();
     let mut w = World::from_units(GameMode::Ext, cols, rows, obs.tick, per_side, units, seed ^ obs.tick as u64, seed.rotate_left(13));
+    w.routing = obs.units.iter().filter(|v| v.routing).map(|v| v.id.clone()).collect();
     if obs.trench.len() == w.tiles.len() {
         for (t, &code) in w.tiles.iter_mut().zip(&obs.trench) {
             if code != TRENCH_UNKNOWN {
@@ -613,6 +631,8 @@ impl Frame {
                     move_progress: u.move_progress,
                     entrench: u.entrench,
                     deployed: u.deployed(),
+                    org: u.morale,
+                    routing: w.is_routing(&u.id),
                 })
                 .collect(),
             events: w
@@ -1113,6 +1133,8 @@ impl Session {
                     move_progress: u.move_progress,
                     entrench: u.entrench,
                     deployed: u.deployed(),
+                    org: u.morale,
+                    routing: w.is_routing(&u.id),
                 })
                 .collect(),
             tile_ctrl: w.tiles.iter().map(|t| if t.controller == Faction::Blue { 'b' } else { 'r' }).collect(),
