@@ -177,6 +177,7 @@ message Template {
   double defense = 3;
   int32 range = 4;
   int32 speed = 5;
+  double max_supply = 6;                    // 补给上限（运输队是载重）
 }
 
 // 固定规则参数，开局发一次。
@@ -195,6 +196,8 @@ message Rules {
   double entrench_reduction_fire = 12;      // 步兵直射火力：同上
   double entrench_reduction_art = 13;       // 炮击：同上（不分方向）
   int32 bombard_dig_loss = 14;              // 每被炮击命中一次，挖掘进度倒退的回合数
+  Template cavalry = 15;
+  Template transport = 16;
 }
 
 message Welcome {
@@ -224,6 +227,7 @@ message UnitDelta {
   optional bool deployed = 13;     // 已展开（停满 4 回合）：有控制区、直射使目标减速、挨炮伤害 ×0.7
   optional float org = 14;         // 组织度（步兵 0～20、炮兵 0～10）；首次下发没有这个字段 = 满
   optional bool routing = 15;      // 组织度归零、溃退中（引擎接管，不听指挥）
+  optional float supply = 16;      // 补给（运输队是车上的货）。首次下发不带 = 满；-1 = 看不到（敌军在侦察距离 2 格外）
 }
 
 message Event {
@@ -273,6 +277,7 @@ message WatchUnitDelta {
   optional bool deployed = 15;     // 同上
   optional float org = 16;         // 同上
   optional bool routing = 17;      // 同上
+  optional float supply = 18;      // 补给（观众全都看得到）；首次下发不带 = 满
 }
 
 // 观众看到的完整局面（增量）。optional 的文字字段只在变化时发。

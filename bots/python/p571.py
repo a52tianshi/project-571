@@ -41,14 +41,17 @@ def _hexes(lst) -> list:
 
 
 # 各兵种组织度上限（满组织度时协议里不发 org 字段）
-ORG_MAX = {"infantry": 20.0, "artillery": 10.0}
+ORG_MAX = {"infantry": 20.0, "artillery": 10.0, "cavalry": 20.0, "transport": 0.0}
+# 各兵种补给上限（运输队是载重；满补给时协议里不发 supply 字段）
+SUPPLY_MAX = {"infantry": 100.0, "artillery": 500.0, "cavalry": 150.0, "transport": 500.0}
+KINDS = {pb.INFANTRY: "infantry", pb.ARTILLERY: "artillery", pb.CAVALRY: "cavalry", pb.TRANSPORT: "transport"}
 
 
 @dataclass
 class Unit:
     id: str
     faction: str = "blue"  # "blue" / "red"
-    kind: str = "infantry"  # "infantry" / "artillery"
+    kind: str = "infantry"  # "infantry" / "artillery" / "cavalry" / "transport"
     pos: Hex = Hex(0, 0)
     strength: float = 0.0
     path: list = field(default_factory=list)
@@ -58,6 +61,7 @@ class Unit:
     deployed: bool = False
     org: float = -1.0  # 组织度；-1 = 还没定（首次下发没带 org 表示满，等兵种确定后填满值）
     routing: bool = False  # 溃退中：引擎接管，下命令会被拒收
+    supply: object = -1.0  # 补给；None = 看不到（敌军在侦察距离 2 格外）；-1.0 = 还没定（等兵种确定后填满值）
 
 
 class State:
@@ -88,7 +92,7 @@ class State:
             if d.HasField("faction"):
                 u.faction = SIDES.get(d.faction, "blue")
             if d.HasField("kind"):
-                u.kind = "artillery" if d.kind == pb.ARTILLERY else "infantry"
+                u.kind = KINDS.get(d.kind, "infantry")
             if d.HasField("pos"):
                 u.pos = _hex(d.pos)
             if d.HasField("strength"):
@@ -113,6 +117,10 @@ class State:
                 u.org = ORG_MAX.get(u.kind, 20.0)
             if d.HasField("routing"):
                 u.routing = d.routing
+            if d.HasField("supply"):
+                u.supply = None if d.supply < 0 else d.supply
+            elif u.supply == -1.0:
+                u.supply = SUPPLY_MAX.get(u.kind, 100.0)
 
     def mine(self):
         return [u for u in self.units.values() if u.faction == self.you]

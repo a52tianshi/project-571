@@ -123,12 +123,12 @@ fn event_view(e: &pb::Event) -> EventView {
 }
 
 fn template(t: &TemplateView) -> pb::Template {
-    pb::Template { max_strength: t.max_strength, attack: t.attack, defense: t.defense, range: t.range, speed: t.speed }
+    pb::Template { max_strength: t.max_strength, attack: t.attack, defense: t.defense, range: t.range, speed: t.speed, max_supply: t.max_supply }
 }
 
 fn template_view(t: &Option<pb::Template>) -> TemplateView {
     let t = t.clone().unwrap_or_default();
-    TemplateView { max_strength: t.max_strength, attack: t.attack, defense: t.defense, range: t.range, speed: t.speed }
+    TemplateView { max_strength: t.max_strength, attack: t.attack, defense: t.defense, range: t.range, speed: t.speed, max_supply: t.max_supply }
 }
 
 fn room(r: &RoomInfo) -> pb::RoomInfo {
@@ -358,6 +358,8 @@ impl ServerEncoder {
                     hex_move_cost: rules.hex_move_cost,
                     infantry: Some(template(&rules.infantry)),
                     artillery: Some(template(&rules.artillery)),
+                    cavalry: rules.cavalry.as_ref().map(template),
+                    transport: rules.transport.as_ref().map(template),
                     max_ticks: rules.max_ticks,
                     tick_ms: rules.tick_ms,
                     vision_range: rules.vision_range,
@@ -426,6 +428,11 @@ impl ServerEncoder {
                     if u.routing {
                         d.routing = Some(true);
                     }
+                    match u.supply {
+                        None => d.supply = Some(-1.0),
+                        Some(v) if f32_ne(tpl(u.kind).max_supply, v) => d.supply = Some(v as f32),
+                        _ => {}
+                    }
                     deltas.push(d);
                 }
                 Some(p) => {
@@ -473,6 +480,10 @@ impl ServerEncoder {
                     }
                     if p.routing != u.routing {
                         d.routing = Some(u.routing);
+                        changed = true;
+                    }
+                    if p.supply.map(|v| v as f32) != u.supply.map(|v| v as f32) {
+                        d.supply = Some(u.supply.map(|v| v as f32).unwrap_or(-1.0));
                         changed = true;
                     }
                     if changed {
@@ -555,6 +566,9 @@ impl ServerEncoder {
                     if u.routing {
                         d.routing = Some(true);
                     }
+                    if f32_ne(tpl(u.kind).max_supply, u.supply) {
+                        d.supply = Some(u.supply as f32);
+                    }
                     out.units.push(d);
                 }
                 Some(p) => {
@@ -603,6 +617,10 @@ impl ServerEncoder {
                     }
                     if p.routing != u.routing {
                         d.routing = Some(u.routing);
+                        changed = true;
+                    }
+                    if f32_ne(p.supply, u.supply) {
+                        d.supply = Some(u.supply as f32);
                         changed = true;
                     }
                     if p.name != u.name {
@@ -682,6 +700,8 @@ impl ServerDecoder {
                         hex_move_cost: r.hex_move_cost,
                         infantry: template_view(&r.infantry),
                         artillery: template_view(&r.artillery),
+                        cavalry: r.cavalry.as_ref().map(|_| template_view(&r.cavalry)),
+                        transport: r.transport.as_ref().map(|_| template_view(&r.transport)),
                         max_ticks: r.max_ticks,
                         tick_ms: r.tick_ms,
                         vision_range: r.vision_range,
@@ -720,7 +740,7 @@ impl ServerDecoder {
                 Some(u) => u,
                 None => {
                     let id = self.obs_ids.get(&d.handle).cloned().ok_or_else(|| bad(format!("未知单位编号 {}", d.handle)))?;
-                    self.obs_units.entry(d.handle).or_insert(UnitView { id, faction: Faction::Blue, kind: UnitKind::Infantry, pos: Axial::default(), strength: 0.0, path: Vec::new(), bombard_target: None, move_progress: 0, entrench: 0, deployed: false, org: f64::NAN, routing: false })
+                    self.obs_units.entry(d.handle).or_insert(UnitView { id, faction: Faction::Blue, kind: UnitKind::Infantry, pos: Axial::default(), strength: 0.0, path: Vec::new(), bombard_target: None, move_progress: 0, entrench: 0, deployed: false, org: f64::NAN, routing: false, supply: Some(f64::NAN) })
                 }
             };
             if let Some(f) = d.faction.and_then(faction) {
@@ -732,6 +752,9 @@ impl ServerDecoder {
             // 首次下发不带 org = 满组织度（满值看兵种，所以等兵种定了再填）
             if u.org.is_nan() {
                 u.org = org_max(u.kind);
+            }
+            if u.supply.is_some_and(|v| v.is_nan()) {
+                u.supply = Some(tpl(u.kind).max_supply);
             }
             if let Some(p) = &d.pos {
                 u.pos = axial(p);
@@ -766,6 +789,9 @@ impl ServerDecoder {
             if let Some(r) = d.routing {
                 u.routing = r;
             }
+            if let Some(v) = d.supply {
+                u.supply = if v < 0.0 { None } else { Some(v as f64) };
+            }
         }
         Ok(Observation {
             tick: o.tick,
@@ -789,7 +815,7 @@ impl ServerDecoder {
                 Some(u) => u,
                 None => {
                     let id = self.frame_ids.get(&d.handle).cloned().ok_or_else(|| bad(format!("未知单位编号 {}", d.handle)))?;
-                    self.frame_units.entry(d.handle).or_insert(WatchUnit { id, name: String::new(), faction: Faction::Blue, kind: UnitKind::Infantry, pos: Axial::default(), strength: 0.0, next: None, path_len: 0, bombard_target: None, move_progress: 0, entrench: 0, deployed: false, org: f64::NAN, routing: false })
+                    self.frame_units.entry(d.handle).or_insert(WatchUnit { id, name: String::new(), faction: Faction::Blue, kind: UnitKind::Infantry, pos: Axial::default(), strength: 0.0, next: None, path_len: 0, bombard_target: None, move_progress: 0, entrench: 0, deployed: false, org: f64::NAN, routing: false, supply: f64::NAN })
                 }
             };
             if let Some(n) = d.name {
@@ -804,6 +830,9 @@ impl ServerDecoder {
             // 首次下发不带 org = 满组织度（满值看兵种，所以等兵种定了再填）
             if u.org.is_nan() {
                 u.org = org_max(u.kind);
+            }
+            if u.supply.is_nan() {
+                u.supply = tpl(u.kind).max_supply;
             }
             if let Some(p) = &d.pos {
                 u.pos = axial(p);
@@ -840,6 +869,9 @@ impl ServerDecoder {
             }
             if let Some(r) = d.routing {
                 u.routing = r;
+            }
+            if let Some(v) = d.supply {
+                u.supply = v as f64;
             }
         }
         let w = &mut self.frame;

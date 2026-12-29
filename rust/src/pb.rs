@@ -246,6 +246,9 @@ pub struct Template {
     pub range: i32,
     #[prost(int32, tag = "5")]
     pub speed: i32,
+    /// 补给上限（运输队是载重）
+    #[prost(double, tag = "6")]
+    pub max_supply: f64,
 }
 /// 固定规则参数，开局发一次。
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -284,6 +287,10 @@ pub struct Rules {
     /// 每被炮击命中一次，挖掘进度倒退的回合数
     #[prost(int32, tag = "14")]
     pub bombard_dig_loss: i32,
+    #[prost(message, optional, tag = "15")]
+    pub cavalry: ::core::option::Option<Template>,
+    #[prost(message, optional, tag = "16")]
+    pub transport: ::core::option::Option<Template>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Welcome {
@@ -342,6 +349,9 @@ pub struct UnitDelta {
     /// 组织度归零、溃退中（引擎接管，不听指挥）
     #[prost(bool, optional, tag = "15")]
     pub routing: ::core::option::Option<bool>,
+    /// 补给（运输队是车上的货）。首次下发不带 = 满；-1 = 看不到（敌军在侦察距离 2 格外）
+    #[prost(float, optional, tag = "16")]
+    pub supply: ::core::option::Option<f32>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Event {
@@ -430,6 +440,9 @@ pub struct WatchUnitDelta {
     /// 同上
     #[prost(bool, optional, tag = "17")]
     pub routing: ::core::option::Option<bool>,
+    /// 补给（观众全都看得到）；首次下发不带 = 满
+    #[prost(float, optional, tag = "18")]
+    pub supply: ::core::option::Option<f32>,
 }
 /// 观众看到的完整局面（增量）。optional 的文字字段只在变化时发。
 #[derive(Clone, PartialEq, ::prost::Message)]

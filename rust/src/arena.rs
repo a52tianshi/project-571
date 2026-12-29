@@ -13,7 +13,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 // ---------------------------------------------------------------- 消息
 
@@ -293,6 +293,9 @@ pub struct WatchUnit {
     /// 组织度归零、溃退中（引擎接管，不听指挥）。
     #[serde(default)]
     pub routing: bool,
+    /// 补给（运输队是车上的货）；观众全都看得到。旧录像没有这个字段，按步兵满值。
+    #[serde(default = "full_supply")]
+    pub supply: f64,
 }
 
 /// 固定规则参数，开局发一次，方便指挥官自己估算。
@@ -301,6 +304,10 @@ pub struct Rules {
     pub hex_move_cost: i32,
     pub infantry: TemplateView,
     pub artillery: TemplateView,
+    #[serde(default)]
+    pub cavalry: Option<TemplateView>,
+    #[serde(default)]
+    pub transport: Option<TemplateView>,
     pub max_ticks: i32,
     /// 每回合间隔（毫秒）。游戏本体按此节奏实时推进，不等任何一方。
     pub tick_ms: u64,
@@ -373,6 +380,8 @@ pub struct TemplateView {
     pub defense: f64,
     pub range: i32,
     pub speed: i32,
+    #[serde(default)]
+    pub max_supply: f64,
 }
 
 /// 每回合发给一方的局面。双方都能看到全部部队的位置与兵力；只有己方部队带路线和炮击目标。
@@ -415,6 +424,9 @@ pub struct UnitView {
     /// 组织度归零、溃退中（引擎接管，不听指挥）。
     #[serde(default)]
     pub routing: bool,
+    /// 补给（运输队是车上的货）：己方和侦察距离内的敌军为 Some，侦察距离外的敌军为 None。
+    #[serde(default)]
+    pub supply: Option<f64>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -426,13 +438,18 @@ pub struct EventView {
     pub destroyed: i32,
 }
 
+/// JSON 里缺 supply 时的默认值（看不到兵种，按步兵满值）。
+fn full_supply() -> f64 {
+    INFANTRY.max_supply
+}
+
 /// JSON 里缺 org 时的默认值（看不到兵种，按步兵满值）。
 fn full_org() -> f64 {
     INFANTRY.max_morale
 }
 
 fn tpl_view(t: &UnitTemplate) -> TemplateView {
-    TemplateView { max_strength: t.max_strength, attack: t.attack, defense: t.defense, range: t.range, speed: t.speed }
+    TemplateView { max_strength: t.max_strength, attack: t.attack, defense: t.defense, range: t.range, speed: t.speed, max_supply: t.max_supply }
 }
 
 /// 生成发给 `you` 的局面（战争迷雾 + 隐藏敌方意图），与游戏本体发给指挥官的完全一致。
@@ -453,7 +470,7 @@ pub fn world_from_observation(obs: &Observation, cols: i32, rows: i32, per_side:
             pos: v.pos,
             strength: v.strength,
             morale: v.org,
-            supply: tpl(v.kind).max_supply,
+            supply: v.supply.unwrap_or(tpl(v.kind).max_supply),
             path: v.path.clone(),
             bombard_target: v.bombard_target,
             move_progress: v.move_progress,
@@ -634,6 +651,7 @@ impl Frame {
                     deployed: u.deployed(),
                     org: u.morale,
                     routing: w.is_routing(&u.id),
+                    supply: Some(u.supply),
                 })
                 .collect(),
             events: w
@@ -653,6 +671,7 @@ impl Frame {
             c >= 0 && r >= 0 && c < self.cols && r < self.rows && seen[(r * self.cols + c) as usize]
         };
         let trench = self.trench.iter().enumerate().map(|(i, &c)| if seen.get(i).copied().unwrap_or(false) { c } else { TRENCH_UNKNOWN }).collect();
+        let mine: Vec<Axial> = self.units.iter().filter(|u| u.faction == you).map(|u| u.pos).collect();
         Observation {
             trench,
             tick: self.tick,
@@ -665,7 +684,9 @@ impl Frame {
                     if u.faction == you {
                         u.clone()
                     } else {
-                        UnitView { path: Vec::new(), bombard_target: None, move_progress: 0, ..u.clone() }
+                        // 敌军补给只在侦察距离内看得到
+                        let scouted = mine.iter().any(|&p| hex_distance(p, u.pos) <= SUPPLY_SCOUT_RANGE);
+                        UnitView { path: Vec::new(), bombard_target: None, move_progress: 0, supply: if scouted { u.supply } else { None }, ..u.clone() }
                     }
                 })
                 .collect(),
@@ -1003,6 +1024,8 @@ impl Session {
             hex_move_cost: HEX_MOVE_COST,
             infantry: tpl_view(&INFANTRY),
             artillery: tpl_view(&ARTILLERY),
+            cavalry: Some(tpl_view(&CAVALRY)),
+            transport: Some(tpl_view(&TRANSPORT)),
             max_ticks: self.max_ticks,
             tick_ms: self.tick_ms,
             vision_range: VISION_RANGE,
@@ -1136,6 +1159,7 @@ impl Session {
                     deployed: u.deployed(),
                     org: u.morale,
                     routing: w.is_routing(&u.id),
+                    supply: u.supply,
                 })
                 .collect(),
             tile_ctrl: w.tiles.iter().map(|t| if t.controller == Faction::Blue { 'b' } else { 'r' }).collect(),

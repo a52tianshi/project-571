@@ -20,6 +20,7 @@ fn same_obs(a: &Observation, b: &Observation) {
         assert_eq!((p.faction, p.kind, p.pos, &p.path, p.bombard_target, p.move_progress, p.entrench), (q.faction, q.kind, q.pos, &q.path, q.bombard_target, q.move_progress, q.entrench), "{}", p.id);
         assert_eq!(round(p.strength), q.strength, "{}", p.id);
         assert_eq!((round(p.org), p.routing), (q.org, q.routing), "{} 组织度", p.id);
+        assert_eq!(p.supply.map(round), q.supply, "{} 补给", p.id);
     }
     assert_eq!(a.events.len(), b.events.len());
     assert_eq!(a.rejected, b.rejected);
@@ -46,6 +47,7 @@ fn observation_deltas_roundtrip_even_when_ticks_are_skipped() {
             // 保证测到非满组织度和溃退状态
             let u = w.units.iter_mut().find(|u| u.faction == Faction::Blue).unwrap();
             u.morale = 2.0; // 低于归队门槛 6，保证下一份局面里还在溃退
+            u.supply = 33.3; // 保证测到不满的补给
             let id = u.id.clone();
             w.routing.insert(id);
         }
@@ -104,7 +106,7 @@ fn watch_frame_deltas_roundtrip() {
             blue_name: "蓝".into(),
             red_name: if w.tick > 100 { "红（换人）".into() } else { "红".into() },
             winner: w.winner,
-            units: w.units.iter().filter(|u| u.strength > 0.0).map(|u| WatchUnit { id: u.id.clone(), name: u.name.clone(), faction: u.faction, kind: u.kind, pos: u.pos, strength: u.strength, next: u.path.first().copied(), path_len: u.path.len(), bombard_target: u.bombard_target, move_progress: u.move_progress, entrench: u.entrench, deployed: u.deployed(), org: u.morale, routing: w.is_routing(&u.id) }).collect(),
+            units: w.units.iter().filter(|u| u.strength > 0.0).map(|u| WatchUnit { id: u.id.clone(), name: u.name.clone(), faction: u.faction, kind: u.kind, pos: u.pos, strength: u.strength, next: u.path.first().copied(), path_len: u.path.len(), bombard_target: u.bombard_target, move_progress: u.move_progress, entrench: u.entrench, deployed: u.deployed(), org: u.morale, routing: w.is_routing(&u.id), supply: u.supply }).collect(),
             tile_ctrl: w.tiles.iter().map(|t| if t.controller == Faction::Blue { 'b' } else { 'r' }).collect(),
             tile_trench: w.tiles.iter().map(|t| trench_code(&t.dug)).collect(),
             logs: logs.clone(),
@@ -128,6 +130,7 @@ fn watch_frame_deltas_roundtrip() {
             assert_eq!((&p.id, &p.name, p.pos, p.next, p.path_len, p.bombard_target, p.move_progress, p.entrench), (&q.id, &q.name, q.pos, q.next, q.path_len, q.bombard_target, q.move_progress, q.entrench));
             assert_eq!(round(p.strength), q.strength);
             assert_eq!((round(p.org), p.routing), (q.org, q.routing), "{} 组织度", p.id);
+            assert_eq!((round(p.supply), p.kind), (q.supply, q.kind), "{} 补给/兵种", p.id);
         }
     }
 }
@@ -152,7 +155,7 @@ fn client_messages_roundtrip() {
 /// 旧录像（协议 2）里没有组织度字段：读出来按满组织度、不在溃退。满组织度的连编码时也不发这个字段，等同旧格式。
 #[test]
 fn old_frame_without_org_defaults_full() {
-    let u = WatchUnit { id: "u".into(), name: "u".into(), faction: Faction::Blue, kind: UnitKind::Infantry, pos: Axial::default(), strength: 100.0, next: None, path_len: 0, bombard_target: None, move_progress: 0, entrench: 0, deployed: false, org: INFANTRY.max_morale, routing: false };
+    let u = WatchUnit { id: "u".into(), name: "u".into(), faction: Faction::Blue, kind: UnitKind::Infantry, pos: Axial::default(), strength: 100.0, next: None, path_len: 0, bombard_target: None, move_progress: 0, entrench: 0, deployed: false, org: INFANTRY.max_morale, routing: false, supply: INFANTRY.max_supply };
     let frame = WatchFrame { tick: 1, cols: 4, rows: 4, units: vec![u], ..Default::default() };
     let bytes = ServerEncoder::new().encode_frame(&frame);
     let full = {
@@ -165,4 +168,36 @@ fn old_frame_without_org_defaults_full() {
         ServerMsg::Frame(f) => assert_eq!((f.units[0].org, f.units[0].routing), (INFANTRY.max_morale, false)),
         other => panic!("{other:?}"),
     }
+}
+
+fn unit_of(id: &str, faction: Faction, kind: UnitKind, pos: Axial) -> Unit {
+    let t = tpl(kind);
+    Unit { id: id.into(), name: id.into(), faction, kind, pos, strength: t.max_strength, morale: t.max_morale, supply: t.max_supply, path: vec![], bombard_target: None, move_progress: 0, move_required: 0, attack_penalty: 1.0, entrench: 0, dug_ticks: 0, still: 0 }
+}
+
+/// 敌军补给只在侦察距离（2 格）内可见；更远的（仍在 10 格视野内）看得到单位、看不到补给，还原时按满补给
+#[test]
+fn enemy_supply_only_within_scout_range() {
+    let mut w = World::new_battle(GameMode::Ext, Doctrine::Spearhead, Doctrine::Spearhead);
+    w.units = vec![
+        unit_of("b", Faction::Blue, UnitKind::Infantry, offset_to_axial(40, 30)),
+        unit_of("ra", Faction::Red, UnitKind::Infantry, offset_to_axial(42, 30)),
+        unit_of("rb", Faction::Red, UnitKind::Infantry, offset_to_axial(46, 30)),
+    ];
+    for u in w.units.iter_mut().filter(|u| u.faction == Faction::Red) {
+        u.supply = 10.0;
+    }
+    let obs = observe(&w, Faction::Blue, Vec::new());
+    let sup = |id: &str| obs.units.iter().find(|u| u.id == id).unwrap().supply;
+    assert_eq!(sup("b"), Some(100.0));
+    assert_eq!(sup("ra"), Some(10.0));
+    assert_eq!(sup("rb"), None);
+    let local = world_from_observation(&obs, w.cols, w.rows, w.per_side, 1);
+    assert_eq!(local.units.iter().find(|u| u.id == "rb").unwrap().supply, 100.0);
+    // 过线以后也一样
+    let got = match decode_one(&mut ServerDecoder::new(), ServerEncoder::new().encode_observe(&obs)) {
+        ServerMsg::Observe(o) => o,
+        other => panic!("{other:?}"),
+    };
+    same_obs(&obs, &got);
 }
