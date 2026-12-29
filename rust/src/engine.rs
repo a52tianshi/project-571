@@ -437,6 +437,8 @@ pub const SUPPLY_FULL_ATTACK: f64 = 0.5;
 pub const SUPPLY_MIN_ATTACK: f64 = 0.25;
 /// 运输队：这么多格内有敌方战斗单位就往后撤（步兵直射射程；正在给这么近的目标送货时不撤）。
 pub const TRANSPORT_FLEE_RANGE: i32 = 2;
+/// 每方运输队数 = 档位的这个百分比（100 档 15 支）。
+pub const TRANSPORT_PERCENT: i32 = 15;
 /// 运输队只给缺口不小于补给上限这个比例的连送。
 pub const TRANSPORT_MIN_NEED: f64 = 0.2;
 /// 侦察距离：离我方任一单位这么多格内的敌军，看得到它的补给。
@@ -1087,7 +1089,7 @@ fn scenario_layout(per_side: i32) -> ScenarioLayout {
         inf,
         art,
         cav: per_side / 25,
-        trn: per_side / 5,
+        trn: (per_side * TRANSPORT_PERCENT + 50) / 100, // 四舍五入
         dep_rows,
         inf_cols,
         art_cols,

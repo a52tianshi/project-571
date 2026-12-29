@@ -33,7 +33,7 @@ fn default_side_has_new_composition() {
     assert_eq!((w.cols, w.rows), (68, 56));
     for f in [Faction::Blue, Faction::Red] {
         let n = |k: UnitKind| w.units.iter().filter(|u| u.faction == f && u.kind == k).count();
-        assert_eq!((n(UnitKind::Infantry), n(UnitKind::Artillery), n(UnitKind::Cavalry), n(UnitKind::Transport)), (80, 20, 4, 20), "{f:?}");
+        assert_eq!((n(UnitKind::Infantry), n(UnitKind::Artillery), n(UnitKind::Cavalry), n(UnitKind::Transport)), (80, 20, 4, 15), "{f:?}");
     }
     for u in &w.units {
         assert_eq!(u.supply, tpl(u.kind).max_supply, "{}", u.id);
@@ -417,4 +417,16 @@ fn unit_resupplies_at_own_hq() {
     assert_eq!(get(&w, "on").unwrap().supply, 100.0);
     assert_eq!(get(&w, "adj").unwrap().supply, 100.0);
     assert!(get(&w, "far").unwrap().supply < 11.0);
+}
+
+/// 运输队 = 档位的 15%（四舍五入）
+#[test]
+fn transports_are_fifteen_percent() {
+    for (size, want) in [(20, 3), (50, 8), (100, 15), (250, 38)] {
+        let w = World::new_scaled(GameMode::Ext, Doctrine::Spearhead, Doctrine::Spearhead, size);
+        for f in [Faction::Blue, Faction::Red] {
+            let n = w.units.iter().filter(|u| u.faction == f && u.kind == UnitKind::Transport).count();
+            assert_eq!(n, want, "{size} 档 {f:?}");
+        }
+    }
 }

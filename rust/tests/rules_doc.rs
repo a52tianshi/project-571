@@ -55,6 +55,7 @@ fn rules_doc_matches_constants() {
         ("SUPPLY_MIN_ATTACK", SUPPLY_MIN_ATTACK),
         ("TRANSPORT_FLEE_RANGE", TRANSPORT_FLEE_RANGE as f64),
         ("TRANSPORT_MIN_NEED", TRANSPORT_MIN_NEED),
+        ("TRANSPORT_PERCENT", TRANSPORT_PERCENT as f64),
         ("SUPPLY_SCOUT_RANGE", SUPPLY_SCOUT_RANGE as f64),
     ];
     let mut seen = 0;
