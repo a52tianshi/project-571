@@ -429,8 +429,8 @@ pub const ROUT_SEARCH: i32 = 10;
 // 0 ~ SUPPLY_FULL_ATTACK 之间线性从 SUPPLY_MIN_ATTACK 升到 1。
 pub const SUPPLY_FULL_ATTACK: f64 = 0.5;
 pub const SUPPLY_MIN_ATTACK: f64 = 0.25;
-/// 运输队：这么多格内有敌方战斗单位就往大本营撤。
-pub const TRANSPORT_FLEE_RANGE: i32 = 4;
+/// 运输队：这么多格内有敌方战斗单位就往后撤（步兵直射射程；正在给这么近的目标送货时不撤）。
+pub const TRANSPORT_FLEE_RANGE: i32 = 2;
 /// 运输队只给缺口不小于补给上限这个比例的连送。
 pub const TRANSPORT_MIN_NEED: f64 = 0.2;
 /// 侦察距离：离我方任一单位这么多格内的敌军，看得到它的补给。
@@ -1503,7 +1503,9 @@ impl World {
             return Err("目标坐标超出战区范围".into());
         }
         self.rebuild_occupancy();
-        let id_set: HashSet<&str> = unit_ids.iter().map(|s| s.as_str()).collect();
+        // 运输队、溃退的连由引擎接管，不听手动命令
+        let engine_owned: HashSet<&str> = self.units.iter().filter(|u| !is_combat(u.kind) || self.routing.contains(&u.id)).map(|u| u.id.as_str()).collect();
+        let id_set: HashSet<&str> = unit_ids.iter().map(|s| s.as_str()).filter(|s| !engine_owned.contains(s)).collect();
         let mut ordered = 0;
         let mut inf_idx: Vec<usize> = Vec::new();
         for i in 0..self.units.len() {
@@ -1868,11 +1870,11 @@ impl World {
         self.rebuild_occupancy();
 
         if !self.ai_external && self.mode != GameMode::Ext {
-            // 内置 AI 直接改路线、不走 apply_orders：溃退中的连不听它的，跑完 AI 把它们的行军状态还原
+            // 内置 AI 直接改路线、不走 apply_orders：溃退中的连、运输队不听它的，跑完 AI 把它们的行军状态还原
             let keep: Vec<(String, Vec<Axial>, i32, i32, Option<Axial>)> = self
                 .units
                 .iter()
-                .filter(|u| self.routing.contains(&u.id))
+                .filter(|u| self.routing.contains(&u.id) || !is_combat(u.kind))
                 .map(|u| (u.id.clone(), u.path.clone(), u.move_progress, u.move_required, u.bombard_target))
                 .collect();
             if self.mode == GameMode::Eve {
@@ -1932,7 +1934,7 @@ impl World {
         let cap = ROUT_SAFE + 1;
         let mut dist = vec![cap; (self.cols * self.rows) as usize];
         let mut queue: std::collections::VecDeque<Axial> = std::collections::VecDeque::new();
-        for u in self.units.iter().filter(|u| u.strength > 0.0 && u.faction == f.enemy()) {
+        for u in self.units.iter().filter(|u| u.strength > 0.0 && u.faction == f.enemy() && is_combat(u.kind)) {
             let c = grid_cell(u.pos, self.cols, self.rows);
             if c >= 0 && dist[c as usize] != 0 {
                 dist[c as usize] = 0;
@@ -2078,96 +2080,117 @@ impl World {
         out
     }
 
-    /// 运输队调度（公共运输池，引擎全权负责）：在大本营瞬间装满；见敌就撤；
-    /// 给缺补给最厉害的连送货（同一时间一个连只派一队），走到同格或相邻就瞬间交付，车空了回大本营。
+    /// 运输队闲着时停的地方：大本营往己方后方挪 2 列（不占大本营那一格，免得当肉盾）。
+    pub fn transport_park(&self, f: Faction) -> Axial {
+        let hq = headquarters(self.cols, self.rows, f);
+        let (c, r) = axial_to_offset(hq);
+        let c = if f == Faction::Blue { (c - 2).max(0) } else { (c + 2).min(self.cols - 1) };
+        offset_to_axial(c, r)
+    }
+
+    /// 运输队调度（公共运输池，引擎全权负责），每回合按单位下标顺序（结果确定）：
+    /// 1. 在己方大本营：瞬间装满；
+    /// 2. 贴着目标（同格或相邻）：瞬间交付，有货接着选下一个——挨着敌人也照样送；
+    /// 3. TRANSPORT_FLEE_RANGE 格内有敌方战斗单位、又不是在给近处的目标送货：往停车点撤；
+    /// 4. 有货就从缺口不小于上限 TRANSPORT_MIN_NEED 的连里挑（缺口比例大的先，再看近；一个连只派一队），
+    ///    没货回大本营，闲着停在停车点。路线不穿过敌占格。
     fn dispatch_transports(&mut self) {
+        if !self.units.iter().any(|u| u.kind == UnitKind::Transport && u.strength > 0.0) {
+            return;
+        }
         let n = self.units.len();
-        // 先清掉失效的派单：目标没了、或已经不缺
-        let alive: std::collections::HashMap<String, usize> = (0..n).filter(|&i| self.units[i].strength > 0.0).map(|i| (self.units[i].id.clone(), i)).collect();
+        let idx_of: std::collections::HashMap<&str, usize> = (0..n).filter(|&i| self.units[i].strength > 0.0).map(|i| (self.units[i].id.as_str(), i)).collect();
         let needs = |u: &Unit| {
             let max = tpl(u.kind).max_supply;
-            max > 0.0 && (max - u.supply) >= max * TRANSPORT_MIN_NEED
+            u.strength > 0.0 && is_combat(u.kind) && max > 0.0 && (max - u.supply) >= max * TRANSPORT_MIN_NEED
         };
-        let stale: Vec<String> = self
-            .transport_target
-            .iter()
-            .filter(|(t, c)| !alive.contains_key(*t) || alive.get(*c).map_or(true, |&ci| !needs(&self.units[ci])))
-            .map(|(t, _)| t.clone())
-            .collect();
-        for t in stale {
-            self.transport_target.remove(&t);
+        // 失效的派单：运输队或目标没了、目标不缺了
+        let mut target: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for (t, c) in &self.transport_target {
+            if let (Some(_), Some(&ci)) = (idx_of.get(t.as_str()), idx_of.get(c.as_str())) {
+                if needs(&self.units[ci]) {
+                    target.insert(t.clone(), ci);
+                }
+            }
+        }
+        drop(idx_of);
+        let dists = [self.enemy_distance_map(Faction::Blue), self.enemy_distance_map(Faction::Red)];
+        let mut taken: HashSet<usize> = target.values().copied().collect();
+        // 每方缺补给的连，一次排好
+        let mut needy: [Vec<(f64, usize)>; 2] = [Vec::new(), Vec::new()];
+        for (k, u) in self.units.iter().enumerate() {
+            if needs(u) {
+                let max = tpl(u.kind).max_supply;
+                needy[if u.faction == Faction::Blue { 0 } else { 1 }].push(((max - u.supply) / max, k));
+            }
         }
         for i in 0..n {
             if self.units[i].strength <= 0.0 || self.units[i].kind != UnitKind::Transport {
                 continue;
             }
             let (pos, faction, id) = (self.units[i].pos, self.units[i].faction, self.units[i].id.clone());
-            let hq = headquarters(self.cols, self.rows, faction);
-            if pos == hq {
+            let side = if faction == Faction::Blue { 0 } else { 1 };
+            if pos == headquarters(self.cols, self.rows, faction) {
                 self.units[i].supply = TRANSPORT.max_supply;
             }
-            // 见敌就撤
-            let threatened = self.units.iter().any(|e| e.strength > 0.0 && e.faction != faction && is_combat(e.kind) && hex_distance(e.pos, pos) <= TRANSPORT_FLEE_RANGE);
-            if threatened {
-                self.transport_target.remove(&id);
-                self.route_transport(i, hq);
-                continue;
-            }
-            // 送货：同格或相邻就交付，有货就接着找下一个
+            // 送货：贴着目标就交付，有货接着挑下一个
             loop {
-                if let Some(ci) = self.transport_target.get(&id).and_then(|c| alive.get(c)).copied() {
-                    if hex_distance(self.units[ci].pos, pos) <= 1 {
-                        let give = f64::min(self.units[i].supply, tpl(self.units[ci].kind).max_supply - self.units[ci].supply).max(0.0);
-                        self.units[ci].supply += give;
-                        self.units[i].supply -= give;
-                        self.transport_target.remove(&id);
-                    } else {
+                let Some(&ci) = target.get(&id) else {
+                    if self.units[i].supply <= 0.0 {
                         break;
                     }
-                }
-                if self.units[i].supply <= 0.0 {
-                    break;
-                }
-                // 选新目标：缺口比例大的优先，再看近，再看下标（确定）
-                let taken: HashSet<&String> = self.transport_target.values().collect();
-                let mut best: Option<(f64, i32, usize)> = None;
-                for (k, u) in self.units.iter().enumerate() {
-                    if u.strength <= 0.0 || u.faction != faction || !is_combat(u.kind) || !needs(u) || taken.contains(&u.id) {
-                        continue;
-                    }
-                    let max = tpl(u.kind).max_supply;
-                    let gap = (max - u.supply) / max;
-                    let d = hex_distance(u.pos, pos);
-                    let better = match best {
-                        None => true,
-                        Some((bg, bd, _)) => gap > bg + 1e-9 || ((gap - bg).abs() <= 1e-9 && d < bd),
-                    };
-                    if better {
-                        best = Some((gap, d, k));
-                    }
-                }
-                match best {
-                    Some((_, _, k)) => {
-                        let cid = self.units[k].id.clone();
-                        self.transport_target.insert(id.clone(), cid);
-                        if hex_distance(self.units[k].pos, pos) > 1 {
-                            break;
+                    let mut best: Option<(f64, i32, usize)> = None;
+                    for &(gap, k) in &needy[side] {
+                        if taken.contains(&k) || !needs(&self.units[k]) {
+                            continue;
+                        }
+                        let d = hex_distance(self.units[k].pos, pos);
+                        let better = match best {
+                            None => true,
+                            Some((bg, bd, _)) => gap > bg + 1e-9 || ((gap - bg).abs() <= 1e-9 && d < bd),
+                        };
+                        if better {
+                            best = Some((gap, d, k));
                         }
                     }
-                    None => break,
+                    match best {
+                        Some((_, _, k)) => {
+                            target.insert(id.clone(), k);
+                            taken.insert(k);
+                            continue;
+                        }
+                        None => break,
+                    }
+                };
+                if hex_distance(self.units[ci].pos, pos) > 1 {
+                    break;
                 }
+                let give = f64::min(self.units[i].supply, tpl(self.units[ci].kind).max_supply - self.units[ci].supply).max(0.0);
+                self.units[ci].supply += give;
+                self.units[i].supply -= give;
+                target.remove(&id);
             }
-            let goal = match self.transport_target.get(&id).and_then(|c| alive.get(c)) {
-                Some(&ci) if self.units[i].supply > 0.0 => self.units[ci].pos,
-                _ => hq,
+            let c = grid_cell(pos, self.cols, self.rows);
+            let threat = c >= 0 && dists[side][c as usize] <= TRANSPORT_FLEE_RANGE;
+            let near_target = target.get(&id).is_some_and(|&ci| hex_distance(self.units[ci].pos, pos) <= TRANSPORT_FLEE_RANGE);
+            let goal = if threat && !near_target {
+                self.transport_park(faction)
+            } else if let (Some(&ci), true) = (target.get(&id), self.units[i].supply > 0.0) {
+                self.units[ci].pos
+            } else if self.units[i].supply <= 0.0 {
+                headquarters(self.cols, self.rows, faction)
+            } else {
+                self.transport_park(faction)
             };
             self.route_transport(i, goal);
         }
+        self.transport_target = target.into_iter().map(|(t, ci)| (t, self.units[ci].id.clone())).collect();
     }
 
-    /// 给运输队定路线：终点变了才重算（不然每回合清零行军进度）；已在终点（或贴着目标）就停下。
+    /// 给运输队定路线：终点没变、路上也没有敌军就沿用（不然每回合清零行军进度）；
+    /// 否则重新寻路，并在第一个敌占格之前停下（不穿过敌占格）。已在终点或贴着送货目标就停下。
     fn route_transport(&mut self, i: usize, goal: Axial) {
-        let pos = self.units[i].pos;
+        let (pos, faction) = (self.units[i].pos, self.units[i].faction);
         if pos == goal {
             let u = &mut self.units[i];
             u.path.clear();
@@ -2175,10 +2198,14 @@ impl World {
             u.move_required = 0;
             return;
         }
-        if self.units[i].path.last() == Some(&goal) {
+        let blocked = |w: &World, a: Axial| w.faction_count_at(a, faction.enemy()) > 0;
+        if self.units[i].path.last() == Some(&goal) && !self.units[i].path.iter().any(|&a| blocked(self, a)) {
             return;
         }
-        let path = self.find_route(pos, self.units[i].faction, goal);
+        let mut path = self.find_route(pos, faction, goal);
+        if let Some(k) = path.iter().position(|&a| blocked(self, a)) {
+            path.truncate(k);
+        }
         let u = &mut self.units[i];
         if u.path.first() != path.first() {
             u.move_progress = 0;
@@ -2606,7 +2633,7 @@ impl World {
         for i in 0..self.units.len() {
             let u = &self.units[i];
             // 组织度太低：不能发起（或继续）近战进攻
-            if u.strength <= 0.0 || u.path.is_empty() || u.morale < org_max(u.kind) * ORG_ATTACK_MIN_FRAC || self.routing.contains(&u.id) {
+            if u.strength <= 0.0 || u.path.is_empty() || !is_combat(u.kind) || u.morale < org_max(u.kind) * ORG_ATTACK_MIN_FRAC || self.routing.contains(&u.id) {
                 continue;
             }
             let next = u.path[0];

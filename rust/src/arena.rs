@@ -671,7 +671,11 @@ impl Frame {
             c >= 0 && r >= 0 && c < self.cols && r < self.rows && seen[(r * self.cols + c) as usize]
         };
         let trench = self.trench.iter().enumerate().map(|(i, &c)| if seen.get(i).copied().unwrap_or(false) { c } else { TRENCH_UNKNOWN }).collect();
-        let mine: Vec<Axial> = self.units.iter().filter(|u| u.faction == you).map(|u| u.pos).collect();
+        let scout = vision_mask(self.cols, self.rows, self.units.iter().filter(|u| u.faction == you).map(|u| u.pos), SUPPLY_SCOUT_RANGE);
+        let scouted_at = |a: Axial| {
+            let (c, r) = axial_to_offset(a);
+            c >= 0 && r >= 0 && c < self.cols && r < self.rows && scout[(r * self.cols + c) as usize]
+        };
         Observation {
             trench,
             tick: self.tick,
@@ -685,8 +689,7 @@ impl Frame {
                         u.clone()
                     } else {
                         // 敌军补给只在侦察距离内看得到
-                        let scouted = mine.iter().any(|&p| hex_distance(p, u.pos) <= SUPPLY_SCOUT_RANGE);
-                        UnitView { path: Vec::new(), bombard_target: None, move_progress: 0, supply: if scouted { u.supply } else { None }, ..u.clone() }
+                        UnitView { path: Vec::new(), bombard_target: None, move_progress: 0, supply: if scouted_at(u.pos) { u.supply } else { None }, ..u.clone() }
                     }
                 })
                 .collect(),

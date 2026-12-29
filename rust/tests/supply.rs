@@ -310,3 +310,93 @@ fn skips_units_not_in_need() {
     w.advance();
     assert!(!w.transport_target.values().any(|v| v.as_str() == "i"));
 }
+
+/// 运输队绝不发起近战；路线上有敌军时改道（不穿过敌占格）
+#[test]
+fn transport_never_melees_and_reroutes_around_enemy() {
+    let mut w = duel();
+    let hq = hq_blue(&w);
+    let (hc, hr) = axial_to_offset(hq);
+    let a = offset_to_axial(hc + 9, hr);
+    let mut t = unit_of("t", Faction::Blue, UnitKind::Transport, a);
+    t.supply = 0.0;
+    w.units.push(t);
+    w.advance(); // 定好回大本营的路线
+    let path = get(&w, "t").unwrap().path.clone();
+    let block = path[2];
+    w.units.push(unit("r", Faction::Red, block));
+    for _ in 0..12 {
+        w.advance();
+        assert_eq!(get(&w, "r").map(|r| r.strength), Some(100.0), "运输队不该打红连");
+        if let Some(t) = get(&w, "t") {
+            assert!(!t.path.contains(&block) || t.path.first() != Some(&block), "运输队还要往敌占格走");
+        }
+    }
+}
+
+/// 目标挨着敌人也照样送（设计文档）
+#[test]
+fn delivers_to_unit_in_contact() {
+    let mut w = duel();
+    let hq = hq_blue(&w);
+    let (hc, hr) = axial_to_offset(hq);
+    w.units.push(unit_of("t", Faction::Blue, UnitKind::Transport, hq));
+    let front = offset_to_axial(hc + 8, hr);
+    w.units.push(unit("i", Faction::Blue, front));
+    get_mut(&mut w, "i").supply = 10.0;
+    w.units.push(unit("e", Faction::Red, offset_to_axial(hc + 11, hr)));
+    let mut best = 0.0f64;
+    for _ in 0..40 {
+        w.advance();
+        if let Some(i) = get(&w, "i") {
+            best = best.max(i.supply);
+        }
+    }
+    assert!(best >= 90.0, "离敌 3 格的连补给最多只到 {best}");
+}
+
+/// 内置 AI（不走 apply_orders）不能把运输队的路线改掉、钉住
+#[test]
+fn builtin_ai_does_not_freeze_transport() {
+    let mut w = World::new_battle(GameMode::Eve, Doctrine::Spearhead, Doctrine::Spearhead);
+    w.disable_variance = true;
+    let (a, d) = (offset_to_axial(41, 30), offset_to_axial(42, 30));
+    w.units = vec![unit("b-far", Faction::Blue, offset_to_axial(2, 2)), unit("r-far", Faction::Red, offset_to_axial(65, 53))];
+    w.units.push(unit_of("t", Faction::Blue, UnitKind::Transport, a));
+    w.units.push(unit("r", Faction::Red, d));
+    for _ in 0..10 {
+        w.advance();
+    }
+    if let Some(t) = get(&w, "t") {
+        assert_ne!(t.pos, a, "运输队 10 回合没离开");
+    }
+}
+
+/// 运输队不当肉盾：没事做的运输队不待在大本营那一格；3 个步兵连能攻进只有运输队的大本营
+#[test]
+fn idle_transports_do_not_shield_hq() {
+    let mut w = duel();
+    let hq = hq_blue(&w);
+    for k in 0..20 {
+        w.units.push(unit_of(&format!("t{k}"), Faction::Blue, UnitKind::Transport, hq));
+    }
+    w.advance();
+    w.advance();
+    assert!(w.units.iter().filter(|u| u.kind == UnitKind::Transport && u.pos == hq).count() == 0, "满载闲着的运输队还挤在大本营");
+    let (hc, hr) = axial_to_offset(hq);
+    for (k, dc) in [3, 4, 5].iter().enumerate() {
+        w.units.push(unit(&format!("r{k}"), Faction::Red, offset_to_axial(hc + dc, hr)));
+    }
+    let mut entered = false;
+    for _ in 0..60 {
+        let ids: Vec<String> = w.units.iter().filter(|u| u.faction == Faction::Red && u.id.starts_with('r') && u.id != "r-far").map(|u| u.id.clone()).collect();
+        let orders: Vec<Order> = ids.iter().filter(|id| get(&w, id).map_or(false, |u| u.path.last() != Some(&hq))).map(|id| Order { unit: id.clone(), move_to: Some(hq), ..Default::default() }).collect();
+        w.apply_orders(Faction::Red, &orders);
+        w.advance();
+        if w.units.iter().any(|u| u.faction == Faction::Red && u.pos == hq) {
+            entered = true;
+            break;
+        }
+    }
+    assert!(entered, "3 个步兵连 60 回合攻不进只有运输队守的大本营");
+}
