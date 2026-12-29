@@ -49,6 +49,7 @@ mod command;
 mod hud;
 mod lobby;
 mod replay;
+mod commentary_ui;
 mod rules;
 mod solo;
 mod view3d;
@@ -586,6 +587,8 @@ struct App {
     chain_pick: Option<(usize, String)>,
     /// 当前回合点中编队的全部连 id（地图上高亮）
     chain_hl: std::collections::HashSet<String>,
+    /// 复盘解说面板（commentary_ui.rs）
+    commentary: commentary_ui::CommentaryView,
 }
 
 impl App {
@@ -694,6 +697,7 @@ impl App {
             chain_blocks: opts.replay.as_deref().and_then(|p| load_chain(std::path::Path::new(p))),
             chain_pick: opts.chain_pick.clone().map(|n| (1, n)),
             chain_hl: Default::default(),
+            commentary: commentary_ui::CommentaryView::for_replay(opts.replay.as_deref().map(std::path::Path::new), &ctx),
         };
         if let (false, Some(room)) = (local, opts.watch.clone()) {
             app.enter_room_as(&room, opts.view.unwrap_or(Faction::Blue), &ctx);
@@ -743,6 +747,7 @@ impl App {
         self.cmd = command::Command::default();
         self.solo = None;
         self.chain_blocks = load_chain(path);
+        self.commentary = commentary_ui::CommentaryView::for_replay(Some(path), ctx);
         match Link::replay(path, ctx.clone()) {
             Ok(l) => {
                 self.link = Some(l);
@@ -951,6 +956,7 @@ impl App {
             return;
         }
         let mut change: Option<(Faction, &'static str)> = None;
+        commentary_ui::panel(self, ui);
         // 指挥链（回放时读同名 .chain.txt 侧车文件，放最上面，不用滚到战报后面找）
         if self.chain_blocks.is_some() {
             ui.separator();

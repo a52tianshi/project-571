@@ -89,6 +89,14 @@ impl Default for Cam3 {
     }
 }
 
+impl Cam3 {
+    /// 镜头对准地面上的世界坐标 `at`（与 2D 的 `hex_center` 同一套坐标），距离拉近到不超过 `max_dist`。
+    pub(crate) fn look_at(&mut self, at: Vec2, max_dist: f32) {
+        self.target = v3(at.x, at.y, 0.0);
+        self.dist = self.dist.min(max_dist);
+    }
+}
+
 struct Proj {
     eye: V3,
     f: V3,

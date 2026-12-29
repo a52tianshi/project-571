@@ -1,5 +1,6 @@
 pub mod arena;
 pub mod replay;
+pub mod commentary;
 pub mod ai;
 pub mod server;
 pub mod pb;

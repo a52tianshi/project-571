@@ -5,7 +5,7 @@
 //!   文件自带全部信息，拷给别人，同版本或更新的客户端都能打开。同一条连接里本机“重开新局”过，
 //!   就从最近一局的第一帧开始放（前面的帧只用来把增量解码到位）。
 //! - 放：`Player` 按顺序解码（桌面客户端用后台线程驱动它）、按设定速度把画面交给界面；可暂停、调速、单步、拖动进度（每 64 帧存一个解码存档点）。
-//! - 战报：把录像从头解一遍，生成 Markdown：对阵、结果、兵力随时间变化、完整战报日志。
+//! - 战报：把录像从头解一遍，生成 Markdown：对阵、结果、兵力随时间变化、解说（`commentary`）、完整战报日志。
 use crate::arena::{ServerMsg, WatchFrame, PROTOCOL_VERSION};
 use serde::{Deserialize, Serialize};
 use crate::engine::{battle_clock, battle_elapsed, Faction, UnitKind};
@@ -247,6 +247,7 @@ pub struct Report {
     samples: Vec<Sample>,
     logs: Vec<String>,
     frames: usize,
+    commentary: Vec<crate::commentary::Entry>,
 }
 
 fn sample(f: &WatchFrame) -> Sample {
@@ -272,12 +273,14 @@ impl Report {
         let mut samples: Vec<Sample> = Vec::new();
         let mut logs: Vec<String> = Vec::new();
         let mut frames = 0;
+        let mut talk = crate::commentary::Commentator::new();
         for (i, b) in bodies.iter().enumerate() {
             let Some(f) = frame_of(&mut dec, b) else { continue };
             if i < start {
                 continue;
             }
             frames += 1;
+            talk.push(&f);
             // 战报：每帧带最近 40 条（新的在前），按上一帧的最新一条找出新增的
             let head = logs.last().cloned();
             let fresh: Vec<&String> = match head.and_then(|h| f.logs.iter().position(|l| *l == h)) {
@@ -298,7 +301,12 @@ impl Report {
         if samples.last().is_some_and(|s| s.tick != last.tick) {
             samples.push(sample(&last));
         }
-        Ok(Report { first, last, samples, logs, frames })
+        Ok(Report { first, last, samples, logs, frames, commentary: talk.finish() })
+    }
+
+    /// 复盘解说（关键时刻，按时间排好）。
+    pub fn commentary(&self) -> &[crate::commentary::Entry] {
+        &self.commentary
     }
 
     pub fn meta(&self) -> Meta {
@@ -348,12 +356,20 @@ impl Report {
             let (b, r) = (x.side[0], x.side[1]);
             s.push_str(&format!("| {} | {} | {} / {} | {:.0} | {} / {} | {:.0} |\n", battle_clock(x.tick), x.tick, b.0, b.1, b.2, r.0, r.1, r.2));
         }
+        s.push('\n');
+        s.push_str(&crate::commentary::markdown(&self.commentary));
         s.push_str("\n## 战报日志\n\n");
         for line in &self.logs {
             s.push_str(&format!("- {line}\n"));
         }
         s
     }
+}
+
+/// 读复盘文件，算出解说。
+pub fn commentary_for(path: &Path) -> io::Result<Vec<crate::commentary::Entry>> {
+    let (bodies, start) = decode(&std::fs::read(path)?)?;
+    Ok(Report::build(&bodies, start)?.commentary)
 }
 
 pub fn export_report_for(path: &Path) -> io::Result<PathBuf> {
