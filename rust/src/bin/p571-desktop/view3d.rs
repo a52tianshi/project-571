@@ -906,7 +906,8 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
         if !screen.contains(sc) {
             continue;
         }
-        v.sort_by(|a, b| b.u.strength.total_cmp(&a.u.strength).then(a.u.id.cmp(&b.u.id)));
+        // 战斗单位压在运输队上面；同类按兵力
+        v.sort_by(|a, b| is_combat(b.u.kind).cmp(&is_combat(a.u.kind)).then(b.u.strength.total_cmp(&a.u.strength)).then(a.u.id.cmp(&b.u.id)));
         let hex = v[0].u.pos;
         objs.push((depth, Obj::Stack(base, hex, v)));
     }
@@ -939,8 +940,19 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
                 let hpx = pr.px(CH, *depth) * app.cam3.pitch.sin();
                 let fade = v[0].alpha;
                 let blue = v[0].u.faction == Faction::Blue;
+                // 溃退中的连：兵牌一闪一闪（在亮和发灰之间来回）
+                let routing = v.iter().any(|d| d.u.routing);
+                let blink = if routing {
+                    painter.ctx().request_repaint();
+                    let t = painter.ctx().input(|i| i.time) as f32;
+                    0.5 + 0.5 * (t * 7.0).sin()
+                } else {
+                    0.0
+                };
+                // 只有运输队的一摞画成小一号的牌子（辅助兵种）
+                let small = v[0].u.kind == UnitKind::Transport;
                 let body = if blue { CNT_BLUE } else { CNT_RED };
-                let body = mix(body, HAZE, 1.0 - fade);
+                let body = mix(body, HAZE, (1.0 - fade).max(blink * 0.8));
                 let selected = app.selected == Some(*hex) || v.iter().any(|d| app.cmd.picked.contains(&d.u.id));
                 if hpx < 3.0 {
                     let p = pr.s(base).unwrap();
@@ -956,7 +968,7 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
                     }
                     // 平面小牌：色块 + 白边 + 兵力条
                     let p = pr.s(base + v3(0.0, 0.0, 3.0)).unwrap();
-                    let sz = Vec2::new(hpx * 1.5, hpx);
+                    let sz = Vec2::new(hpx * 1.5, hpx) * if small { 0.55 } else { 1.0 };
                     let rr = Rect::from_center_size(p, sz);
                     painter.rect_filled(rr, 1.0, body);
                     painter.rect_stroke(rr, 1.0, Stroke::new(if selected { 2.0 } else { 1.0 }, if selected { SELECT } else { scale(body, 1.5) }), egui::StrokeKind::Outside);
@@ -985,7 +997,9 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
                     continue;
                 }
                 // 阵亡的连在这一段过渡里淡出
-                let fog = ((depth - dist * 0.9) / (dist * 2.5)).clamp(0.0, 0.5).max(1.0 - fade);
+                let fog = ((depth - dist * 0.9) / (dist * 2.5)).clamp(0.0, 0.5).max(1.0 - fade).max(blink * 0.8);
+                let small_ax = CounterAxes { a: ax.a * 0.55, wv: ax.wv * 0.55, n: ax.n, lift: ax.lift };
+                let ax = if small { &small_ax } else { &ax };
                 let mut m = Mesh::default();
                 let mut labels = Vec::new();
                 let dug = (v.iter().map(|d| d.u.entrench).max().unwrap_or(0) + 79) / 80; // 0～240 折成 0～3 档画沙袋
@@ -995,7 +1009,7 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
                 for level in 0..shown {
                     let k = shown - 1 - level;
                     let off = ax.n * (level as f32 * LAYER) + ax.a * (level as f32 * 0.7) + ax.wv * (level as f32 * 0.9);
-                    counter(&mut m, &pr, &ax, base + off, &v[k].u, fog, selected && k == 0, k == 0 && fade >= 1.0, &mut labels);
+                    counter(&mut m, &pr, ax, base + off, &v[k].u, fog, selected && k == 0, k == 0 && fade >= 1.0, &mut labels);
                 }
                 painter.add(Shape::mesh(m));
                 for l in labels {

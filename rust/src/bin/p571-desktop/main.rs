@@ -1427,11 +1427,19 @@ impl App {
             stacks.entry(key).or_default().push(d);
         }
         for stack in stacks.values_mut() {
-            stack.sort_by(|a, b| b.u.strength.total_cmp(&a.u.strength).then(a.u.id.cmp(&b.u.id)));
+            // 战斗单位压在运输队上面；同类按兵力
+            stack.sort_by(|a, b| is_combat(b.u.kind).cmp(&is_combat(a.u.kind)).then(b.u.strength.total_cmp(&a.u.strength)).then(a.u.id.cmp(&b.u.id)));
         }
         for stack in stacks.values() {
             let top = &stack[0].u;
-            let fade = stack[0].alpha;
+            // 溃退中的连：兵牌一闪一闪（亮度在 25% 和 100% 之间来回）
+            let fade = if stack.iter().any(|d| d.u.routing) {
+                painter.ctx().request_repaint();
+                let t = painter.ctx().input(|i| i.time) as f32;
+                stack[0].alpha * (0.25 + 0.75 * (0.5 + 0.5 * (t * 7.0).sin()))
+            } else {
+                stack[0].alpha
+            };
             let blue = top.faction == Faction::Blue;
             let c = cam.to_screen(rect, stack[0].at);
             let (blue_edge, red_edge, blue_body, red_body) = (BLUE_EDGE.gamma_multiply(fade), RED_EDGE.gamma_multiply(fade), BLUE_BODY.gamma_multiply(fade), RED_BODY.gamma_multiply(fade));
@@ -1440,7 +1448,8 @@ impl App {
                 painter.rect_filled(Rect::from_center_size(c, Vec2::splat(s)), 0.0, if blue { blue_edge } else { red_edge });
                 continue;
             }
-            let size = Vec2::new(px * 1.25, px * 0.92);
+            // 只有运输队的一摞画成小一号的牌子（辅助兵种）
+            let size = Vec2::new(px * 1.25, px * 0.92) * if top.kind == UnitKind::Transport { 0.55 } else { 1.0 };
             let body = Rect::from_center_size(c, size);
             if stack.len() > 1 {
                 painter.rect_filled(body.translate(Vec2::new(px * 0.1, -px * 0.12)), px * 0.12, if blue { blue_edge.gamma_multiply(0.5) } else { red_edge.gamma_multiply(0.5) });
@@ -1478,7 +1487,7 @@ impl App {
             // 组织度条（兵牌下沿，按最上面那个连）；溃退中的连插白旗
             // 组织度条（绿，运输队没有）+ 补给条（黄，运输队是车上的货）
             if px > 8.0 {
-                let h = (px * 0.12).clamp(2.0, 4.0);
+                let h = (px * 0.2).clamp(3.0, 6.0);
                 let mut y = body.bottom() + 1.0;
                 let mut bar = |ratio: f64, col: Color32| {
                     let r = Rect::from_min_size(Pos2::new(body.left(), y), Vec2::new(body.width(), h));
