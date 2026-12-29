@@ -425,6 +425,63 @@ pub const ROUT_SAFE: i32 = 4;
 /// 撤退路线最多搜这么多步；搜不到就算被围、投降。
 pub const ROUT_SEARCH: i32 = 10;
 
+// 补给（只一种资源，只影响攻击）：补给比例不低于 SUPPLY_FULL_ATTACK 时攻击不打折，
+// 0 ~ SUPPLY_FULL_ATTACK 之间线性从 SUPPLY_MIN_ATTACK 升到 1。
+pub const SUPPLY_FULL_ATTACK: f64 = 0.5;
+pub const SUPPLY_MIN_ATTACK: f64 = 0.25;
+/// 运输队：这么多格内有敌方战斗单位就往大本营撤。
+pub const TRANSPORT_FLEE_RANGE: i32 = 4;
+/// 运输队只给缺口不小于补给上限这个比例的连送。
+pub const TRANSPORT_MIN_NEED: f64 = 0.2;
+/// 侦察距离：离我方任一单位这么多格内的敌军，看得到它的补给。
+pub const SUPPLY_SCOUT_RANGE: i32 = 2;
+
+/// 补给对攻击的系数（`max_supply` 为 0 时不打折）。
+pub fn supply_factor(supply: f64, max_supply: f64) -> f64 {
+    if max_supply <= 0.0 {
+        return 1.0;
+    }
+    let s = (supply / max_supply).clamp(0.0, 1.0);
+    if s >= SUPPLY_FULL_ATTACK {
+        1.0
+    } else {
+        SUPPLY_MIN_ATTACK + (1.0 - SUPPLY_MIN_ATTACK) * s / SUPPLY_FULL_ATTACK
+    }
+}
+
+/// 一个连这一回合的交战状态（决定补给消耗）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SupplyState {
+    /// 静止：没开火、没挨打、没有行军路线
+    Rest,
+    /// 行军：有行军路线、没交战
+    March,
+    /// 普通战斗：开过火（炮击或直射）或挨了打
+    Fight,
+    /// 激烈战斗：打了近战（进攻或防守）
+    Heavy,
+}
+
+/// 每小时补给消耗（用户定）：静止 / 行军 / 普通战斗 / 激烈战斗。运输队不消耗。
+pub fn supply_use_per_hour(kind: UnitKind, st: SupplyState) -> f64 {
+    let t = match kind {
+        UnitKind::Infantry => [1.0, 2.0, 5.0, 15.0],
+        UnitKind::Artillery => [1.0, 3.0, 100.0, 200.0],
+        UnitKind::Cavalry => [2.0, 4.0, 8.0, 20.0],
+        UnitKind::Transport => return 0.0,
+    };
+    t[match st {
+        SupplyState::Rest => 0,
+        SupplyState::March => 1,
+        SupplyState::Fight => 2,
+        SupplyState::Heavy => 3,
+    }]
+}
+
+fn unit_supply_factor(u: &Unit) -> f64 {
+    supply_factor(u.supply, tpl(u.kind).max_supply)
+}
+
 fn trench_frac(v: i32) -> f64 {
     v.clamp(0, ENTRENCH_MAX) as f64 / ENTRENCH_MAX as f64
 }
@@ -1829,9 +1886,11 @@ impl World {
         let mut suppressed = vec![false; self.units.len()];
         let mut slowed = vec![false; self.units.len()];
         let before: Vec<f64> = self.units.iter().map(|u| u.strength).collect();
-        self.resolve_ranged_bombardments(&mut engaged, &mut suppressed, &mut slowed);
+        let mut fired = vec![false; self.units.len()];
+        let mut melee = vec![false; self.units.len()];
+        self.resolve_ranged_bombardments(&mut engaged, &mut suppressed, &mut slowed, &mut fired);
         self.refresh_unit_entrench(); // 炮击拆掉的工事本回合近战就生效
-        self.resolve_melee_combats(&mut engaged, &suppressed);
+        self.resolve_melee_combats(&mut engaged, &suppressed, &mut melee);
         // 交战的格本回合不挖：这一回合有己方连掉了兵力（打了近战、挨了步兵直射或炮击）
         let fought: std::collections::HashSet<(usize, bool)> = self
             .units
@@ -1841,6 +1900,7 @@ impl World {
             .filter_map(|(u, _)| self.tile_idx(u.pos).map(|ti| (ti, u.faction == Faction::Blue)))
             .collect();
         self.apply_org(&before);
+        self.apply_supply(&before, &fired, &melee);
         surrendered_now.extend(self.start_routs());
         self.prune_destroyed_units(&mut engaged, &mut suppressed, &mut slowed, &surrendered_now);
         self.dig_entrenchment(&dig, &fought);
@@ -2003,6 +2063,43 @@ impl World {
             out.extend(self.set_rout_path(i, d));
         }
         out
+    }
+
+    /// 一格守军里谁当主守军：兵力最高的战斗单位；整格只有运输队才轮到运输队。
+    fn pick_lead(&self, idxs: &[usize]) -> usize {
+        let mut lead = idxs[0];
+        for &idx in &idxs[1..] {
+            let (a, b) = (&self.units[idx], &self.units[lead]);
+            let better = match (is_combat(a.kind), is_combat(b.kind)) {
+                (true, false) => true,
+                (false, true) => false,
+                _ => a.strength > b.strength,
+            };
+            if better {
+                lead = idx;
+            }
+        }
+        lead
+    }
+
+    /// 补给：按这一回合的交战状态扣（每小时消耗 × 一回合的时长），最低到 0。运输队不扣。
+    fn apply_supply(&mut self, before: &[f64], fired: &[bool], melee: &[bool]) {
+        let hours = SECONDS_PER_TICK as f64 / 3600.0;
+        for (i, u) in self.units.iter_mut().enumerate() {
+            if u.strength <= 0.0 || !is_combat(u.kind) {
+                continue;
+            }
+            let st = if melee[i] {
+                SupplyState::Heavy
+            } else if fired[i] || u.strength < before[i] {
+                SupplyState::Fight
+            } else if !u.path.is_empty() {
+                SupplyState::March
+            } else {
+                SupplyState::Rest
+            };
+            u.supply = f64::max(0.0, u.supply - supply_use_per_hour(u.kind, st) * hours);
+        }
     }
 
     /// 组织度：本回合实际掉了多少兵力，就扣多少组织度；没挨打就恢复（行军中减半）。
@@ -2174,7 +2271,7 @@ impl World {
     }
 
     /// 被炮击命中的部队记入 suppressed（压制：本回合行军速度 -1），而不是 engaged（原地不动）。
-    fn resolve_ranged_bombardments(&mut self, engaged: &mut [bool], suppressed: &mut [bool], slowed: &mut [bool]) {
+    fn resolve_ranged_bombardments(&mut self, engaged: &mut [bool], suppressed: &mut [bool], slowed: &mut [bool], fired: &mut [bool]) {
         struct Group {
             target: Axial,
             shooters: Vec<usize>,
@@ -2257,13 +2354,11 @@ impl World {
             if alive_defs.is_empty() {
                 continue;
             }
-            let def_tile = self.tile_idx(g.target).map(|ti| (self.tiles[ti].col, self.tiles[ti].row));
-            let mut lead = alive_defs[0];
-            for &idx in &alive_defs[1..] {
-                if self.units[idx].strength > self.units[lead].strength {
-                    lead = idx;
-                }
+            for &k in &g.shooters {
+                fired[k] = true;
             }
+            let def_tile = self.tile_idx(g.target).map(|ti| (self.tiles[ti].col, self.tiles[ti].row));
+            let lead = self.pick_lead(&alive_defs);
             let lead_tpl = tpl(self.units[lead].kind);
 
             // 远程火力逐门结算：每门炮单独与目标防御比、各算一份伤害再相加。
@@ -2275,9 +2370,9 @@ impl World {
                 let sh_tpl = tpl(sh.kind);
                 let str_ratio = f64::max(0.30, sh.strength / f64::max(1.0, sh_tpl.max_strength));
                 if g.fire {
-                    shot_atk.push(sh_tpl.attack * str_ratio * sh.attack_penalty * INFANTRY_FIRE_FACTOR);
+                    shot_atk.push(sh_tpl.attack * str_ratio * sh.attack_penalty * INFANTRY_FIRE_FACTOR * unit_supply_factor(sh));
                 } else {
-                    shot_atk.push(sh_tpl.attack * str_ratio * sh.attack_penalty);
+                    shot_atk.push(sh_tpl.attack * str_ratio * sh.attack_penalty * unit_supply_factor(sh));
                 }
                 if from_set.insert(sh.pos) {
                     from_list.push(sh.pos);
@@ -2378,7 +2473,7 @@ impl World {
         }
     }
 
-    fn resolve_melee_combats(&mut self, engaged: &mut [bool], suppressed: &[bool]) {
+    fn resolve_melee_combats(&mut self, engaged: &mut [bool], suppressed: &[bool], melee: &mut [bool]) {
         struct Clash {
             target_pos: Axial,
             attacker_faction: Faction,
@@ -2485,11 +2580,9 @@ impl World {
 
             let flank_bonus = 1.0 + 0.20 * (from_positions.len() as f64 - 1.0);
 
-            let mut lead = def_indices[0];
-            for &idx in &def_indices[1..] {
-                if self.units[idx].strength > self.units[lead].strength {
-                    lead = idx;
-                }
+            let lead = self.pick_lead(&def_indices);
+            for &k in def_indices.iter().chain(valid_att.iter()) {
+                melee[k] = true;
             }
             let lead_tpl = tpl(self.units[lead].kind);
 
@@ -2510,7 +2603,7 @@ impl World {
                 let d_ratio = f64::max(0.25, d.strength / f64::max(1.0, dt.max_strength));
                 let pinned = if suppressed.get(d_idx).copied().unwrap_or(false) { SUPPRESSED_RETURN_FIRE } else { 1.0 };
                 let routed = if self.routing.contains(&d.id) { ROUT_RETURN_FIRE } else { 1.0 };
-                def_fire.push(dt.attack * d_ratio * d.attack_penalty * pinned * routed);
+                def_fire.push(dt.attack * d_ratio * d.attack_penalty * pinned * routed * unit_supply_factor(d));
             }
             let pinned_def = def_indices.iter().any(|&d| suppressed.get(d).copied().unwrap_or(false));
 
@@ -2523,7 +2616,7 @@ impl World {
                 let att = &self.units[idx];
                 let at = tpl(att.kind);
                 let str_ratio = f64::max(0.25, att.strength / f64::max(1.0, at.max_strength));
-                let atk = at.attack * str_ratio * att.attack_penalty * flank_bonus;
+                let atk = at.attack * str_ratio * att.attack_penalty * flank_bonus * unit_supply_factor(att);
                 raw_to_def += compute_casualties(atk, eff_def) * entrench_factor(self.trench_vs(lead, att.pos));
                 let my_def = at.defense * str_ratio;
                 // 守方每个连的反击按冲上来的连数平分（一个连没法同时对六个方向都打出全力），进攻方再多挨 ATTACKER_LOSS_FACTOR 倍

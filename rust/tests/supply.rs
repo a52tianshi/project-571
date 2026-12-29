@@ -123,3 +123,104 @@ fn cavalry_projects_zoc() {
     w.advance();
     assert_eq!(get(&w, "b").unwrap().move_required, HEX_MOVE_COST * ZOC_MOVE_MULT);
 }
+
+fn per_tick(per_hour: f64) -> f64 {
+    per_hour * SECONDS_PER_TICK as f64 / 3600.0
+}
+
+fn close(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-9
+}
+
+#[test]
+fn supply_factor_table() {
+    for (s, want) in [(100.0, 1.0), (50.0, 1.0), (40.0, 0.85), (20.0, 0.55), (0.0, 0.25)] {
+        assert!(close(supply_factor(s, 100.0), want), "s={s}: {}", supply_factor(s, 100.0));
+    }
+    assert_eq!(supply_factor(0.0, 0.0), 1.0);
+}
+
+#[test]
+fn consumption_per_tick_by_state() {
+    let mut w = duel();
+    w.units.push(unit("rest", Faction::Blue, offset_to_axial(10, 10)));
+    w.units.push(unit("walk", Faction::Blue, offset_to_axial(10, 20)));
+    let mut gun = unit_of("gun", Faction::Blue, UnitKind::Artillery, offset_to_axial(30, 40));
+    gun.still = DEPLOY_TICKS;
+    w.units.push(gun);
+    w.units.push(unit("tgt", Faction::Red, offset_to_axial(35, 40)));
+    w.units.push(unit("att", Faction::Blue, offset_to_axial(40, 10)));
+    w.units.push(unit("def", Faction::Red, offset_to_axial(41, 10)));
+    w.units.push(unit_of("trn", Faction::Blue, UnitKind::Transport, offset_to_axial(4, 40)));
+    let orders = vec![
+        Order { unit: "walk".into(), move_to: Some(offset_to_axial(10, 40)), ..Default::default() },
+        Order { unit: "gun".into(), bombard: Some(offset_to_axial(35, 40)), ..Default::default() },
+        Order { unit: "att".into(), path: Some(vec![offset_to_axial(41, 10)]), ..Default::default() },
+    ];
+    assert!(w.apply_orders(Faction::Blue, &orders).is_empty());
+    w.advance();
+    let sup = |id: &str| get(&w, id).unwrap().supply;
+    assert!(close(sup("rest"), 100.0 - per_tick(1.0)), "静止 {}", sup("rest"));
+    assert!(close(sup("walk"), 100.0 - per_tick(2.0)), "行军 {}", sup("walk"));
+    assert!(close(sup("gun"), 500.0 - per_tick(100.0)), "炮击 {}", sup("gun"));
+    assert!(close(sup("att"), 100.0 - per_tick(15.0)), "近战攻方 {}", sup("att"));
+    assert!(close(sup("def"), 100.0 - per_tick(15.0)), "近战守方 {}", sup("def"));
+    assert!(close(sup("tgt"), 100.0 - per_tick(5.0)), "挨炮 {}", sup("tgt"));
+    assert_eq!(sup("trn"), 500.0);
+}
+
+/// 一对一近战、补给 20（攻击 ×0.55）：18×0.55=9.9 对防御 24 → max(1.5, 9.9×0.14)×0.15 = 0.225
+#[test]
+fn low_supply_cuts_attack() {
+    let mut w = duel();
+    let (a, d) = (offset_to_axial(40, 30), offset_to_axial(41, 30));
+    w.units.push(unit("b", Faction::Blue, a));
+    w.units.push(unit("r", Faction::Red, d));
+    get_mut(&mut w, "b").supply = 20.0;
+    assert!(w.apply_orders(Faction::Blue, &[Order { unit: "b".into(), path: Some(vec![d]), ..Default::default() }]).is_empty());
+    w.advance();
+    let lost = 100.0 - get(&w, "r").unwrap().strength;
+    assert!((lost - 0.225).abs() < 1e-6, "守方掉 {lost}");
+}
+
+#[test]
+fn supply_never_negative_and_attack_floor() {
+    let mut w = duel();
+    let (a, d) = (offset_to_axial(40, 30), offset_to_axial(41, 30));
+    w.units.push(unit("b", Faction::Blue, a));
+    w.units.push(unit("r", Faction::Red, d));
+    get_mut(&mut w, "b").supply = 0.01;
+    assert!(w.apply_orders(Faction::Blue, &[Order { unit: "b".into(), path: Some(vec![d]), ..Default::default() }]).is_empty());
+    w.advance();
+    assert_eq!(get(&w, "b").unwrap().supply, 0.0);
+    assert!(close(supply_factor(0.0, 100.0), SUPPLY_MIN_ATTACK));
+}
+
+#[test]
+fn transport_is_not_lead_defender() {
+    let mut w = duel();
+    let (a, d) = (offset_to_axial(40, 30), offset_to_axial(41, 30));
+    let mut inf = unit("i", Faction::Blue, a);
+    inf.strength = 50.0;
+    w.units.push(inf);
+    w.units.push(unit_of("t", Faction::Blue, UnitKind::Transport, a));
+    w.units.push(unit("r", Faction::Red, d));
+    assert!(w.apply_orders(Faction::Red, &[Order { unit: "r".into(), path: Some(vec![a]), ..Default::default() }]).is_empty());
+    w.advance();
+    assert!(get(&w, "i").unwrap().strength < 50.0, "步兵该当主守军");
+    assert_eq!(get(&w, "t").unwrap().strength, 100.0, "运输队不该挨近战");
+}
+
+#[test]
+fn transport_never_routs() {
+    let mut w = duel();
+    let (a, d) = (offset_to_axial(40, 30), offset_to_axial(41, 30));
+    w.units.push(unit_of("t", Faction::Blue, UnitKind::Transport, a));
+    w.units.push(unit("r", Faction::Red, d));
+    assert!(w.apply_orders(Faction::Red, &[Order { unit: "r".into(), path: Some(vec![a]), ..Default::default() }]).is_empty());
+    w.advance();
+    let t = get(&w, "t").unwrap();
+    assert!(t.strength < 100.0);
+    assert!(!w.is_routing("t"));
+    assert_eq!(t.morale, 0.0);
+}
