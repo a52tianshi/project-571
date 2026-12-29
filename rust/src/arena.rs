@@ -890,7 +890,7 @@ pub struct MatchConfig {
 
 impl Default for MatchConfig {
     fn default() -> Self {
-        MatchConfig { units_per_side: DEFAULT_UNITS_PER_SIDE, max_ticks: 2000, tick_ms: 100, connect_timeout: Duration::from_secs(60), seed: None, replay: None }
+        MatchConfig { units_per_side: DEFAULT_UNITS_PER_SIDE, max_ticks: MATCH_MAX_TICKS, tick_ms: 100, connect_timeout: Duration::from_secs(60), seed: None, replay: None }
     }
 }
 
@@ -1292,7 +1292,7 @@ impl Session {
         if self.world.winner.is_some() {
             self.world.win_reason.clone()
         } else {
-            format!("达到回合上限 {}，未分胜负", self.max_ticks)
+            limit_reason(self.max_ticks)
         }
     }
 

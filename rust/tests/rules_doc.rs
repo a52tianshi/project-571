@@ -33,6 +33,7 @@ fn rules_doc_matches_constants() {
         ("ZOC_MOVE_MULT", ZOC_MOVE_MULT as f64),
         ("DEPLOYED_ART_FACTOR", DEPLOYED_ART_FACTOR),
         ("HQ_HOLD_TICKS", HQ_HOLD_TICKS as f64),
+        ("MATCH_MAX_TICKS", MATCH_MAX_TICKS as f64),
         ("DEFAULT_UNITS_PER_SIDE", DEFAULT_UNITS_PER_SIDE as f64),
         ("MAX_UNITS_PER_SIDE", MAX_UNITS_PER_SIDE as f64),
         ("INFANTRY.max_morale", INFANTRY.max_morale),
@@ -80,4 +81,12 @@ fn rules_doc_matches_constants() {
     assert_eq!((w.cols, w.rows), (68, 56));
     assert_eq!(axial_to_offset(headquarters(w.cols, w.rows, Faction::Blue)), (6, 28));
     assert_eq!(axial_to_offset(headquarters(w.cols, w.rows, Faction::Red)), (61, 27));
+}
+
+/// 单局上限 = 战场时间 7 天；各入口的默认值都用同一个常量
+#[test]
+fn match_limit_is_seven_days_everywhere() {
+    assert_eq!(MATCH_MAX_TICKS * SECONDS_PER_TICK, 7 * 24 * 3600);
+    assert_eq!(project571_rs::arena::MatchConfig::default().max_ticks, MATCH_MAX_TICKS);
+    assert_eq!(project571_rs::server::ServerConfig::default().max_ticks, MATCH_MAX_TICKS);
 }

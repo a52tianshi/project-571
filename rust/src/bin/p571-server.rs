@@ -1,7 +1,7 @@
 //! 对战服务器：部署在公网服务器上的匹配器 + 监控后台（见 `server.rs` 与 `docs/server.md`）。
 //!
 //! 用法：
-//!   p571-server [--game 0.0.0.0:5710] [--admin 0.0.0.0:5711] [--tick-ms 200] [--max-ticks 3000]
+//!   p571-server [--game 0.0.0.0:5710] [--admin 0.0.0.0:5711] [--tick-ms 200] [--max-ticks 2688]
 //!               [--size 100] [--max-size 250] [--max-rooms 6] [--wait 300] [--password-file 路径]
 //!               [--replays 目录（默认 ./replays，off 不存）] [--replay-keep 1000]
 //!

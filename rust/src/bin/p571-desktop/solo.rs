@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 
 /// 一局最多多少回合（和对战服务器一样）
-pub const SOLO_MAX_TICKS: i32 = 3000;
+pub const SOLO_MAX_TICKS: i32 = MATCH_MAX_TICKS;
 
 /// 界面发给单机线程的消息。
 pub enum SoloMsg {
@@ -116,7 +116,7 @@ fn full_frame(w: &World, names: &[String; 2], ids: &[String; 2], tick_ms: u64, p
         paused,
         tick_ms,
         winner: w.winner,
-        win_reason: if w.winner.is_some() { w.win_reason.clone() } else if over { format!("{SOLO_MAX_TICKS} 回合到，未分胜负") } else { String::new() },
+        win_reason: if w.winner.is_some() { w.win_reason.clone() } else if over { limit_reason(SOLO_MAX_TICKS) } else { String::new() },
         blue_lost: w.blue_lost,
         red_destroyed: w.red_destroyed,
         units: w

@@ -1,5 +1,5 @@
 //! AI 擂台循环赛：每对 AI 各执蓝红打若干局（同一组种子，双方迷雾），多线程并行。
-//! 用法：cargo run --release --example lab_tournament -- [--games 3] [--size 100] [--max-ticks 1500]
+//! 用法：cargo run --release --example lab_tournament -- [--games 3] [--size 100] [--max-ticks 2688]
 //!       [--players ai-claude,ai-gpt,ai-gemini,ai-hermes,hard,spearhead,medium] [--focus ai-gpt]
 //! --focus X：只打 X 参与的对局（自测用，快）。--no-variance：关掉伤害随机浮动（A/B 快筛用，每局只剩地图种子不同）。积分：胜 1、平 0.5、负 0。
 //! 输出：积分榜、两两胜负矩阵、每个 AI 每回合出招的平均耗时（预算 20 ms）。
@@ -110,7 +110,7 @@ fn main() {
     let get = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
     let games: u64 = get("--games").and_then(|v| v.parse().ok()).unwrap_or(3);
     let size: i32 = get("--size").and_then(|v| v.parse().ok()).unwrap_or(100);
-    let max_ticks: i32 = get("--max-ticks").and_then(|v| v.parse().ok()).unwrap_or(1500);
+    let max_ticks: i32 = get("--max-ticks").and_then(|v| v.parse().ok()).unwrap_or(MATCH_MAX_TICKS);
     let players: Vec<String> = get("--players")
         .unwrap_or_else(|| "ai-claude,ai-gpt,ai-gemini,ai-hermes,hard,spearhead,medium".into())
         .split(',')

@@ -69,7 +69,7 @@ impl Default for ServerConfig {
             game_addr: "0.0.0.0:5710".into(),
             admin_addr: "0.0.0.0:5711".into(),
             tick_ms: 200,
-            max_ticks: 3000,
+            max_ticks: crate::engine::MATCH_MAX_TICKS,
             default_size: 100,
             max_size: 250,
             max_rooms: 6,

@@ -973,6 +973,19 @@ pub const VISION_RANGE: i32 = 10;
 /// 攻占大本营要连续守住这么多回合才算赢：96 回合 = 6 小时。中途被赶走（格上没有己方部队）就从头算。
 pub const HQ_HOLD_TICKS: i32 = 96;
 
+/// 单局上限：战场时间 7 天（2688 回合），到了还没分胜负算平局。服务器、`p571-match`、单机、循环赛的默认值都用它。
+pub const MATCH_MAX_TICKS: i32 = 7 * 24 * 3600 / SECONDS_PER_TICK;
+
+/// 打满上限时的说明，例如“打满 7 天（2688 回合），未分胜负”。
+pub fn limit_reason(max_ticks: i32) -> String {
+    let secs = max_ticks as i64 * SECONDS_PER_TICK as i64;
+    if secs > 0 && secs % 86400 == 0 {
+        format!("打满 {} 天（{max_ticks} 回合），未分胜负", secs / 86400)
+    } else {
+        format!("达到回合上限 {max_ticks}，未分胜负")
+    }
+}
+
 /// 大本营位置：己方后方正中（与地图中心点对称）。任何一个连开进敌方大本营即获胜。
 pub fn headquarters(cols: i32, rows: i32, f: Faction) -> Axial {
     let col = REAR_MARGIN_COLS * MAP_SCALE / 2;

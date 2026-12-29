@@ -39,7 +39,7 @@ P571_ADDR=157.10.162.210:5710 python3 ../bots/python/charge_bot.py --vs hard
 `p571-match` 参数：
 - `--port`：`0` 表示随机端口；
 - `--size`：每方连数（默认 100）；
-- `--max-ticks`：默认 2000；
+- `--max-ticks`：默认 2688（7 天）；
 - `--tick-ms`：每回合间隔（默认 100）；
 - `--seed A,B`：固定开局随机种子；
 - `--blue` / `--red`：自动启动的指挥官命令。
