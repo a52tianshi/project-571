@@ -279,5 +279,36 @@ fn routing_moves_one_and_a_half_times_faster() {
     assert_eq!(hex_distance(get(&w, "b").unwrap().pos, c), 3);
     assert_eq!(rout_speed(UnitKind::Artillery, 1), 3);
     assert_eq!(rout_speed(UnitKind::Infantry, 1) + rout_speed(UnitKind::Infantry, 2), 9);
-    assert_eq!(rout_speed(UnitKind::Cavalry, 1), HEX_MOVE_COST);
+    assert_eq!(rout_speed(UnitKind::Cavalry, 1), 9);
+}
+
+/// 骑兵溃退也是 1.5 倍：平时 4 回合 4 格，溃退 4 回合 6 格（有的回合走 2 格）
+#[test]
+fn routing_cavalry_outruns_normal_cavalry() {
+    let c = offset_to_axial(40, 30);
+    let run = |routing: bool| {
+        let mut w = duel();
+        let mut u = unit("b", Faction::Blue, c);
+        u.kind = UnitKind::Cavalry;
+        u.supply = CAVALRY.max_supply;
+        w.units.push(u);
+        if routing {
+            get_mut(&mut w, "b").morale = 0.0;
+            w.routing.insert("b".into());
+        } else {
+            let hq = headquarters(w.cols, w.rows, Faction::Blue);
+            assert!(w.apply_orders(Faction::Blue, &[Order { unit: "b".into(), move_to: Some(hq), ..Default::default() }]).is_empty());
+        }
+        let mut last = c;
+        let mut steps = vec![];
+        for _ in 0..4 {
+            w.advance();
+            let p = get(&w, "b").unwrap().pos;
+            steps.push(hex_distance(last, p));
+            last = p;
+        }
+        (hex_distance(last, c), steps)
+    };
+    assert_eq!(run(false), (4, vec![1, 1, 1, 1]));
+    assert_eq!(run(true), (6, vec![1, 2, 1, 2]));
 }

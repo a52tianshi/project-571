@@ -239,10 +239,10 @@ pub fn is_combat(kind: UnitKind) -> bool {
     kind != UnitKind::Transport
 }
 
-/// 溃退时的行军速度：原来的 1.5 倍（步兵 4、5 交替，炮兵 3），但一回合最多走 1 格（不超过 HEX_MOVE_COST）。
+/// 溃退时的行军速度：原来的 1.5 倍（步兵 4、5 交替，炮兵 3，骑兵 9 = 2 回合 3 格）。
 pub fn rout_speed(kind: UnitKind, tick: i32) -> i32 {
     let base = tpl(kind).speed;
-    ((base * 3 + if tick % 2 == 0 { 1 } else { 0 }) / 2).min(HEX_MOVE_COST)
+    (base * 3 + if tick % 2 == 0 { 1 } else { 0 }) / 2
 }
 
 /// 这一回合的行军速度：运输队奇数回合 4、偶数回合 5（平均 4.5 = 步兵 1.5 倍），其他兵种按模板。
@@ -2946,9 +2946,41 @@ impl World {
         self.units = alive;
     }
 
-    /// 同时移动：敌方占用判断与重新寻路都基于本阶段开始时的占位；
-    /// 同一回合敌我双方都要进入的同一空格，双方都不进。
+    /// 一回合最多走 2 格，分两步：第一步人人都走；第二步只给速度超过 HEX_MOVE_COST 的单位（目前只有溃退的骑兵），
+    /// 走完第一格贴上了敌方战斗单位就停下，不会一口气穿过防线。
     fn resolve_movement(&mut self, engaged: &[bool], suppressed: &[bool], slowed: &[bool]) {
+        let moved = self.movement_step(engaged, suppressed, slowed, None);
+        let fast: Vec<usize> = moved.into_iter().filter(|&i| self.current_speed(i) > HEX_MOVE_COST).collect();
+        if fast.is_empty() {
+            return;
+        }
+        self.rebuild_occupancy();
+        let go: Vec<usize> = fast.iter().copied().filter(|&i| !self.next_to_enemy(i)).collect();
+        if !go.is_empty() {
+            self.movement_step(engaged, suppressed, slowed, Some(&go));
+        }
+        // 没走成第二步的，进度不留到下一回合攒成一大截
+        for i in fast {
+            let u = &mut self.units[i];
+            u.move_progress = u.move_progress.min(HEX_MOVE_COST - 1);
+        }
+    }
+
+    /// 单位这一回合的行军速度（溃退的按溃退速度）。
+    fn current_speed(&self, i: usize) -> i32 {
+        let u = &self.units[i];
+        if self.routing.contains(&u.id) { rout_speed(u.kind, self.tick) } else { move_speed(u.kind, self.tick) }
+    }
+
+    /// 相邻 6 格里有没有敌方战斗单位。
+    fn next_to_enemy(&self, i: usize) -> bool {
+        let u = &self.units[i];
+        self.units.iter().any(|e| e.faction != u.faction && e.strength > 0.0 && is_combat(e.kind) && hex_distance(e.pos, u.pos) == 1)
+    }
+
+    /// 同时移动一步，每个单位最多进 1 格，返回进了格的单位下标。敌方占用判断与重新寻路都基于本步开始时的占位；
+    /// 同一步敌我双方都要进入的同一空格，双方都不进。`second` = 第二步：只动这些单位，不再加进度。
+    fn movement_step(&mut self, engaged: &[bool], suppressed: &[bool], slowed: &[bool], second: Option<&[usize]>) -> Vec<usize> {
         // 控制区：展开的步兵连相邻 6 格（本格不算，本格有它就是敌占格），按阵营记
         let n = (self.cols * self.rows) as usize;
         let mut zoc = [vec![false; n], vec![false; n]];
@@ -2962,14 +2994,15 @@ impl World {
             }
         }
         let mut moves: Vec<(usize, Axial, i32)> = Vec::new();
-        for i in 0..self.units.len() {
+        let who: Vec<usize> = second.map_or_else(|| (0..self.units.len()).collect(), |s| s.to_vec());
+        for i in who {
             // 溃退中的连挨打也照样撤
             let pinned = engaged[i] && !self.routing.contains(&self.units[i].id) && is_combat(self.units[i].kind);
             if self.units[i].strength <= 0.0 || pinned || self.units[i].path.is_empty() {
                 continue;
             }
             let mut next = self.units[i].path[0];
-            let (pos, faction, kind) = (self.units[i].pos, self.units[i].faction, self.units[i].kind);
+            let (pos, faction) = (self.units[i].pos, self.units[i].faction);
             if hex_distance(pos, next) != 1 {
                 let goal = *self.units[i].path.last().unwrap();
                 let path = self.plan_path(pos, faction, goal, 0);
@@ -2992,11 +3025,13 @@ impl World {
                 c >= 0 && zoc[foe][c as usize]
             };
             let cost = if in_zoc(pos) && in_zoc(next) { HEX_MOVE_COST * ZOC_MOVE_MULT } else { HEX_MOVE_COST };
+            let speed = self.current_speed(i);
             let u = &mut self.units[i];
             u.move_required = cost;
             // 炮火压制、展开步兵的火力：减速而不钉死（步兵 3→2，炮兵 2→1）
-            let speed = if self.routing.contains(&u.id) { rout_speed(kind, self.tick) } else { move_speed(kind, self.tick) };
-            u.move_progress += if suppressed[i] || slowed[i] { speed - 1 } else { speed };
+            if second.is_none() {
+                u.move_progress += if suppressed[i] || slowed[i] { speed - 1 } else { speed };
+            }
             if u.move_progress >= cost {
                 moves.push((i, next, grid_cell(next, self.cols, self.rows)));
             }
@@ -3007,11 +3042,11 @@ impl World {
             let bit = if self.units[i].faction == Faction::Blue { 1 } else { 2 };
             *claim.entry(cell).or_insert(0) |= bit;
         }
+        let mut moved = Vec::with_capacity(moves.len());
         for (i, next, cell) in moves {
             let faction = self.units[i].faction;
             if claim.get(&cell).copied() == Some(3) {
-                let speed = if self.routing.contains(&self.units[i].id) { rout_speed(self.units[i].kind, self.tick) } else { move_speed(self.units[i].kind, self.tick) };
-                self.units[i].move_progress = self.units[i].move_required - speed;
+                self.units[i].move_progress = (self.units[i].move_required - self.current_speed(i)).max(0);
                 continue;
             }
             {
@@ -3031,7 +3066,9 @@ impl World {
                     self.tiles[ti].controller = faction;
                 }
             }
+            moved.push(i);
         }
+        moved
     }
 
     fn check_victory(&mut self) {
@@ -3093,5 +3130,41 @@ impl World {
             };
             self.add_log(self.win_reason.clone());
         }
+    }
+}
+
+#[cfg(test)]
+mod second_step_tests {
+    use super::*;
+
+    /// 攒够两格进度的溃退骑兵向东走，返回这一回合走了几格；`foe` 是敌军位置。
+    fn steps(foe: Option<Axial>) -> i32 {
+        let mut w = World::new_battle(GameMode::Pve, Doctrine::Spearhead, Doctrine::Spearhead);
+        let c = offset_to_axial(40, 30);
+        let mut cav = w.units.iter().find(|u| u.kind == UnitKind::Cavalry && u.faction == Faction::Blue).unwrap().clone();
+        let mut inf = w.units.iter().find(|u| u.kind == UnitKind::Infantry && u.faction == Faction::Red).unwrap().clone();
+        cav.pos = c;
+        cav.path = (1..=4).map(|k| Axial { q: c.q + k, r: c.r }).collect();
+        cav.move_progress = 3; // 本回合 +9 = 12，够走两格
+        w.routing.insert(cav.id.clone());
+        w.units = vec![cav];
+        if let Some(p) = foe {
+            inf.pos = p;
+            w.units.push(inf);
+        }
+        w.rebuild_occupancy();
+        let f = vec![false; w.units.len()];
+        w.resolve_movement(&f, &f, &f);
+        hex_distance(w.units[0].pos, c)
+    }
+
+    #[test]
+    fn stops_after_first_step_when_next_to_enemy() {
+        let c = offset_to_axial(40, 30);
+        assert_eq!(steps(None), 2);
+        // 敌军贴着第一格、不挡路：走完第一格就停
+        assert_eq!(steps(Some(Axial { q: c.q + 1, r: c.r + 1 })), 1);
+        // 敌军离得远：照走两格
+        assert_eq!(steps(Some(Axial { q: c.q + 1, r: c.r + 6 })), 2);
     }
 }
