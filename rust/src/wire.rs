@@ -78,14 +78,20 @@ fn faction(v: i32) -> Option<Faction> {
 
 fn kind(k: UnitKind) -> i32 {
     match k {
-        // 骑兵、运输队在协议 4 里补上（暂按步兵发）
-        UnitKind::Infantry | UnitKind::Cavalry | UnitKind::Transport => pb::UnitKind::Infantry as i32,
+        UnitKind::Infantry => pb::UnitKind::Infantry as i32,
         UnitKind::Artillery => pb::UnitKind::Artillery as i32,
+        UnitKind::Cavalry => pb::UnitKind::Cavalry as i32,
+        UnitKind::Transport => pb::UnitKind::Transport as i32,
     }
 }
 
 fn unit_kind(v: i32) -> UnitKind {
-    if v == pb::UnitKind::Artillery as i32 { UnitKind::Artillery } else { UnitKind::Infantry }
+    match pb::UnitKind::try_from(v) {
+        Ok(pb::UnitKind::Artillery) => UnitKind::Artillery,
+        Ok(pb::UnitKind::Cavalry) => UnitKind::Cavalry,
+        Ok(pb::UnitKind::Transport) => UnitKind::Transport,
+        _ => UnitKind::Infantry,
+    }
 }
 
 fn hex(a: Axial) -> pb::Hex {

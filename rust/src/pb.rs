@@ -336,7 +336,7 @@ pub struct UnitDelta {
     /// 已展开（停满 4 回合）：有控制区、直射使目标减速、挨炮伤害 ×0.7
     #[prost(bool, optional, tag = "13")]
     pub deployed: ::core::option::Option<bool>,
-    /// 组织度（0～100）；首次下发没有这个字段 = 满
+    /// 组织度（步兵 0～20、炮兵 0～10）；首次下发没有这个字段 = 满
     #[prost(float, optional, tag = "14")]
     pub org: ::core::option::Option<f32>,
     /// 组织度归零、溃退中（引擎接管，不听指挥）
@@ -641,6 +641,10 @@ impl Side {
 pub enum UnitKind {
     Infantry = 0,
     Artillery = 1,
+    /// 骑兵：属性同步兵，速度 6
+    Cavalry = 2,
+    /// 运输队：引擎自动调度，不接受命令
+    Transport = 3,
 }
 impl UnitKind {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -651,6 +655,8 @@ impl UnitKind {
         match self {
             Self::Infantry => "INFANTRY",
             Self::Artillery => "ARTILLERY",
+            Self::Cavalry => "CAVALRY",
+            Self::Transport => "TRANSPORT",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -658,6 +664,8 @@ impl UnitKind {
         match value {
             "INFANTRY" => Some(Self::Infantry),
             "ARTILLERY" => Some(Self::Artillery),
+            "CAVALRY" => Some(Self::Cavalry),
+            "TRANSPORT" => Some(Self::Transport),
             _ => None,
         }
     }

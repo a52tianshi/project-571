@@ -24,6 +24,8 @@ enum Side {
 enum UnitKind {
   INFANTRY = 0;
   ARTILLERY = 1;
+  CAVALRY = 2;    // 骑兵：属性同步兵，速度 6
+  TRANSPORT = 3;  // 运输队：引擎自动调度，不接受命令
 }
 
 // 六角格轴坐标。
