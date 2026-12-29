@@ -23,6 +23,11 @@ struct Outcome {
     ticks: i32,
     left: (usize, usize),
     ms: (f64, f64), // 每回合平均出招耗时（蓝, 红）
+    /// 组织度统计：溃退次数、投降连数、溃退那一刻的兵力之和、战损总数（双方合计）
+    routs: i32,
+    surrendered: i32,
+    rout_strength: f64,
+    lost: i32,
 }
 
 fn play(g: &Game, size: i32, max_ticks: i32, no_var: bool) -> Outcome {
@@ -53,6 +58,10 @@ fn play(g: &Game, size: i32, max_ticks: i32, no_var: bool) -> Outcome {
         ticks: w.tick,
         left: (w.units.iter().filter(|u| u.faction == Faction::Blue).count(), w.units.iter().filter(|u| u.faction == Faction::Red).count()),
         ms: (tb * 1000.0 / n, tr * 1000.0 / n),
+        routs: w.routs[0] + w.routs[1],
+        surrendered: w.surrendered[0] + w.surrendered[1],
+        rout_strength: w.rout_strength_sum[0] + w.rout_strength_sum[1],
+        lost: w.blue_lost + w.red_destroyed,
     }
 }
 
@@ -150,6 +159,19 @@ fn main() {
         (sb.0 / gb).partial_cmp(&(sa.0 / ga)).unwrap()
     });
     println!("\n积分榜（{} 档，{} 局，平均 {:.0} 回合，用时 {:.0} 秒）", size, total, ticks as f64 / total.max(1) as f64, start.elapsed().as_secs_f64());
+    let games_n = results.len().max(1) as f64;
+    let (routs, surr, rstr, lost) = results.iter().fold((0i64, 0i64, 0.0, 0i64), |a, o| (a.0 + o.routs as i64, a.1 + o.surrendered as i64, a.2 + o.rout_strength, a.3 + o.lost as i64));
+    let hq_wins = results.iter().filter(|o| o.winner.is_some() && o.hq).count();
+    let other_wins = results.iter().filter(|o| o.winner.is_some() && !o.hq).count();
+    let draws = results.iter().filter(|o| o.winner.is_none()).count();
+    println!("胜负方式：攻占大本营 {} / 其他（全歼） {} / 打满回合 {}", hq_wins, other_wins, draws);
+    println!(
+        "组织度：每局溃退 {:.1} 次、投降 {:.1} 连（占战损 {:.0}%），溃退时平均兵力 {:.1}",
+        routs as f64 / games_n,
+        surr as f64 / games_n,
+        100.0 * surr as f64 / lost.max(1) as f64,
+        rstr / routs.max(1) as f64
+    );
     println!("| 名次 | AI | 得分率 | 胜 | 负 | 平 | 其中攻占大本营 | 出招耗时 ms/回合 |");
     println!("|---:|---|---:|---:|---:|---:|---:|---:|");
     for (k, p) in rank.iter().enumerate() {
