@@ -137,6 +137,8 @@ struct Cell {
     own_inf: i32,
     own_guns: i32,
     foes: Vec<usize>,
+    foe_combat_cnt: i32,
+    enemy_transports: i32,
     enemy_inf: f64,
     enemy_guns: f64,
     enemy_near: f64,
@@ -160,7 +162,9 @@ struct Front<'a> {
     cells: Vec<Cell>,
     location: Vec<usize>,
     infantry: Vec<usize>,
+    cavalry: Vec<usize>,
     guns: Vec<usize>,
+    own_transports: Vec<usize>,
     hostile: Vec<usize>,
     damage: Vec<f64>,
     shot_count: Vec<u16>,
@@ -226,6 +230,18 @@ fn ranged_ratio(u: &Unit) -> f64 {
 }
 
 #[inline]
+fn supply_mult(u: &Unit) -> f64 {
+    supply_factor(u.supply, tpl(u.kind).max_supply)
+}
+
+#[inline]
+fn can_melee(w: &World, u: &Unit) -> bool {
+    is_combat(u.kind)
+        && !w.is_routing(&u.id)
+        && u.morale >= org_max(u.kind) * ORG_ATTACK_MIN_FRAC
+}
+
+#[inline]
 fn dir_trench(u: &Unit, dug: &[i32; 6], from: Axial) -> i32 {
     if u.entrench > 0 {
         hex_dir_toward(u.pos, from).map_or(u.entrench, |d| trench_from(dug, d))
@@ -256,7 +272,9 @@ impl<'a> Front<'a> {
             cells,
             location: w.units.iter().map(|u| board.cell(u.pos).unwrap_or(0)).collect(),
             infantry: Vec::new(),
+            cavalry: Vec::new(),
             guns: Vec::new(),
+            own_transports: Vec::new(),
             hostile: Vec::new(),
             damage: vec![0.0; count],
             shot_count: vec![0; n],
@@ -269,27 +287,55 @@ impl<'a> Front<'a> {
             search_id: 0,
         };
 
+        let mut observers: Vec<usize> = Vec::new();
         for (i, u) in w.units.iter().enumerate().filter(|(_, u)| u.strength > 0.0) {
             let c = f.location[i];
             if u.faction == me {
+                observers.push(c);
+                if u.kind == UnitKind::Transport {
+                    f.own_transports.push(i);
+                    continue;
+                }
+                // 堆叠计数含所有己方战斗单位（含溃退中的战斗单位，不含运输队）
                 f.cells[c].friends += 1;
-                if u.kind == UnitKind::Infantry {
-                    f.cells[c].own_inf += 1;
-                    f.infantry.push(i);
-                } else {
-                    f.cells[c].own_guns += 1;
-                    f.guns.push(i);
+                if w.is_routing(&u.id) {
+                    continue;
+                }
+                match u.kind {
+                    UnitKind::Infantry => {
+                        f.cells[c].own_inf += 1;
+                        f.infantry.push(i);
+                    }
+                    UnitKind::Cavalry => {
+                        f.cells[c].own_inf += 1;
+                        f.infantry.push(i);
+                        f.cavalry.push(i);
+                    }
+                    UnitKind::Artillery => {
+                        f.cells[c].own_guns += 1;
+                        f.guns.push(i);
+                    }
+                    UnitKind::Transport => {}
                 }
             } else {
                 if f.cells[c].foes.is_empty() {
                     f.hostile.push(c);
                 }
                 f.cells[c].foes.push(i);
+                if u.kind == UnitKind::Transport {
+                    f.cells[c].enemy_transports += 1;
+                    continue;
+                }
+                f.cells[c].foe_combat_cnt += 1;
+                let routing = w.is_routing(&u.id);
                 if u.kind == UnitKind::Artillery {
-                    f.cells[c].enemy_guns += ranged_ratio(u);
+                    if !routing {
+                        f.cells[c].enemy_guns += ranged_ratio(u) * supply_mult(u);
+                    }
                 } else {
-                    f.cells[c].enemy_inf += melee_ratio(u);
-                    if u.deployed() {
+                    let w_inf = melee_ratio(u) * if routing { 0.35 } else { 1.0 };
+                    f.cells[c].enemy_inf += w_inf;
+                    if !routing && u.deployed() {
                         for &nb in board.neighbors[c].iter().flatten() {
                             f.cells[nb].foe_zoc = true;
                             f.cells[nb].foe_slow = f.cells[nb].foe_slow.saturating_add(1);
@@ -314,7 +360,9 @@ impl<'a> Front<'a> {
         }
         for &i in &f.guns {
             let c = f.location[i];
-            let s = ranged_ratio(&w.units[i]) * stack_attack_efficiency(f.cells[c].friends);
+            let s = ranged_ratio(&w.units[i])
+                * supply_mult(&w.units[i])
+                * stack_attack_efficiency(f.cells[c].friends);
             board.disk(c, ARTILLERY.range, |nb, d| {
                 if d <= 5 && d < f.cells[nb].near_own_gun {
                     f.cells[nb].near_own_gun = d;
@@ -325,13 +373,7 @@ impl<'a> Front<'a> {
             });
         }
 
-        // 标注全军视野
-        let mut observers: Vec<usize> = f
-            .infantry
-            .iter()
-            .chain(&f.guns)
-            .map(|&i| f.location[i])
-            .collect();
+        // 标注全军视野（含运输队与溃退连，引擎按全部己方存活单位计算视野）
         observers.sort_unstable();
         observers.dedup();
         for c in observers {
@@ -343,7 +385,7 @@ impl<'a> Front<'a> {
             let guns = f.cells[c].enemy_guns;
             let inf = f.cells[c].enemy_inf;
             if guns > 0.0 {
-                let salvo = guns * stack_attack_efficiency(f.cells[c].foes.len() as i32);
+                let salvo = guns * stack_attack_efficiency(f.cells[c].foe_combat_cnt);
                 board.disk(c, ARTILLERY.range, |nb, d| {
                     if d >= 2 {
                         f.cells[nb].shell += salvo;
@@ -351,15 +393,25 @@ impl<'a> Front<'a> {
                 });
             }
             if inf > 0.0 {
+                let has_active_inf = f.cells[c].foes.iter().any(|&j| {
+                    let eu = &w.units[j];
+                    matches!(eu.kind, UnitKind::Infantry | UnitKind::Cavalry)
+                        && !w.is_routing(&eu.id)
+                });
                 board.disk(c, 4, |nb, d| {
                     f.cells[nb].enemy_near += inf * [1.5, 1.0, 0.65, 0.32, 0.15][d as usize];
-                    if d <= 2 {
-                        f.cells[nb].foe_inf_d2 = true;
-                    }
-                    if d <= 3 {
-                        f.cells[nb].foe_inf_d3 = true;
+                    if has_active_inf {
+                        if d <= 2 {
+                            f.cells[nb].foe_inf_d2 = true;
+                        }
+                        if d <= 3 {
+                            f.cells[nb].foe_inf_d3 = true;
+                        }
                     }
                 });
+            }
+            if f.cells[c].foe_combat_cnt == 0 {
+                continue;
             }
             let home_d = board.distance(c, board.home);
             let depth_rel = board.depth[c] - board.depth[board.home];
@@ -546,18 +598,18 @@ impl<'a> Front<'a> {
                 } else {
                     1.0
                 };
-            let (weight, horizon) = if e.kind == UnitKind::Artillery {
-                (6.0, 16.0)
-            } else {
-                (1.0, 13.0)
+            let (weight, horizon) = match e.kind {
+                UnitKind::Artillery => (6.0, 16.0),
+                UnitKind::Transport => (0.08, 4.0),
+                _ => (1.0, 13.0),
             };
             let projected = amount * horizon;
             let wound_progress = (1.0 - expected_left / tpl(e.kind).max_strength).clamp(0.0, 1.0);
             let kill_bonus = if amount * 0.91 >= guaranteed_left {
-                if e.kind == UnitKind::Artillery {
-                    2.6
-                } else {
-                    0.9
+                match e.kind {
+                    UnitKind::Artillery => 2.6,
+                    UnitKind::Transport => 0.15,
+                    _ => 0.9,
                 }
             } else {
                 0.0
@@ -605,7 +657,11 @@ impl<'a> Front<'a> {
         }
         let &(lead_idx, lead_rem) = alive_defs
             .iter()
-            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .max_by(|&&(ia, ra), &&(ib, rb)| {
+                is_combat(self.w.units[ia].kind)
+                    .cmp(&is_combat(self.w.units[ib].kind))
+                    .then_with(|| ra.total_cmp(&rb))
+            })
             .unwrap();
         let lead_u = &self.w.units[lead_idx];
         let lead_tpl = tpl(lead_u.kind);
@@ -624,7 +680,11 @@ impl<'a> Front<'a> {
         distinct_dirs = distinct_dirs.max(1);
         let flank_bonus = 1.0 + 0.20 * (distinct_dirs as f64 - 1.0);
 
-        let def_stack_eff = stack_attack_efficiency(alive_defs.len() as i32);
+        let combat_defs = alive_defs
+            .iter()
+            .filter(|&&(j, _)| is_combat(self.w.units[j].kind))
+            .count() as i32;
+        let def_stack_eff = stack_attack_efficiency(combat_defs);
         let pin_mult = if self.shot_count[target] > 0 {
             SUPPRESSED_RETURN_FIRE
         } else {
@@ -633,9 +693,17 @@ impl<'a> Front<'a> {
         let mut def_fires: Vec<f64> = Vec::with_capacity(alive_defs.len());
         for &(j, rem) in &alive_defs {
             let du = &self.w.units[j];
+            if !is_combat(du.kind) {
+                continue;
+            }
             let dt = tpl(du.kind);
             let r = (rem / dt.max_strength).max(0.25);
-            def_fires.push(dt.attack * r * def_stack_eff * pin_mult);
+            let rout_mult = if self.w.is_routing(&du.id) {
+                ROUT_RETURN_FIRE
+            } else {
+                1.0
+            };
+            def_fires.push(dt.attack * r * def_stack_eff * pin_mult * rout_mult * supply_mult(du));
         }
 
         let dug = &self.known_dug[target];
@@ -650,7 +718,7 @@ impl<'a> Front<'a> {
             let c = self.location[i];
             let r = melee_ratio(att);
             let att_eff = stack_attack_efficiency(self.cells[c].friends);
-            let atk = at.attack * r * att_eff * flank_bonus;
+            let atk = at.attack * r * att_eff * flank_bonus * supply_mult(att);
             let tr = (dir_trench(lead_u, dug, att.pos) - dig_loss).max(0);
             dealt += damage(atk, eff_def) * entrench_factor(tr);
 
@@ -797,6 +865,9 @@ impl Ai {
         for &c in &f.hostile {
             for &ui in &f.cells[c].foes {
                 let u = &w.units[ui];
+                if !is_combat(u.kind) {
+                    continue;
+                }
                 curr_vis.insert(u.id.clone(), c);
                 confirmed_dead.remove(&u.id);
                 ever_seen_foes.insert(u.id.clone());
@@ -901,7 +972,7 @@ impl Ai {
             .hostile
             .iter()
             .copied()
-            .filter(|&c| b.distance(c, b.home) > 18)
+            .filter(|&c| f.cells[c].foe_combat_cnt > 0 && b.distance(c, b.home) > 18)
             .collect();
         if field_foes.is_empty() {
             *focus_anchor = None;
@@ -1059,7 +1130,7 @@ impl Ai {
                 .infantry
                 .iter()
                 .copied()
-                .filter(|&i| !self.guard.contains(&w.units[i].id))
+                .filter(|&i| w.units[i].kind == UnitKind::Infantry && !self.guard.contains(&w.units[i].id))
                 .min_by_key(|&i| {
                     (
                         f.board.distance(home, f.location[i])
@@ -1075,7 +1146,8 @@ impl Ai {
         }
 
         let scale = (w.per_side_count().max(10) as f64) / 100.0;
-        let est_foe_alive = (w.per_side_count().max(1) as usize)
+        let combat_per_side = (w.per_side_count() + w.per_side_count() / 25).max(1) as usize;
+        let est_foe_alive = combat_per_side
             .saturating_sub(self.confirmed_dead.len())
             .max(self.prev_visible.len());
         let unaccounted_foes = est_foe_alive.saturating_sub(self.prev_visible.len());
@@ -1086,7 +1158,7 @@ impl Ai {
                 || unaccounted_foes >= ((8.0 * scale).ceil() as usize).max(3)
                 || f.hostile
                     .iter()
-                    .any(|&e| f.board.depth[e] < f.board.cols / 2 + 4));
+                    .any(|&e| f.cells[e].foe_combat_cnt > 0 && f.board.depth[e] < f.board.cols / 2 + 4));
 
         if regroup && keep_watch && !in_danger {
             for k in 0..self.sentries.len() {
@@ -1098,7 +1170,7 @@ impl Ai {
                     .infantry
                     .iter()
                     .copied()
-                    .filter(|&i| f.cells[f.location[i]].enemy_near < 0.45)
+                    .filter(|&i| w.units[i].kind == UnitKind::Infantry && f.cells[f.location[i]].enemy_near < 0.45)
                     .filter(|&i| {
                         !self.guard.contains(&w.units[i].id)
                             && !self.sentries.iter().any(|(sid, _)| w.units[i].id == *sid)
@@ -1267,7 +1339,12 @@ impl Ai {
         let mut slots: Vec<Slot> = Vec::new();
         let mut load = vec![0i32; b.positions.len()];
 
-        let mut enemies = f.hostile.clone();
+        let mut enemies: Vec<usize> = f
+            .hostile
+            .iter()
+            .copied()
+            .filter(|&c| f.cells[c].foe_combat_cnt > 0 || c == b.objective)
+            .collect();
         enemies.sort_by_key(|&c| {
             (
                 Reverse(
@@ -1763,6 +1840,9 @@ impl Ai {
 
         for &c in &f.hostile {
             let e = &f.cells[c];
+            if e.foe_combat_cnt == 0 {
+                continue;
+            }
             let anc_b = anchor
                 .map(|a| if b.distance(c, a) <= 5 { 2.4 } else { 0.0 })
                 .unwrap_or(0.0);
@@ -1971,12 +2051,17 @@ impl Ai {
                 }
             }
 
-            let atk =
-                ARTILLERY.attack * ranged_ratio(u) * stack_attack_efficiency(f.cells[c].friends);
+            let atk = ARTILLERY.attack
+                * ranged_ratio(u)
+                * supply_mult(u)
+                * stack_attack_efficiency(f.cells[c].friends);
 
             let mut target = None;
             let mut best = 0.0;
             for &n in &f.hostile {
+                if f.cells[n].foe_combat_cnt == 0 {
+                    continue;
+                }
                 let d = b.distance(c, n);
                 if !(2..=ARTILLERY.range).contains(&d) {
                     continue;
@@ -2068,7 +2153,7 @@ impl Ai {
             unit_adj_foes[i] = b.neighbors[c]
                 .iter()
                 .flatten()
-                .filter(|&&nb| !f.cells[nb].foes.is_empty())
+                .filter(|&&nb| f.cells[nb].foe_combat_cnt > 0)
                 .count();
         }
 
@@ -2076,11 +2161,17 @@ impl Ai {
         let mut choices = Vec::new();
         for (k, &c) in f.hostile.iter().enumerate() {
             for &i in &f.infantry {
-                if !locked[i] && b.distance(c, f.location[i]) == 1 {
+                if !locked[i]
+                    && can_melee(f.w, &f.w.units[i])
+                    && b.distance(c, f.location[i]) == 1
+                {
                     adjacent[k].push(i);
                 }
             }
             if adjacent[k].is_empty() {
+                continue;
+            }
+            if f.cells[c].foe_combat_cnt == 0 && c != b.objective {
                 continue;
             }
             let (dealt, received, dirs, _, _) = f.exact_melee(c, &adjacent[k]);
@@ -2130,7 +2221,8 @@ impl Ai {
                 .flatten()
                 .any(|&nb| f.cells[nb].own_guns > 0);
             let emergency_pin = c == b.home
-                || (foe.enemy_inf == 0.0 && (received < 0.85 || dealt * 2.8 >= lead_rem))
+                || (foe.foe_combat_cnt == 0 && c == b.objective)
+                || (foe.enemy_inf == 0.0 && foe.enemy_guns > 0.0 && (received < 0.85 || dealt * 2.8 >= lead_rem))
                 || (threatens_our_gun && dealt > received * 0.85);
 
             let continuing = adjacent[k]
@@ -2408,6 +2500,11 @@ impl Ai {
                 sim.attacking.insert(id.clone());
             }
             for u in &base_units {
+                if f.w.is_routing(&u.id) {
+                    sim.routing.insert(u.id.clone());
+                }
+            }
+            for u in &base_units {
                 if !u.id.starts_with("__sim") {
                     if let Some(c) = b.cell(u.pos) {
                         for nb in [c]
@@ -2471,7 +2568,12 @@ impl Ai {
             }
             for u in base_units
                 .iter()
-                .filter(|u| u.faction == me && u.kind == UnitKind::Infantry && !u.id.starts_with("__sim"))
+                .filter(|u| {
+                    u.faction == me
+                        && matches!(u.kind, UnitKind::Infantry | UnitKind::Cavalry)
+                        && !f.w.is_routing(&u.id)
+                        && !u.id.starts_with("__sim")
+                })
             {
                 if !attacking_ids.contains(u.id.as_str()) && !u.path.is_empty() {
                     let adj_foe = u.pos.neighbors().iter().any(|&nb| {
@@ -2520,7 +2622,7 @@ fn sim_anchor_unit(id: &str, faction: Faction, pos: Axial) -> Unit {
         kind: UnitKind::Infantry,
         pos,
         strength: 100.0,
-        morale: 100.0,
+        morale: INFANTRY.max_morale,
         supply: INFANTRY.max_supply,
         path: Vec::new(),
         bombard_target: None,
@@ -2536,7 +2638,11 @@ fn sim_anchor_unit(id: &str, faction: Faction, pos: Axial) -> Unit {
 fn sim_rational_artillery(sim: &World, side: Faction) -> Vec<Order> {
     let mut foes: BTreeMap<(i32, i32), (Axial, usize, bool, f64)> = BTreeMap::new();
     for u in &sim.units {
-        if u.strength <= 0.0 || u.faction == side || u.id.starts_with("__sim") {
+        if u.strength <= 0.0
+            || u.faction == side
+            || !is_combat(u.kind)
+            || u.id.starts_with("__sim")
+        {
             continue;
         }
         let e = foes
@@ -2556,6 +2662,7 @@ fn sim_rational_artillery(sim: &World, side: Faction) -> Vec<Order> {
         if u.strength <= 0.0
             || u.faction != side
             || u.kind != UnitKind::Artillery
+            || sim.is_routing(&u.id)
             || u.id.starts_with("__sim")
         {
             continue;
@@ -2588,7 +2695,11 @@ fn sim_rational_enemy(sim: &World, foe: Faction) -> Vec<Order> {
     let me = foe.enemy();
     let mut my_hexes: BTreeMap<(i32, i32), (Axial, usize, bool, f64)> = BTreeMap::new();
     for u in &sim.units {
-        if u.strength <= 0.0 || u.faction != me || u.id.starts_with("__sim") {
+        if u.strength <= 0.0
+            || u.faction != me
+            || !is_combat(u.kind)
+            || u.id.starts_with("__sim")
+        {
             continue;
         }
         let e = my_hexes
@@ -2607,7 +2718,8 @@ fn sim_rational_enemy(sim: &World, foe: Faction) -> Vec<Order> {
     for u in &sim.units {
         if u.strength > 0.0
             && u.faction == foe
-            && u.kind == UnitKind::Infantry
+            && matches!(u.kind, UnitKind::Infantry | UnitKind::Cavalry)
+            && can_melee(sim, u)
             && !u.id.starts_with("__sim")
         {
             foe_inf_positions.insert((u.pos.q, u.pos.r));
@@ -2625,7 +2737,8 @@ fn sim_rational_enemy(sim: &World, foe: Faction) -> Vec<Order> {
     for u in &sim.units {
         if u.strength <= 0.0
             || u.faction != foe
-            || u.kind != UnitKind::Infantry
+            || !matches!(u.kind, UnitKind::Infantry | UnitKind::Cavalry)
+            || !can_melee(sim, u)
             || u.id.starts_with("__sim")
         {
             continue;
@@ -2668,27 +2781,42 @@ fn evaluate_micro_rollout(sim: &World, me: Faction, my_hq: Axial, foe_hq: Axial)
         if u.strength <= 0.0 || u.id.starts_with("__sim") {
             continue;
         }
+        let routing = sim.is_routing(&u.id);
         if u.faction == me {
-            let e = own_stacks.entry((u.pos.q, u.pos.r)).or_insert((u.pos, 0));
-            e.1 += 1;
+            if is_combat(u.kind) {
+                let e = own_stacks.entry((u.pos.q, u.pos.r)).or_insert((u.pos, 0));
+                e.1 += 1;
+            }
             score += match u.kind {
-                UnitKind::Infantry | UnitKind::Cavalry | UnitKind::Transport => {
-                    u.strength + 36.0 + if u.deployed() { 1.6 } else { 0.0 }
+                UnitKind::Infantry | UnitKind::Cavalry => {
+                    u.strength
+                        + 36.0
+                        + u.morale * 1.2
+                        + if u.deployed() { 1.6 } else { 0.0 }
+                        - if routing { 26.0 } else { 0.0 }
                 }
-                UnitKind::Artillery => u.strength * 6.6 + 150.0,
+                UnitKind::Artillery => {
+                    u.strength * 6.6 + 150.0 + u.morale * 1.5 - if routing { 35.0 } else { 0.0 }
+                }
+                UnitKind::Transport => u.strength * 0.15,
             };
-            if u.pos == foe_hq {
+            if is_combat(u.kind) && u.pos == foe_hq {
                 score += 480.0;
             }
         } else {
-            if u.kind == UnitKind::Artillery {
+            if u.kind == UnitKind::Artillery && !routing {
                 foe_guns.push(u.pos);
             }
             score -= match u.kind {
-                UnitKind::Infantry | UnitKind::Cavalry | UnitKind::Transport => u.strength * 1.05 + 40.0,
-                UnitKind::Artillery => u.strength * 6.8 + 155.0,
+                UnitKind::Infantry | UnitKind::Cavalry => {
+                    u.strength * 1.05 + 40.0 + u.morale * 1.25 - if routing { 28.0 } else { 0.0 }
+                }
+                UnitKind::Artillery => {
+                    u.strength * 6.8 + 155.0 + u.morale * 1.5 - if routing { 38.0 } else { 0.0 }
+                }
+                UnitKind::Transport => u.strength * 0.15,
             };
-            if u.pos == my_hq {
+            if is_combat(u.kind) && u.pos == my_hq {
                 score -= 900.0;
             }
         }
