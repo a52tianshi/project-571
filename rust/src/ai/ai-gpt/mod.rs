@@ -261,7 +261,12 @@ impl<'a> Front<'a> {
             }
             let home = board.distance(c, board.home);
             let depth = board.depth[c] - board.depth[board.home];
-            f.priority[c] = if !f.cells[c].foes.iter().any(|&i| is_combat(w.units[i].kind)) {
+            // 溃退中的连/运输队不是威胁，只有还能打的战斗单位才值得派兵过去。
+            f.priority[c] = if !f.cells[c]
+                .foes
+                .iter()
+                .any(|&i| is_combat(w.units[i].kind) && !w.is_routing(&w.units[i].id))
+            {
                 0.0
             } else if c == board.home {
                 52.0
@@ -892,6 +897,15 @@ impl Ai {
         };
         let row = b.row[b.objective];
         let opening = f.w.tick < 58 && f.hostile.is_empty();
+        // 单局上限 7 天（2688 回合）到了算平局（规则 7）。残局兵力还占优就压上去收尾，
+        // 搜剩下的接触点、抢敌方大本营守满 96 回合，别守着不动。
+        let own: f64 = f
+            .infantry
+            .iter()
+            .chain(&f.guns)
+            .map(|&i| f.w.units[i].strength)
+            .sum();
+        let endgame = f.w.tick >= 2200 || (f.w.tick >= 1600 && own >= 5000.0);
         if opening {
             // 小地图接敌早。警戒线后移、横向拉宽，先展开并给炮兵留纵深。
             let depth = (b.cols / 2 - 9)
@@ -918,6 +932,30 @@ impl Ai {
             }
         } else {
             let hq_threat = f.hostile.iter().any(|&c| b.distance(c, b.home) <= 11);
+            if endgame && !hq_threat {
+                // 收尾：贴着敌方大本营的落脚格 + 最后已知的接触点都值钱，全军推过去守满。
+                b.disk(b.objective, 4, |n, d| {
+                    if f.cells[n].foes.is_empty() && n != b.home {
+                        slots.push(Slot {
+                            cell: n,
+                            target: b.objective,
+                            value: 32.0 - f64::from(d) * 1.8,
+                        });
+                    }
+                });
+                let mut ghosts: Vec<_> = contacts.values().map(|rec| rec.cell).collect();
+                ghosts.sort_unstable();
+                ghosts.dedup();
+                for c in ghosts {
+                    if f.cells[c].foes.is_empty() && c != b.home {
+                        slots.push(Slot {
+                            cell: c,
+                            target: c,
+                            value: 24.0,
+                        });
+                    }
+                }
+            }
             if f.cells[b.objective].foes.is_empty() && !hq_threat {
                 let grab = if f.cells[b.objective].seen { 23.0 } else { 8.0 };
                 for _ in 0..if f.cells[b.objective].friends > 0 {
@@ -986,8 +1024,14 @@ impl Ai {
                 };
                 slots.extend(approach.into_iter().take(n));
             }
-            let advance =
-                (median_depth + if f.w.tick >= 480 { 15 } else { 9 }).min(b.depth[b.objective]);
+            let advance = (median_depth + if endgame {
+                21
+            } else if f.w.tick >= 480 {
+                15
+            } else {
+                9
+            })
+            .min(b.depth[b.objective]);
             for r in (1..b.rows - 1).step_by(2) {
                 for depth in [advance, advance - 3, advance - 6, advance - 9] {
                     let n = b.at(depth, r);

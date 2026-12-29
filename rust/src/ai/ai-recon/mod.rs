@@ -52,6 +52,12 @@ const RESERVE_SHARE: usize = 10;
 const RESERVE_MIN: usize = 2;
 const RESERVE_MAX: usize = 12;
 const RESERVE_FRONT: i32 = 4;
+/// 残局：离 7 天封顶（MATCH_MAX_TICKS，打满算平局）还剩这么多回合时开始收尾。
+const ENDGAME_TICKS: i32 = 960;
+/// 残局收尾的门槛：己方兵力超过情报里敌军总数这么多倍才算“明显占优”。
+const ENDGAME_RATIO: f64 = 1.35;
+/// 组织度不足的连退到离敌军这么远的地方休整（敌步兵射程 2，留一格余量）。
+const REST_KEEP: i32 = 3;
 
 /// 见过的敌军：位置、回合、兵力。
 #[derive(Clone, Copy)]
@@ -113,6 +119,8 @@ impl Recon {
     pub fn plan(&mut self, w: &World, me: Faction) -> Vec<Order> {
         let g = Grid { cols: w.cols, rows: w.rows };
         let alive = |u: &&Unit| u.strength > 0.0;
+        // 溃退中的连、运输队由引擎接管（4.5 / 4.6）：不下命令、不算兵力、不编组、不算堆叠。
+        let engine_owned: HashSet<&str> = w.units.iter().filter(|u| u.faction == me && (w.is_routing(&u.id) || !is_combat(u.kind))).map(|u| u.id.as_str()).collect();
         let foes: Vec<&Unit> = w.units.iter().filter(alive).filter(|u| u.faction != me).collect();
         let foe_hq = headquarters(w.cols, w.rows, me.enemy());
         let my_hq = headquarters(w.cols, w.rows, me);
@@ -149,15 +157,23 @@ impl Recon {
             }
         }
         let own_ids: HashSet<&str> = w.units.iter().filter(alive).filter(|u| u.faction == me).map(|u| u.id.as_str()).collect();
-        self.scouts.retain(|id| own_ids.contains(id.as_str()));
+        self.scouts.retain(|id| own_ids.contains(id.as_str()) && !engine_owned.contains(id.as_str()));
         let scouts = self.scouts.clone();
         let scout_set: HashSet<&str> = scouts.iter().map(|s| s.as_str()).collect();
-        let body: Vec<&Unit> = w.units.iter().filter(alive).filter(|u| u.faction == me && !scout_set.contains(u.id.as_str())).collect();
+        let body: Vec<&Unit> = w.units.iter().filter(alive).filter(|u| u.faction == me && !scout_set.contains(u.id.as_str()) && !engine_owned.contains(u.id.as_str())).collect();
         let near_body = |p: Axial| body.iter().map(|u| hex_distance(u.pos, p)).min().unwrap_or(i32::MAX);
         let near_foe = |p: Axial| foes.iter().map(|f| hex_distance(f.pos, p)).min().unwrap_or(i32::MAX);
 
+        // ---- 残局收尾：单局 7 天（2688 回合）封顶、打满算平局（规则 7）。己方明显占优时不能再守着不动，
+        //      要盯住敌方大本营所在行、把残敌搜出来打掉（或者占住敌方大本营连守 96 回合）。
+        let my_str: f64 = body.iter().map(|u| u.strength).sum();
+        let foe_str: f64 = self.intel.values().map(|s| s.strength).sum();
+        let endgame = w.tick >= MATCH_MAX_TICKS - ENDGAME_TICKS && my_str > ENDGAME_RATIO * foe_str.max(1.0);
+
         // ---- 选主攻地段
-        if self.sector.is_none() {
+        if endgame {
+            self.sector = Some((axial_to_offset(foe_hq).1, 0.0, w.tick));
+        } else if self.sector.is_none() {
             let enemy_total = w.per_side_count().max(1) as f64;
             let close = foes.iter().any(|f| near_body(f.pos) <= INTEL_CLOSE);
             if self.intel.len() as f64 >= INTEL_READY * enemy_total || close || w.tick >= SCOUT_DEADLINE {
@@ -169,10 +185,24 @@ impl Recon {
 
         // ---- 战术层：主力（侦察兵除外）+ 主攻地段里的敌军 + 逼近己方的敌军
         let shown = |f: &Unit| {
+            if endgame {
+                return true; // 收尾时不挑地段，残敌在哪儿就打哪儿
+            }
             let in_sector = self.sector.is_some_and(|(row, _, _)| (axial_to_offset(f.pos).1 - row).abs() <= SECTOR_HALF);
             in_sector || near_body(f.pos) <= REVEAL
         };
-        let sub_units: Vec<Unit> = w.units.iter().filter(|u| if u.faction == me { !scout_set.contains(u.id.as_str()) } else { shown(u) }).cloned().collect();
+        // ---- 休整：组织度低于上限 30% 的连发不起近战（4.5），不派它进攻，让它退下来养（离敌军 REST_KEEP 格、原地待命）。
+        //      炮兵的 `morale` 是 10 的组织度，但它不靠近战，照常开火，不算在内。
+        let resting: Vec<&Unit> = if endgame {
+            Vec::new()
+        } else {
+            body.iter()
+                .copied()
+                .filter(|u| matches!(u.kind, UnitKind::Infantry | UnitKind::Cavalry) && u.morale < org_max(u.kind) * ORG_ATTACK_MIN_FRAC && !self.tac.garrison().contains(&u.id))
+                .collect()
+        };
+        let rest_set: HashSet<&str> = resting.iter().map(|u| u.id.as_str()).collect();
+        let sub_units: Vec<Unit> = w.units.iter().filter(|u| if u.faction == me { !scout_set.contains(u.id.as_str()) && !engine_owned.contains(u.id.as_str()) && !rest_set.contains(u.id.as_str()) } else { shown(u) }).cloned().collect();
         let sub = World::from_units(GameMode::Ext, w.cols, w.rows, w.tick, w.per_side_count(), sub_units, 1, 2);
         for id in self.overridden.drain() {
             self.tac.forget_route(&id);
@@ -237,6 +267,40 @@ impl Recon {
                 self.overridden.insert(u.id.clone());
                 orders.remove(&u.id);
                 if u.pos == post { hold(&mut mine, u) } else { push_path(&mut mine, u, path_to(&g, &foes, u.pos, post)) }
+            }
+        }
+
+        // ---- 休整的连：离敌军太近就退回 REST_KEEP 格外，站住了就原地待命（组织度每回合回上限的 1.5%）
+        for u in &resting {
+            if near_foe(u.pos) >= REST_KEEP {
+                self.overridden.insert(u.id.clone());
+                orders.remove(&u.id);
+                mine.retain(|o| o.unit != u.id);
+                hold(&mut mine, u);
+                continue;
+            }
+            let best = u.pos.neighbors().into_iter().filter(|&b| g.inside(b) && near_foe(b) >= REST_KEEP).min_by_key(|&b| (hex_distance(b, my_hq), b.q, b.r));
+            let Some(b) = best else { continue };
+            self.overridden.insert(u.id.clone());
+            orders.remove(&u.id);
+            mine.retain(|o| o.unit != u.id);
+            push_path(&mut mine, u, vec![b]);
+        }
+
+        // ---- 残局收尾：明显占优却一个敌军也看不见时，别原地守着不动（打满 7 天算平局），
+        //      全军向敌方大本营扫过去：搜残敌，到了就占住大本营连守 96 回合。
+        if endgame && foes.is_empty() {
+            for u in body.iter().filter(|u| !self.tac.garrison().contains(&u.id) && !self.reserve.contains_key(&u.id)) {
+                self.overridden.insert(u.id.clone());
+                orders.remove(&u.id);
+                mine.retain(|o| o.unit != u.id);
+                if u.pos == foe_hq {
+                    hold(&mut mine, u);
+                    continue;
+                }
+                let mut p = path_to(&g, &foes, u.pos, foe_hq);
+                p.truncate(8);
+                push_path(&mut mine, u, p);
             }
         }
 

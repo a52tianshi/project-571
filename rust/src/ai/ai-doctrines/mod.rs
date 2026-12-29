@@ -77,8 +77,68 @@ fn doctrine_weights(d: Doctrine) -> DoctrineWeights {
     }
 }
 
+/// 这个格子上有没有真正的威胁：敌方运输队、溃退中的连不算（规则 4.5/4.6）。
+fn has_enemy_threat(w: &World, pos: Axial, ef: Faction) -> bool {
+    w.units_at(pos, ef)
+        .iter()
+        .any(|&j| is_combat(w.units[j].kind) && !w.is_routing(&w.units[j].id))
+}
+
 impl World {
     // ------------------------------------------------------------ 战术 AI
+
+    /// 看不见敌方战斗单位时的收尾（规则 7）：全部战斗单位开向敌方大本营。
+    /// 大本营空着就开进去、连守 96 回合取胜；有守军就先压到最近的空邻格。
+    fn doctrine_march_to_enemy_hq(&mut self, faction: Faction) {
+        let ef = faction.enemy();
+        let hq = headquarters(self.cols, self.rows, ef);
+        let hq_guarded = self
+            .units
+            .iter()
+            .any(|e| e.faction == ef && e.strength > 0.0 && e.pos == hq);
+        let mut goals: Vec<(usize, Vec<Axial>)> = Vec::new();
+        for i in 0..self.units.len() {
+            let u = &self.units[i];
+            if u.faction != faction
+                || u.strength <= 0.0
+                || !is_combat(u.kind)
+                || self.is_routing(&u.id)
+                || u.pos == hq
+            {
+                continue;
+            }
+            let goal = if hq_guarded {
+                neighbors_for(hq, faction)
+                    .iter()
+                    .copied()
+                    .filter(|nb| {
+                        !self.units.iter().any(|e| {
+                            e.faction == ef
+                                && e.strength > 0.0
+                                && is_combat(e.kind)
+                                && e.pos == *nb
+                        })
+                    })
+                    .min_by_key(|nb| hex_distance(u.pos, *nb))
+                    .unwrap_or(hq)
+            } else {
+                hq
+            };
+            if u.path.last() == Some(&goal) {
+                continue;
+            }
+            let (pos, goal_copy) = (u.pos, goal);
+            let path = self.plan_path(pos, faction, goal_copy, 4);
+            if !path.is_empty() {
+                goals.push((i, path));
+            }
+        }
+        for (i, path) in goals {
+            let u = &mut self.units[i];
+            u.path = path;
+            u.move_required = HEX_MOVE_COST;
+        }
+    }
 
     pub(super) fn run_faction_ai(&mut self, faction: Faction, doctrine: Doctrine) {
         let cfg = doctrine_weights(doctrine);
@@ -93,17 +153,31 @@ impl World {
             }
             if u.faction == enemy_faction {
                 enemy_indices.push(i);
-            } else if u.faction == faction && u.kind == UnitKind::Artillery {
+            } else if u.faction == faction
+                && u.kind == UnitKind::Artillery
+                && !self.is_routing(&u.id)
+            {
                 own_art_positions.push(u.pos);
             }
         }
-        if enemy_indices.is_empty() {
+        // 没有看得见的敌方战斗单位：按规则 7 收尾（占敌方大本营连守 96 回合）。
+        // 运输队不算威胁、也不算全歼判定，所以不追它们，直奔敌方大本营。
+        let has_enemy_combat = enemy_indices
+            .iter()
+            .any(|&i| is_combat(self.units[i].kind) && !self.is_routing(&self.units[i].id));
+        if !has_enemy_combat {
+            self.doctrine_march_to_enemy_hq(faction);
             return;
         }
 
+        // 溃退的连、运输队由引擎接管：不算进自己的兵力、编组与堆叠。
         let mut slot_load = vec![0i32; (self.cols * self.rows) as usize];
         for u in &self.units {
-            if u.faction == faction && u.strength > 0.0 {
+            if u.faction == faction
+                && u.strength > 0.0
+                && is_combat(u.kind)
+                && !self.is_routing(&u.id)
+            {
                 let idx = grid_cell(u.pos, self.cols, self.rows);
                 if idx >= 0 {
                     slot_load[idx as usize] += 1;
@@ -117,7 +191,11 @@ impl World {
         if cfg.focus_single_point {
             let (mut sum_q, mut sum_r, mut cnt) = (0i32, 0i32, 0i32);
             for u in &self.units {
-                if u.faction == faction && u.strength > 0.0 {
+                if u.faction == faction
+                    && u.strength > 0.0
+                    && is_combat(u.kind)
+                    && !self.is_routing(&u.id)
+                {
                     sum_q += u.pos.q;
                     sum_r += u.pos.r;
                     cnt += 1;
@@ -127,15 +205,24 @@ impl World {
             let center = Axial { q: (sum_q as f64 / c as f64).round() as i32, r: (sum_r as f64 / c as f64).round() as i32 };
             let mut enemy_str = vec![0.0f64; (self.cols * self.rows) as usize];
             for &e_idx in &enemy_indices {
-                let cell = self.grid_index(self.units[e_idx].pos);
+                let e = &self.units[e_idx];
+                // 敌方运输队、溃退中的连已经不构成防御，不算进突破口统计。
+                if !is_combat(e.kind) || self.is_routing(&e.id) {
+                    continue;
+                }
+                let cell = self.grid_index(e.pos);
                 if cell >= 0 {
-                    enemy_str[cell as usize] += self.units[e_idx].strength;
+                    enemy_str[cell as usize] += e.strength;
                 }
             }
             let rad = BREACH_RADIUS;
             let mut best_anchor_score = -1e18f64;
             for &e_idx in &enemy_indices {
-                let epos = self.units[e_idx].pos;
+                let e = &self.units[e_idx];
+                if !is_combat(e.kind) || self.is_routing(&e.id) {
+                    continue;
+                }
+                let epos = e.pos;
                 let mut local = 0.0f64;
                 for dq in -rad..=rad {
                     let lo = i32::max(-rad, -dq - rad);
@@ -171,7 +258,12 @@ impl World {
         let holding = cfg.hold_defense
             && self.tick <= COUNTER_HOLD_TICKS
             && has_own_art
-            && !enemy_indices.iter().any(|&e| hex_distance(self.units[e].pos, art_center) <= COUNTER_HOLD_RADIUS);
+            && !enemy_indices.iter().any(|&e| {
+                let eu = &self.units[e];
+                is_combat(eu.kind)
+                    && !self.is_routing(&eu.id)
+                    && hex_distance(eu.pos, art_center) <= COUNTER_HOLD_RADIUS
+            });
 
         // 敌军紧凑视图：与"打分点"无关的各项预先算好（浮点运算顺序与逐项计算时完全一致，
         // 未命中的加项为 0，x+0.0 恒等于 x），热循环只剩距离、一次随机抖动和三次加法。
@@ -184,7 +276,9 @@ impl World {
             art: f64,
             anc: f64,
             prt: f64,
-            dens: f64, // 炮兵用：目标格扎堆加分
+            dens: f64,     // 炮兵用：目标格扎堆加分
+            strength: f64, // 用于残局估双方兵力
+            weak: bool,    // 运输队或溃退的连：不算威胁，只顺手打
         }
         let enemies: Vec<EnemyView> = enemy_indices
             .iter()
@@ -211,16 +305,39 @@ impl World {
                     anc: match spearhead_anchor { Some(a) if hex_distance(e.pos, a) <= BREACH_SECTOR_RADIUS => 65.0, _ => 0.0 },
                     prt,
                     dens: (self.faction_count_at(e.pos, enemy_faction) - 1).max(0) as f64 * cfg.density_bonus,
+                    strength: e.strength,
+                    // 敌方运输队、溃退中的连不是威胁（规则 4.5/4.6）：只顺手打，不专门去追。
+                    weak: !is_combat(e.kind) || self.is_routing(&e.id),
                 }
             })
             .collect();
 
-        let score_enemy = |jitter: f64, uq: i32, ur: i32, us: i32, e: &EnemyView| -> f64 {
+        // 残局判断（规则 7：单局 7 天 2688 回合封顶，打满算平局）：
+        // 只剩最后两小时多的窗口、兵力明显占优时，不再原地对耗，改去占敌方大本营守满 96 回合收尾。
+        let own_strength: f64 = self
+            .units
+            .iter()
+            .filter(|u| {
+                u.faction == faction
+                    && u.strength > 0.0
+                    && is_combat(u.kind)
+                    && !self.is_routing(&u.id)
+            })
+            .map(|u| u.strength)
+            .sum();
+        let enemy_strength: f64 = enemies.iter().filter(|e| !e.weak).map(|e| e.strength).sum();
+        let enemy_hq = headquarters(self.cols, self.rows, enemy_faction);
+        let endgame_push = MATCH_MAX_TICKS - self.tick <= HQ_HOLD_TICKS + 160
+            && own_strength > enemy_strength * 1.5;
+
+        // sf = 补给系数（规则 4.6）：补给低于一半攻击打折，估交换比时乘进收益项。
+        let score_enemy = |jitter: f64, uq: i32, ur: i32, us: i32, e: &EnemyView, sf: f64| -> f64 {
             let dist = ((uq - e.q).abs() + (ur - e.r).abs() + (us - e.s).abs()) / 2;
-            let mut score = 160.0 - dist as f64 * cfg.dist_penalty + e.wound + jitter;
-            score += e.art;
-            score += e.anc;
-            score += e.prt;
+            let benefit = (e.wound + e.art + e.anc + e.prt) * sf;
+            let mut score = 160.0 - dist as f64 * cfg.dist_penalty + benefit + jitter;
+            if e.weak {
+                score -= 80.0;
+            }
             score
         };
 
@@ -232,15 +349,21 @@ impl World {
             // 己方内部序号，用于错峰重寻路
             ord += 1;
             let kind = self.units[i].kind;
+            // 运输队、溃退的连由引擎接管（规则 4.5/4.6）：不给它们下命令。
+            if !is_combat(kind) || self.is_routing(&self.units[i].id) {
+                continue;
+            }
             let t = tpl(kind);
             let upos = self.units[i].pos;
             let u_idx = self.grid_index(upos);
+            // 补给不足一半时攻击打折（规则 4.6），估交换比时乘进去。
+            let sf = supply_factor(self.units[i].supply, t.max_supply);
 
             // ---------------- 普通炮兵（射程 10 格 ≈ 5 km） ----------------
             if kind == UnitKind::Artillery {
                 let mut adjacent_threats: Vec<Axial> = Vec::new();
                 for nb in upos.neighbors() {
-                    if self.faction_count_at(nb, enemy_faction) > 0 {
+                    if has_enemy_threat(self, nb, enemy_faction) {
                         adjacent_threats.push(nb);
                     }
                 }
@@ -249,7 +372,7 @@ impl World {
                     let mut best_retreat_score = -9999;
                     for nb in neighbors_for(upos, faction) {
                         let nb_idx = self.grid_index(nb);
-                        if nb_idx < 0 || self.faction_count_at(nb, enemy_faction) > 0 {
+                        if nb_idx < 0 || has_enemy_threat(self, nb, enemy_faction) {
                             continue;
                         }
                         let mut min_dist = 999;
@@ -294,7 +417,7 @@ impl World {
                     let d = hex_distance(upos, e.pos);
                     if d >= 2 && d <= t.range {
                         let jitter = self.roll_jitter(2.5);
-                        let sc = score_enemy(jitter, uq, ur, us, e) + e.dens;
+                        let sc = score_enemy(jitter, uq, ur, us, e, sf) + e.dens * sf;
                         if sc > best_in_range_score {
                             best_in_range_score = sc;
                             best_in_range = Some(e.pos);
@@ -314,7 +437,7 @@ impl World {
                 let mut best_far_score = -999999.0f64;
                 for e in &enemies {
                     let jitter = self.roll_jitter(2.5);
-                    let sc = score_enemy(jitter, uq, ur, us, e);
+                    let sc = score_enemy(jitter, uq, ur, us, e, sf);
                     if sc > best_far_score {
                         best_far_score = sc;
                         best_far = Some(e.pos);
@@ -334,7 +457,83 @@ impl World {
                 continue;
             }
 
-            // ---------------- 普通步兵（射程 2） ----------------
+            // 组织度低于上限 30% 发不起近战（规则 4.5）：撤一步躲开敌军，原地休整；
+            // 炮兵不受这条限制（上面的炮兵分支已经出过手），骑兵照样按快步兵处理。
+            if self.units[i].morale < org_max(kind) * ORG_ATTACK_MIN_FRAC {
+                let mut best_rest: Option<Axial> = None;
+                let mut best_rest_score = -99999;
+                for nb in neighbors_for(upos, faction) {
+                    let nb_idx = self.grid_index(nb);
+                    if nb_idx < 0 || has_enemy_threat(self, nb, enemy_faction) {
+                        continue;
+                    }
+                    let mut min_d = 99;
+                    for e in enemies.iter().filter(|e| !e.weak) {
+                        let d = hex_distance(nb, e.pos);
+                        if d < min_d {
+                            min_d = d;
+                        }
+                    }
+                    let sc = min_d * 20 - slot_load[nb_idx as usize] * 6;
+                    if sc > best_rest_score {
+                        best_rest_score = sc;
+                        best_rest = Some(nb);
+                    }
+                }
+                let u = &mut self.units[i];
+                u.bombard_target = None;
+                if let Some(br) = best_rest {
+                    if u.path.is_empty() || u.path[0] != br {
+                        u.move_progress = 0;
+                        u.path = vec![br];
+                        u.move_required = HEX_MOVE_COST;
+                    }
+                } else {
+                    u.path.clear();
+                    u.move_progress = 0;
+                    u.move_required = 0;
+                }
+                continue;
+            }
+
+            // 残局明显占优：不再缠斗，去敌方大本营（没人守就直接开进去，守满 96 回合收尾）。
+            if endgame_push {
+                if upos == enemy_hq {
+                    let u = &mut self.units[i];
+                    u.path.clear();
+                    u.move_progress = 0;
+                    u.move_required = 0;
+                    continue;
+                }
+                let goal = if self.faction_count_at(enemy_hq, enemy_faction) == 0 {
+                    enemy_hq
+                } else {
+                    let mut best: Option<Axial> = None;
+                    let mut bd = 99;
+                    for nb in neighbors_for(enemy_hq, faction) {
+                        if self.faction_count_at(nb, enemy_faction) > 0 {
+                            continue;
+                        }
+                        let d = hex_distance(upos, nb);
+                        if d < bd {
+                            bd = d;
+                            best = Some(nb);
+                        }
+                    }
+                    best.unwrap_or(enemy_hq)
+                };
+                if self.units[i].path.last() != Some(&goal) || (self.tick + ord) % 3 == 0 {
+                    let path = self.plan_path(upos, faction, goal, cfg.path_crowd_weight);
+                    if !path.is_empty() {
+                        let u = &mut self.units[i];
+                        u.path = path;
+                        u.move_required = HEX_MOVE_COST;
+                    }
+                }
+                continue;
+            }
+
+            // ---------------- 普通步兵（射程 2，骑兵同样按这个分支） ----------------
             if holding {
                 let u = &mut self.units[i];
                 u.path.clear();
@@ -347,7 +546,7 @@ impl World {
             let mut best_score = -999999.0f64;
             for e in &enemies {
                 let jitter = self.roll_jitter(2.5);
-                let sc = score_enemy(jitter, uq, ur, us, e);
+                let sc = score_enemy(jitter, uq, ur, us, e, sf);
                 if sc > best_score {
                     best_score = sc;
                     target_pos = Some(e.pos);

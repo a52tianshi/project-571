@@ -1560,7 +1560,15 @@ impl Ai {
                 }
             }
         } else {
-            let hq_threat = f.hostile.iter().any(|&c| b.distance(c, b.home) <= 11);
+            // 只有真正的敌战斗连（非溃退、非运输队）逼近才算大本营威胁，
+            // 避免敌方运输队/溃退残兵飘到后方就冻结整条收尾推进线。
+            let hq_threat = f.hostile.iter().any(|&c| {
+                b.distance(c, b.home) <= 11
+                    && f.cells[c].foes.iter().any(|&j| {
+                        let eu = &f.w.units[j];
+                        is_combat(eu.kind) && !f.w.is_routing(&eu.id)
+                    })
+            });
             let we_hold_obj =
                 f.cells[b.objective].friends > 0 && f.cells[b.objective].foes.is_empty();
 

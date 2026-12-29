@@ -146,6 +146,10 @@ const INTEL_TTL: i32 = 60;
 /// 总攻：最早第几回合、看得见的敌军不超过几个连、我方总兵力 ≥ 敌方几倍。
 /// 原来还要求我方总兵力 ≥1100，残局永远达不到，赢面局全拖成平局。
 const ALLOUT_TICK: i32 = 1000;
+/// 残局收尾：单局上限 7 天（`MATCH_MAX_TICKS` = 2688 回合），到了算平局。
+/// 最后 END_LATE 回合内兵力明显占优就去收尾（搜残敌 / 占敌方大本营守 96 回合），别守着不动。
+const END_LATE: i32 = 288;
+const END_LATE_ODDS: f64 = 2.0;
 const ALLOUT_FOE_MAX: usize = 5;
 const ALLOUT_ODDS: f64 = 5.0;
 /// 兵力低于编制的这个比例 → 撤出战线休整（规则里不回血，撤下来当大本营前的第二道防线）。
@@ -204,7 +208,7 @@ fn strike_targets(w: &World, g: Grid, foe_cells: &[usize], foe_units: &HashMap<u
         .filter(|ec| {
             let p = g.pos(*ec);
             let art = foe_units[ec].iter().any(|&k| w.units[k].kind == UnitKind::Artillery)
-                && !foe_cells.iter().any(|oc| hex_distance(g.pos(*oc), p) <= ESCORT_R && foe_units[oc].iter().any(|&k| w.units[k].kind == UnitKind::Infantry));
+                && !foe_cells.iter().any(|oc| hex_distance(g.pos(*oc), p) <= ESCORT_R && foe_units[oc].iter().any(|&k| foot(w.units[k].kind)));
             let lead = foe_units[ec].iter().map(|&k| w.units[k].strength).fold(0.0f64, f64::max);
             let alone = !p.neighbors().iter().any(|&nb| g.cell(nb).is_some_and(|c| foe_cnt[c] > 0));
             art || (STRIKE_WEAK > 0.0 && lead < STRIKE_WEAK && alone)
@@ -215,6 +219,21 @@ fn strike_targets(w: &World, g: Grid, foe_cells: &[usize], foe_units: &HashMap<u
 
 fn ratio(u: &Unit) -> f64 {
     (u.strength / tpl(u.kind).max_strength).max(0.25)
+}
+
+/// 真正听指挥的战斗连：运输队由引擎自动调度、溃退中的连也由引擎接管，两者都不算兵力、不算堆叠、不当威胁。
+fn live_in(w: &World, f: Faction, u: &Unit) -> bool {
+    u.faction == f && u.strength > 0.0 && is_combat(u.kind) && !w.is_routing(&u.id)
+}
+
+/// 步兵类（普通步兵 / 骑兵）：能近战、能直射，不能炮击。判断炮兵一律用 `== UnitKind::Artillery`。
+fn foot(k: UnitKind) -> bool {
+    matches!(k, UnitKind::Infantry | UnitKind::Cavalry)
+}
+
+/// 估算交换比用的「有效兵力」：补给不到一半时攻击打折（站在己方大本营或相邻格会直接补满）。
+fn eff(u: &Unit) -> f64 {
+    u.strength * supply_factor(u.supply, tpl(u.kind).max_supply)
 }
 
 #[derive(Clone, Copy)]
@@ -520,7 +539,7 @@ impl Ai {
 
         let g = Grid::of(w);
         let mut inf: Vec<usize> = (0..w.units.len())
-            .filter(|&i| w.units[i].faction == me && w.units[i].strength > 0.0 && w.units[i].kind == UnitKind::Infantry)
+            .filter(|&i| w.units[i].faction == me && w.units[i].strength > 0.0 && foot(w.units[i].kind))
             .collect();
         let n = inf.len();
         if n == 0 {
@@ -738,10 +757,13 @@ impl Ai {
                 continue;
             }
             let Some(c) = g.cell(u.pos) else { continue };
+            let live = is_combat(u.kind) && !w.is_routing(&u.id);
             if u.faction == me {
-                own_cnt[c] += 1;
                 own_idx.insert(u.id.as_str(), i);
-            } else {
+                if live {
+                    own_cnt[c] += 1;
+                }
+            } else if live {
                 foe_cnt[c] += 1;
                 foe_units.entry(c).or_default().push(i);
             }
@@ -764,7 +786,7 @@ impl Ai {
 
         // ---- 敌方控制区（已展开的敌方步兵相邻 6 格）
         let mut zoc = vec![false; n];
-        for e in w.units.iter().filter(|u| u.faction != me && u.strength > 0.0 && u.kind == UnitKind::Infantry) {
+        for e in w.units.iter().filter(|u| u.faction != me && u.strength > 0.0 && foot(u.kind)) {
             if e.deployed() {
                 for nb in e.pos.neighbors() {
                     if let Some(c) = g.cell(nb) {
@@ -776,7 +798,7 @@ impl Ai {
 
         // ---- 敌方相邻格（威胁区：寻路时绕行）
         let mut threat = vec![0i32; n];
-        for e in w.units.iter().filter(|u| u.faction != me && u.strength > 0.0) {
+        for e in w.units.iter().filter(|u| live_in(w, me.enemy(), u)) {
             for nb in e.pos.neighbors() {
                 if let Some(c) = g.cell(nb) {
                     threat[c] += 1;
@@ -792,7 +814,10 @@ impl Ai {
             let weak = |id: &str| {
                 own_idx.get(id).is_some_and(|&i| {
                     let u = &w.units[i];
-                    u.kind == UnitKind::Infantry && u.strength < REFIT_RATIO * tpl(u.kind).max_strength
+                    // 兵力不到编制 REFIT_RATIO → 撤；组织度低于上限 30%（发不起近战）也撤，但敌人急冲中路时不许动（一撤就是缺口）
+                    foot(u.kind)
+                        && (u.strength < REFIT_RATIO * tpl(u.kind).max_strength
+                            || (self.posture != 2 && u.morale < ORG_ATTACK_MIN_FRAC * tpl(u.kind).max_morale))
                 })
             };
             // 只在附近 3 格没敌人、且预备营有满编以上的连能顶上时才撤（不然撤了就是开口子）
@@ -864,7 +889,7 @@ impl Ai {
             let alive_inf = w
                 .units
                 .iter()
-                .filter(|u| u.faction == me && u.strength > 0.0 && u.kind == UnitKind::Infantry)
+                .filter(|u| u.faction == me && u.strength > 0.0 && foot(u.kind))
                 .count() as i32;
             let sp = if alive_inf < 30 { 3 } else if alive_inf < 45 { 2 } else { 1 };
             if sp != self.line_spacing {
@@ -964,7 +989,7 @@ impl Ai {
         //                  师可令预备营加强（预备营指挥自己的连）。各团照常守线，空出的哨位由预备营 / 邻营派自己的连临时顶上 ===============
         {
             let bat_inf = |s: &Self, b: usize| -> Vec<usize> {
-                s.org.members(b).iter().filter_map(|id| own_idx.get(id.as_str()).copied()).filter(|&i| w.units[i].kind == UnitKind::Infantry).collect()
+                s.org.members(b).iter().filter_map(|id| own_idx.get(id.as_str()).copied()).filter(|&i| foot(w.units[i].kind)).collect()
             };
             let reg_inf = |s: &Self, r: usize| -> Vec<usize> { (0..3).flat_map(|j| bat_inf(s, 10 + 3 * (r - 2) + j)).collect() };
             // 团的正面：本团连所在行 ±2、战线往敌方 12 列以内
@@ -992,7 +1017,7 @@ impl Ai {
                     foe_cells.iter().any(|&c| {
                         let p = g.pos(c);
                         let rr = axial_to_offset(p).1;
-                        rr >= lo && rr <= hi && foe_units[&c].iter().any(|&k| w.units[k].kind == UnitKind::Infantry) && gp.iter().any(|&q| hex_distance(q, p) <= 5)
+                        rr >= lo && rr <= hi && foe_units[&c].iter().any(|&k| foot(w.units[k].kind)) && gp.iter().any(|&q| hex_distance(q, p) <= 5)
                     })
                 };
                 if w.tick >= self.assault_until || now < 0.6 * self.assault_str0 || foe_str_in((lo, hi)) <= 0.0 || self.all_out || self.assault_ids.len() < 3 || gun_threat {
@@ -1188,7 +1213,7 @@ impl Ai {
             let intruders: Vec<Axial> = foe_cells
                 .iter()
                 .copied()
-                .filter(|c| foe_units[c].iter().any(|&k| w.units[k].kind == UnitKind::Infantry))
+                .filter(|c| foe_units[c].iter().any(|&k| foot(w.units[k].kind)))
                 .map(|c| g.pos(c))
                 .filter(|&p| (axial_to_offset(p).0 - eff_line) * fwd <= -1)
                 .collect();
@@ -1392,10 +1417,10 @@ impl Ai {
                             .filter(|c| {
                                 let u = &w.units[c.i()];
                                 let reach = if MARK_FRONT_ADJ_ONLY && front_ids.contains(&u.id) { 1 } else { MARK_R };
-                                !decided[c.i()] && u.kind == UnitKind::Infantry && hex_distance(u.pos, t) <= reach && u.strength >= SORTIE_MIN_RATIO * tpl(u.kind).max_strength
+                                !decided[c.i()] && foot(u.kind) && hex_distance(u.pos, t) <= reach && u.strength >= SORTIE_MIN_RATIO * tpl(u.kind).max_strength
                             })
                             .collect();
-                        let own_s: f64 = cand.iter().map(|c| w.units[c.i()].strength).sum();
+                        let own_s: f64 = cand.iter().map(|c| eff(&w.units[c.i()])).sum();
                         if cand.len() < MARK_MIN || own_s < MARK_ODDS * foe_s {
                             continue;
                         }
@@ -1609,7 +1634,7 @@ impl Ai {
         let s_hi = [hq_row - half_sector, hq_row, (hq_row + half_sector * 2).min(w.rows - 2)];
         for si in 0..3 {
             let mut n = 0usize;
-            for e in w.units.iter().filter(|u| u.faction != me && u.strength > 0.0) {
+            for e in w.units.iter().filter(|u| live_in(w, me.enemy(), u)) {
                 let (ec, er) = axial_to_offset(e.pos);
                 if er >= s_lo[si] && er <= s_hi[si] && ec >= self.line_col - 4 && (ec - self.line_col).abs() <= 14 {
                     n += 1;
@@ -1700,9 +1725,9 @@ impl Ai {
         }
 
         // =============== 3.5 总攻 ===============
-        let own_str_total: f64 = w.units.iter().filter(|u| u.faction == me && u.strength > 0.0).map(|u| u.strength).sum();
-        let vis_foe_units = w.units.iter().filter(|u| u.faction != me && u.strength > 0.0).count();
-        let vis_foe_str: f64 = w.units.iter().filter(|u| u.faction != me && u.strength > 0.0).map(|u| u.strength).sum();
+        let own_str_total: f64 = w.units.iter().filter(|u| live_in(w, me, u)).map(|u| u.strength).sum();
+        let vis_foe_units = w.units.iter().filter(|u| live_in(w, me.enemy(), u)).count();
+        let vis_foe_str: f64 = w.units.iter().filter(|u| live_in(w, me.enemy(), u)).map(|u| u.strength).sum();
         if vis_foe_units > 0 {
             self.last_contact = w.tick;
         }
@@ -1710,7 +1735,7 @@ impl Ai {
         let own_inf_n = w
             .units
             .iter()
-            .filter(|u| u.faction == me && u.strength > 0.0 && u.kind == UnitKind::Infantry)
+            .filter(|u| u.faction == me && u.strength > 0.0 && foot(u.kind))
             .count();
         if foe_cells.iter().any(|&c| hex_distance(g.pos(c), my_hq) <= 20) {
             self.hq_threat_t = w.tick;
@@ -1726,6 +1751,10 @@ impl Ai {
         {
             self.all_out = true;
         }
+        // 残局：最后 END_LATE 回合（2688 - 288 = 2400）起，兵力明显占优就收尾——平局不如去拿下敌方大本营
+        if !self.all_out && w.tick >= MATCH_MAX_TICKS - END_LATE && own_inf_n >= 8 && own_str_total >= END_LATE_ODDS * vis_foe_str {
+            self.all_out = true;
+        }
         if self.all_out {
             // 总攻：师下总攻令，各营（守哨位的营、预备营、侦察营、休整营）指挥自己的步兵连一起打
             // 守备营不跟着总攻（迷雾下看不到的敌人会来偷大本营，实测出动守备营对 Hermes 1 胜 11 负）
@@ -1734,14 +1763,14 @@ impl Ai {
             for f in (10usize..22).chain([8usize, 6, 7, 22]) {
                 for c in orders.leaf(f).cos(&self.org, &own_idx) {
                     let u = &w.units[c.i()];
-                    let ok = u.strength > 0.0 && u.kind == UnitKind::Infantry && (f >= 10 && f < 22 && slot_ids.contains(&u.id) || f < 10 || f == 22);
+                    let ok = u.strength > 0.0 && foot(u.kind) && (f >= 10 && f < 22 && slot_ids.contains(&u.id) || f < 10 || f == 22);
                     if ok {
                         squad.push(c);
                     }
                 }
             }
             if END_GUARD && squad.len() < 6 {
-                let mut gd: Vec<Co> = orders.leaf(1).cos(&self.org, &own_idx).into_iter().filter(|c| w.units[c.i()].kind == UnitKind::Infantry && w.units[c.i()].strength > 0.0).collect();
+                let mut gd: Vec<Co> = orders.leaf(1).cos(&self.org, &own_idx).into_iter().filter(|c| foot(w.units[c.i()].kind) && w.units[c.i()].strength > 0.0).collect();
                 gd.sort_by_key(|c| (hex_distance(w.units[c.i()].pos, my_hq), c.i()));
                 squad.extend(gd.into_iter().skip(3));
             }
@@ -2080,7 +2109,7 @@ impl Ai {
                 let mut cand: Vec<(i32, Co)> = l
                     .cos(&self.org, &own_idx)
                     .into_iter()
-                    .filter(|c| !decided[c.i()] && w.units[c.i()].strength > 0.0 && w.units[c.i()].kind == UnitKind::Infantry)
+                    .filter(|c| !decided[c.i()] && w.units[c.i()].strength > 0.0 && foot(w.units[c.i()].kind))
                     .map(|c| (hex_distance(w.units[c.i()].pos, bp), c))
                     .collect();
                 cand.sort_by_key(|(d, _)| *d);
@@ -2269,7 +2298,7 @@ impl Ai {
                 let mut sc: f64 = units.iter().map(|&k| w.units[k].strength.max(0.0)).sum();
                 let col = axial_to_offset(epos).0;
                 let line_d = (col - self.line_col) * fwd; // >0 在战线前（敌侧）
-                let inf_n = units.iter().filter(|&&k| w.units[k].kind == UnitKind::Infantry).count();
+                let inf_n = units.iter().filter(|&&k| foot(w.units[k].kind)).count();
                 let cluster = epos
                     .neighbors()
                     .into_iter()
@@ -2353,7 +2382,7 @@ impl Ai {
             let u = &w.units[gi];
             let inf_close = foe_cells.iter().any(|&ec| {
                 hex_distance(g.pos(ec), u.pos) <= 2
-                    && foe_units[&ec].iter().any(|&k| w.units[k].kind == UnitKind::Infantry)
+                    && foe_units[&ec].iter().any(|&k| foot(w.units[k].kind))
             });
             if inf_close {
                 let back = neighbors_for(u.pos, me)
@@ -2421,7 +2450,7 @@ impl Ai {
                 // 线前火力拦阻：贴线 1~3 格内的敌步兵堆（集结格）优先拦阻射击
                 let line_d = (axial_to_offset(epos).0 - self.line_col) * fwd;
                 if line_d >= 1 && line_d <= 3 {
-                    let inf_n = units.iter().filter(|&&k| w.units[k].kind == UnitKind::Infantry).count();
+                    let inf_n = units.iter().filter(|&&k| foot(w.units[k].kind)).count();
                     let cluster = epos
                         .neighbors()
                         .into_iter()
@@ -2661,7 +2690,7 @@ impl Ai {
                 let Some(id) = res
                     .iter()
                     .enumerate()
-                    .filter(|(_, id)| unit_of(id).is_some_and(|u| u.kind == UnitKind::Infantry))
+                    .filter(|(_, id)| unit_of(id).is_some_and(|u| foot(u.kind)))
                     .min_by_key(|(k, id)| (unit_of(id).map(|u| hex_distance(u.pos, center)).unwrap_or(999), *k))
                     .map(|(_, id)| id.clone())
                 else {
@@ -2674,7 +2703,7 @@ impl Ai {
         while self.org.members(24).len() < STRIKE_N && !(WAVE && self.posture == 1) && !(LEDGER && self.led_pause > 0 && self.posture == 1) {
             let res = self.org.members(8);
             let Some(id) = (0..res.len())
-                .filter(|&k| unit_of(&res[k]).is_some_and(|u| u.kind == UnitKind::Infantry))
+                .filter(|&k| unit_of(&res[k]).is_some_and(|u| foot(u.kind)))
                 .max_by(|&a, &b| {
                     let sa = unit_of(&res[a]).map(|u| u.strength).unwrap_or(0.0);
                     let sb = unit_of(&res[b]).map(|u| u.strength).unwrap_or(0.0);
@@ -2921,7 +2950,7 @@ impl Ai {
         let guns_secure = !my_guns.is_empty()
             && !my_guns.iter().any(|&i| {
                 foe_cells.iter().any(|&c| {
-                    hex_distance(g.pos(c), w.units[i].pos) <= 4 && foe_units[&c].iter().any(|&j| w.units[j].kind == UnitKind::Infantry)
+                    hex_distance(g.pos(c), w.units[i].pos) <= 4 && foe_units[&c].iter().any(|&j| foot(w.units[j].kind))
                 })
             });
         let mut taken: std::collections::HashSet<usize> = std::collections::HashSet::new();
@@ -2945,7 +2974,7 @@ impl Ai {
                 .filter_map(|id| own_idx.get(id.as_str()).copied())
                 .filter(|&i| {
                     let u = &w.units[i];
-                    u.kind == UnitKind::Infantry && u.strength >= SORTIE_MIN_RATIO * tpl(u.kind).max_strength && !taken.contains(&i)
+                    foot(u.kind) && u.strength >= SORTIE_MIN_RATIO * tpl(u.kind).max_strength && !taken.contains(&i)
                 })
                 .collect();
             if comps.is_empty() {
@@ -2983,12 +3012,13 @@ impl Ai {
                     targets.push(t);
                     for &j in &foe_units[&c] {
                         let e = &w.units[j];
-                        if e.kind == UnitKind::Infantry {
-                            foe_str += e.strength;
-                            inf_hit = true;
-                        } else {
-                            foe_str += 0.3 * e.strength;
+                        // 只有炮兵算「炮兵目标」；骑兵按步兵算；运输队不算威胁
+                        if e.kind == UnitKind::Artillery {
+                            foe_str += 0.3 * e.strength * supply_factor(e.supply, tpl(e.kind).max_supply);
                             art_hit = true;
+                        } else if foot(e.kind) {
+                            foe_str += e.strength * supply_factor(e.supply, tpl(e.kind).max_supply);
+                            inf_hit = true;
                         }
                     }
                 }
@@ -2999,9 +3029,9 @@ impl Ai {
             let own_str: f64 = w
                 .units
                 .iter()
-                .filter(|u| u.faction != w.units[comps[0]].faction.enemy() && u.strength > 0.0 && u.kind == UnitKind::Infantry)
+                .filter(|u| u.faction != w.units[comps[0]].faction.enemy() && u.strength > 0.0 && foot(u.kind))
                 .filter(|u| hex_distance(u.pos, center) <= radius)
-                .map(|u| u.strength)
+                .map(eff)
                 .sum();
             // 炮兵稳固（我方炮 4 格内没敌步兵）且附近有正挨我方炮击的敌格 → 每营派 1~2 个连去收拾
             let shelled: Vec<Axial> = if guns_secure {
@@ -3117,7 +3147,7 @@ impl Ai {
                         continue;
                     }
                     if let Some(&i) = own_idx.get(id.as_str()) {
-                        if w.units[i].kind == UnitKind::Infantry && !taken.contains(&i) {
+                        if foot(w.units[i].kind) && !taken.contains(&i) {
                             comps.push((i, b));
                         }
                     }
@@ -3213,7 +3243,7 @@ impl Ai {
     fn dissolve_small(&mut self, w: &World, own_idx: &HashMap<&str, usize>, tick: i32) {
         loop {
             let inf_alive = |b: usize| {
-                self.org.members(b).iter().filter(|id| own_idx.get(id.as_str()).is_some_and(|&i| w.units[i].kind == UnitKind::Infantry)).count()
+                self.org.members(b).iter().filter(|id| own_idx.get(id.as_str()).is_some_and(|&i| foot(w.units[i].kind))).count()
             };
             let active: Vec<usize> = (10usize..22).filter(|&i| self.forms.get(i).is_some_and(|f| !f.dissolved)).collect();
             if active.len() <= 1 {

@@ -18,6 +18,10 @@
 //!    （清格后活着的攻方全部挤进那一格，一摞四五个连挨炮）。
 //! 4. 进攻门槛 1.75 → 1.5（续打 1.45 → 1.25）；炮兵打敌炮的权重 5.2 → 12；
 //!    开局留在大本营附近的炮从五分之一减到十分之一；大本营 13 格内敌格的优先级 ×1.6（两翼同时偷家时回援更坚决）。
+//!
+//! 第七轮（2026-12-29，Hermes Agent · deepseek-v4.1-flash）只做新规则适配，打法不变：
+//! 运输队/溃退的连交给引擎（不进 infantry/guns、不算威胁）、骑兵当快步兵（只有 `== Artillery` 才是炮兵）、
+//! 组织度低于上限 30% 的连退下去休整、补给系数乘进交换比与炮击价值、残局（剩不到 400 回合且兵力占优）压上去收尾。
 
 use crate::engine::*;
 use std::cmp::Reverse;
@@ -222,6 +226,11 @@ fn ratio(u: &Unit) -> f64 {
     (u.strength / tpl(u.kind).max_strength).max(0.25)
 }
 
+/// 组织度低于上限 30% 的连发不起近战（引擎会取消进攻命令）：不派它进攻，让它退下来休整。
+fn can_assault(u: &Unit) -> bool {
+    u.morale >= ORG_ATTACK_MIN_FRAC * tpl(u.kind).max_morale
+}
+
 fn trench(u: &Unit, dug: &[i32; 6], from: Axial) -> i32 {
     if u.entrench > 0 {
         hex_dir_toward(u.pos, from).map_or(0, |d| trench_from(dug, d))
@@ -263,20 +272,31 @@ impl<'a> Front<'a> {
         for (i, u) in w.units.iter().enumerate().filter(|(_, u)| u.strength > 0.0) {
             let c = f.location[i];
             if u.faction == me {
+                // 运输队由引擎调度（不给命令、不算堆叠）；溃退中的连也不听指挥。
+                if !is_combat(u.kind) {
+                    continue;
+                }
                 f.cells[c].friends += 1;
-                if u.kind == UnitKind::Infantry {
-                    f.infantry.push(i);
-                } else {
-                    f.guns.push(i);
+                if w.is_routing(&u.id) {
+                    continue;
+                }
+                // 骑兵当快步兵用：能近战、能直射，不能炮击。
+                match u.kind {
+                    UnitKind::Infantry | UnitKind::Cavalry => f.infantry.push(i),
+                    UnitKind::Artillery => f.guns.push(i),
+                    UnitKind::Transport => {}
                 }
             } else {
                 if f.cells[c].foes.is_empty() {
                     f.hostile.push(c);
                 }
                 f.cells[c].foes.push(i);
+                // 敌方运输队、溃退中的连不是威胁，只当顺手能打掉的目标。
                 if u.kind == UnitKind::Artillery {
-                    f.cells[c].enemy_guns += ratio(u);
-                } else {
+                    if !w.is_routing(&u.id) {
+                        f.cells[c].enemy_guns += ratio(u);
+                    }
+                } else if is_combat(u.kind) && !w.is_routing(&u.id) {
                     f.cells[c].enemy_inf += ratio(u);
                     if u.deployed() {
                         for &n in board.neighbors[c].iter().flatten() {
@@ -515,7 +535,10 @@ impl<'a> Front<'a> {
             directions[dir] = true;
         }
         let flank = 0.8 + 0.2 * directions.into_iter().filter(|&d| d).count() as f64;
-        let alive = defenders.iter().filter(|&&j| remaining(j) > 0.0).count();
+        let alive = defenders
+            .iter()
+            .filter(|&&j| remaining(j) > 0.0 && is_combat(self.w.units[j].kind))
+            .count();
         let suppression = if self.shot_count[target] > 0 {
             SUPPRESSED_RETURN_FIRE
         } else {
@@ -529,17 +552,30 @@ impl<'a> Front<'a> {
         let mut received = 0.0;
         for &i in units {
             let u = &self.w.units[i];
-            let atk = INFANTRY.attack
+            // 补给低于一半攻击打折：估算交换比时乘进去，否则会高估远处缺弹的连。
+            let atk = tpl(u.kind).attack
                 * ratio(u)
+                * supply_factor(u.supply, tpl(u.kind).max_supply)
                 * stack_attack_efficiency(self.cells[self.location[i]].friends);
             dealt += damage(atk * flank, defense) * entrench_factor(trench(enemy, &dug, u.pos));
-            let own_defense = INFANTRY.defense * ratio(u);
+            let own_defense = tpl(u.kind).defense * ratio(u);
             for &j in defenders {
-                if remaining(j) > 0.0 {
-                    let t = tpl(self.w.units[j].kind);
-                    let atk = t.attack * (remaining(j) / t.max_strength).max(0.25);
-                    received += damage(atk * counter_factor, own_defense);
+                if remaining(j) <= 0.0 || !is_combat(self.w.units[j].kind) {
+                    continue;
                 }
+                let d = &self.w.units[j];
+                let t = tpl(d.kind);
+                // 溃退中的连反击减半（挨打的烂摊子，不指望它顶住）。
+                let rout = if self.w.is_routing(&d.id) {
+                    ROUT_RETURN_FIRE
+                } else {
+                    1.0
+                };
+                let atk = t.attack
+                    * (remaining(j) / t.max_strength).max(0.25)
+                    * supply_factor(d.supply, t.max_supply)
+                    * rout;
+                received += damage(atk * counter_factor, own_defense);
             }
         }
         (dealt, received * ATTACKER_LOSS_FACTOR / units.len() as f64)
@@ -558,7 +594,13 @@ impl Ai {
         let mut infantry: Vec<_> = w
             .units
             .iter()
-            .filter(|u| u.faction == me && u.kind == UnitKind::Infantry && u.strength > 0.0)
+            .filter(|u| {
+                u.faction == me
+                    && is_combat(u.kind)
+                    && u.kind != UnitKind::Artillery
+                    && u.strength > 0.0
+                    && !w.is_routing(&u.id)
+            })
             .collect();
         infantry.sort_by_key(|u| hex_distance(u.pos, board.positions[board.home]));
         let guard = if infantry.len() >= 35 { 3 } else { 1 };
@@ -636,6 +678,8 @@ impl Ai {
         let home = f.board.home;
         let objective = f.board.objective;
         let breach = f.hostile.iter().any(|&c| f.board.distance(home, c) <= 3);
+        // 残局收尾：单局上限 7 天（2688 回合），明显占优却守着不动会打成平局。
+        let finish = Self::is_endgame(w, me) && !breach;
         let regroup = self.goals.is_empty() || w.tick % 4 == 0 || breach;
         if regroup {
             f.mark_vision();
@@ -728,17 +772,24 @@ impl Ai {
             if self.guard.contains(&u.id) && f.cells[home].foes.is_empty() {
                 locked[i] = true;
                 f.go(i, home);
-            } else if occupiers.contains(&i) {
+            } else if !can_assault(u) && f.cells[c].enemy_near > 0.0 {
+                // 组织度打残的连发不起近战：退到附近安静的一格休整，别派上去送。
+                locked[i] = true;
+                let rest = Self::rest_cell(&f, i);
+                f.go(i, rest);
+            } else if occupiers.contains(&i) && !finish {
                 locked[i] = true;
                 f.reserve_step(i, c);
             } else if keep_watch
                 && !in_danger
+                && !finish
                 && let Some(&(_, post)) = self.sentries.iter().find(|(id, _)| *id == u.id)
                 && f.cells[post].enemy_near < 0.65
             {
                 locked[i] = true;
                 f.go(i, post);
             } else if !in_danger
+                && !finish
                 && w.tick < 320
                 && f.infantry.len() >= 24
                 && let Some(&(_, post)) = self.reserve.iter().find(|(id, _)| *id == u.id)
@@ -750,14 +801,14 @@ impl Ai {
         }
 
         if regroup {
-            Self::infantry_goals(&f, &locked, rear, &self.contacts, &mut self.goals);
+            Self::infantry_goals(&f, &locked, rear, finish, &self.contacts, &mut self.goals);
             Self::gun_goals(&f, rear, &self.contacts, &mut self.goals);
         }
         Self::fire(&mut f, &locked, &self.goals, &mut out);
         // 正在挨近战的己方连：贴着敌军、上回合掉了兵力
         let pressed: Vec<bool> = (0..w.units.len()).map(|i| {
             let u = &w.units[i];
-            u.faction == me && u.kind == UnitKind::Infantry && u.strength > 0.0
+            u.faction == me && is_combat(u.kind) && u.kind != UnitKind::Artillery && u.strength > 0.0
                 && self.prev_str.get(&u.id).is_some_and(|&p| p - u.strength > 0.2)
                 && f.board.neighbors[f.location[i]].iter().flatten().any(|&n| !f.cells[n].foes.is_empty())
         }).collect();
@@ -782,10 +833,49 @@ impl Ai {
         out
     }
 
+    /// 残局收尾判定：单局上限 7 天（2688 回合）。还剩不到 400 回合又兵力明显占优时，别再守着不动，
+    /// 全军压上去收尾（搜残敌、占敌方大本营守满 96 回合），否则只能打成平局。
+    fn is_endgame(w: &World, me: Faction) -> bool {
+        if w.tick < MATCH_MAX_TICKS - 400 {
+            return false;
+        }
+        let mut ours = 0.0;
+        let mut theirs = 0.0;
+        for u in w.units.iter().filter(|u| u.strength > 0.0 && is_combat(u.kind)) {
+            if u.faction == me {
+                ours += u.strength;
+            } else {
+                theirs += u.strength;
+            }
+        }
+        ours > theirs * 1.2
+    }
+
+    /// 休整格：附近没有敌军、靠后（离自己大本营更近）、不太远的一格；找不到就回大本营。
+    fn rest_cell(f: &Front<'_>, i: usize) -> usize {
+        let b = f.board;
+        let c = f.location[i];
+        let mut best = None;
+        let mut best_score = f64::INFINITY;
+        b.disk(c, 6, |n, _| {
+            if !f.cells[n].foes.is_empty() || f.cells[n].enemy_near > 0.0 || n == b.home {
+                return;
+            }
+            let score = f64::from(b.distance(c, n))
+                + 0.45 * f64::from(b.depth[n] - b.depth[b.home]);
+            if score < best_score {
+                best_score = score;
+                best = Some(n);
+            }
+        });
+        best.unwrap_or(b.home)
+    }
+
     fn infantry_goals(
         f: &Front<'_>,
         locked: &[bool],
         rear: f64,
+        finish: bool,
         contacts: &HashMap<String, Contact>,
         goals: &mut HashMap<String, usize>,
     ) {
@@ -928,10 +1018,12 @@ impl Ai {
             }
         } else {
             let hq_threat = f.hostile.iter().any(|&c| b.distance(c, b.home) <= 11);
-            if f.cells[b.objective].foes.is_empty() && !hq_threat {
+            if f.cells[b.objective].foes.is_empty() && (!hq_threat || finish) {
                 let grab = if f.cells[b.objective].seen { 23.0 } else { 8.0 };
                 for _ in 0..if f.cells[b.objective].friends > 0 {
                     1
+                } else if finish {
+                    8
                 } else {
                     4
                 } {
@@ -1000,8 +1092,12 @@ impl Ai {
                 };
                 slots.extend(approach.into_iter().take(n));
             }
-            let advance =
-                (median_depth + if f.w.tick >= 480 { 15 } else { 9 }).min(b.depth[b.objective]);
+            // 残局收尾时不再按中位数推进，直接压到敌方大本营那一列（搜残敌、准备占家）。
+            let advance = if finish {
+                b.depth[b.objective]
+            } else {
+                (median_depth + if f.w.tick >= 480 { 15 } else { 9 }).min(b.depth[b.objective])
+            };
             for r in (1..b.rows - 1).step_by(2) {
                 for depth in [advance, advance - 3, advance - 6, advance - 9] {
                     let n = b.at(depth, r);
@@ -1252,7 +1348,10 @@ impl Ai {
             let u = &f.w.units[i];
             let goal = goals.get(&u.id).copied().unwrap_or(c);
             let atk =
-                ARTILLERY.attack * ratio(u).max(0.30) * stack_attack_efficiency(f.cells[c].friends);
+                ARTILLERY.attack
+                    * ratio(u).max(0.30)
+                    * supply_factor(u.supply, ARTILLERY.max_supply)
+                    * stack_attack_efficiency(f.cells[c].friends);
             let mut target = None;
             let mut best = 0.0;
             for &n in &f.hostile {
@@ -1317,7 +1416,11 @@ impl Ai {
             for &i in &f.infantry {
                 // 正在挨打的连发不起新的进攻（命令会被引擎取消），只有上回合就在打这一格的照常
                 let stuck = pressed[i] && f.w.units[i].path.first() != Some(&f.board.positions[c]);
-                if !locked[i] && !stuck && f.board.distance(c, f.location[i]) == 1 {
+                if !locked[i]
+                    && !stuck
+                    && can_assault(&f.w.units[i])
+                    && f.board.distance(c, f.location[i]) == 1
+                {
                     adjacent[k].push(i);
                 }
             }
@@ -1343,8 +1446,11 @@ impl Ai {
             let mut weakest = f64::INFINITY;
             for &j in &foe.foes {
                 let left = (f.w.units[j].strength - f.damage[j]).max(0.0);
-                strength += left;
                 weakest = weakest.min(left);
+                // 敌方运输队不是威胁也不算防线：打光要按战斗单位算。
+                if is_combat(f.w.units[j].kind) {
+                    strength += left;
+                }
             }
             let committed = adjacent[k]
                 .iter()
