@@ -1331,6 +1331,62 @@ const APP_JS: &str = include_str!("../../web/admin/dist/app.js");
 const RULES_HTML: &str = include_str!("../../web/admin/rules.html");
 const RULES_MD: &str = include_str!("../../docs/rules.md");
 
+/// 网页版文档：(仓库内路径, 网址, 原文)。网址打开是同一个渲染页 rules.html，网址 + ".md" 是原文；
+/// 页面从 /docs/index.json 拿到这张表，把文档之间的相对链接换成站内地址（不跳 GitHub）。
+const DOCS: &[(&str, &str, &str)] = &[
+    ("docs/rules.md", "/rules", RULES_MD),
+    ("docs/README.md", "/docs", include_str!("../../docs/README.md")),
+    ("docs/map-and-movement.md", "/docs/map-and-movement", include_str!("../../docs/map-and-movement.md")),
+    ("docs/units-and-templates.md", "/docs/units-and-templates", include_str!("../../docs/units-and-templates.md")),
+    ("docs/combat-and-stacking.md", "/docs/combat-and-stacking", include_str!("../../docs/combat-and-stacking.md")),
+    ("docs/ai-opponent.md", "/docs/ai-opponent", include_str!("../../docs/ai-opponent.md")),
+    ("docs/architecture-and-storage.md", "/docs/architecture-and-storage", include_str!("../../docs/architecture-and-storage.md")),
+    ("docs/protocol.md", "/docs/protocol", include_str!("../../docs/protocol.md")),
+    ("docs/server.md", "/docs/server", include_str!("../../docs/server.md")),
+    ("docs/replay.md", "/docs/replay", include_str!("../../docs/replay.md")),
+    ("rust/src/ai/README.md", "/docs/ai", include_str!("ai/README.md")),
+    ("rust/src/ai/ai-claude/README.md", "/docs/ai/ai-claude", include_str!("ai/ai-claude/README.md")),
+    ("rust/src/ai/ai-gpt/README.md", "/docs/ai/ai-gpt", include_str!("ai/ai-gpt/README.md")),
+    ("rust/src/ai/ai-gemini/README.md", "/docs/ai/ai-gemini", include_str!("ai/ai-gemini/README.md")),
+    ("rust/src/ai/ai-hermes/README.md", "/docs/ai/ai-hermes", include_str!("ai/ai-hermes/README.md")),
+    ("rust/src/ai/ai-指挥链/README.md", "/docs/ai/ai-指挥链", include_str!("ai/ai-指挥链/README.md")),
+    ("rust/src/ai/ai-炮台/README.md", "/docs/ai/ai-炮台", include_str!("ai/ai-炮台/README.md")),
+    ("rust/src/ai/ai-encircle/README.md", "/docs/ai/ai-encircle", include_str!("ai/ai-encircle/README.md")),
+    ("rust/src/ai/ai-recon/README.md", "/docs/ai/ai-recon", include_str!("ai/ai-recon/README.md")),
+    ("rust/src/ai/ai-doctrines/README.md", "/docs/ai/ai-doctrines", include_str!("ai/ai-doctrines/README.md")),
+];
+
+/// 文档目录：[{path, url, title}]，title 取原文第一个一级标题。
+fn docs_index_json() -> Vec<u8> {
+    let items: Vec<serde_json::Value> = DOCS
+        .iter()
+        .map(|(path, url, md)| {
+            let title = md.lines().find_map(|l| l.strip_prefix("# ")).unwrap_or(path).trim();
+            serde_json::json!({ "path": path, "url": url, "title": title })
+        })
+        .collect();
+    serde_json::to_vec(&items).unwrap_or_default()
+}
+
+/// 网址里的 %XX 解码（中文文件夹名），解不出来就原样返回。
+fn percent_decode(p: &str) -> String {
+    let b = p.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Some(v) = std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| p.to_string())
+}
+
 fn base64(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
@@ -1403,6 +1459,19 @@ fn serve_http(s: &Shared, mut stream: TcpStream, expected_auth: Option<&str>) ->
         "/app.js" => respond(&mut stream, "200 OK", "application/javascript; charset=utf-8", "", APP_JS.as_bytes()),
         "/rules" | "/rules.html" => respond(&mut stream, "200 OK", "text/html; charset=utf-8", "", RULES_HTML.as_bytes()),
         "/rules.md" => respond(&mut stream, "200 OK", "text/markdown; charset=utf-8", "", RULES_MD.as_bytes()),
+        "/docs/index.json" => respond(&mut stream, "200 OK", "application/json; charset=utf-8", "", &docs_index_json()),
+        p if p.starts_with("/docs") => {
+            let p = percent_decode(p);
+            let p = p.trim_end_matches('/');
+            let p = p.strip_suffix(".html").unwrap_or(p);
+            if let Some((_, _, md)) = DOCS.iter().find(|(_, url, _)| p.strip_suffix(".md") == Some(url)) {
+                respond(&mut stream, "200 OK", "text/markdown; charset=utf-8", "", md.as_bytes())
+            } else if DOCS.iter().any(|(_, url, _)| *url == p) || p == "/docs/rules" {
+                respond(&mut stream, "200 OK", "text/html; charset=utf-8", "", RULES_HTML.as_bytes())
+            } else {
+                respond(&mut stream, "404 Not Found", "text/plain; charset=utf-8", "", "没有这篇文档".as_bytes())
+            }
+        }
         "/api/status" => respond(&mut stream, "200 OK", "application/json; charset=utf-8", "", &status_json(s, since)),
         "/healthz" => respond(&mut stream, "200 OK", "text/plain", "", b"ok"),
         "/replays" | "/replays/" => {
