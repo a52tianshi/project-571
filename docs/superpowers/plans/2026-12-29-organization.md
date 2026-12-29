@@ -16,6 +16,8 @@
 
 ## Global Constraints
 
+> **刻度已改（见设计文档顶部说明）**：上限用 `tpl(kind).max_morale`（步兵 20、炮兵 10）/ `org_max(kind)`，伤害 1:1，门槛与恢复按 `*_FRAC` 比例。Task 3 起凡是写 `ORG_MAX` 的地方，改用 `org_max(kind)`。
+
 - 不改任何旧 AI（`rust/src/ai/**` 一行不动）；不给 `Unit` 加字段、不改字段名。
 - 没有开关：组织度永远生效。
 - 常量（`rust/src/engine.rs`，全部 `pub const`）：

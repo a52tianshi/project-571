@@ -248,7 +248,8 @@ pub const INFANTRY: UnitTemplate = UnitTemplate {
     name: "普通步兵",
     icon: "inf",
     max_strength: 100.0,
-    max_morale: 100.0,
+    max_morale: 20.0, // 组织度上限：兵力上限的 1/5
+
     attack: 18.0,
     defense: 24.0,
     range: 2, // 约 1 km：2 格距离可火力压制，相邻格仍为近战
@@ -259,7 +260,7 @@ pub const ARTILLERY: UnitTemplate = UnitTemplate {
     name: "普通炮兵",
     icon: "art",
     max_strength: 20.0, // 由 60 下调
-    max_morale: 100.0,
+    max_morale: 10.0, // 组织度上限
     attack: 10.0, // 由 16 下调：炮兵主要用来压制、拆工事，歼灭靠步兵冲锋
     defense: 10.0,
     range: 10, // 约 5 km（1 格约 0.5 km）
@@ -353,16 +354,19 @@ pub const SUPPRESSED_RETURN_FIRE: f64 = 0.5;
 /// 打到进攻方折损一半时累计战损比约 1.5 : 1（兵力相等时每回合 1.37 : 1，进攻方越打越弱、比例逐渐上升）。
 pub const ATTACKER_LOSS_FACTOR: f64 = 1.37;
 
-/// 组织度（钢铁雄心式，存在 `Unit::morale` 里）：满值。
-pub const ORG_MAX: f64 = 100.0;
-/// 每实际掉 1 点兵力，同时掉这么多点组织度（炮击、直射、近战一样）。
-pub const ORG_DMG_RATIO: f64 = 5.0;
-/// 本回合没挨打：停着每回合恢复这么多组织度，行军中减半。
-pub const ORG_REGAIN: f64 = 1.5;
-/// 组织度低于它不能发起近战进攻。
-pub const ORG_ATTACK_MIN: f64 = 30.0;
-/// 溃退的连组织度回到它以上、附近没有敌军就归队。
-pub const ORG_RALLY: f64 = 30.0;
+// 组织度（钢铁雄心式）：存在 `Unit::morale` 里，上限是兵种模板的 `max_morale`（步兵 20、炮兵 10）。
+// 掉多少兵力就扣多少组织度（炮击、直射、近战一样）。下面三个都按各自上限的比例算。
+/// 本回合没挨打：停着每回合恢复上限的这么多，行军中减半（步兵 0.3）。
+pub const ORG_REGAIN_FRAC: f64 = 0.015;
+/// 组织度低于上限的这么多不能发起近战进攻（步兵 6）。
+pub const ORG_ATTACK_MIN_FRAC: f64 = 0.3;
+/// 溃退的连组织度回到上限的这么多以上、附近没有敌军就归队（步兵 6）。
+pub const ORG_RALLY_FRAC: f64 = 0.3;
+
+/// 这个兵种的组织度上限。
+pub fn org_max(kind: UnitKind) -> f64 {
+    tpl(kind).max_morale
+}
 /// 溃退的连挨近战时的反击系数。
 pub const ROUT_RETURN_FIRE: f64 = 0.5;
 /// 溃退要撤到这么多格内没有敌军的地方。
@@ -1898,7 +1902,7 @@ impl World {
             }
             let d = &dists[if self.units[i].faction == Faction::Blue { 0 } else { 1 }];
             let c = grid_cell(self.units[i].pos, self.cols, self.rows);
-            if self.units[i].morale >= ORG_RALLY && c >= 0 && d[c as usize] > ROUT_SAFE {
+            if self.units[i].morale >= org_max(self.units[i].kind) * ORG_RALLY_FRAC && c >= 0 && d[c as usize] > ROUT_SAFE {
                 let id = self.units[i].id.clone();
                 self.routing.remove(&id);
                 let u = &mut self.units[i];
@@ -1912,18 +1916,19 @@ impl World {
         out
     }
 
-    /// 组织度：本回合实际掉了多少兵力，就掉 ORG_DMG_RATIO 倍的组织度；没挨打就恢复（行军中减半）。
+    /// 组织度：本回合实际掉了多少兵力，就扣多少组织度；没挨打就恢复（行军中减半）。
     fn apply_org(&mut self, before: &[f64]) {
         for (u, &b) in self.units.iter_mut().zip(before.iter()) {
             if u.strength <= 0.0 {
                 continue;
             }
             let loss = b - u.strength;
+            let cap = org_max(u.kind);
             if loss > 0.0 {
-                u.morale = f64::max(0.0, u.morale - loss * ORG_DMG_RATIO);
-            } else {
-                let regain = if u.path.is_empty() { ORG_REGAIN } else { ORG_REGAIN / 2.0 };
-                u.morale = f64::min(ORG_MAX, u.morale + regain);
+                u.morale = f64::max(0.0, u.morale - loss);
+            } else if u.morale < cap {
+                let regain = cap * ORG_REGAIN_FRAC * if u.path.is_empty() { 1.0 } else { 0.5 };
+                u.morale = f64::min(cap, u.morale + regain);
             }
         }
     }
@@ -2294,7 +2299,7 @@ impl World {
         for i in 0..self.units.len() {
             let u = &self.units[i];
             // 组织度太低：不能发起（或继续）近战进攻
-            if u.strength <= 0.0 || u.path.is_empty() || u.morale < ORG_ATTACK_MIN || self.routing.contains(&u.id) {
+            if u.strength <= 0.0 || u.path.is_empty() || u.morale < org_max(u.kind) * ORG_ATTACK_MIN_FRAC || self.routing.contains(&u.id) {
                 continue;
             }
             let next = u.path[0];

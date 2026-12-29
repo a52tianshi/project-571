@@ -2,7 +2,7 @@
 use project571_rs::engine::*;
 
 fn unit(id: &str, faction: Faction, pos: Axial) -> Unit {
-    Unit { id: id.into(), name: id.into(), faction, kind: UnitKind::Infantry, pos, strength: 100.0, morale: 100.0, path: vec![], bombard_target: None, move_progress: 0, move_required: 0, attack_penalty: 1.0, entrench: 0, dug_ticks: 0, still: 0 }
+    Unit { id: id.into(), name: id.into(), faction, kind: UnitKind::Infantry, pos, strength: 100.0, morale: INFANTRY.max_morale, path: vec![], bombard_target: None, move_progress: 0, move_required: 0, attack_penalty: 1.0, entrench: 0, dug_ticks: 0, still: 0 }
 }
 
 /// 远离对方的两个连（防止一方没兵直接判负）
@@ -26,15 +26,24 @@ fn attack(w: &mut World, f: Faction, id: &str, to: Axial) {
     assert!(w.apply_orders(f, &[Order { unit: id.into(), path: Some(vec![to]), ..Default::default() }]).is_empty());
 }
 
+/// 掉多少兵力就扣多少组织度
 fn org_matches_loss(u: &Unit) {
-    let lost_org = 100.0 - u.morale;
+    let lost_org = tpl(u.kind).max_morale - u.morale;
     let lost_str = tpl(u.kind).max_strength - u.strength;
     assert!(lost_str > 0.0, "{} 没挨打", u.id);
-    assert!((lost_org - ORG_DMG_RATIO * lost_str).abs() < 1e-9, "{}：掉兵力 {} 掉组织度 {}", u.id, lost_str, lost_org);
+    assert!((lost_org - lost_str).abs() < 1e-9, "{}：掉兵力 {} 掉组织度 {}", u.id, lost_str, lost_org);
 }
 
 #[test]
-fn org_drops_five_times_strength_loss() {
+fn org_caps_are_one_fifth_and_half() {
+    assert_eq!(INFANTRY.max_morale, 20.0);
+    assert_eq!(ARTILLERY.max_morale, 10.0);
+    let w = World::new_battle(GameMode::Pve, Doctrine::Spearhead, Doctrine::Spearhead);
+    assert!(w.units.iter().all(|u| u.morale == tpl(u.kind).max_morale));
+}
+
+#[test]
+fn org_drops_as_much_as_strength() {
     let mut w = duel();
     let (a, d) = (offset_to_axial(40, 30), offset_to_axial(41, 30));
     w.units.push(unit("b", Faction::Blue, a));
@@ -53,6 +62,7 @@ fn bombarded_unit_loses_org_too() {
     let mut gun = unit("g", Faction::Red, offset_to_axial(45, 30));
     gun.kind = UnitKind::Artillery;
     gun.strength = ARTILLERY.max_strength;
+    gun.morale = ARTILLERY.max_morale;
     w.units.push(gun);
     assert!(w.apply_orders(Faction::Red, &[Order { unit: "g".into(), bombard: Some(b), ..Default::default() }]).is_empty());
     w.advance();
@@ -64,15 +74,16 @@ fn org_recovers_when_idle_and_half_when_marching() {
     let mut w = duel();
     w.units.push(unit("still", Faction::Blue, offset_to_axial(10, 10)));
     w.units.push(unit("walk", Faction::Blue, offset_to_axial(10, 20)));
-    get_mut(&mut w, "still").morale = 50.0;
-    get_mut(&mut w, "walk").morale = 50.0;
+    get_mut(&mut w, "still").morale = 10.0;
+    get_mut(&mut w, "walk").morale = 10.0;
     assert!(w.apply_orders(Faction::Blue, &[Order { unit: "walk".into(), move_to: Some(offset_to_axial(10, 40)), ..Default::default() }]).is_empty());
     w.advance();
-    assert!((get(&w, "still").unwrap().morale - (50.0 + ORG_REGAIN)).abs() < 1e-9);
-    assert!((get(&w, "walk").unwrap().morale - (50.0 + ORG_REGAIN / 2.0)).abs() < 1e-9);
-    get_mut(&mut w, "still").morale = 99.5;
+    // 步兵：每回合恢复上限的 1.5% = 0.3，行军中减半
+    assert!((get(&w, "still").unwrap().morale - 10.3).abs() < 1e-9);
+    assert!((get(&w, "walk").unwrap().morale - 10.15).abs() < 1e-9);
+    get_mut(&mut w, "still").morale = 19.9;
     w.advance();
-    assert_eq!(get(&w, "still").unwrap().morale, ORG_MAX);
+    assert_eq!(get(&w, "still").unwrap().morale, 20.0);
 }
 
 #[test]
@@ -81,20 +92,20 @@ fn low_org_cannot_start_attack() {
     let (a, d) = (offset_to_axial(40, 30), offset_to_axial(41, 30));
     w.units.push(unit("b", Faction::Blue, a));
     w.units.push(unit("r", Faction::Red, d));
-    get_mut(&mut w, "b").morale = ORG_ATTACK_MIN - 1.0;
+    get_mut(&mut w, "b").morale = 5.9; // 步兵门槛：上限 20 的 30% = 6
     attack(&mut w, Faction::Blue, "b", d);
     w.advance();
     assert_eq!(get(&w, "r").unwrap().strength, 100.0);
     assert_eq!(get(&w, "b").unwrap().pos, a);
 }
 
-/// 蓝 b 组织度只剩 1，被相邻红 r 进攻：这回合就溃退
+/// 蓝 b 组织度只剩 0.2，被相邻红 r 进攻：这回合就溃退
 fn broken_b() -> (World, Axial, Axial) {
     let mut w = duel();
     let (a, d) = (offset_to_axial(40, 30), offset_to_axial(41, 30));
     w.units.push(unit("b", Faction::Blue, a));
     w.units.push(unit("r", Faction::Red, d));
-    get_mut(&mut w, "b").morale = 1.0;
+    get_mut(&mut w, "b").morale = 0.2;
     attack(&mut w, Faction::Red, "r", a);
     w.advance();
     (w, a, d)
@@ -124,7 +135,7 @@ fn routing_unit_moves_even_when_attacked() {
         if let (Some(b), Some(r)) = (get(&w, "b"), get(&w, "r")) {
             if hex_distance(b.pos, r.pos) == 1 {
                 let to = b.pos;
-                get_mut(&mut w, "r").morale = ORG_MAX;
+                get_mut(&mut w, "r").morale = INFANTRY.max_morale;
                 attack(&mut w, Faction::Red, "r", to);
             }
         }
@@ -156,7 +167,7 @@ fn encircled_routing_unit_surrenders() {
     let mut w = duel();
     let c = offset_to_axial(40, 30);
     w.units.push(unit("b", Faction::Blue, c));
-    get_mut(&mut w, "b").morale = 1.0;
+    get_mut(&mut w, "b").morale = 0.2;
     for (k, n) in c.neighbors().iter().enumerate() {
         w.units.push(unit(&format!("r{k}"), Faction::Red, *n));
     }
@@ -173,8 +184,8 @@ fn rallies_when_safe() {
     let mut w = duel();
     w.units.push(unit("c1", Faction::Blue, offset_to_axial(10, 10)));
     w.units.push(unit("c2", Faction::Blue, offset_to_axial(10, 20)));
-    get_mut(&mut w, "c1").morale = ORG_RALLY;
-    get_mut(&mut w, "c2").morale = ORG_RALLY - 1.0;
+    get_mut(&mut w, "c1").morale = 6.0; // 归队门槛：上限 20 的 30%
+    get_mut(&mut w, "c2").morale = 5.9;
     w.routing.insert("c1".into());
     w.routing.insert("c2".into());
     w.advance();
@@ -190,7 +201,7 @@ fn destroyed_unit_is_not_counted_as_rout() {
     w.units.push(unit("b", Faction::Blue, a));
     w.units.push(unit("r", Faction::Red, d));
     get_mut(&mut w, "b").strength = 0.1;
-    get_mut(&mut w, "b").morale = 1.0;
+    get_mut(&mut w, "b").morale = 0.2;
     attack(&mut w, Faction::Red, "r", a);
     w.advance();
     assert!(get(&w, "b").is_none());
@@ -205,7 +216,7 @@ fn rout_at_map_edge_does_not_panic() {
     let (a, d) = (offset_to_axial(0, 0), offset_to_axial(1, 0));
     w.units.push(unit("b", Faction::Blue, a));
     w.units.push(unit("r", Faction::Red, d));
-    get_mut(&mut w, "b").morale = 1.0;
+    get_mut(&mut w, "b").morale = 0.2;
     attack(&mut w, Faction::Red, "r", a);
     for _ in 0..3 {
         w.advance();
