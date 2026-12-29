@@ -797,6 +797,12 @@ pub struct World {
     pub ai_external: bool,
     /// 上回合在近战里当进攻方的连（攻防方：已经先发起的进攻不受“挨打不能进攻”限制）
     pub attacking: HashSet<String>,
+    /// 组织度归零、正在溃退（由引擎接管、不听指挥）的连的 id。
+    pub routing: HashSet<String>,
+    /// 统计：每方溃退次数、投降连数、溃退那一刻的兵力之和（下标 0 = 蓝）。
+    pub routs: [i32; 2],
+    pub surrendered: [i32; 2],
+    pub rout_strength_sum: [f64; 2],
 
     blue_count: Vec<i32>,
     red_count: Vec<i32>,
@@ -1013,6 +1019,10 @@ impl World {
             disable_variance: false,
             ai_external: false,
             attacking: HashSet::new(),
+            routing: HashSet::new(),
+            routs: [0; 2],
+            surrendered: [0; 2],
+            rout_strength_sum: [0.0; 2],
             blue_count: Vec::new(),
             red_count: Vec::new(),
             blue_units: Vec::new(),
@@ -1561,6 +1571,10 @@ impl World {
             disable_variance: false,
             ai_external: false,
             attacking: HashSet::new(),
+            routing: HashSet::new(),
+            routs: [0; 2],
+            surrendered: [0; 2],
+            rout_strength_sum: [0.0; 2],
             blue_count: Vec::new(),
             red_count: Vec::new(),
             blue_units: Vec::new(),
@@ -1585,6 +1599,10 @@ impl World {
             };
             if self.units[i].faction != faction || self.units[i].strength <= 0.0 {
                 rejected.push(format!("{}：不是本方存活部队", o.unit));
+                continue;
+            }
+            if self.routing.contains(&o.unit) {
+                rejected.push(format!("{}：溃退中，不听指挥", o.unit));
                 continue;
             }
             if o.hold {
@@ -1709,6 +1727,7 @@ impl World {
             self.run_faction_ai(Faction::Red, self.red_ai);
         }
 
+        let mut surrendered_now = self.update_routing();
         self.check_ranged_standoff();
         let dig = self.plan_entrenchment();
         self.rebuild_occupancy();
@@ -1729,12 +1748,168 @@ impl World {
             .filter_map(|(u, _)| self.tile_idx(u.pos).map(|ti| (ti, u.faction == Faction::Blue)))
             .collect();
         self.apply_org(&before);
-        self.prune_destroyed_units(&mut engaged, &mut suppressed, &mut slowed);
+        surrendered_now.extend(self.start_routs());
+        self.prune_destroyed_units(&mut engaged, &mut suppressed, &mut slowed, &surrendered_now);
         self.dig_entrenchment(&dig, &fought);
         self.rebuild_occupancy();
         self.resolve_movement(&engaged, &suppressed, &slowed);
         self.rebuild_occupancy();
         self.check_victory();
+    }
+
+    pub fn is_routing(&self, id: &str) -> bool {
+        self.routing.contains(id)
+    }
+
+    /// 每格到 `f` 的最近敌军的距离（格数），封顶 ROUT_SAFE + 1。用引擎全知信息，不看迷雾。
+    fn enemy_distance_map(&self, f: Faction) -> Vec<i32> {
+        let cap = ROUT_SAFE + 1;
+        let mut dist = vec![cap; (self.cols * self.rows) as usize];
+        let mut queue: std::collections::VecDeque<Axial> = std::collections::VecDeque::new();
+        for u in self.units.iter().filter(|u| u.strength > 0.0 && u.faction == f.enemy()) {
+            let c = grid_cell(u.pos, self.cols, self.rows);
+            if c >= 0 && dist[c as usize] != 0 {
+                dist[c as usize] = 0;
+                queue.push_back(u.pos);
+            }
+        }
+        while let Some(p) = queue.pop_front() {
+            let d = dist[grid_cell(p, self.cols, self.rows) as usize];
+            if d + 1 >= cap {
+                continue;
+            }
+            for nb in p.neighbors() {
+                let c = grid_cell(nb, self.cols, self.rows);
+                if c >= 0 && dist[c as usize] > d + 1 {
+                    dist[c as usize] = d + 1;
+                    queue.push_back(nb);
+                }
+            }
+        }
+        dist
+    }
+
+    /// 溃退的撤退路线（不含起点）：广度优先，不进敌占格、不进挨着敌军的格（第一步除外），
+    /// 最多 ROUT_SEARCH 步，找第一个 ROUT_SAFE 格内没有敌军的格；同层取离己方大本营近的。
+    /// 已经安全返回空路线；搜不到（被围）返回 None。
+    fn rout_path(&self, i: usize, dist: &[i32]) -> Option<Vec<Axial>> {
+        let (start, faction) = (self.units[i].pos, self.units[i].faction);
+        let cell = |a: Axial| grid_cell(a, self.cols, self.rows);
+        let safe = |c: i32| dist[c as usize] > ROUT_SAFE;
+        let sc = cell(start);
+        if sc >= 0 && safe(sc) {
+            return Some(Vec::new());
+        }
+        let hq = headquarters(self.cols, self.rows, faction);
+        let mut prev: std::collections::HashMap<i32, Axial> = std::collections::HashMap::new();
+        prev.insert(sc, start);
+        let mut layer = vec![start];
+        for depth in 1..=ROUT_SEARCH {
+            let mut next = Vec::new();
+            for &p in &layer {
+                for nb in p.neighbors() {
+                    let c = cell(nb);
+                    if c < 0 || prev.contains_key(&c) || dist[c as usize] == 0 || (depth > 1 && dist[c as usize] <= 1) {
+                        continue;
+                    }
+                    prev.insert(c, p);
+                    next.push(nb);
+                }
+            }
+            if next.is_empty() {
+                return None;
+            }
+            if let Some(&goal) = next.iter().filter(|&&a| safe(cell(a))).min_by_key(|&&a| (hex_distance(a, hq), cell(a))) {
+                let mut path = vec![goal];
+                let mut cur = goal;
+                while let Some(&p) = prev.get(&cell(cur)) {
+                    if p == start {
+                        break;
+                    }
+                    path.push(p);
+                    cur = p;
+                }
+                path.reverse();
+                return Some(path);
+            }
+            layer = next;
+        }
+        None
+    }
+
+    /// 投降：兵力清零（随后按阵亡清点），计数。
+    fn give_up(&mut self, i: usize) -> String {
+        let side = if self.units[i].faction == Faction::Blue { 0 } else { 1 };
+        self.units[i].strength = 0.0;
+        self.surrendered[side] += 1;
+        self.units[i].id.clone()
+    }
+
+    /// 给溃退的连设撤退路线；被围就投降。
+    fn set_rout_path(&mut self, i: usize, dist: &[i32]) -> Option<String> {
+        match self.rout_path(i, dist) {
+            None => Some(self.give_up(i)),
+            Some(p) => {
+                let u = &mut self.units[i];
+                if u.path.first() != p.first() {
+                    u.move_progress = 0;
+                }
+                u.move_required = if p.is_empty() { 0 } else { HEX_MOVE_COST };
+                u.path = p;
+                u.bombard_target = None;
+                None
+            }
+        }
+    }
+
+    /// 伤害结算后：组织度归零的连进入溃退。返回当场被围投降的连。
+    fn start_routs(&mut self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut dists: [Option<Vec<i32>>; 2] = [None, None];
+        for i in 0..self.units.len() {
+            let u = &self.units[i];
+            if u.strength <= 0.0 || u.morale > 0.0 || self.routing.contains(&u.id) {
+                continue;
+            }
+            let (side, f) = if u.faction == Faction::Blue { (0, Faction::Blue) } else { (1, Faction::Red) };
+            self.routing.insert(u.id.clone());
+            self.routs[side] += 1;
+            self.rout_strength_sum[side] += u.strength;
+            if dists[side].is_none() {
+                dists[side] = Some(self.enemy_distance_map(f));
+            }
+            let d = dists[side].take().unwrap();
+            out.extend(self.set_rout_path(i, &d));
+            dists[side] = Some(d);
+        }
+        out
+    }
+
+    /// 每回合开头（双方下令之后）：溃退的连归队，或重算撤退路线（被围就投降）。返回投降的连。
+    fn update_routing(&mut self) -> Vec<String> {
+        if self.routing.is_empty() {
+            return Vec::new();
+        }
+        let dists = [self.enemy_distance_map(Faction::Blue), self.enemy_distance_map(Faction::Red)];
+        let mut out = Vec::new();
+        for i in 0..self.units.len() {
+            if self.units[i].strength <= 0.0 || !self.routing.contains(&self.units[i].id) {
+                continue;
+            }
+            let d = &dists[if self.units[i].faction == Faction::Blue { 0 } else { 1 }];
+            let c = grid_cell(self.units[i].pos, self.cols, self.rows);
+            if self.units[i].morale >= ORG_RALLY && c >= 0 && d[c as usize] > ROUT_SAFE {
+                let id = self.units[i].id.clone();
+                self.routing.remove(&id);
+                let u = &mut self.units[i];
+                u.path.clear();
+                u.move_progress = 0;
+                u.move_required = 0;
+                continue;
+            }
+            out.extend(self.set_rout_path(i, d));
+        }
+        out
     }
 
     /// 组织度：本回合实际掉了多少兵力，就掉 ORG_DMG_RATIO 倍的组织度；没挨打就恢复（行军中减半）。
@@ -1914,7 +2089,8 @@ impl World {
         let mut groups: BTreeMap<String, Group> = BTreeMap::new();
 
         for i in 0..self.units.len() {
-            if self.units[i].strength <= 0.0 {
+            // 溃退中的连不开火
+            if self.units[i].strength <= 0.0 || self.routing.contains(&self.units[i].id) {
                 continue;
             }
             let t = tpl(self.units[i].kind);
@@ -2118,7 +2294,7 @@ impl World {
         for i in 0..self.units.len() {
             let u = &self.units[i];
             // 组织度太低：不能发起（或继续）近战进攻
-            if u.strength <= 0.0 || u.path.is_empty() || u.morale < ORG_ATTACK_MIN {
+            if u.strength <= 0.0 || u.path.is_empty() || u.morale < ORG_ATTACK_MIN || self.routing.contains(&u.id) {
                 continue;
             }
             let next = u.path[0];
@@ -2230,14 +2406,16 @@ impl World {
             for &d_idx in &def_indices {
                 engaged[d_idx] = true;
                 // 行军中挨打：行军中断（攒的进度清零），防御不打折
-                if !self.units[d_idx].path.is_empty() && !self.attacking.contains(&self.units[d_idx].id) {
+                // （溃退中的连不算：它挨着打也在撤）
+                if !self.units[d_idx].path.is_empty() && !self.attacking.contains(&self.units[d_idx].id) && !self.routing.contains(&self.units[d_idx].id) {
                     self.units[d_idx].move_progress = 0;
                 }
                 let d = &self.units[d_idx];
                 let dt = tpl(d.kind);
                 let d_ratio = f64::max(0.25, d.strength / f64::max(1.0, dt.max_strength));
                 let pinned = if suppressed.get(d_idx).copied().unwrap_or(false) { SUPPRESSED_RETURN_FIRE } else { 1.0 };
-                def_fire.push(dt.attack * d_ratio * d.attack_penalty * pinned);
+                let routed = if self.routing.contains(&d.id) { ROUT_RETURN_FIRE } else { 1.0 };
+                def_fire.push(dt.attack * d_ratio * d.attack_penalty * pinned * routed);
             }
             let pinned_def = def_indices.iter().any(|&d| suppressed.get(d).copied().unwrap_or(false));
 
@@ -2346,7 +2524,7 @@ impl World {
         }
     }
 
-    fn prune_destroyed_units(&mut self, engaged: &mut Vec<bool>, suppressed: &mut Vec<bool>, slowed: &mut Vec<bool>) {
+    fn prune_destroyed_units(&mut self, engaged: &mut Vec<bool>, suppressed: &mut Vec<bool>, slowed: &mut Vec<bool>, surrendered: &[String]) {
         let old_units = std::mem::take(&mut self.units);
         let old_engaged = std::mem::take(engaged);
         let old_suppressed = std::mem::take(suppressed);
@@ -2364,11 +2542,19 @@ impl World {
                 Some(ti) => (self.tiles[ti].col, self.tiles[ti].row),
                 None => (0, 0),
             };
+            self.routing.remove(&u.id);
+            let gave_up = surrendered.contains(&u.id);
+            let side = if u.faction == Faction::Blue { "蓝方" } else { "红方" };
             if u.faction == Faction::Blue {
                 self.blue_lost += 1;
-                self.add_log(format!("【蓝方战损】{} 在 ({},{}) 覆没！", u.name, col, row));
             } else {
                 self.red_destroyed += 1;
+            }
+            if gave_up {
+                self.add_log(format!("【{}投降】{} 在 ({},{}) 被围投降！", side, u.name, col, row));
+            } else if u.faction == Faction::Blue {
+                self.add_log(format!("【蓝方战损】{} 在 ({},{}) 覆没！", u.name, col, row));
+            } else {
                 self.add_log(format!("【红方战损】{} 在 ({},{}) 被全歼！", u.name, col, row));
             }
         }
@@ -2392,7 +2578,9 @@ impl World {
         }
         let mut moves: Vec<(usize, Axial, i32)> = Vec::new();
         for i in 0..self.units.len() {
-            if self.units[i].strength <= 0.0 || engaged[i] || self.units[i].path.is_empty() {
+            // 溃退中的连挨打也照样撤
+            let pinned = engaged[i] && !self.routing.contains(&self.units[i].id);
+            if self.units[i].strength <= 0.0 || pinned || self.units[i].path.is_empty() {
                 continue;
             }
             let mut next = self.units[i].path[0];

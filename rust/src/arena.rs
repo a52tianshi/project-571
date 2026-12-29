@@ -854,6 +854,8 @@ pub struct SideStats {
     pub name: String,
     pub orders: usize,
     pub rejected: usize,
+    /// 发给溃退中的连、被拒收的命令数（不算进 `rejected`：旧 AI 不认得溃退，这是正常现象）。
+    pub routing_rejected: usize,
     /// 这一回合没有送到任何命令的回合数。
     pub idle_rounds: usize,
     /// 收到的命令批次数、命令生效时比它依据的局面晚了几回合（合计 / 最大）。
@@ -1209,7 +1211,9 @@ impl Session {
                 slot.stats.lag_sum += lag as i64;
                 slot.stats.lag_max = slot.stats.lag_max.max(lag);
                 slot.stats.orders += orders.len();
-                slot.stats.rejected += rej.len();
+                let routed = rej.iter().filter(|r| r.contains("溃退中")).count();
+                slot.stats.routing_rejected += routed;
+                slot.stats.rejected += rej.len() - routed;
                 slot.rejected.extend(rej);
             }
         }

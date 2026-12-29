@@ -87,3 +87,128 @@ fn low_org_cannot_start_attack() {
     assert_eq!(get(&w, "r").unwrap().strength, 100.0);
     assert_eq!(get(&w, "b").unwrap().pos, a);
 }
+
+/// 蓝 b 组织度只剩 1，被相邻红 r 进攻：这回合就溃退
+fn broken_b() -> (World, Axial, Axial) {
+    let mut w = duel();
+    let (a, d) = (offset_to_axial(40, 30), offset_to_axial(41, 30));
+    w.units.push(unit("b", Faction::Blue, a));
+    w.units.push(unit("r", Faction::Red, d));
+    get_mut(&mut w, "b").morale = 1.0;
+    attack(&mut w, Faction::Red, "r", a);
+    w.advance();
+    (w, a, d)
+}
+
+#[test]
+fn zero_org_routes_away_from_enemy() {
+    let (w, _, d) = broken_b();
+    assert!(w.is_routing("b"));
+    assert_eq!(w.routs[0], 1);
+    let b = get(&w, "b").unwrap();
+    let last = *b.path.last().expect("溃退要有撤退路线");
+    assert!(hex_distance(last, d) > ROUT_SAFE, "撤退终点离敌 {}", hex_distance(last, d));
+}
+
+#[test]
+fn routing_unit_rejects_orders() {
+    let (mut w, _, _) = broken_b();
+    let rej = w.apply_orders(Faction::Blue, &[Order { unit: "b".into(), hold: true, ..Default::default() }]);
+    assert!(rej.iter().any(|s| s.contains("溃退")), "{rej:?}");
+}
+
+#[test]
+fn routing_unit_moves_even_when_attacked() {
+    let (mut w, a, _) = broken_b();
+    for _ in 0..6 {
+        if let (Some(b), Some(r)) = (get(&w, "b"), get(&w, "r")) {
+            if hex_distance(b.pos, r.pos) == 1 {
+                let to = b.pos;
+                get_mut(&mut w, "r").morale = ORG_MAX;
+                attack(&mut w, Faction::Red, "r", to);
+            }
+        }
+        w.advance();
+    }
+    match get(&w, "b") {
+        Some(b) => assert_ne!(b.pos, a, "溃退的连 6 回合都没挪窝"),
+        None => {}
+    }
+}
+
+#[test]
+fn routing_artillery_stops_firing() {
+    let mut w = duel();
+    let b = offset_to_axial(40, 30);
+    w.units.push(unit("b", Faction::Blue, b));
+    let mut gun = unit("g", Faction::Red, offset_to_axial(45, 30)); // 5 格：已在 ROUT_SAFE 之外，不用再撤
+    gun.kind = UnitKind::Artillery;
+    gun.strength = ARTILLERY.max_strength;
+    gun.morale = 0.0;
+    w.units.push(gun);
+    w.routing.insert("g".into());
+    w.advance();
+    assert_eq!(get(&w, "b").unwrap().strength, 100.0);
+}
+
+#[test]
+fn encircled_routing_unit_surrenders() {
+    let mut w = duel();
+    let c = offset_to_axial(40, 30);
+    w.units.push(unit("b", Faction::Blue, c));
+    get_mut(&mut w, "b").morale = 1.0;
+    for (k, n) in c.neighbors().iter().enumerate() {
+        w.units.push(unit(&format!("r{k}"), Faction::Red, *n));
+    }
+    attack(&mut w, Faction::Red, "r0", c);
+    w.advance();
+    assert!(get(&w, "b").is_none());
+    assert_eq!(w.surrendered[0], 1);
+    assert_eq!(w.blue_lost, 1);
+    assert!(w.logs.iter().any(|l| l.contains("投降")), "{:?}", w.logs);
+}
+
+#[test]
+fn rallies_when_safe() {
+    let mut w = duel();
+    w.units.push(unit("c1", Faction::Blue, offset_to_axial(10, 10)));
+    w.units.push(unit("c2", Faction::Blue, offset_to_axial(10, 20)));
+    get_mut(&mut w, "c1").morale = ORG_RALLY;
+    get_mut(&mut w, "c2").morale = ORG_RALLY - 1.0;
+    w.routing.insert("c1".into());
+    w.routing.insert("c2".into());
+    w.advance();
+    assert!(!w.is_routing("c1"));
+    assert!(get(&w, "c1").unwrap().path.is_empty());
+    assert!(w.is_routing("c2"));
+}
+
+#[test]
+fn destroyed_unit_is_not_counted_as_rout() {
+    let mut w = duel();
+    let (a, d) = (offset_to_axial(40, 30), offset_to_axial(41, 30));
+    w.units.push(unit("b", Faction::Blue, a));
+    w.units.push(unit("r", Faction::Red, d));
+    get_mut(&mut w, "b").strength = 0.1;
+    get_mut(&mut w, "b").morale = 1.0;
+    attack(&mut w, Faction::Red, "r", a);
+    w.advance();
+    assert!(get(&w, "b").is_none());
+    assert_eq!(w.routs[0], 0);
+    assert_eq!(w.surrendered[0], 0);
+    assert_eq!(w.blue_lost, 1);
+}
+
+#[test]
+fn rout_at_map_edge_does_not_panic() {
+    let mut w = duel();
+    let (a, d) = (offset_to_axial(0, 0), offset_to_axial(1, 0));
+    w.units.push(unit("b", Faction::Blue, a));
+    w.units.push(unit("r", Faction::Red, d));
+    get_mut(&mut w, "b").morale = 1.0;
+    attack(&mut w, Faction::Red, "r", a);
+    for _ in 0..3 {
+        w.advance();
+    }
+    assert!(w.is_routing("b") || w.surrendered[0] == 1);
+}
