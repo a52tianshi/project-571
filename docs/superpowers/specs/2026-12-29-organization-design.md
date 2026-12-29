@@ -24,8 +24,9 @@
 
 ### 1. 组织度条
 
-- `Unit.org`：0..=`ORG_MAX`（100），开局满。
-- 字段复用现在没被用过的 `morale`：改名为 `org`，序列化时用新名字。
+- 组织度：0..=`ORG_MAX`（100），开局满。
+- 存放在现在没被用过的 `Unit.morale` 字段里，**不改名、不给 `Unit` 加字段**：`ai-gemini` 里有一个完整写出的 `Unit { .. }` 字面量，改字段就编译不过，而旧 AI 不许动。
+- 溃退状态记在 `World.routing: HashSet<String>`（连的 id），对外提供 `World::is_routing(id)`。协议、界面上叫 `org` / `routing`。
 
 ### 2. 伤害分配
 
