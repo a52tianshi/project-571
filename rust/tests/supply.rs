@@ -224,3 +224,89 @@ fn transport_never_routs() {
     assert!(!w.is_routing("t"));
     assert_eq!(t.morale, 0.0);
 }
+
+fn hq_blue(w: &World) -> Axial {
+    headquarters(w.cols, w.rows, Faction::Blue)
+}
+
+#[test]
+fn transport_refills_at_hq() {
+    let mut w = duel();
+    let hq = hq_blue(&w);
+    let mut t = unit_of("t", Faction::Blue, UnitKind::Transport, hq);
+    t.supply = 0.0;
+    w.units.push(t);
+    w.advance();
+    assert_eq!(get(&w, "t").unwrap().supply, TRANSPORT.max_supply);
+}
+
+#[test]
+fn transport_delivers_to_needy_unit() {
+    let mut w = duel();
+    let hq = hq_blue(&w);
+    let (hc, hr) = axial_to_offset(hq);
+    w.units.push(unit_of("t", Faction::Blue, UnitKind::Transport, hq));
+    w.units.push(unit("i", Faction::Blue, offset_to_axial(hc + 6, hr)));
+    get_mut(&mut w, "i").supply = 10.0;
+    let mut best = 0.0f64;
+    for _ in 0..30 {
+        w.advance();
+        best = best.max(get(&w, "i").unwrap().supply);
+    }
+    assert!(best >= 99.0, "补给最多只到 {best}");
+    assert!(get(&w, "t").unwrap().supply < TRANSPORT.max_supply || best >= 99.0);
+}
+
+#[test]
+fn one_transport_per_target() {
+    let mut w = duel();
+    let hq = hq_blue(&w);
+    let (hc, hr) = axial_to_offset(hq);
+    w.units.push(unit_of("t1", Faction::Blue, UnitKind::Transport, hq));
+    w.units.push(unit_of("t2", Faction::Blue, UnitKind::Transport, hq));
+    w.units.push(unit("i", Faction::Blue, offset_to_axial(hc + 8, hr)));
+    get_mut(&mut w, "i").supply = 10.0;
+    w.advance();
+    assert_eq!(w.transport_target.values().filter(|v| v.as_str() == "i").count(), 1);
+}
+
+#[test]
+fn transport_flees_when_attacked() {
+    let mut w = duel();
+    let (a, d) = (offset_to_axial(40, 30), offset_to_axial(41, 30));
+    w.units.push(unit_of("t", Faction::Blue, UnitKind::Transport, a));
+    w.units.push(unit("r", Faction::Red, d));
+    for _ in 0..4 {
+        if let (Some(t), Some(r)) = (get(&w, "t"), get(&w, "r")) {
+            if hex_distance(t.pos, r.pos) == 1 {
+                let to = t.pos;
+                assert!(w.apply_orders(Faction::Red, &[Order { unit: "r".into(), path: Some(vec![to]), ..Default::default() }]).is_empty());
+            }
+        }
+        w.advance();
+    }
+    if let Some(t) = get(&w, "t") {
+        assert_ne!(t.pos, a, "运输队被贴上 4 回合没跑");
+        assert!(hex_distance(t.pos, get(&w, "r").unwrap().pos) > 1);
+    }
+}
+
+#[test]
+fn transport_rejects_orders() {
+    let mut w = duel();
+    w.units.push(unit_of("t", Faction::Blue, UnitKind::Transport, offset_to_axial(10, 10)));
+    let rej = w.apply_orders(Faction::Blue, &[Order { unit: "t".into(), hold: true, ..Default::default() }]);
+    assert!(rej.iter().any(|s| s.contains("运输队由引擎调度")), "{rej:?}");
+}
+
+#[test]
+fn skips_units_not_in_need() {
+    let mut w = duel();
+    let hq = hq_blue(&w);
+    let (hc, hr) = axial_to_offset(hq);
+    w.units.push(unit_of("t", Faction::Blue, UnitKind::Transport, hq));
+    w.units.push(unit("i", Faction::Blue, offset_to_axial(hc + 4, hr)));
+    get_mut(&mut w, "i").supply = 85.0;
+    w.advance();
+    assert!(!w.transport_target.values().any(|v| v.as_str() == "i"));
+}

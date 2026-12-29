@@ -915,6 +915,10 @@ pub struct World {
     pub routs: [i32; 2],
     pub surrendered: [i32; 2],
     pub rout_strength_sum: [f64; 2],
+    /// 运输队当前要送货的对象（运输队 id → 连 id）。
+    pub transport_target: std::collections::HashMap<String, String>,
+    /// 统计：每方被歼灭的运输队数。
+    pub transports_lost: [i32; 2],
 
     blue_count: Vec<i32>,
     red_count: Vec<i32>,
@@ -1139,6 +1143,8 @@ impl World {
             routs: [0; 2],
             surrendered: [0; 2],
             rout_strength_sum: [0.0; 2],
+            transport_target: std::collections::HashMap::new(),
+            transports_lost: [0; 2],
             blue_count: Vec::new(),
             red_count: Vec::new(),
             blue_units: Vec::new(),
@@ -1710,6 +1716,8 @@ impl World {
             routs: [0; 2],
             surrendered: [0; 2],
             rout_strength_sum: [0.0; 2],
+            transport_target: std::collections::HashMap::new(),
+            transports_lost: [0; 2],
             blue_count: Vec::new(),
             red_count: Vec::new(),
             blue_units: Vec::new(),
@@ -1738,6 +1746,10 @@ impl World {
             }
             if self.routing.contains(&o.unit) {
                 rejected.push(format!("{}：溃退中，不听指挥", o.unit));
+                continue;
+            }
+            if !is_combat(self.units[i].kind) {
+                rejected.push(format!("{}：运输队由引擎调度", o.unit));
                 continue;
             }
             if o.hold {
@@ -1878,6 +1890,7 @@ impl World {
         }
 
         let mut surrendered_now = self.update_routing();
+        self.dispatch_transports();
         self.check_ranged_standoff();
         let dig = self.plan_entrenchment();
         self.rebuild_occupancy();
@@ -2063,6 +2076,115 @@ impl World {
             out.extend(self.set_rout_path(i, d));
         }
         out
+    }
+
+    /// 运输队调度（公共运输池，引擎全权负责）：在大本营瞬间装满；见敌就撤；
+    /// 给缺补给最厉害的连送货（同一时间一个连只派一队），走到同格或相邻就瞬间交付，车空了回大本营。
+    fn dispatch_transports(&mut self) {
+        let n = self.units.len();
+        // 先清掉失效的派单：目标没了、或已经不缺
+        let alive: std::collections::HashMap<String, usize> = (0..n).filter(|&i| self.units[i].strength > 0.0).map(|i| (self.units[i].id.clone(), i)).collect();
+        let needs = |u: &Unit| {
+            let max = tpl(u.kind).max_supply;
+            max > 0.0 && (max - u.supply) >= max * TRANSPORT_MIN_NEED
+        };
+        let stale: Vec<String> = self
+            .transport_target
+            .iter()
+            .filter(|(t, c)| !alive.contains_key(*t) || alive.get(*c).map_or(true, |&ci| !needs(&self.units[ci])))
+            .map(|(t, _)| t.clone())
+            .collect();
+        for t in stale {
+            self.transport_target.remove(&t);
+        }
+        for i in 0..n {
+            if self.units[i].strength <= 0.0 || self.units[i].kind != UnitKind::Transport {
+                continue;
+            }
+            let (pos, faction, id) = (self.units[i].pos, self.units[i].faction, self.units[i].id.clone());
+            let hq = headquarters(self.cols, self.rows, faction);
+            if pos == hq {
+                self.units[i].supply = TRANSPORT.max_supply;
+            }
+            // 见敌就撤
+            let threatened = self.units.iter().any(|e| e.strength > 0.0 && e.faction != faction && is_combat(e.kind) && hex_distance(e.pos, pos) <= TRANSPORT_FLEE_RANGE);
+            if threatened {
+                self.transport_target.remove(&id);
+                self.route_transport(i, hq);
+                continue;
+            }
+            // 送货：同格或相邻就交付，有货就接着找下一个
+            loop {
+                if let Some(ci) = self.transport_target.get(&id).and_then(|c| alive.get(c)).copied() {
+                    if hex_distance(self.units[ci].pos, pos) <= 1 {
+                        let give = f64::min(self.units[i].supply, tpl(self.units[ci].kind).max_supply - self.units[ci].supply).max(0.0);
+                        self.units[ci].supply += give;
+                        self.units[i].supply -= give;
+                        self.transport_target.remove(&id);
+                    } else {
+                        break;
+                    }
+                }
+                if self.units[i].supply <= 0.0 {
+                    break;
+                }
+                // 选新目标：缺口比例大的优先，再看近，再看下标（确定）
+                let taken: HashSet<&String> = self.transport_target.values().collect();
+                let mut best: Option<(f64, i32, usize)> = None;
+                for (k, u) in self.units.iter().enumerate() {
+                    if u.strength <= 0.0 || u.faction != faction || !is_combat(u.kind) || !needs(u) || taken.contains(&u.id) {
+                        continue;
+                    }
+                    let max = tpl(u.kind).max_supply;
+                    let gap = (max - u.supply) / max;
+                    let d = hex_distance(u.pos, pos);
+                    let better = match best {
+                        None => true,
+                        Some((bg, bd, _)) => gap > bg + 1e-9 || ((gap - bg).abs() <= 1e-9 && d < bd),
+                    };
+                    if better {
+                        best = Some((gap, d, k));
+                    }
+                }
+                match best {
+                    Some((_, _, k)) => {
+                        let cid = self.units[k].id.clone();
+                        self.transport_target.insert(id.clone(), cid);
+                        if hex_distance(self.units[k].pos, pos) > 1 {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+            let goal = match self.transport_target.get(&id).and_then(|c| alive.get(c)) {
+                Some(&ci) if self.units[i].supply > 0.0 => self.units[ci].pos,
+                _ => hq,
+            };
+            self.route_transport(i, goal);
+        }
+    }
+
+    /// 给运输队定路线：终点变了才重算（不然每回合清零行军进度）；已在终点（或贴着目标）就停下。
+    fn route_transport(&mut self, i: usize, goal: Axial) {
+        let pos = self.units[i].pos;
+        if pos == goal {
+            let u = &mut self.units[i];
+            u.path.clear();
+            u.move_progress = 0;
+            u.move_required = 0;
+            return;
+        }
+        if self.units[i].path.last() == Some(&goal) {
+            return;
+        }
+        let path = self.find_route(pos, self.units[i].faction, goal);
+        let u = &mut self.units[i];
+        if u.path.first() != path.first() {
+            u.move_progress = 0;
+        }
+        u.move_required = if path.is_empty() { 0 } else { HEX_MOVE_COST };
+        u.path = path;
     }
 
     /// 一格守军里谁当主守军：兵力最高的战斗单位；整格只有运输队才轮到运输队。
@@ -2595,7 +2717,7 @@ impl World {
                 engaged[d_idx] = true;
                 // 行军中挨打：行军中断（攒的进度清零），防御不打折
                 // （溃退中的连不算：它挨着打也在撤）
-                if !self.units[d_idx].path.is_empty() && !self.attacking.contains(&self.units[d_idx].id) && !self.routing.contains(&self.units[d_idx].id) {
+                if !self.units[d_idx].path.is_empty() && !self.attacking.contains(&self.units[d_idx].id) && !self.routing.contains(&self.units[d_idx].id) && is_combat(self.units[d_idx].kind) {
                     self.units[d_idx].move_progress = 0;
                 }
                 let d = &self.units[d_idx];
@@ -2731,6 +2853,10 @@ impl World {
                 None => (0, 0),
             };
             self.routing.remove(&u.id);
+            self.transport_target.remove(&u.id);
+            if u.kind == UnitKind::Transport {
+                self.transports_lost[if u.faction == Faction::Blue { 0 } else { 1 }] += 1;
+            }
             let gave_up = surrendered.contains(&u.id);
             let side = if u.faction == Faction::Blue { "蓝方" } else { "红方" };
             if u.faction == Faction::Blue {
@@ -2767,7 +2893,7 @@ impl World {
         let mut moves: Vec<(usize, Axial, i32)> = Vec::new();
         for i in 0..self.units.len() {
             // 溃退中的连挨打也照样撤
-            let pinned = engaged[i] && !self.routing.contains(&self.units[i].id);
+            let pinned = engaged[i] && !self.routing.contains(&self.units[i].id) && is_combat(self.units[i].kind);
             if self.units[i].strength <= 0.0 || pinned || self.units[i].path.is_empty() {
                 continue;
             }
