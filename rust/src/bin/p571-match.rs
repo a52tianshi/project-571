@@ -11,6 +11,8 @@
 //! P571_ADDR（如 127.0.0.1:5800）和 P571_SIDE（blue / red）告诉它们连哪里、打哪方。
 //! 不给就只等待：你可以在别的终端（或别的电脑）自己启动指挥官连进来。
 //!
+//! 给了 --replay 时，自带 AI（p571-bot）有编制的（ai-指挥链）会同时记下指挥链，存在 `<复盘>.chain.txt`，回放时右边显示各编队的状态和命令。
+//!
 //! 主机模式（给观众看，桌面观战程序就是这样启动本体的）：
 //!   p571-match --host [--port 5800] [--size 100] [--blue-ai encircle] [--red-ai counter]
 //!              [--blue "<自定义蓝方指挥官命令>"] [--red "<自定义红方指挥官命令>"]
@@ -20,9 +22,16 @@
 
 use project571_rs::arena::{run_match, MatchConfig, SideStats};
 use project571_rs::engine::Faction;
+use project571_rs::replay::{merge_chain, CHAIN_ENV};
 use project571_rs::host::{ai_id, run_host, Commander, HostConfig};
 use std::net::TcpListener;
 use std::process::Command;
+
+/// 一方指挥官进程临时记指挥链的文件，打完合并后删掉。
+fn chain_part(replay: &std::path::Path, side: &str) -> std::path::PathBuf {
+    let abs = std::path::absolute(replay).unwrap_or_else(|_| replay.to_path_buf());
+    format!("{}.chain.{side}.tmp", abs.display()).into()
+}
 
 fn main() {
     let mut cfg = MatchConfig::default();
@@ -89,7 +98,11 @@ fn main() {
     println!("[p571-match] 每方 {} 连，每回合 {} ms，等待两名指挥官连入 {addr} …", cfg.units_per_side, cfg.tick_ms);
 
     for (side, cmd) in &cmds {
-        let child = Command::new("sh")
+        let mut c = Command::new("sh");
+        if let Some(p) = &cfg.replay {
+            c.env(CHAIN_ENV, chain_part(p, side));
+        }
+        let child = c
             .arg("-c")
             .arg(cmd)
             .env("P571_ADDR", addr.to_string())
@@ -111,6 +124,24 @@ fn main() {
     println!("[p571-match] 结束：第 {} 回合，胜方 {}，{}", summary.tick, who(summary.winner), summary.reason);
     println!("[p571-match] 剩余：蓝 {} 连 / 红 {} 连；耗时 {:.1}s", summary.blue_left, summary.red_left, started.elapsed().as_secs_f64());
     if let Some(p) = &cfg.replay {
+        // 双方各自记的指挥链合成一份侧车文件，回放时右边显示
+        let part = |side: &str| std::fs::read_to_string(chain_part(p, side)).ok();
+        let (b, r) = (part("blue"), part("red"));
+        let side_file = format!("{}.chain.txt", p.display());
+        match merge_chain((&summary.blue.name, b.as_deref()), (&summary.red.name, r.as_deref())) {
+            Some(text) => {
+                if let Err(e) = std::fs::write(&side_file, text) {
+                    eprintln!("[p571-match] 指挥链没存成：{e}");
+                }
+            }
+            // 同名录像重录、这次双方都没有编制：别留着上一局的指挥链
+            None => {
+                let _ = std::fs::remove_file(&side_file);
+            }
+        }
+        for side in ["blue", "red"] {
+            let _ = std::fs::remove_file(chain_part(p, side));
+        }
         println!("[p571-match] 复盘：{}（战报在旁边的 _战报.md；桌面客户端 --replay 打开）", p.display());
     }
     let tm = &summary.timing;

@@ -1014,6 +1014,8 @@ impl App {
                     // rest: "0,上级None) [固守] 步15/15 炮0/0 锚点(69,19)"
                     let st = rest.split('[').nth(1).and_then(|x| x.split(']').next()).unwrap_or("");
                     let cnt = rest.split(']').nth(1).unwrap_or("").split("锚点").next().unwrap_or("").trim();
+                    // 上级给它的命令：「策略=固守哨位」
+                    let order = rest.split("策略=").nth(1).unwrap_or("").trim();
                     let color = state_color(st);
                     let picked = self.chain_pick.as_ref().is_some_and(|(b, n)| *b == block && n == name);
                     if picked {
@@ -1032,6 +1034,9 @@ impl App {
                             ui.label(text);
                         }
                         ui.label(egui::RichText::new(st).size(11.0).color(color));
+                        if !order.is_empty() {
+                            ui.label(egui::RichText::new(format!("令：{order}")).size(11.0).color(egui::Color32::from_rgb(214, 190, 120)));
+                        }
                         ui.label(egui::RichText::new(cnt).size(11.0).color(egui::Color32::from_rgb(150, 165, 180)));
                     });
                 }

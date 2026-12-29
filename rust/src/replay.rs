@@ -202,6 +202,47 @@ fn file_stem(f: &WatchFrame) -> String {
     format!("{stamp}_{}对{}", clean(&f.blue_name), clean(&f.red_name))
 }
 
+/// 指挥官进程记指挥链的环境变量：值是文件路径（`p571-match --replay` 自动设，`p571-bot` 写）。
+pub const CHAIN_ENV: &str = "P571_CHAIN_FILE";
+
+/// 把双方各自记的指挥链（`=== 回合 ===` 分段）合成回放侧车文件 `<复盘>.chain.txt` 的内容。
+/// 参数是（指挥官名, 记录）；两边都没有编制时返回 None。
+pub fn merge_chain(blue: (&str, Option<&str>), red: (&str, Option<&str>)) -> Option<String> {
+    use std::collections::BTreeMap;
+    fn parse(text: Option<&str>) -> BTreeMap<i32, Vec<&str>> {
+        let mut m: BTreeMap<i32, Vec<&str>> = BTreeMap::new();
+        let mut cur = None;
+        for l in text.unwrap_or("").lines() {
+            if let Some(t) = l.strip_prefix("=== ").and_then(|r| r.strip_suffix(" ===")).and_then(|n| n.trim().parse().ok()) {
+                cur = Some(t);
+                m.insert(t, Vec::new());
+            } else if let Some(t) = cur.filter(|_| !l.trim().is_empty()) {
+                m.entry(t).or_default().push(l);
+            }
+        }
+        m
+    }
+    let sides = [("蓝方", blue.0, parse(blue.1)), ("红方", red.0, parse(red.1))];
+    let ticks: std::collections::BTreeSet<i32> = sides.iter().flat_map(|s| s.2.keys().copied()).collect();
+    if ticks.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for t in ticks {
+        out.push_str(&format!("=== {t} ===\n"));
+        for (side, name, m) in &sides {
+            out.push_str(&format!("【{side} {name}】\n"));
+            // 两边记的回合可能错开几回合：用这一刻之前最近的一份
+            match m.range(..=t).next_back() {
+                Some((_, lines)) => lines.iter().for_each(|l| out.push_str(&format!("  {l}\n"))),
+                None if m.is_empty() => out.push_str("  （这家 AI 没有编制，各连单独决策）\n"),
+                None => {}
+            }
+        }
+    }
+    Some(out)
+}
+
 /// 存到指定路径（旁边生成同名的 `_战报.md`），返回战报路径。
 pub fn save(bodies: &[Vec<u8>], start: usize, path: &Path) -> io::Result<PathBuf> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {

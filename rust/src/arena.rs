@@ -1543,6 +1543,9 @@ pub fn run_bot(addr: &str, name: &str, side: Option<Faction>, brain: impl Into<B
     };
     let (me, cols, rows, per_side) = welcome;
     let mut sent = 0usize;
+    // 录像时每 8 回合记一份指挥链（没有编制的 AI 不写）
+    let mut chain_log = std::env::var(crate::replay::CHAIN_ENV).ok().and_then(|p| std::fs::File::create(p).ok());
+    let mut chain_next = 0;
     loop {
         let Some(f) = conn.recv_frame(&mut buf, far())? else { continue };
         // 局面是增量：每一条都要按顺序解码；积压了多份时只按最新的一份出招
@@ -1566,6 +1569,13 @@ pub fn run_bot(addr: &str, name: &str, side: Option<Faction>, brain: impl Into<B
                 let think_us = t0.elapsed().as_micros().clamp(1, u32::MAX as u128) as u32;
                 sent += orders.len();
                 conn.send_client(&ClientMsg::Orders { tick: obs.tick, orders, think_us })?;
+                if obs.tick >= chain_next {
+                    if let (Some(f), Some(text)) = (chain_log.as_mut(), brain.chain(&local)) {
+                        use std::io::Write;
+                        let _ = f.write_all(format!("=== {} ===\n{text}", obs.tick).as_bytes());
+                    }
+                    chain_next = obs.tick + 8;
+                }
             }
             Ok(ServerMsg::End { tick, winner, reason }) => {
                 return Ok(BotSummary { side: me, ticks: tick, winner, reason, orders_sent: sent });
