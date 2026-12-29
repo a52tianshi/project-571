@@ -258,6 +258,32 @@ fn sight_mask(w: &WatchFrame, persp: Option<Faction>) -> Option<Vec<bool>> {
     Some(project571_rs::arena::vision_mask(w.cols, w.rows, w.units.iter().filter(|u| u.faction == f).map(|u| u.pos), range))
 }
 
+/// 指挥官的显示名：自带 AI 写具体是哪个（难度档写成“机动防御（中级 AI）”），外部指挥官写它自报的名字。
+fn commander_name(id: &str, reported: &str) -> String {
+    let concrete = project571_rs::arena::resolve_ai(id);
+    match (builtin_ai_name(id), builtin_ai_name(concrete)) {
+        (Some(tier), Some(real)) if tier != real => format!("{real}（{tier}）"),
+        (Some(name), _) => name.to_string(),
+        _ if !reported.is_empty() => builtin_ai_name(reported).unwrap_or(reported).to_string(),
+        _ => "未连接".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod commander_name_tests {
+    use super::commander_name;
+
+    #[test]
+    fn shows_concrete_commander() {
+        // 外部指挥官：写自报的名字，不写“自定义指挥官”
+        assert_eq!(commander_name("", "Gemini"), "Gemini");
+        // 难度档：写明背后是哪个 AI
+        let medium = commander_name("medium", "");
+        assert!(medium.ends_with("（中级 AI）") && medium.len() > "（中级 AI）".len(), "{medium}");
+        assert_eq!(commander_name("", ""), "未连接");
+    }
+}
+
 /// 某格在当前视角下是否看得见。
 fn seen_at(mask: &Option<Vec<bool>>, cols: i32, rows: i32, a: Axial) -> bool {
     match mask {
@@ -1064,14 +1090,20 @@ impl App {
                 ui.separator();
             }
             if self.room.is_none() {
-            ui.heading("AI 难度");
-            for (side, label, color, id) in [(Faction::Blue, "蓝方", BLUE_EDGE, &w.blue_doctrine), (Faction::Red, "红方", RED_EDGE, &w.red_doctrine)] {
+            ui.heading("双方指挥官");
+            // 回放里换不了 AI：只写名字；实时对局才给下拉框
+            let replaying = self.link.as_ref().is_some_and(|l| l.is_replay());
+            for (side, label, color, id, name) in [(Faction::Blue, "蓝方", BLUE_EDGE, &w.blue_doctrine, &w.blue_name), (Faction::Red, "红方", RED_EDGE, &w.red_doctrine, &w.red_name)] {
                 ui.horizontal(|ui| {
                     ui.colored_label(color, label);
-                    let text = builtin_ai_name(id).unwrap_or("自定义指挥官");
+                    let text = commander_name(id, name);
+                    if replaying {
+                        ui.label(egui::RichText::new(text).strong());
+                        return;
+                    }
                     egui::ComboBox::from_id_salt(label).selected_text(text).width(200.0).show_ui(ui, |ui| {
-                        for (aid, name) in builtin_ais() {
-                            if ui.selectable_label(aid == id.as_str(), name).clicked() && aid != id.as_str() {
+                        for (aid, _) in builtin_ais() {
+                            if ui.selectable_label(aid == id.as_str(), commander_name(aid, "")).clicked() && aid != id.as_str() {
                                 change = Some((side, aid));
                             }
                         }
@@ -1082,7 +1114,12 @@ impl App {
             }
 
             let (mut bu, mut ru, mut bs, mut rs) = (0, 0, 0.0, 0.0);
+            let mut trn = [0; 2]; // 运输队单独数，不算进“连”
             for u in &w.units {
+                if !is_combat(u.kind) {
+                    trn[if u.faction == Faction::Blue { 0 } else { 1 }] += 1;
+                    continue;
+                }
                 if u.faction == Faction::Blue {
                     bu += 1;
                     bs += u.strength;
@@ -1095,9 +1132,12 @@ impl App {
             // 对战服务器比赛中只收到一方视野内的敌军：敌方数字只是“看得见的”
             let fog_side = if self.room.is_some() && self.lobby.room(self.room.as_deref().unwrap_or("")).is_some_and(|r| r.state == "playing") { self.link.as_ref().map(|l| l.side) } else { None };
             let tag = |f: Faction| if fog_side.is_some_and(|s| s != f) { "看得见 " } else { "" };
-            ui.colored_label(BLUE_EDGE, format!("蓝方 {}{bu} 连（兵力 {bs:.0}）· 战损 {}", tag(Faction::Blue), w.blue_lost));
-            ui.colored_label(RED_EDGE, format!("红方 {}{ru} 连（兵力 {rs:.0}）· 战损 {}", tag(Faction::Red), w.red_destroyed));
-            ui.label(format!("指挥官：{} / {}", w.blue_name, w.red_name));
+            ui.colored_label(BLUE_EDGE, format!("蓝方 {}{bu} 连（兵力 {bs:.0}）+ 运输队 {} · 战损 {}", tag(Faction::Blue), trn[0], w.blue_lost));
+            ui.colored_label(RED_EDGE, format!("红方 {}{ru} 连（兵力 {rs:.0}）+ 运输队 {} · 战损 {}", tag(Faction::Red), trn[1], w.red_destroyed));
+            // 对战服务器的房间里上面没有“双方指挥官”一栏，在这里写
+            if self.room.is_some() {
+                ui.label(format!("指挥官：{} / {}", w.blue_name, w.red_name));
+            }
             ui.label(format!("地图 {} × {}，每回合本体耗时 {:.2} ms", w.cols, w.rows, w.engine_ms));
             // 双方指挥官每回合的计算时间（指挥官自报：还原局面 + 出招）；命令晚到 = 比它依据的局面晚了几回合生效
             for (k, (color, side)) in [(BLUE_EDGE, "蓝方"), (RED_EDGE, "红方")].into_iter().enumerate() {
