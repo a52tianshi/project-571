@@ -177,7 +177,7 @@ message Template {
   double defense = 3;
   int32 range = 4;
   int32 speed = 5;
-  double max_supply = 6;                    // 补给上限（运输队是载重）
+  double max_supply = 6;                    // 补给上限（运输队是满兵力时的载重，实际随兵力按比例减少）
 }
 
 // 固定规则参数，开局发一次。

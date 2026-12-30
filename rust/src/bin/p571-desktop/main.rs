@@ -1229,7 +1229,7 @@ impl App {
                         };
                         let rout = if u.routing { "  【溃退】" } else { "" };
                         let org = if t.max_morale > 0.0 { format!("  组织 {:.1}/{:.0}", u.org, t.max_morale) } else { String::new() };
-                        ui.colored_label(color, format!("{}  {:.0}/{:.0}{}  补给 {:.0}/{:.0}  {}{}", u.name, u.strength, t.max_strength, org, u.supply, t.max_supply, doing, rout));
+                        ui.colored_label(color, format!("{}  {:.0}/{:.0}{}  补给 {:.0}/{:.0}  {}{}", u.name, u.strength, t.max_strength, org, u.supply, supply_cap(u.kind, u.strength), doing, rout));
                     }
                 }
             }

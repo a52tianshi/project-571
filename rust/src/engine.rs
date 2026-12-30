@@ -316,7 +316,7 @@ pub const TRANSPORT: UnitTemplate = UnitTemplate {
     defense: 4.0,
     range: 0,
     speed: 4, // 实际按 move_speed：4、5 交替
-    max_supply: 500.0, // 载重
+    max_supply: 500.0, // 满兵力时的载重，见 supply_cap
 };
 
 pub fn tpl(kind: UnitKind) -> &'static UnitTemplate {
@@ -443,6 +443,12 @@ pub const TRANSPORT_PERCENT: i32 = 15;
 pub const TRANSPORT_MIN_NEED: f64 = 0.2;
 /// 侦察距离：离我方任一单位这么多格内的敌军，看得到它的补给。
 pub const SUPPLY_SCOUT_RANGE: i32 = 2;
+
+/// 这个单位现在最多能有多少补给：运输队的载重和兵力成正比（用户定），战斗单位固定是模板上限。
+pub fn supply_cap(kind: UnitKind, strength: f64) -> f64 {
+    let t = tpl(kind);
+    if is_combat(kind) { t.max_supply } else { t.max_supply * (strength / t.max_strength).clamp(0.0, 1.0) }
+}
 
 /// 补给对攻击的系数（`max_supply` 为 0 时不打折）。
 pub fn supply_factor(supply: f64, max_supply: f64) -> f64 {
@@ -2126,7 +2132,7 @@ impl World {
     }
 
     /// 运输队调度（公共运输池，引擎全权负责），每回合按单位下标顺序（结果确定）：
-    /// 1. 在己方大本营：瞬间装满；
+    /// 1. 在己方大本营：瞬间装满（载重随兵力，见 `supply_cap`）；
     /// 2. 贴着目标（同格或相邻）：瞬间交付，有货接着选下一个——挨着敌人也照样送；
     /// 3. TRANSPORT_FLEE_RANGE 格内有敌方战斗单位、又不是在给近处的目标送货：往停车点撤；
     /// 4. 有货就从缺口不小于上限 TRANSPORT_MIN_NEED 的连里挑（缺口比例大的先，再看近；一个连只派一队），
@@ -2168,7 +2174,7 @@ impl World {
             let (pos, faction, id) = (self.units[i].pos, self.units[i].faction, self.units[i].id.clone());
             let side = if faction == Faction::Blue { 0 } else { 1 };
             if pos == headquarters(self.cols, self.rows, faction) {
-                self.units[i].supply = TRANSPORT.max_supply;
+                self.units[i].supply = supply_cap(UnitKind::Transport, self.units[i].strength);
             }
             // 送货：贴着目标就交付，有货接着挑下一个
             loop {
@@ -2268,11 +2274,16 @@ impl World {
         lead
     }
 
-    /// 补给：按这一回合的交战状态扣（每小时消耗 × 一回合的时长），最低到 0。运输队不扣。
+    /// 补给：按这一回合的交战状态扣（每小时消耗 × 一回合的时长），最低到 0。
+    /// 运输队不消耗，但掉了兵力载重就变小，装不下的货当场丢掉。
     fn apply_supply(&mut self, before: &[f64], fired: &[bool], melee: &[bool]) {
         let hours = SECONDS_PER_TICK as f64 / 3600.0;
         for (i, u) in self.units.iter_mut().enumerate() {
-            if u.strength <= 0.0 || !is_combat(u.kind) {
+            if u.strength <= 0.0 {
+                continue;
+            }
+            if !is_combat(u.kind) {
+                u.supply = f64::min(u.supply, supply_cap(u.kind, u.strength));
                 continue;
             }
             let st = if melee[i] {

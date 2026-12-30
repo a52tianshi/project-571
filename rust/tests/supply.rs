@@ -430,3 +430,30 @@ fn transports_are_fifteen_percent() {
         }
     }
 }
+
+/// 运输队的载重和兵力成正比：半残的回大本营只能装一半
+#[test]
+fn damaged_transport_loads_less() {
+    let mut w = duel();
+    let hq = hq_blue(&w);
+    let mut t = unit_of("t", Faction::Blue, UnitKind::Transport, hq);
+    (t.strength, t.supply) = (50.0, 0.0);
+    w.units.push(t);
+    w.advance();
+    assert_eq!(get(&w, "t").unwrap().supply, 250.0);
+}
+
+/// 满载时挨打，装不下的货当场丢掉；战斗单位的补给上限不受兵力影响
+#[test]
+fn transport_loses_cargo_with_strength() {
+    let mut w = duel();
+    let (a, d) = (offset_to_axial(40, 30), offset_to_axial(41, 30));
+    w.units.push(unit_of("t", Faction::Blue, UnitKind::Transport, a));
+    w.units.push(unit("r", Faction::Red, d));
+    assert!(w.apply_orders(Faction::Red, &[Order { unit: "r".into(), path: Some(vec![a]), ..Default::default() }]).is_empty());
+    w.advance();
+    let t = get(&w, "t").unwrap();
+    assert!(t.strength < 100.0);
+    assert!((t.supply - 5.0 * t.strength).abs() < 1e-9, "兵力 {} 却还有 {} 的货", t.strength, t.supply);
+    assert_eq!(supply_cap(UnitKind::Infantry, 10.0), INFANTRY.max_supply);
+}

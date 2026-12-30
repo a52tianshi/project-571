@@ -55,7 +55,8 @@ fn card_body(ui: &mut egui::Ui, u: &WatchUnit) {
         bar(ui, u.org / t.max_morale, Color32::from_rgb(74, 222, 128), format!("组织 {:.1}/{:.0}", u.org, t.max_morale));
     }
     let sup_label = if u.kind == UnitKind::Transport { "载货" } else { "补给" };
-    bar(ui, u.supply / t.max_supply, Color32::from_rgb(234, 179, 8), format!("{sup_label} {:.0}/{:.0}", u.supply, t.max_supply));
+    let cap = supply_cap(u.kind, u.strength).max(1.0);
+    bar(ui, u.supply / cap, Color32::from_rgb(234, 179, 8), format!("{sup_label} {:.0}/{:.0}", u.supply, cap));
     let mut line = status(u);
     if u.entrench > 0 {
         line.push_str(&format!(" · 工事 {}", u.entrench));

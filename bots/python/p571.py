@@ -42,7 +42,7 @@ def _hexes(lst) -> list:
 
 # 各兵种组织度上限（满组织度时协议里不发 org 字段）
 ORG_MAX = {"infantry": 20.0, "artillery": 10.0, "cavalry": 20.0, "transport": 0.0}
-# 各兵种补给上限（运输队是载重；满补给时协议里不发 supply 字段）
+# 各兵种补给上限（运输队是满兵力时的载重，实际随兵力按比例减少；满补给时协议里不发 supply 字段）
 SUPPLY_MAX = {"infantry": 100.0, "artillery": 500.0, "cavalry": 150.0, "transport": 500.0}
 KINDS = {pb.INFANTRY: "infantry", pb.ARTILLERY: "artillery", pb.CAVALRY: "cavalry", pb.TRANSPORT: "transport"}
 
