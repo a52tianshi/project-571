@@ -48,7 +48,7 @@ fn bar(ui: &mut egui::Ui, ratio: f64, col: Color32, label: String) {
 
 fn card_body(ui: &mut egui::Ui, u: &WatchUnit) {
     let t = tpl(u.kind);
-    let side = if u.faction == Faction::Blue { BLUE_EDGE } else { RED_EDGE };
+    let side = if u.faction == Faction::Blue { flag::edge(Faction::Blue) } else { flag::edge(Faction::Red) };
     ui.label(egui::RichText::new(format!("{} · {}", u.name, kind_name(u.kind))).strong().color(side).size(12.5));
     bar(ui, u.strength / t.max_strength, Color32::from_rgb(110, 190, 120), format!("兵力 {:.0}/{:.0}", u.strength, t.max_strength));
     if t.max_morale > 0.0 {

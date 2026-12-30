@@ -1,4 +1,4 @@
-//! ai-守城：给战役的守方用。外围各连依次阻击、见势不妙就往城里撤；城里的连守住中心格和四周，
+//! ai-守城：给战役的守方用。外围各连依次阻击、见势不妙就往城里撤；敌人逼近城区时外围回援，城里只留两个连守中心，其余在城外反击；
 //! 中心格丢了就近反扑。只看自己在迷雾下看得见的东西。
 
 use crate::campaign::CITY;
@@ -14,6 +14,13 @@ const GARRISON: i32 = 4;
 const NEAR: i32 = 3;
 const ODDS: f64 = 1.3;
 const STEP: usize = 6;
+/// 敌人离城心这么近（或者已经绕到自己和城之间），外围各连就回援；身边有敌人的先打自己的仗。
+const ALARM: i32 = 14;
+/// 城里最多留这么多连，多出来的在城外机动：附近兵力不输给敌人就一起扑上去，否则原地守。
+const CORE: usize = 2;
+/// 机动队管城心这么远以内的敌人；数兵力时看自己周围 PACK 格。
+const SORTIE: i32 = 12;
+const PACK: i32 = 4;
 /// 中心格守军兵力低于这个数，就从城里别处补一个连上去。
 const FEED: f64 = 60.0;
 
@@ -44,6 +51,7 @@ impl Ai {
         }
         let mut orders = Vec::new();
         let mut garrison = Vec::new();
+        let alarm = foes.iter().map(|f| hex_distance(f.0, hq)).min().unwrap_or(i32::MAX);
         for &i in &mine {
             let (id, pos, own) = (w.units[i].id.clone(), w.units[i].pos, w.units[i].strength);
             if w.is_routing(&id) {
@@ -72,6 +80,9 @@ impl Ai {
                     self.stand.insert(id.clone(), path[k - 1]);
                     go(w, i, path[..k].to_vec(), &mut orders);
                 }
+            } else if !close && alarm <= ALARM.max(hex_distance(pos, hq) - 1) {
+                self.stand.remove(&id);
+                garrison.push(i);
             } else if pos != at {
                 let path = w.find_route(pos, me, at);
                 go(w, i, path, &mut orders);
@@ -83,6 +94,13 @@ impl Ai {
         let mut cells: Vec<Axial> = w.tiles.iter().map(|t| t.pos).filter(|&p| w.terrain.ground(p) == CITY || hex_distance(p, hq) <= 1 && !w.terrain.cliff(hq, p)).collect();
         cells.sort_by_key(|&p| (hex_distance(p, hq), p.q, p.r));
         self.post.retain(|id, _| garrison.iter().any(|&i| w.units[i].id == *id));
+        // 已经有岗位的优先留下，其次是离城近的
+        garrison.sort_by_key(|&i| (!self.post.contains_key(&w.units[i].id), hex_distance(w.units[i].pos, hq), w.units[i].id.clone()));
+        let strikers = garrison.split_off(CORE.min(garrison.len()));
+        for &i in &strikers {
+            self.post.remove(&w.units[i].id);
+        }
+        self.strike(w, me, hq, &strikers, &foes, &mut orders);
         garrison.sort_by(|&a, &b| w.units[b].strength.total_cmp(&w.units[a].strength).then(w.units[a].id.cmp(&w.units[b].id)));
         for &i in &garrison {
             let id = w.units[i].id.clone();
@@ -113,6 +131,33 @@ impl Ai {
             }
         }
         orders
+    }
+
+    /// 城外机动队：扑向最近的敌人；人不够就往城边靠拢等人。
+    fn strike(&self, w: &mut World, me: Faction, hq: Axial, team: &[usize], foes: &[(Axial, f64)], orders: &mut Vec<Order>) {
+        let posts: Vec<(Axial, f64)> = team.iter().map(|&i| (w.units[i].pos, w.units[i].strength / tpl(w.units[i].kind).max_strength * 100.0)).collect();
+        for &i in team {
+            let pos = w.units[i].pos;
+            let target = foes.iter().filter(|f| hex_distance(f.0, hq) <= SORTIE).min_by_key(|f| (hex_distance(f.0, pos), f.0.q, f.0.r)).map(|f| f.0);
+            let Some(t) = target else {
+                if hex_distance(pos, hq) > GARRISON + 1 {
+                    let mut path = w.find_route(pos, me, hq);
+                    path.truncate(path.len().saturating_sub(GARRISON as usize));
+                    go(w, i, path, orders);
+                } else {
+                    hold(w, i, orders);
+                }
+                continue;
+            };
+            let ours: f64 = posts.iter().filter(|p| hex_distance(p.0, pos) <= PACK).map(|p| p.1).sum();
+            let theirs: f64 = foes.iter().filter(|f| hex_distance(f.0, t) <= 2).map(|f| f.1).sum();
+            if ours >= theirs || hex_distance(pos, t) > PACK + 2 {
+                let path = w.find_route(pos, me, t);
+                go(w, i, path, orders);
+            } else {
+                hold(w, i, orders);
+            }
+        }
     }
 }
 

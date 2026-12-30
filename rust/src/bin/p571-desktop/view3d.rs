@@ -176,8 +176,6 @@ const TERRAIN: Color32 = Color32::from_rgb(92, 102, 74);
 const TINT_BLUE: Color32 = Color32::from_rgb(64, 104, 168);
 const TINT_RED: Color32 = Color32::from_rgb(168, 72, 60);
 const BOARD_SIDE: Color32 = Color32::from_rgb(52, 44, 36);
-const CNT_BLUE: Color32 = Color32::from_rgb(70, 104, 150);
-const CNT_RED: Color32 = Color32::from_rgb(150, 62, 52);
 /// 牌面上北约符号的线条颜色（米白）。
 const SYMBOL_LINE: Color32 = Color32::from_rgb(236, 230, 210);
 
@@ -233,7 +231,7 @@ fn seg(m: &mut Mesh, a: Pos2, b: Pos2, w: f32, c: Color32) {
     quad(m, [a + n, b + n, b - n, a - n], c);
 }
 
-fn fan(m: &mut Mesh, pts: &[Pos2], c: Color32) {
+pub fn fan(m: &mut Mesh, pts: &[Pos2], c: Color32) {
     if pts.len() < 3 {
         return;
     }
@@ -331,7 +329,7 @@ fn counter(m: &mut Mesh, pr: &Proj, ax: &CounterAxes, base: V3, u: &WatchUnit, f
         quad3(m, pr, [flat(pts[0]), flat(pts[1]), flat(pts[2]), flat(pts[3])], Color32::from_rgba_unmultiplied(0, 0, 0, (90.0 * (1.0 - fog)) as u8));
     }
     let at = |fu: f32, fv: f32, back: bool| base + ax.a * (fu - CW * 0.5) + ax.wv * fv - if back { ax.n * CD } else { V3::default() };
-    let body = if u.faction == Faction::Blue { CNT_BLUE } else { CNT_RED };
+    let body = if u.faction == Faction::Blue { flag::block(Faction::Blue) } else { flag::block(Faction::Red) };
     let body = mix(body, HAZE, fog);
     // 六个面：可见的才画（凸体，无需排序）
     let faces: [([(f32, f32, bool); 4], V3); 6] = [
@@ -363,7 +361,7 @@ fn counter(m: &mut Mesh, pr: &Proj, ax: &CounterAxes, base: V3, u: &WatchUnit, f
         _ => pr.px(CH, depth),
     };
     // 外框
-    let edge = if selected { SELECT } else { scale(body, 1.45) };
+    let edge = if selected { flag::picked(SELECT) } else { scale(body, 1.45) };
     let ew = if selected { 2.2 } else { (hpx * 0.04).clamp(0.6, 1.6) };
     let corners = [s(0.0, 0.0), s(CW, 0.0), s(CW, CH), s(0.0, CH)];
     if let [Some(p0), Some(p1), Some(p2), Some(p3)] = corners {
@@ -377,8 +375,13 @@ fn counter(m: &mut Mesh, pr: &Proj, ax: &CounterAxes, base: V3, u: &WatchUnit, f
     }
     // 整块牌面就是一个北约兵种符号：内框 + 步兵 ╳ / 炮兵实心圆点，上方一道竖线表示连级。不显示兵力。
     let lw = (hpx * 0.05).clamp(0.8, 2.6);
-    let ink = mix(SYMBOL_LINE, HAZE, fog);
-    let (x0, x1, y0, y1) = (CW * 0.16, CW * 0.84, CH * 0.14, CH * 0.72);
+    let ink = mix(flag::ink(SYMBOL_LINE), HAZE, fog);
+    // 战役：左边一面国旗，兵种符号缩到右边
+    let (x0, x1, y0, y1) = if flag::war() { (CW * 0.54, CW * 0.93, CH * 0.18, CH * 0.66) } else { (CW * 0.16, CW * 0.84, CH * 0.14, CH * 0.72) };
+    if flag::war() {
+        let (l, r, b, t) = (CW * 0.06, CW * 0.48, CH * 0.24, CH * 0.24 + CW * 0.42 * 0.66);
+        flag::draw(m, u.faction, 1.5, 1.0 - fog, |a, d| s(l + (r - l) * a, t + (b - t) * d));
+    }
     if let (Some(a), Some(b), Some(c), Some(d)) = (s(x0, y0), s(x1, y0), s(x1, y1), s(x0, y1)) {
         for (p, q) in [(a, b), (b, c), (c, d), (d, a)] {
             seg(m, p, q, lw, ink);
@@ -911,7 +914,7 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
             }
             let dir = (b - a).norm();
             let side = v3(-dir.y, dir.x, 0.0);
-            let col = if u.faction == Faction::Blue { Color32::from_rgba_unmultiplied(150, 200, 255, 200) } else { Color32::from_rgba_unmultiplied(255, 160, 150, 200) };
+            let col = flag::edge(u.faction).gamma_multiply(0.8);
             let z = v3(0.0, 0.0, 0.3);
             let s0 = a + dir * 4.0 + z;
             let s1 = a + dir * 11.0 + z;
@@ -1051,12 +1054,12 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
                 };
                 // 只有运输队的一摞画成小一号的牌子（辅助兵种）
                 let small = v[0].u.kind == UnitKind::Transport;
-                let body = if blue { CNT_BLUE } else { CNT_RED };
+                let body = if blue { flag::block(Faction::Blue) } else { flag::block(Faction::Red) };
                 let body = mix(body, HAZE, (1.0 - fade).max(blink * 0.8));
                 let selected = app.selected == Some(*hex) || v.iter().any(|d| app.cmd.picked.contains(&d.u.id));
                 if hpx < 3.0 {
                     let p = pr.s(base).unwrap();
-                    painter.rect_filled(Rect::from_center_size(p, Vec2::splat(2.4)), 0.0, if blue { BLUE_EDGE } else { RED_EDGE });
+                    painter.rect_filled(Rect::from_center_size(p, Vec2::splat(2.4)), 0.0, if blue { flag::edge(Faction::Blue) } else { flag::edge(Faction::Red) });
                     continue;
                 }
                 if hpx < 10.0 {
@@ -1071,11 +1074,18 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
                     let sz = Vec2::new(hpx * 1.5, hpx) * if small { 0.55 } else { 1.0 };
                     let rr = Rect::from_center_size(p, sz);
                     painter.rect_filled(rr, 1.0, body);
-                    painter.rect_stroke(rr, 1.0, Stroke::new(if selected { 2.0 } else { 1.0 }, if selected { SELECT } else { scale(body, 1.5) }), egui::StrokeKind::Outside);
+                    painter.rect_stroke(rr, 1.0, Stroke::new(if selected { 2.0 } else { 1.0 }, if selected { flag::picked(SELECT) } else { scale(body, 1.5) }), egui::StrokeKind::Outside);
                     // 小牌上也只画北约符号
                     if hpx >= 6.0 {
-                        let ir = rr.shrink2(Vec2::new(sz.x * 0.18, sz.y * 0.2));
-                        let st = Stroke::new(1.0, SYMBOL_LINE);
+                        let mut ir = rr.shrink2(Vec2::new(sz.x * 0.18, sz.y * 0.2));
+                        if flag::war() {
+                            let fw = sz.x * 0.46;
+                            let fr = Rect::from_center_size(Pos2::new(rr.left() + sz.x * 0.27, rr.center().y), Vec2::new(fw, fw * 0.66));
+                            painter.add(Shape::mesh(flag::mesh(v[0].u.faction, fr, 1.0)));
+                            ir.set_left(rr.left() + sz.x * 0.57);
+                            ir.set_right(rr.right() - sz.x * 0.07);
+                        }
+                        let st = Stroke::new(1.0, flag::ink(SYMBOL_LINE));
                         painter.rect_stroke(ir, 0.0, st, egui::StrokeKind::Middle);
                         match v[0].u.kind {
                             UnitKind::Infantry => {
@@ -1086,11 +1096,11 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
                                 painter.line_segment([ir.left_bottom(), ir.right_top()], st);
                             }
                             UnitKind::Artillery => {
-                                painter.circle_filled(ir.center(), ir.height() * 0.25, SYMBOL_LINE);
+                                painter.circle_filled(ir.center(), ir.height() * 0.25, flag::ink(SYMBOL_LINE));
                             }
                             UnitKind::Transport => {
                                 painter.line_segment([ir.left_center(), ir.right_center()], st);
-                                painter.circle_filled(ir.center(), ir.height() * 0.15, SYMBOL_LINE);
+                                painter.circle_filled(ir.center(), ir.height() * 0.15, flag::ink(SYMBOL_LINE));
                             }
                         }
                     }
@@ -1167,8 +1177,8 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
             }
             Obj::Hq(at, f) => {
                 let base = ground(*at);
-                let col = if *f == Faction::Blue { BLUE_EDGE } else { RED_EDGE };
-                let cloth = if *f == Faction::Blue { CNT_BLUE } else { CNT_RED };
+                let col = if *f == Faction::Blue { flag::edge(Faction::Blue) } else { flag::edge(Faction::Red) };
+                let cloth = if *f == Faction::Blue { flag::block(Faction::Blue) } else { flag::block(Faction::Red) };
                 // 地面双圈
                 for (k, wd) in [(0.95f32, 2.4f32), (0.75, 1.2)] {
                     let pts: Vec<Pos2> = corners.iter().filter_map(|&c| pr.s(base + c * k + v3(0.0, 0.0, 0.25))).collect();
@@ -1188,6 +1198,9 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
                     let f2 = top + side * 11.0 + v3(0.0, 0.0, -7.5);
                     let f3 = top + v3(0.0, 0.0, -7.0);
                     quad3(&mut m, &pr, [f0, f1, f2, f3], shade(cloth, -pr.f));
+                    if flag::war() {
+                        flag::draw(&mut m, *f, 1.5, 1.0, |a, d| pr.s(f0 + (f1 - f0) * a + (f3 - f0) * d));
+                    }
                     if let (Some(a), Some(b), Some(c), Some(e)) = (pr.s(f0), pr.s(f1), pr.s(f2), pr.s(f3)) {
                         for (x, y) in [(a, b), (b, c), (c, e), (e, a)] {
                             seg(&mut m, x, y, 1.2, col);
@@ -1195,7 +1208,9 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
                         let star = Pos2::new((a.x + b.x + c.x + e.x) / 4.0, (a.y + b.y + c.y + e.y) / 4.0);
                         painter.add(Shape::mesh(m));
                         let size = (b - a).length().clamp(8.0, 30.0) * 0.55;
-                        painter.text(star, Align2::CENTER_CENTER, "★", FontId::proportional(size), Color32::from_rgb(250, 226, 120));
+                        if !flag::war() {
+                            painter.text(star, Align2::CENTER_CENTER, "★", FontId::proportional(size), Color32::from_rgb(250, 226, 120));
+                        }
                         if size > 9.0 {
                             painter.text(p1 + Vec2::new(0.0, -6.0), Align2::CENTER_BOTTOM, "大本营", FontId::proportional((size * 0.7).clamp(10.0, 16.0)), col);
                         }

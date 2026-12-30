@@ -1,5 +1,5 @@
 //! 战役测算：各家 AI 打战役的双方，看按时破城的比例和破城时刻。
-//! 用法：cargo run --release --example campaign_probe -- [--id wenzhou1941] [--blue a,b] [--red a,b] [--games 每组局数，默认 4] [--seed0 N] [--n 批次=连数,批次=连数（只能减）]
+//! 用法：cargo run --release --example campaign_probe -- [--id wenzhou1941] [--blue a,b] [--red a,b] [--games 每组局数，默认 4] [--seed0 N] [--blue-attack 倍数] [--red-attack 倍数] [--n 批次=连数,批次=连数（只能减）]
 use project571_rs::arena::{brain_by_id, fogged_world};
 use project571_rs::engine::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -16,6 +16,10 @@ fn main() {
     let cut: Vec<(String, usize)> = get("--n").map_or(Vec::new(), |v| v.split(',').map(|x| x.split_once('=').map(|(a, b)| (a.to_string(), b.parse().unwrap())).unwrap()).collect());
     let c = project571_rs::campaign::by_id(&get("--id").unwrap_or_else(|| "wenzhou1941".into())).expect("没有这个战役");
     let jobs: Vec<(usize, usize, u64)> = (0..games as u64).flat_map(|s| (0..blue.len()).flat_map(move |b| (0..list("--red").len()).map(move |r| (b, r, s)))).collect();
+    let mul: [Option<f64>; 2] = [get("--blue-attack"), get("--red-attack")].map(|v| v.and_then(|v| v.parse().ok()));
+    // 双方战斗部队的总人数（兵力 100 = 150 人，炮兵一个连 100 人），用来算战损
+    let men = |w: &World, f: Faction| -> f64 { w.units.iter().chain(w.pending.iter().map(|(_, u)| u)).filter(|u| u.faction == f && is_combat(u.kind)).map(|u| u.strength.max(0.0) * if u.kind == UnitKind::Artillery { 5.0 } else { 1.5 }).sum() };
+    let dead = Mutex::new([0.0f64; 2]);
     let next = AtomicUsize::new(0);
     // (蓝, 红, 破城回合, 蓝剩, 红剩, 理由)
     let out: Mutex<Vec<(usize, usize, Option<i32>, usize, usize)>> = Mutex::new(Vec::new());
@@ -26,12 +30,16 @@ fn main() {
                     let seed = seed0 + s;
                     let mut w = World::new_campaign(c, 1000 + seed, 7 * seed + 3);
                     w.ai_external = true;
+                    for (k, m) in mul.iter().enumerate() {
+                        w.attack_mul[k] = m.unwrap_or(w.attack_mul[k]);
+                    }
                     let keep = |id: &str| !cut.iter().any(|(g, n)| id[..id.len() - 2] == *g && id[id.len() - 2..].parse::<usize>().unwrap() > *n);
                     if !cut.is_empty() {
                         w.units.retain(|u| keep(&u.id));
                         w.pending.retain(|(_, u)| keep(&u.id));
                         w.rebuild_occupancy();
                     }
+                    let had = [men(&w, Faction::Blue), men(&w, Faction::Red)];
                     let (mut b, mut r) = (brain_by_id(&blue[bi]).unwrap(), brain_by_id(&red[ri]).unwrap());
                     while w.winner.is_none() {
                         let ob = b.plan(&mut fogged_world(&w, Faction::Blue, 11 + seed), Faction::Blue);
@@ -40,6 +48,10 @@ fn main() {
                         w.apply_orders(Faction::Red, &or);
                         w.advance();
                     }
+                    let mut d = dead.lock().unwrap();
+                    d[0] += had[0] - men(&w, Faction::Blue);
+                    d[1] += had[1] - men(&w, Faction::Red);
+                    drop(d);
                     let left = |f: Faction| w.units.iter().filter(|u| u.faction == f && is_combat(u.kind)).count();
                     let fall = (w.winner == Some(Faction::Blue)).then_some(w.tick);
                     out.lock().unwrap().push((bi, ri, fall, left(Faction::Blue), left(Faction::Red)));
@@ -65,4 +77,6 @@ fn main() {
     println!("== 打国军（对全部攻方）");
     for (i, r) in red.iter().enumerate() { show(r, out.iter().filter(|x| x.1 == i).collect()); }
     show("合计", out.iter().collect());
+    let d = dead.into_inner().unwrap().map(|x| x / out.len().max(1) as f64);
+    println!("平均战损（人） 日 {:.0} / 国 {:.0}  国军是日军的 {:.1} 倍", d[0], d[1], d[1] / d[0].max(1.0));
 }

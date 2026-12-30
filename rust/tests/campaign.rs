@@ -174,9 +174,10 @@ fn headcount_matches_the_sources() {
 
 #[test]
 fn garrisons_stay_in_their_zone_and_live_off_local_stores() {
-    let mut w = war();
-    let u = w.units.iter().find(|u| u.id == "r-inf-0701").unwrap().clone();
-    let (c, r) = w.zone_of(&u).expect("寺前街守备有防区");
+    let mut w = World::new_campaign(by_id("wenzhou1942").unwrap(), 1, 2);
+    w.ai_external = true;
+    let u = w.units.iter().find(|u| u.id == "r-inf-1601").unwrap().clone();
+    let (c, r) = w.zone_of(&u).expect("永强保安团有防区");
     let city = w.terrain.hq(Faction::Red);
     let path = w.find_route(u.pos, Faction::Red, city);
     let no = w.apply_orders(Faction::Red, &[Order { unit: u.id.clone(), path: Some(path), ..Default::default() }]);
@@ -249,7 +250,7 @@ fn every_campaign_is_playable() {
 fn second_and_third_battles_follow_the_sources() {
     let men = |c: &Campaign, f: Faction| -> f64 { c.groups.iter().filter(|g| g.faction == f && is_combat(g.kind)).map(|g| g.n as f64 * if g.kind == UnitKind::Artillery { 100.0 } else { g.strength * 1.5 }).sum() };
     let c = by_id("wenzhou1942").unwrap();
-    assert_eq!((c.clock(c.start_tick).as_str(), c.clock(c.deadline).as_str()), ("7月11日 05:00", "7月11日 17:00"));
+    assert_eq!((c.clock(c.start_tick).as_str(), c.clock(c.deadline).as_str()), ("7月11日 05:00", "7月11日 22:30"));
     assert_eq!(men(c, Faction::Blue), 4000.0);
     let c = by_id("wenzhou1944").unwrap();
     assert_eq!((c.clock(c.start_tick).as_str(), c.clock(c.deadline).as_str()), ("9月8日 15:00", "9月9日 08:00"));
@@ -280,12 +281,14 @@ fn attackers_march_until_contact() {
     assert_eq!(wz().march, 0);
 }
 
-/// 每场战役国军人数不低于日军（平衡的硬性要求）
+/// 每场战役国军人数不低于日军、至少一半的连能机动；只有日军有伤害加成
 #[test]
 fn defenders_are_never_outnumbered() {
     for c in project571_rs::campaign::ALL {
         let men = |f: Faction| -> f64 { c.groups.iter().filter(|g| g.faction == f && is_combat(g.kind)).map(|g| g.n as f64 * if g.kind == UnitKind::Artillery { 100.0 } else { g.strength * 1.5 }).sum() };
-        assert_eq!(c.attack, [1.0, 1.0], "{}：双方伤害必须一样，平衡靠增减国军步兵连", c.id);
+        assert!(c.attack[1] == 1.0 && (1.0..=2.5).contains(&c.attack[0]), "{}：{:?}", c.id, c.attack);
+        let red = |free: bool| -> usize { c.groups.iter().filter(|g| g.faction == Faction::Red && is_combat(g.kind) && (!free || g.zone == 0)).map(|g| g.n as usize).sum() };
+        assert!(red(true) * 2 >= red(false), "{}：能机动 {} / {}", c.id, red(true), red(false));
         assert!(men(Faction::Red) >= men(Faction::Blue), "{}：国军 {} 日军 {}", c.id, men(Faction::Red), men(Faction::Blue));
     }
 }

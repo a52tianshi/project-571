@@ -50,6 +50,7 @@ mod hud;
 mod lobby;
 mod replay;
 mod commentary_ui;
+mod flag;
 mod landscape;
 mod overlay;
 mod rules;
@@ -124,10 +125,6 @@ fn territory(w: &WatchFrame, mask: &Option<Vec<bool>>, persp: Option<Faction>) -
 }
 const GRID: Color32 = Color32::from_rgb(40, 54, 72);
 const FRONT: Color32 = Color32::from_rgb(248, 250, 252);
-const BLUE_BODY: Color32 = Color32::from_rgb(29, 77, 140);
-const BLUE_EDGE: Color32 = Color32::from_rgb(124, 184, 255);
-const RED_BODY: Color32 = Color32::from_rgb(140, 35, 35);
-const RED_EDGE: Color32 = Color32::from_rgb(255, 148, 148);
 const ART: Color32 = Color32::from_rgb(253, 186, 116);
 const ORANGE: Color32 = Color32::from_rgb(249, 115, 22);
 const YELLOW: Color32 = Color32::from_rgb(250, 204, 21);
@@ -1097,7 +1094,7 @@ impl App {
                 ui.separator();
             }
             if let Some(seat) = self.cmd.seat.as_ref() {
-                let (label, color) = if seat.side == Faction::Blue { ("蓝方", BLUE_EDGE) } else { ("红方", RED_EDGE) };
+                let (label, color) = if seat.side == Faction::Blue { ("蓝方", flag::edge(Faction::Blue)) } else { ("红方", flag::edge(Faction::Red)) };
                 ui.colored_label(color, format!("你在指挥{label}"));
                 let (mut inf, mut art) = (0, 0);
                 if let Some(w) = &self.frame {
@@ -1128,8 +1125,12 @@ impl App {
             ui.heading("双方指挥官");
             // 回放里换不了 AI：只写名字；实时对局才给下拉框
             let replaying = self.link.as_ref().is_some_and(|l| l.is_replay());
-            for (side, label, color, id, name) in [(Faction::Blue, "蓝方", BLUE_EDGE, &w.blue_doctrine, &w.blue_name), (Faction::Red, "红方", RED_EDGE, &w.red_doctrine, &w.red_name)] {
+            for (side, label, color, id, name) in [(Faction::Blue, "蓝方", flag::edge(Faction::Blue), &w.blue_doctrine, &w.blue_name), (Faction::Red, "红方", flag::edge(Faction::Red), &w.red_doctrine, &w.red_name)] {
                 ui.horizontal(|ui| {
+                    if flag::war() {
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(27.0, 18.0), Sense::hover());
+                        ui.painter().add(Shape::mesh(flag::mesh(side, r, 1.0)));
+                    }
                     ui.colored_label(color, w.say(label));
                     let text = commander_name(id, name);
                     if replaying {
@@ -1171,15 +1172,15 @@ impl App {
             // 对战服务器比赛中只收到一方视野内的敌军：敌方数字只是“看得见的”
             let fog_side = if self.room.is_some() && self.lobby.room(self.room.as_deref().unwrap_or("")).is_some_and(|r| r.state == "playing") { self.link.as_ref().map(|l| l.side) } else { None };
             let tag = |f: Faction| if fog_side.is_some_and(|s| s != f) { "看得见 " } else { "" };
-            ui.colored_label(BLUE_EDGE, format!("{} {}{bu} 连（兵力 {bs:.0}）+ 运输队 {} · 战损 {}", w.say("蓝方"), tag(Faction::Blue), trn[0], w.blue_lost));
-            ui.colored_label(RED_EDGE, format!("{} {}{ru} 连（兵力 {rs:.0}）+ 运输队 {} · 战损 {}", w.say("红方"), tag(Faction::Red), trn[1], w.red_destroyed));
+            ui.colored_label(flag::edge(Faction::Blue), format!("{} {}{bu} 连（兵力 {bs:.0}）+ 运输队 {} · 战损 {}", w.say("蓝方"), tag(Faction::Blue), trn[0], w.blue_lost));
+            ui.colored_label(flag::edge(Faction::Red), format!("{} {}{ru} 连（兵力 {rs:.0}）+ 运输队 {} · 战损 {}", w.say("红方"), tag(Faction::Red), trn[1], w.red_destroyed));
             // 对战服务器的房间里上面没有“双方指挥官”一栏，在这里写
             if self.room.is_some() {
                 ui.label(format!("指挥官：{} / {}", w.blue_name, w.red_name));
             }
             ui.label(format!("地图 {} × {}，每回合本体耗时 {:.2} ms", w.cols, w.rows, w.engine_ms));
             // 双方指挥官每回合的计算时间（指挥官自报：还原局面 + 出招）；命令晚到 = 比它依据的局面晚了几回合生效
-            for (k, (color, side)) in [(BLUE_EDGE, "蓝方"), (RED_EDGE, "红方")].into_iter().enumerate() {
+            for (k, (color, side)) in [(flag::edge(Faction::Blue), "蓝方"), (flag::edge(Faction::Red), "红方")].into_iter().enumerate() {
                 let c = w.ai[k];
                 let side = w.say(side);
                 let late = if c.lag > 0 { format!("，命令晚 {} 回合生效", c.lag) } else { String::new() };
@@ -1254,7 +1255,7 @@ impl App {
                     }
                     for u in here {
                         let t = tpl(u.kind);
-                        let color = if u.faction == Faction::Blue { BLUE_EDGE } else { RED_EDGE };
+                        let color = if u.faction == Faction::Blue { flag::edge(Faction::Blue) } else { flag::edge(Faction::Red) };
                         let doing = if let Some(b) = u.bombard_target {
                             let (bc, br) = axial_to_offset(b);
                             format!("炮击 ({bc},{br})")
@@ -1574,7 +1575,7 @@ impl App {
                     painter.line_segment([from, to], Stroke::new(1.0, ORANGE.gamma_multiply(0.45)));
                 } else if let Some(n) = u.next {
                     let to = cam.to_screen(rect, hex_center(n));
-                    let col = if u.faction == Faction::Blue { BLUE_EDGE } else { RED_EDGE };
+                    let col = if u.faction == Faction::Blue { flag::edge(Faction::Blue) } else { flag::edge(Faction::Red) };
                     painter.line_segment([from, from + (to - from) * 0.8], Stroke::new(1.0, col.gamma_multiply(0.55)));
                 }
             }
@@ -1623,7 +1624,7 @@ impl App {
             };
             let blue = top.faction == Faction::Blue;
             let c = cam.to_screen(rect, stack[0].at);
-            let (blue_edge, red_edge, blue_body, red_body) = (BLUE_EDGE.gamma_multiply(fade), RED_EDGE.gamma_multiply(fade), BLUE_BODY.gamma_multiply(fade), RED_BODY.gamma_multiply(fade));
+            let (blue_edge, red_edge, blue_body, red_body) = (flag::edge(Faction::Blue).gamma_multiply(fade), flag::edge(Faction::Red).gamma_multiply(fade), flag::body(Faction::Blue).gamma_multiply(fade), flag::body(Faction::Red).gamma_multiply(fade));
             if px < 4.0 {
                 let s = (px * 1.4).max(1.5);
                 painter.rect_filled(Rect::from_center_size(c, Vec2::splat(s)), 0.0, if blue { blue_edge } else { red_edge });
@@ -1637,14 +1638,23 @@ impl App {
             }
             painter.rect_filled(body, px * 0.12, if blue { blue_body } else { red_body });
             let picked = stack.iter().any(|d| self.cmd.picked.contains(&d.u.id));
-            painter.rect_stroke(body, px * 0.12, if picked { Stroke::new(2.2, SELECT) } else { Stroke::new(1.0, if blue { blue_edge } else { red_edge }) }, egui::StrokeKind::Inside);
+            painter.rect_stroke(body, px * 0.12, if picked { Stroke::new(2.2, flag::picked(SELECT)) } else { Stroke::new(1.0, if blue { blue_edge } else { red_edge }) }, egui::StrokeKind::Inside);
+            // 战役：牌子左边画国旗，兵种符号挪到右半边
+            let flagged = flag::war() && px > 7.0;
+            if flagged {
+                let fw = body.width() * 0.44;
+                let fr = Rect::from_min_size(body.left_top() + Vec2::splat(px * 0.07), Vec2::new(fw, fw * 0.66));
+                painter.add(Shape::mesh(flag::mesh(top.faction, fr, fade)));
+            }
             {
-                let (dx, dy) = (px * 0.34, px * 0.28);
+                let k = if flagged { 0.62 } else { 1.0 };
+                let (dx, dy) = (px * 0.34 * k, px * 0.28 * k);
+                let c = if flagged { c + Vec2::new(size.x * 0.24, px * 0.08) } else { c };
                 let o = c + Vec2::new(0.0, -px * 0.1);
-                let st = Stroke::new(1.0, Color32::from_rgb(226, 232, 240));
+                let st = Stroke::new(1.0, flag::ink(Color32::from_rgb(226, 232, 240)));
                 match top.kind {
                     UnitKind::Artillery => {
-                        painter.circle_filled(c + Vec2::new(0.0, -px * 0.15), px * 0.14, ART);
+                        painter.circle_filled(c + Vec2::new(0.0, -px * 0.15), px * 0.14, flag::ink(ART));
                     }
                     UnitKind::Infantry => {
                         painter.line_segment([o + Vec2::new(-dx, -dy), o + Vec2::new(dx, dy)], st);
@@ -1700,11 +1710,21 @@ impl App {
         }
 
         // ---- 大本营
-        for (hq, col) in [(w.hq_blue, BLUE_EDGE), (w.hq_red, RED_EDGE)] {
+        for (hq, col) in [(w.hq_blue, flag::edge(Faction::Blue)), (w.hq_red, flag::edge(Faction::Red))] {
             let c = cam.to_screen(rect, hex_center(hq));
             let pts: Vec<Pos2> = (0..6).map(|k| cam.to_screen(rect, hex_center(hq) + corner(k) * HEX * 0.95)).collect();
             painter.add(Shape::closed_line(pts, Stroke::new(2.0, col)));
-            painter.text(c, Align2::CENTER_CENTER, "★", FontId::proportional((px * 1.2).clamp(10.0, 28.0)), col);
+            if flag::war() {
+                let f = if hq == w.hq_blue { Faction::Blue } else { Faction::Red };
+                let fw = (px * 1.5).clamp(12.0, 42.0);
+                // 旗子插在格子上方，不挡兵牌
+                let foot = c - Vec2::new(0.0, px * 0.5);
+                let fr = Rect::from_min_size(foot - Vec2::new(0.0, fw * 1.1), Vec2::new(fw, fw * 0.66));
+                painter.line_segment([foot, fr.left_top()], Stroke::new(1.6, Color32::from_rgb(210, 200, 170)));
+                painter.add(Shape::mesh(flag::mesh(f, fr, 1.0)));
+            } else {
+                painter.text(c, Align2::CENTER_CENTER, "★", FontId::proportional((px * 1.2).clamp(10.0, 28.0)), col);
+            }
         }
 
         // ---- 亲手指挥：选中部队到目的地的连线
@@ -1763,6 +1783,7 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        flag::set_war(self.frame.as_ref().is_some_and(|w| w.campaign().is_some()));
         if let Some((path, after)) = self.screenshot.clone() {
             if self.started_at.elapsed().as_secs_f32() >= after {
                 self.screenshot = None;

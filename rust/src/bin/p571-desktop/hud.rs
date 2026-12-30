@@ -284,7 +284,7 @@ impl App {
         let mine: Vec<&WatchUnit> = w.units.iter().filter(|u| u.faction == side).collect();
         let by_id: HashMap<&str, &WatchUnit> = mine.iter().map(|u| (u.id.as_str(), *u)).collect();
         let all = tally(mine.iter().copied(), &foes);
-        let (color, label) = if side == Faction::Blue { (BLUE_EDGE, "蓝方") } else { (RED_EDGE, "红方") };
+        let (color, label) = if side == Faction::Blue { (flag::edge(Faction::Blue), "蓝方") } else { (flag::edge(Faction::Red), "红方") };
         let lost = if side == Faction::Blue { w.blue_lost } else { w.red_destroyed };
         ui.horizontal(|ui| {
             ui.colored_label(color, egui::RichText::new(format!("师部（{}）", w.say(label))).strong());

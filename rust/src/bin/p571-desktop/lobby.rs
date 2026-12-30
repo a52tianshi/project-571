@@ -349,9 +349,9 @@ impl App {
                         ui.label(format!("{}{}", r.name, if mine { " ★" } else { "" })).on_hover_text(if r.owner.is_empty() { "指挥官程序自动配对的房间".to_string() } else { format!("房主 {}", r.owner) });
                         ui.label(state_text(r));
                         ui.horizontal(|ui| {
-                            ui.colored_label(BLUE_EDGE, seat_text(&r.blue, &r.blue_seat));
+                            ui.colored_label(flag::edge_of(Faction::Blue, false), seat_text(&r.blue, &r.blue_seat));
                             ui.weak("vs");
-                            ui.colored_label(RED_EDGE, seat_text(&r.red, &r.red_seat));
+                            ui.colored_label(flag::edge_of(Faction::Red, false), seat_text(&r.red, &r.red_seat));
                         });
                         ui.label(if r.state == "playing" { format!("开战 {}", project571_rs::engine::battle_elapsed(r.tick)) } else { format!("每方 {} 连", r.size) });
                         ui.label(speed_label(r.tick_ms));
@@ -372,9 +372,9 @@ impl App {
                     for r in finished.iter().take(10) {
                         ui.horizontal_wrapped(|ui| {
                             ui.weak(&r.name);
-                            ui.colored_label(BLUE_EDGE, if r.blue.is_empty() { "-" } else { &r.blue });
+                            ui.colored_label(flag::edge_of(Faction::Blue, false), if r.blue.is_empty() { "-" } else { &r.blue });
                             ui.weak("vs");
-                            ui.colored_label(RED_EDGE, if r.red.is_empty() { "-" } else { &r.red });
+                            ui.colored_label(flag::edge_of(Faction::Red, false), if r.red.is_empty() { "-" } else { &r.red });
                             ui.label(r.winner.clone().map(|w| format!("{w} 胜")).unwrap_or_default());
                             ui.weak(&r.reason);
                             if !r.replay.is_empty() && ui.small_button("下载复盘").on_hover_text("从服务器下载这局的复盘（全知画面），存到本机复盘目录并打开").clicked() {
@@ -464,7 +464,7 @@ impl App {
         }
         let key = key.unwrap_or_default();
         let mut switch_to: Option<Faction> = None;
-        for (k, (side, label, color)) in [(Faction::Blue, "蓝方", BLUE_EDGE), (Faction::Red, "红方", RED_EDGE)].into_iter().enumerate() {
+        for (k, (side, label, color)) in [(Faction::Blue, "蓝方", flag::edge_of(Faction::Blue, false)), (Faction::Red, "红方", flag::edge_of(Faction::Red, false))].into_iter().enumerate() {
             let (name, seat) = if k == 0 { (&info.blue, &info.blue_seat) } else { (&info.red, &info.red_seat) };
             ui.add_space(4.0);
             let mine = self.cmd.seat.as_ref().is_some_and(|s| s.side == side && s.room == room);
@@ -610,8 +610,8 @@ impl App {
                     ui.selectable_value(&mut self.lobby.solo_me_ai, Some(id.to_string()), format!("交给 {name}（观战，全知 + 双方指挥链）"));
                 }
             });
-            ui.selectable_value(&mut self.lobby.solo_side, Faction::Blue, egui::RichText::new(map.map_or("蓝方", |c| c.side_names[0])).color(BLUE_EDGE));
-            ui.selectable_value(&mut self.lobby.solo_side, Faction::Red, egui::RichText::new(map.map_or("红方", |c| c.side_names[1])).color(RED_EDGE));
+            ui.selectable_value(&mut self.lobby.solo_side, Faction::Blue, egui::RichText::new(map.map_or("蓝方", |c| c.side_names[0])).color(flag::edge_of(Faction::Blue, map.is_some())));
+            ui.selectable_value(&mut self.lobby.solo_side, Faction::Red, egui::RichText::new(map.map_or("红方", |c| c.side_names[1])).color(flag::edge_of(Faction::Red, map.is_some())));
             if map.is_none() {
                 ui.label("规模");
                 for n in [50, 100, 250] {

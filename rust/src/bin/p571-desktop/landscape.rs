@@ -102,8 +102,8 @@ pub fn tile2d(t: &Terrain, a: Axial, own: u8, north_up: bool) -> Color32 {
 pub fn tint(t: &Terrain, a: Axial, c: Color32, own: u8, k: f32) -> Color32 {
     let k = if t.ground(a) == WATER { k * 0.35 } else { k };
     match own {
-        b'b' => blend(c, Color32::from_rgb(64, 104, 178), k),
-        b'r' => blend(c, Color32::from_rgb(178, 68, 58), k),
+        b'b' => blend(c, super::flag::land(Faction::Blue), k),
+        b'r' => blend(c, super::flag::land(Faction::Red), k),
         _ => c,
     }
 }
