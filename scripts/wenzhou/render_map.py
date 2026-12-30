@@ -54,7 +54,51 @@ for r in range(ROWS):
         x,y=px(*ll(c,r)); k=7; s=E[int(y)-k:int(y)+k+1,int(x)-k:int(x)+k+1]; G[r,c]=max(0,s.mean())
         k=14; W[r,c]=wa[int(y*K)-k:int(y*K)+k+1,int(x*K)-k:int(x*K)+k+1].mean()
 np.savez(f'{D}/wz.npz',G=G,W=W)
-water=W>.45
+from collections import deque
+o=np.load(D+'/old_water.npz'); OA,OB=o['a'],o['b']
+def frac(lon,lat):
+    if lat<28: m,x,y=OA,182+(lon-120.5)/.25*771,39+(28-lat)/.25*892
+    else: m,x,y=OB,185+(lon-120.5)/.25*776,538-(lat-28)/.25*892
+    x,y=int(x),int(y); lo,hi=((40,m.shape[0]) if lat<28 else (0,536)); b=m[max(lo,y-8):min(hi,y+9),max(0,x-8):x+9]
+    return b.mean() if b.size else 0
+O=np.array([[frac(*ll(c,r)) for c in range(COLS)] for r in range(ROWS)])
+modern=W>.45; water=O>.42
+# 旧图上文字盖住江面的地方，用现代江面补（瓯江全段、瑞安以西的飞云江弯道）
+for r in range(ROWS):
+    for c in range(COLS):
+        lon,lat=ll(c,r)
+        if modern[r,c] and (lat>27.945 and lon<120.875 or 120.56<lon<120.645 and 27.782<lat<27.812): water[r,c]=True
+def nb(c,r):
+    k=1 if r%2 else 0
+    for dc,dr in((1,0),(-1,0),(k,1),(k-1,1),(k,-1),(k-1,-1)):
+        if 0<=c+dc<COLS and 0<=r+dr<ROWS: yield c+dc,r+dr
+def drop(m,small):   # 去掉不足 small 格的孤立小块
+    seen=set()
+    for r in range(ROWS):
+        for c in range(COLS):
+            if m[r,c] and (c,r) not in seen:
+                q=deque([(c,r)]); comp=[(c,r)]; seen.add((c,r))
+                while q:
+                    for p in nb(*q.popleft()):
+                        if m[p[1],p[0]] and p not in seen: seen.add(p); q.append(p); comp.append(p)
+                if len(comp)<small:
+                    for a,b in comp: m[b,a]=False
+drop(water,12); land=~water; drop(land,3); water=~land
+np.savez(f'{D}/wz1944.npz',G=G,W=O,water=water)
+# 海岸后退距离：同一行（东西向一条线上）从陆到海的边界，按纬度取
+for la in (27.92,27.88,27.84,27.80,27.76):
+    f=lambda m:max((ll(*q)[0] for q in [(cell(120.495+i*.005,la)) for i in range(82)] if 0<=q[0]<COLS and 0<=q[1]<ROWS and not m[q[1],q[0]]),default=0)
+    print('纬度',la,'海岸：1944 东经%.3f 现代 %.3f 差 %.1f 公里'%(f(water),f(modern),(f(modern)-f(water))*kx))
+gain=(water&~modern).sum()*.2165; print('1944 年是水、现在是陆：%.0f 平方公里'%gain)
+CITY=[(604,450),(660,437),(670,441),(687,482),(686,500),(685,510),(659,510),(655,495),(632,491)]
+CITY=[(120.5+(x-185)/776*.25,28+(538-y)/892*.25) for x,y in CITY]
+pl=lambda x,y:(120.5+(x-182)/771*.25,28-(y-39)/892*.25)
+JA=[pl(*p) for p in[(546,786),(570,784),(612,812),(608,830),(570,833)]]
+def inside(p,P):
+    k=False
+    for (a,b),(c_,e) in zip(P,P[1:]+P[:1]):
+        if (b>p[1])!=(e>p[1]) and p[0]<(c_-a)*(p[1]-b)/(e-b)+a: k=not k
+    return k
 S=12.0; dx=S*3**.5; dy=S*1.5    # 画面：东→x（行），北→上（列）
 IW,IH=int(dy*ROWS+S),int(dx*(COLS+.5)+2)
 im=Image.new('RGB',(IW,IH),(20,24,30)); d=ImageDraw.Draw(im)
@@ -65,29 +109,41 @@ def col(h):
     for (a,x),(b,y) in zip(st,st[1:]):
         if h<=b: t=(h-a)/(b-a); return np.array([p+(q-p)*t for p,q in zip(x,y)])
     return np.array(st[-1][1])
-town=[(120.655,28.017,1.5),(120.647,27.779,.9)]
+towns=[]
 for r in range(ROWS):
     for c in range(COLS):
         lon,lat=ll(c,r); x,y=cen(c,r)
         gw=G[r,c]-G[max(r-1,0),c]; gn=G[r,min(c+1,COLS-1)]-G[r,c]
         sh=np.clip(1+(gw-gn)*.0022,.72,1.25)
         k=(74,124,168) if water[r,c] else tuple(int(v) for v in np.clip(col(G[r,c])*sh,0,255))
-        if not water[r,c] and any(math.hypot((lon-a)*kx,(lat-b)*ky)<q for a,b,q in town): k=(150,92,92)
+        if not water[r,c] and (inside((lon,lat),CITY) or inside((lon,lat),JA)): k=(150,92,92); towns.append((c,r))
         d.polygon([(x+S*math.cos(math.radians(60*i)),y+S*math.sin(math.radians(60*i))) for i in range(6)],fill=k,outline=tuple(int(v*.88) for v in k))
-for g in line: d.line([pos(p['lon'],p['lat']) for p in g],fill=(74,124,168),width=2)
-road=[(120.647,27.785),(120.672,27.787),(120.688,27.826),(120.668,27.872),(120.672,27.90),(120.678,27.932),(120.677,27.975),(120.66,28.005)]
-d.line([pos(*p) for p in road],fill=(255,240,170),width=5); d.line([pos(*p) for p in road],fill=(150,60,40),width=2)
+print('城区格',len([t for t in towns if t[0]>50]),'瑞安',len([t for t in towns if t[0]<50]))
+# 现代海岸：只画 1944 年是水、现在是陆的外边界
+for r in range(ROWS):
+    for c in range(COLS):
+        if water[r,c] and not modern[r,c]:
+            x,y=cen(c,r)
+            for a,b in nb(c,r):
+                if modern[b,a]:
+                    X,Y=cen(a,b); mx,my=(x+X)/2,(y+Y)/2; ux,uy=(Y-y)/dx*S*.38,-(X-x)/dx*S*.38; d.line((mx-ux,my-uy,mx+ux,my+uy),fill=(235,240,245),width=2)
+E_=[(600,816),(700,845),(728,832),(765,760),(778,700),(765,620),(745,540),(715,440),(690,335),(740,307),(754,235),(740,190),(725,130),(700,39)]
+W_=[(580,785),(590,705),(645,645),(645,600),(580,572),(578,530),(598,480),(596,430),(612,370),(650,307),(635,280),(646,207),(642,140),(622,107),(622,72),(655,40)]
+for R in(E_,W_):
+    q=[pos(*pl(*p)) for p in R]+[pos(120.66,28.008)]; d.line(q,fill=(255,240,170),width=5); d.line(q,fill=(170,50,40),width=2)
 import glob
 F=next(f for f in ['/System/Library/Fonts/PingFang.ttc','/System/Library/Fonts/Hiragino Sans GB.ttc','/System/Library/Fonts/STHeiti Medium.ttc'] if glob.glob(f)); f1=ImageFont.truetype(F,34); f2=ImageFont.truetype(F,21)
 def lab(t,lon,lat,f=f2,fill='white',dot=True,o=(9,-13)):
     x,y=pos(lon,lat)
     if dot: d.ellipse((x-5,y-5,x+5,y+5),fill=(215,40,40),outline='white',width=2)
     d.text((x+o[0],y+o[1]),t,font=f,fill=fill,stroke_width=3,stroke_fill=(25,25,25))
-lab('温州城',120.655,28.017,f1,o=(12,-20)); lab('瑞安县城',120.647,27.779,f1,o=(-150,-20))
-for n,a,b in [('景山（莲花心一带）',120.617,28.0),('梧田',120.679,27.977),('南白象',120.68,27.931),('仙岩',120.672,27.878),('塘下',120.69,27.824),('莘塍',120.675,27.787),('状元',120.76,27.974),('永中',120.811,27.922),('瞿溪',120.53,27.989),('丽岙',120.634,27.901)]: lab(n,a,b,o=(-190,-30) if n[0]=='景' else ((-50,-13) if n=='丽岙' else (9,-13)))
+lab('温州城',120.646,28.019,f1,o=(-135,-58)); lab('瑞安县城',*pl(580,810),f1,o=(-165,-20))
+for t,x,y,o in [('塘下',765,630,0),('莘塍',722,803,0),('白象',724,308,0),('老竹',425,317,1),('寺前街（永中）',1175,297,1),('宁村所城',1240,300,2),('状元桥',979,127,2),('梅头所城',998,627,1),('海安所城',900,643,1),('沙园城',612,1002,1),('东山村',628,881,2),('桐溪',310,452,1),('瞿溪',271,83,1),('陶山',141,594,1),('仙降',318,783,2),('白门',602,362,1),('半浦',445,599,0)]:
+    w=21*len(t); lab(t,*pl(x,y),o=[(9,-13),(-w-9,-13),(9,2)][o])
+lab('景山（莲花心一带）',120.62,28.001,o=(-190,6))
 B=(205,230,255)
-for n,a,b in [('瓯  江',120.70,28.043),('飞云江',120.60,27.757),('大 罗 山',120.735,27.90),('东  海',120.85,27.75)]: lab(n,a,b,f1,(255,236,200) if '山' in n else B,False,(-60,-18))
+for t,lo,la in [('瓯  江',120.73,28.028),('飞云江',120.70,27.735),('大 罗 山',120.735,27.90),('东  海',120.865,27.76),('灵昆岛',120.88,27.965)]: lab(t,lo,la,f1,(255,236,200) if t[-1] in '山岛' else B,False,(-60,-18))
 d.polygon([(IW-60,40),(IW-76,88),(IW-60,76),(IW-44,88)],fill='white',outline='black'); d.text((IW-76,92),'北',font=f1,fill='white',stroke_width=3,stroke_fill='black')
-x0,y0=40,IH-40; L=5/KM/.8660254*dy; d.line((x0,y0,x0+L,y0),fill='white',width=5); d.text((x0,y0-34),'5 公里',font=f2,fill='white',stroke_width=3,stroke_fill='black')
-im.save(D+'/north.png'); im.resize((IW*3//4,IH*3//4),Image.LANCZOS).save(D+'/north_s.png'); print(im.size,'最高',round(G.max()))
+x0,y0=40,IH-40; L=5/KM/.8660254*dy; d.line((x0,y0,x0+L,y0),fill='white',width=5); d.text((x0,y0-68),'白虚线：今天的海岸',font=f2,fill='white',stroke_width=3,stroke_fill='black'); d.text((x0,y0-34),'5 公里',font=f2,fill='white',stroke_width=3,stroke_fill='black')
+im.save(D+'/north1944.png'); im.resize((IW*3//4,IH*3//4),Image.LANCZOS).save(D+'/north1944_s.png'); print(im.size,'最高',round(G.max()))
 for n,p in {'温州城':(120.655,28.017),'瑞安':(120.647,27.779),'景山':(120.617,28.0)}.items(): c,r=cell(*p); print(n,(c,r),round(G[r,c]))
