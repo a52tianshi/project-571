@@ -128,7 +128,7 @@ impl Corps {
         if free.is_empty() {
             return orders;
         }
-        let hq = headquarters(w.cols, w.rows, me);
+        let hq = w.terrain.hq(me);
         let fwd = if axial_to_offset(hq).0 * 2 < w.cols { 1 } else { -1 };
         let depth = |p: Axial| axial_to_offset(p).0 * fwd;
         let guns: Vec<Axial> = w.units.iter().filter(mine).filter(|u| u.kind == UnitKind::Artillery).map(|u| u.pos).collect();

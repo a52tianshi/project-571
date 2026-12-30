@@ -217,6 +217,8 @@ message Welcome {
   int32 units_per_side = 6;
   Rules rules = 7;
   bytes heights = 8;  // 全图海拔（按行优先，每格 1 字节，单位 10 米）；空 = 平地图
+  bytes ground = 9;   // 每格地面（按行优先，每格 1 字节）：0 陆地、1 水（走不过去）、2 目标城区、3 其他城区；空 = 全是陆地
+  string campaign = 10; // 战役 ID（如 wenzhou1941）；空 = 普通对战
 }
 
 // 指挥官看到的一个单位的变化。
@@ -321,6 +323,8 @@ message Frame {
   repeated uint64 trench = 27;       // 工事有变化的格子，格式同 Observe.trench
   repeated AiClock ai = 28;          // 双方指挥官的计算时间：[蓝, 红]
   optional bytes heights = 29;       // 全图海拔（格式同 Welcome.heights）；第一帧和换图时发，没发过 = 平地图
+  bytes ground = 30;                 // 和 heights 一起发，格式同 Welcome.ground
+  string campaign = 31;              // 和 heights 一起发，格式同 Welcome.campaign
 }
 
 // 一方指挥官的计算时间（指挥官自报，毫秒）与命令晚到的回合数。

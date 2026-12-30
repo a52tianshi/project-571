@@ -122,8 +122,8 @@ impl Recon {
         // 溃退中的连、运输队由引擎接管（4.5 / 4.6）：不下命令、不算兵力、不编组、不算堆叠。
         let engine_owned: HashSet<&str> = w.units.iter().filter(|u| u.faction == me && (w.is_routing(&u.id) || !is_combat(u.kind))).map(|u| u.id.as_str()).collect();
         let foes: Vec<&Unit> = w.units.iter().filter(alive).filter(|u| u.faction != me).collect();
-        let foe_hq = headquarters(w.cols, w.rows, me.enemy());
-        let my_hq = headquarters(w.cols, w.rows, me);
+        let foe_hq = w.terrain.hq(me.enemy());
+        let my_hq = w.terrain.hq(me);
         // 己方向前是列增大（蓝）还是减小（红）
         let fwd = if me == Faction::Blue { 1 } else { -1 };
 
@@ -361,7 +361,7 @@ impl Recon {
             let b = ((axial_to_offset(s.pos).1 / BAND_ROWS) as usize).min(bands - 1);
             e[b] += s.strength;
         }
-        let hq_row = axial_to_offset(headquarters(w.cols, w.rows, me)).1;
+        let hq_row = axial_to_offset(w.terrain.hq(me)).1;
         let center = |b: usize| (b as i32 * BAND_ROWS + BAND_ROWS / 2).clamp(SECTOR_HALF / 2, w.rows - 1 - SECTOR_HALF / 2);
         let score = |b: usize| {
             let mut s = e[b];
@@ -372,7 +372,7 @@ impl Recon {
         let candidates: Vec<usize> = (0..bands).filter(|&b| e[b] > 0.0).collect();
         let Some(best) = candidates.iter().copied().min_by(|&a, &b| score(a).total_cmp(&score(b)).then(a.cmp(&b))) else {
             // 情报里没有敌军：主攻地段对准敌方大本营所在行
-            let row = axial_to_offset(headquarters(w.cols, w.rows, me.enemy())).1;
+            let row = axial_to_offset(w.terrain.hq(me.enemy())).1;
             if first || self.sector.is_some() {
                 self.sector = Some((row, 0.0, w.tick));
             }

@@ -137,6 +137,12 @@ pub enum ServerMsg {
         /// 全图海拔（档，按行优先），空 = 平地图
         #[serde(default)]
         heights: Vec<u8>,
+        /// 每格地面，空 = 全是陆地
+        #[serde(default)]
+        ground: Vec<u8>,
+        /// 战役 ID，空 = 普通对战
+        #[serde(default)]
+        campaign: String,
     },
     Observe(Observation),
     End {
@@ -545,7 +551,7 @@ pub fn plan_doctrine(local: &mut World, me: Faction, d: Doctrine) -> Vec<Order> 
     if local.units.iter().any(|u| u.faction != me && u.strength > 0.0) {
         return local.plan_ai_orders(me, d);
     }
-    let hq = headquarters(local.cols, local.rows, me.enemy());
+    let hq = local.terrain.hq(me.enemy());
     let (hq_col, _) = axial_to_offset(hq);
     let mut orders = Vec::new();
     let mine: Vec<usize> = (0..local.units.len()).filter(|&i| local.units[i].faction == me && local.units[i].strength > 0.0).collect();
@@ -929,11 +935,13 @@ pub struct MatchConfig {
     pub replay: Option<std::path::PathBuf>,
     /// 用随机起伏的地图（测试 AI 用；默认平地）。
     pub hills: bool,
+    /// 打战役（按编制和时间表开局，忽略 units_per_side；上限是战役的期限）。
+    pub campaign: Option<&'static crate::campaign::Campaign>,
 }
 
 impl Default for MatchConfig {
     fn default() -> Self {
-        MatchConfig { units_per_side: DEFAULT_UNITS_PER_SIDE, max_ticks: MATCH_MAX_TICKS, tick_ms: 100, connect_timeout: Duration::from_secs(60), seed: None, replay: None, hills: false }
+        MatchConfig { units_per_side: DEFAULT_UNITS_PER_SIDE, max_ticks: MATCH_MAX_TICKS, tick_ms: 100, connect_timeout: Duration::from_secs(60), seed: None, replay: None, hills: false, campaign: None }
     }
 }
 
@@ -1083,8 +1091,8 @@ impl Session {
             cliff_steps: crate::terrain::CLIFF_STEPS,
             uphill_penalty: crate::terrain::UPHILL_PENALTY,
             uphill_penalty_max: crate::terrain::UPHILL_PENALTY_MAX,
-            hq_blue: headquarters(self.world.cols, self.world.rows, Faction::Blue),
-            hq_red: headquarters(self.world.cols, self.world.rows, Faction::Red),
+            hq_blue: self.world.terrain.hq(Faction::Blue),
+            hq_red: self.world.terrain.hq(Faction::Red),
             entrench_levels: Vec::new(),
             entrench_max: ENTRENCH_MAX,
             entrench_reduction: ENTRENCH_REDUCTION,
@@ -1134,6 +1142,8 @@ impl Session {
             units_per_side: self.world.per_side,
             rules: self.rules(),
             heights: self.world.terrain.heights().to_vec(),
+            ground: self.world.terrain.ground_map().to_vec(),
+            campaign: self.world.terrain.campaign_id().to_string(),
         });
         if self.started {
             remote.post_observe(Arc::new(Frame::from_world(&self.world)), Vec::new());
@@ -1223,8 +1233,8 @@ impl Session {
             logs: w.logs.iter().take(40).cloned().collect(),
             engine_ms: self.timing.engine_ns.last().map(|&n| n as f64 / 1e6).unwrap_or(0.0),
             tick_ms: self.tick_ms,
-            hq_blue: headquarters(w.cols, w.rows, Faction::Blue),
-            hq_red: headquarters(w.cols, w.rows, Faction::Red),
+            hq_blue: w.terrain.hq(Faction::Blue),
+            hq_red: w.terrain.hq(Faction::Red),
             vision_range: w.vision(),
             terrain: Some(w.terrain.clone()),
             ai: [self.sides[0].stats.ai_clock(), self.sides[1].stats.ai_clock()],
@@ -1426,12 +1436,15 @@ pub fn run_match(listener: TcpListener, cfg: &MatchConfig) -> io::Result<MatchSu
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(571);
         (t, t.rotate_left(17) ^ 0x571)
     });
-    let mut world = World::new_scaled_seeded(GameMode::Ext, Doctrine::Spearhead, Doctrine::Spearhead, cfg.units_per_side, s1, s2);
+    let mut world = match cfg.campaign {
+        Some(c) => World::new_campaign(c, s1, s2),
+        None => World::new_scaled_seeded(GameMode::Ext, Doctrine::Spearhead, Doctrine::Spearhead, cfg.units_per_side, s1, s2),
+    };
     world.mode = GameMode::Ext;
     if cfg.hills {
         world.raise_hills(s1);
     }
-    let mut sess = Session::new(world, listener, cfg.tick_ms, cfg.max_ticks);
+    let mut sess = Session::new(world, listener, cfg.tick_ms, cfg.campaign.map_or(cfg.max_ticks, |c| c.deadline));
 
     let deadline = Instant::now() + cfg.connect_timeout;
     let first = sess.accept_one(deadline.saturating_duration_since(Instant::now()))?;
@@ -1502,6 +1515,8 @@ pub enum Brain {
     AiHermes(Box<crate::ai::hermes::Ai>),
     AiZhihuilian(Box<crate::ai::zhihuilian::Ai>),
     AiPaotai(Box<crate::ai::paotai::Ai>),
+    /// 战役专用
+    AiShoucheng(Box<crate::ai::shoucheng::Ai>),
     /// 上面某个 AI，骑兵交给公共骑兵队指挥（见 ai/cavalry.rs）
     WithCavalry(Box<Brain>, crate::ai::cavalry::Corps),
 }
@@ -1519,6 +1534,7 @@ impl Brain {
             Brain::AiHermes(a) => a.plan(local, me),
             Brain::AiZhihuilian(a) => a.plan(local, me),
             Brain::AiPaotai(a) => a.plan(local, me),
+            Brain::AiShoucheng(a) => a.plan(local, me),
             Brain::WithCavalry(b, corps) => {
                 let orders = b.plan(local, me);
                 corps.take_over(local, me, orders)
@@ -1581,6 +1597,7 @@ fn bare_brain(id: &str) -> Option<Brain> {
         crate::ai::gemini::ID => return Some(Brain::AiGemini(Box::default())),
         crate::ai::hermes::ID => return Some(Brain::AiHermes(Box::default())),
         crate::ai::zhihuilian::ID => return Some(Brain::AiZhihuilian(Box::default())),
+        crate::ai::shoucheng::ID => return Some(Brain::AiShoucheng(Box::default())),
         crate::ai::paotai::ID => return Some(Brain::AiPaotai(Box::default())),
         _ => {}
     }
@@ -1590,6 +1607,9 @@ fn bare_brain(id: &str) -> Option<Brain> {
 /// 自带 AI 的显示名称（含具体实现的 ID）。
 pub fn builtin_ai_name(id: &str) -> Option<&'static str> {
     let id = crate::ai::canonical_id(id);
+    if id == crate::ai::shoucheng::ID {
+        return Some(crate::ai::shoucheng::NAME);
+    }
     all_builtin_ais().into_iter().find(|(i, _)| *i == id).map(|(_, n)| n)
 }
 
@@ -1607,7 +1627,7 @@ pub fn run_bot(addr: &str, name: &str, side: Option<Faction>, brain: impl Into<B
     let welcome = loop {
         let Some(f) = conn.recv_frame(&mut buf, far())? else { continue };
         match dec.decode(&f)? {
-            ServerMsg::Welcome { side, cols, rows, units_per_side, heights, .. } => break (side, Terrain::new(cols, rows, heights), units_per_side),
+            ServerMsg::Welcome { side, cols, rows, units_per_side, heights, ground, campaign, .. } => break (side, Terrain::build(cols, rows, heights, ground, crate::campaign::by_id(&campaign)), units_per_side),
             ServerMsg::End { tick, winner, reason } => return Ok(BotSummary { side: side.unwrap_or(Faction::Blue), ticks: tick, winner, reason, orders_sent: 0 }),
             _ => {}
         }

@@ -334,6 +334,12 @@ pub struct Welcome {
     /// 全图海拔（按行优先，每格 1 字节，单位 10 米）；空 = 平地图
     #[prost(bytes = "vec", tag = "8")]
     pub heights: ::prost::alloc::vec::Vec<u8>,
+    /// 每格地面（按行优先，每格 1 字节）：0 陆地、1 水（走不过去）、2 目标城区、3 其他城区；空 = 全是陆地
+    #[prost(bytes = "vec", tag = "9")]
+    pub ground: ::prost::alloc::vec::Vec<u8>,
+    /// 战役 ID（如 wenzhou1941）；空 = 普通对战
+    #[prost(string, tag = "10")]
+    pub campaign: ::prost::alloc::string::String,
 }
 /// 指挥官看到的一个单位的变化。
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -542,6 +548,12 @@ pub struct Frame {
     /// 全图海拔（格式同 Welcome.heights）；第一帧和换图时发，没发过 = 平地图
     #[prost(bytes = "vec", optional, tag = "29")]
     pub heights: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
+    /// 和 heights 一起发，格式同 Welcome.ground
+    #[prost(bytes = "vec", tag = "30")]
+    pub ground: ::prost::alloc::vec::Vec<u8>,
+    /// 和 heights 一起发，格式同 Welcome.campaign
+    #[prost(string, tag = "31")]
+    pub campaign: ::prost::alloc::string::String,
 }
 /// 一方指挥官的计算时间（指挥官自报，毫秒）与命令晚到的回合数。
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]

@@ -11,6 +11,8 @@
 //! P571_ADDR（如 127.0.0.1:5800）和 P571_SIDE（blue / red）告诉它们连哪里、打哪方。
 //! 不给就只等待：你可以在别的终端（或别的电脑）自己启动指挥官连进来。
 //!
+//! 打战役：加 --campaign wenzhou1941（温州 1941；蓝 = 日军，红 = 国军，忽略 --size 和 --max-ticks）。
+//!
 //! 给了 --replay 时，自带 AI（p571-bot）有编制的（ai-指挥链）会同时记下指挥链，存在 `<复盘>.chain.txt`，回放时右边显示各编队的状态和命令。
 //!
 //! 主机模式（给观众看，桌面观战程序就是这样启动本体的）：
@@ -67,6 +69,11 @@ fn main() {
                 assert!(v == "flat" || v == "hills", "--terrain flat 或 hills");
                 cfg.hills = v == "hills";
                 hcfg.hills = cfg.hills;
+            }
+            "--campaign" => {
+                let c = project571_rs::campaign::by_id(&v).unwrap_or_else(|| panic!("没有战役 {v}，可选：{}", project571_rs::campaign::ALL.iter().map(|c| c.id).collect::<Vec<_>>().join("、")));
+                cfg.campaign = Some(c);
+                hcfg.campaign = Some(c);
             }
             "--replay" => cfg.replay = Some(v.into()),
             "--blue" => cmds.push(("blue".into(), v)),

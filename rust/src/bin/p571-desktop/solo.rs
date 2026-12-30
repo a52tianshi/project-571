@@ -146,8 +146,8 @@ fn full_frame(w: &World, names: &[String; 2], ids: &[String; 2], tick_ms: u64, p
         events: w.events.iter().map(|e| EventView { kind: e.kind.to_string(), at: e.at, from: e.from.clone(), summary: e.summary.clone(), destroyed: e.destroyed }).collect(),
         logs: w.logs.iter().take(40).cloned().collect(),
         engine_ms,
-        hq_blue: headquarters(w.cols, w.rows, Faction::Blue),
-        hq_red: headquarters(w.cols, w.rows, Faction::Red),
+        hq_blue: w.terrain.hq(Faction::Blue),
+        hq_red: w.terrain.hq(Faction::Red),
         vision_range: w.vision(),
         terrain: Some(w.terrain.clone()),
         ..Default::default()

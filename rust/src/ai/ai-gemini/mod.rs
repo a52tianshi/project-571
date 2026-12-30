@@ -70,9 +70,9 @@ impl Board {
             positions: w.tiles.iter().map(|t| t.pos).collect(),
             ..Self::default()
         };
-        board.home = board.cell(headquarters(w.cols, w.rows, me)).unwrap();
+        board.home = board.cell(w.terrain.hq(me)).unwrap();
         board.objective = board
-            .cell(headquarters(w.cols, w.rows, me.enemy()))
+            .cell(w.terrain.hq(me.enemy()))
             .unwrap();
         for &p in &board.positions {
             let (c, r) = axial_to_offset(p);
@@ -3002,7 +3002,7 @@ mod tests {
         );
         w.ai_external = true;
         let mut gemini = Ai::new();
-        let blue_hq = headquarters(w.cols, w.rows, Faction::Blue);
+        let blue_hq = w.terrain.hq(Faction::Blue);
 
         for _ in 0..420 {
             let fb = fogged_world(&w, Faction::Blue, 11);

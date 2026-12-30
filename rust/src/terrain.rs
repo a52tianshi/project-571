@@ -2,6 +2,8 @@
 //! 规则见 docs/rules.md「高度」。
 
 use crate::engine::{axial_to_offset, hex_distance, offset_to_axial, Axial, Pcg, VISION_RANGE};
+use crate::campaign::{Campaign, CITY, LAND, TOWN, WATER};
+use crate::engine::Faction;
 use std::sync::{Arc, OnceLock};
 
 /// 海拔一档多少米；高度一律按档存。
@@ -17,6 +19,10 @@ pub const SIGHT_MARGIN: i32 = 1;
 /// 往高处打（近战、直射、近战反击），目标每高一档伤害减多少，以及最多减多少。
 pub const UPHILL_PENALTY: f64 = 0.03;
 pub const UPHILL_PENALTY_MAX: f64 = 0.30;
+/// 打城区里的部队（近战、直射、炮击），伤害乘这个数。
+pub const CITY_COVER: f64 = 0.7;
+/// 走路用的高度表里水面的高度：和任何陆地都差出陡崖，所以走不进去。
+const WALL: u8 = 255;
 
 const R: i32 = VISION_RANGE;
 const SPAN: usize = (2 * R + 1) as usize;
@@ -72,7 +78,6 @@ fn round(q: f64, r: f64) -> Axial {
     Axial { q: rq as i32, r: rr as i32 }
 }
 
-#[derive(Debug, PartialEq)]
 pub struct Terrain {
     pub cols: i32,
     pub rows: i32,
@@ -80,19 +85,54 @@ pub struct Terrain {
     h: Vec<u8>,
     /// 每格能看到半径 R 内的哪些格（不算距离限制）；平地图为空。
     vis: Vec<[u64; WORDS]>,
+    /// 每格地面（campaign::LAND / WATER / CITY / TOWN）；空 = 全是陆地。
+    ground: Vec<u8>,
+    /// 走路用的高度表：同 `h`，水面是一堵墙。
+    walk: Vec<u8>,
+    pub campaign: Option<&'static Campaign>,
+}
+
+impl PartialEq for Terrain {
+    fn eq(&self, o: &Terrain) -> bool {
+        (self.cols, self.rows, &self.h, &self.ground, self.campaign_id()) == (o.cols, o.rows, &o.h, &o.ground, o.campaign_id())
+    }
+}
+
+impl std::fmt::Debug for Terrain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Terrain({}×{}, 平={}, 战役={:?})", self.cols, self.rows, self.is_flat(), self.campaign_id())
+    }
 }
 
 impl Terrain {
     pub fn flat(cols: i32, rows: i32) -> Arc<Terrain> {
-        Arc::new(Terrain { cols, rows, h: Vec::new(), vis: Vec::new() })
+        Arc::new(Terrain { cols, rows, h: Vec::new(), vis: Vec::new(), ground: Vec::new(), walk: Vec::new(), campaign: None })
     }
 
     /// 按给定海拔建地形（全平或长度不对时当平地图）。
     pub fn new(cols: i32, rows: i32, h: Vec<u8>) -> Arc<Terrain> {
-        if h.len() != (cols * rows).max(0) as usize || h.iter().all(|&x| x == h[0]) {
-            return Terrain::flat(cols, rows);
+        Terrain::build(cols, rows, h, Vec::new(), None)
+    }
+
+    /// 海拔 + 地面（空 = 全是陆地）+ 所属战役。
+    pub fn build(cols: i32, rows: i32, mut h: Vec<u8>, mut ground: Vec<u8>, campaign: Option<&'static Campaign>) -> Arc<Terrain> {
+        let n = (cols * rows).max(0) as usize;
+        if ground.len() != n || ground.iter().all(|&g| g == LAND) {
+            ground = Vec::new();
         }
-        let mut t = Terrain { cols, rows, h, vis: Vec::new() };
+        if h.len() != n || h.iter().all(|&x| x == h[0]) {
+            if ground.is_empty() {
+                return Terrain::flat(cols, rows);
+            }
+            h = vec![0; n];
+        }
+        let mut walk = h.clone();
+        for (w, &g) in walk.iter_mut().zip(&ground) {
+            if g == WATER {
+                *w = WALL;
+            }
+        }
+        let mut t = Terrain { cols, rows, h, vis: Vec::new(), ground, walk, campaign };
         let mut vis = vec![[0u64; WORDS]; t.h.len()];
         for (i, v) in vis.iter_mut().enumerate() {
             let from = offset_to_axial(i as i32 % cols, i as i32 / cols);
@@ -126,6 +166,41 @@ impl Terrain {
         &self.h
     }
 
+    /// 走路用的高度表（水面 = 255，和陆地之间必是陡崖）；平地图为空。
+    pub fn walk_heights(&self) -> &[u8] {
+        &self.walk
+    }
+
+    /// 每格地面；空 = 全是陆地。
+    pub fn ground_map(&self) -> &[u8] {
+        &self.ground
+    }
+
+    pub fn ground(&self, a: Axial) -> u8 {
+        if self.ground.is_empty() { LAND } else { self.cell(a).map_or(LAND, |c| self.ground[c]) }
+    }
+
+    pub fn campaign_id(&self) -> &'static str {
+        self.campaign.map_or("", |c| c.id)
+    }
+
+    /// `f` 一方的大本营：战役图由战役指定，其他图按固定公式。
+    pub fn hq(&self, f: Faction) -> Axial {
+        match self.campaign {
+            Some(c) => {
+                let (x, y) = c.hq[if f == Faction::Blue { 0 } else { 1 }];
+                offset_to_axial(x, y)
+            }
+            None => crate::engine::headquarters(self.cols, self.rows, f),
+        }
+    }
+
+    /// 打 `a` 格里的部队，伤害因城区房屋打几折。
+    #[inline]
+    pub fn cover(&self, a: Axial) -> f64 {
+        if matches!(self.ground(a), CITY | TOWN) { CITY_COVER } else { 1.0 }
+    }
+
     #[inline]
     pub fn cell(&self, a: Axial) -> Option<usize> {
         let (c, r) = axial_to_offset(a);
@@ -138,10 +213,14 @@ impl Terrain {
         if self.h.is_empty() { 0 } else { self.cell(a).map_or(0, |c| self.h[c] as i32) }
     }
 
-    /// 相邻两格之间是不是陡崖。
+    /// 相邻两格之间是不是走不过去：陡崖，或者一边是水。
     #[inline]
     pub fn cliff(&self, a: Axial, b: Axial) -> bool {
-        (self.height(a) - self.height(b)).abs() > CLIFF_STEPS
+        if self.walk.is_empty() {
+            return false;
+        }
+        let at = |p: Axial| self.cell(p).map_or(0, |c| self.walk[c] as i32);
+        (at(a) - at(b)).abs() > CLIFF_STEPS
     }
 
     /// 从 a 走到相邻的 b，因上坡多要的行军进度；下坡和平地为 0。

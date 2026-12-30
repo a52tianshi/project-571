@@ -348,8 +348,10 @@ impl ServerEncoder {
     pub fn encode(&mut self, m: &ServerMsg) -> Vec<u8> {
         use pb::server_msg::Msg;
         let msg = match m {
-            ServerMsg::Welcome { protocol, side: s, opponent, cols, rows, units_per_side, rules, heights } => Msg::Welcome(pb::Welcome {
+            ServerMsg::Welcome { protocol, side: s, opponent, cols, rows, units_per_side, rules, heights, ground, campaign } => Msg::Welcome(pb::Welcome {
                 heights: heights.clone(),
+                ground: ground.clone(),
+                campaign: campaign.clone(),
                 protocol: *protocol,
                 side: side(*s),
                 opponent: opponent.clone(),
@@ -547,6 +549,8 @@ impl ServerEncoder {
             if !st.terrain.as_ref().is_some_and(|old| std::sync::Arc::ptr_eq(old, t)) {
                 if st.terrain.is_some() || !t.is_flat() {
                     out.heights = Some(t.heights().to_vec());
+                    out.ground = t.ground_map().to_vec();
+                    out.campaign = t.campaign_id().to_string();
                 }
                 st.terrain = Some(t.clone());
             }
@@ -715,6 +719,8 @@ impl ServerDecoder {
                     rows: w.rows,
                     units_per_side: w.units_per_side,
                     heights: w.heights,
+                    ground: w.ground,
+                    campaign: w.campaign,
                     rules: Rules {
                         hex_move_cost: r.hex_move_cost,
                         infantry: template_view(&r.infantry),
@@ -940,7 +946,7 @@ impl ServerDecoder {
         w.hq_red = axial_or(&f.hq_red);
         w.vision_range = f.vision_range;
         if let Some(h) = f.heights {
-            w.terrain = Some(Terrain::new(f.cols, f.rows, h));
+            w.terrain = Some(Terrain::build(f.cols, f.rows, h, f.ground, crate::campaign::by_id(&f.campaign)));
         }
         w.units = self.frame_units.values().cloned().collect();
         w.events = f.events.iter().map(event_view).collect();

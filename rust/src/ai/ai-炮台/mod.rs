@@ -106,8 +106,8 @@ impl Ai {
     pub fn plan(&mut self, w: &World, me: Faction) -> Vec<Order> {
         let tick = w.tick;
         let stack = std::env::var("P571_PT_STACK").ok().and_then(|s| s.parse::<usize>().ok()).unwrap_or(GUNS_PER_CELL).max(1);
-        let my_hq = headquarters(w.cols, w.rows, me);
-        let foe_hq = headquarters(w.cols, w.rows, me.enemy());
+        let my_hq = w.terrain.hq(me);
+        let foe_hq = w.terrain.hq(me.enemy());
         let (hq_col, hq_row) = axial_to_offset(my_hq);
         let (foe_col, _) = axial_to_offset(foe_hq);
         let fwd = if foe_col >= hq_col { 1 } else { -1 };

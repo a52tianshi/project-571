@@ -209,8 +209,8 @@ impl Encircle {
         self.astar.begin_turn(&w.terrain, &g, &own_cnt, &block_cnt, path_limit);
 
         // ---- 大本营与视野
-        let my_hq = headquarters(w.cols, w.rows, me);
-        let foe_hq = headquarters(w.cols, w.rows, me.enemy());
+        let my_hq = w.terrain.hq(me);
+        let foe_hq = w.terrain.hq(me.enemy());
         let seen = w.seen_by(me);
         let in_sight = |a: Axial| g.cell(a).is_some_and(|c| seen[c]);
         // 记忆：记下看见的；视野里确认不在了、或太久没见的忘掉

@@ -572,8 +572,8 @@ impl Ai {
     fn form(&mut self, w: &World, me: Faction) {
         self.ready = true;
         self.fwd = if me == Faction::Blue { 1 } else { -1 };
-        self.my_hq = headquarters(w.cols, w.rows, me);
-        self.foe_hq = headquarters(w.cols, w.rows, me.enemy());
+        self.my_hq = w.terrain.hq(me);
+        self.foe_hq = w.terrain.hq(me.enemy());
         let (hq_col, hq_row) = axial_to_offset(self.my_hq);
         let fwd = self.fwd;
         self.line_col = (hq_col + fwd * LINE_AHEAD).clamp(3, w.cols - 4);

@@ -91,7 +91,7 @@ impl World {
     /// 大本营空着就开进去、连守 96 回合取胜；有守军就先压到最近的空邻格。
     fn doctrine_march_to_enemy_hq(&mut self, faction: Faction) {
         let ef = faction.enemy();
-        let hq = headquarters(self.cols, self.rows, ef);
+        let hq = self.terrain.hq(ef);
         let hq_guarded = self
             .units
             .iter()
@@ -326,7 +326,7 @@ impl World {
             .map(|u| u.strength)
             .sum();
         let enemy_strength: f64 = enemies.iter().filter(|e| !e.weak).map(|e| e.strength).sum();
-        let enemy_hq = headquarters(self.cols, self.rows, enemy_faction);
+        let enemy_hq = self.terrain.hq(enemy_faction);
         let endgame_push = MATCH_MAX_TICKS - self.tick <= HQ_HOLD_TICKS + 160
             && own_strength > enemy_strength * 1.5;
 

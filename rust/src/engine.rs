@@ -738,7 +738,7 @@ impl PathScratch {
         self.ensure_grid(cols, rows);
         self.reset((cols * rows) as usize);
 
-        let h_at = terrain.heights();
+        let h_at = terrain.walk_heights();
         let (gq, gr, gs) = (self.cq[goal_cell as usize], self.cr[goal_cell as usize], self.cs[goal_cell as usize]);
         let h = |cq: &[i32], cr: &[i32], cs: &[i32], cell: i32| -> i32 {
             let c = cell as usize;
@@ -944,6 +944,10 @@ pub struct World {
     pub transports_lost: [i32; 2],
     /// 全图高度与视线（整局不变，复制世界时共用）；默认平地，`raise_hills` 换成随机起伏。
     pub terrain: std::sync::Arc<Terrain>,
+    /// 双方打出去的伤害倍数 [蓝, 红]（战役用，平时都是 1）。
+    pub attack_mul: [f64; 2],
+    /// 还没到场的部队和到场回合（战役的登陆时间表）。
+    pub pending: Vec<(i32, Unit)>,
 
     blue_count: Vec<i32>,
     red_count: Vec<i32>,
@@ -1026,6 +1030,12 @@ pub fn limit_reason(max_ticks: i32) -> String {
 }
 
 /// 大本营位置：己方后方正中（与地图中心点对称）。战斗单位开进敌方大本营并连续守满 HQ_HOLD_TICKS 回合即获胜。
+/// 蓝 0、红 1。
+#[inline]
+pub fn side_no(f: Faction) -> usize {
+    if f == Faction::Blue { 0 } else { 1 }
+}
+
 pub fn headquarters(cols: i32, rows: i32, f: Faction) -> Axial {
     let col = REAR_MARGIN_COLS * MAP_SCALE / 2;
     match f {
@@ -1204,6 +1214,8 @@ impl World {
             transport_target: std::collections::HashMap::new(),
             transports_lost: [0; 2],
             terrain: Terrain::flat(cols, rows),
+            attack_mul: [1.0; 2],
+            pending: Vec::new(),
             blue_count: Vec::new(),
             red_count: Vec::new(),
             blue_units: Vec::new(),
@@ -1780,6 +1792,8 @@ impl World {
             transport_target: std::collections::HashMap::new(),
             transports_lost: [0; 2],
             terrain: Terrain::flat(cols, rows),
+            attack_mul: [1.0; 2],
+            pending: Vec::new(),
             blue_count: Vec::new(),
             red_count: Vec::new(),
             blue_units: Vec::new(),
@@ -1799,6 +1813,69 @@ impl World {
     /// `f` 一方现在看得见哪些格（按行优先）：离任一单位在视野内、没被地形挡住。
     pub fn seen_by(&self, f: Faction) -> Vec<bool> {
         self.terrain.seen_mask(self.units.iter().filter(|u| u.faction == f && u.strength > 0.0).map(|u| u.pos), self.vision())
+    }
+
+    /// 开一局战役：地图、编制、登陆时间表都来自 `c`。
+    pub fn new_campaign(c: &'static crate::campaign::Campaign, s1: u64, s2: u64) -> World {
+        let terrain = c.terrain();
+        let mut units = Vec::new();
+        let mut pending = Vec::new();
+        for g in c.groups {
+            // 从登陆点往外找陆地格，一格一个牌子
+            let mut spots = vec![offset_to_axial(g.at.0, g.at.1)];
+            let mut k = 0;
+            while spots.len() < g.n && k < spots.len() {
+                for nb in spots[k].neighbors() {
+                    if terrain.cell(nb).is_some() && !terrain.cliff(spots[k], nb) && !spots.contains(&nb) {
+                        spots.push(nb);
+                    }
+                }
+                k += 1;
+            }
+            for (i, &pos) in spots.iter().take(g.n).enumerate() {
+                let t = tpl(g.kind);
+                let u = Unit {
+                    id: format!("{}{:02}", g.id, i + 1),
+                    name: if g.n == 1 { g.name.to_string() } else { format!("{} {}连", g.name, i + 1) },
+                    faction: g.faction,
+                    kind: g.kind,
+                    pos,
+                    strength: g.strength.min(t.max_strength),
+                    morale: t.max_morale,
+                    supply: t.max_supply,
+                    path: Vec::new(),
+                    bombard_target: None,
+                    move_progress: 0,
+                    move_required: 0,
+                    attack_penalty: 1.0,
+                    entrench: 0,
+                    dug_ticks: 0,
+                    still: 0,
+                };
+                if g.tick > c.start_tick { pending.push((g.tick, u)) } else { units.push(u) }
+            }
+        }
+        let count = |f: Faction| c.groups.iter().filter(|g| g.faction == f && is_combat(g.kind)).map(|g| g.n as i32).sum::<i32>();
+        let mut w = World::from_units(GameMode::Ext, c.cols, c.rows, c.start_tick, count(Faction::Blue).max(count(Faction::Red)), units, s1, s2);
+        w.match_id = format!("m-{:016x}", random_u64());
+        w.started_at = now_rfc3339();
+        w.scenario_title = c.title.to_string();
+        w.scenario_desc = c.desc.to_string();
+        w.attack_mul = c.attack;
+        w.pending = pending;
+        w.terrain = terrain;
+        // 开战前全境都在守方手里，进攻方只有登陆点
+        for t in &mut w.tiles {
+            t.controller = Faction::Red;
+        }
+        for i in 0..w.units.len() {
+            if w.units[i].faction == Faction::Blue {
+                let k = grid_cell(w.units[i].pos, c.cols, c.rows) as usize;
+                w.tiles[k].controller = Faction::Blue;
+            }
+        }
+        w.add_log(format!("{} 开战。{}", c.clock(c.start_tick), c.desc));
+        w
     }
 
     /// 换成随机起伏的地图（同种子同地图，红蓝对称）。开局时调用。
@@ -1963,6 +2040,7 @@ impl World {
             self.add_log(if is_night(self.tick) { format!("【入夜】视野降到 {NIGHT_VISION_RANGE} 格") } else { format!("【天亮】视野恢复到 {VISION_RANGE} 格") });
         }
         self.events.clear();
+        self.arrive();
         self.rebuild_occupancy();
 
         if !self.ai_external && self.mode != GameMode::Ext {
@@ -2064,7 +2142,7 @@ impl World {
         if sc >= 0 && safe(sc) {
             return Some(Vec::new());
         }
-        let hq = headquarters(self.cols, self.rows, faction);
+        let hq = self.terrain.hq(faction);
         let mut prev: std::collections::HashMap<i32, Axial> = std::collections::HashMap::new();
         prev.insert(sc, start);
         let mut layer = vec![start];
@@ -2116,7 +2194,7 @@ impl World {
             Some(escape) => {
                 // 有退路就一直往己方大本营跑（撤到安全处也不停）：先按退路脱离接触，脱离后直奔大本营
                 let (pos, faction) = (self.units[i].pos, self.units[i].faction);
-                let hq = headquarters(self.cols, self.rows, faction);
+                let hq = self.terrain.hq(faction);
                 let p = if !escape.is_empty() {
                     escape
                 } else if pos == hq {
@@ -2194,10 +2272,12 @@ impl World {
 
     /// 运输队闲着时停的地方：大本营往己方后方挪 2 列（不占大本营那一格，免得当肉盾）。
     pub fn transport_park(&self, f: Faction) -> Axial {
-        let hq = headquarters(self.cols, self.rows, f);
+        let hq = self.terrain.hq(f);
         let (c, r) = axial_to_offset(hq);
         let c = if f == Faction::Blue { (c - 2).max(0) } else { (c + 2).min(self.cols - 1) };
-        offset_to_axial(c, r)
+        let p = offset_to_axial(c, r);
+        // 后方是水就停在大本营
+        if self.terrain.ground(p) == crate::campaign::WATER { hq } else { p }
     }
 
     /// 运输队调度（公共运输池，引擎全权负责），每回合按单位下标顺序（结果确定）：
@@ -2242,7 +2322,7 @@ impl World {
             }
             let (pos, faction, id) = (self.units[i].pos, self.units[i].faction, self.units[i].id.clone());
             let side = if faction == Faction::Blue { 0 } else { 1 };
-            if pos == headquarters(self.cols, self.rows, faction) {
+            if pos == self.terrain.hq(faction) {
                 self.units[i].supply = supply_cap(UnitKind::Transport, self.units[i].strength);
             }
             // 送货：贴着目标就交付，有货接着挑下一个
@@ -2290,7 +2370,7 @@ impl World {
             } else if let (Some(&ci), true) = (target.get(&id), self.units[i].supply > 0.0) {
                 self.units[ci].pos
             } else if self.units[i].supply <= 0.0 {
-                headquarters(self.cols, self.rows, faction)
+                self.terrain.hq(faction)
             } else {
                 self.transport_park(faction)
             };
@@ -2367,7 +2447,7 @@ impl World {
             u.supply = f64::max(0.0, u.supply - supply_use_per_hour(u.kind, st) * hours);
         }
         // 大本营是无限仓库：站在己方大本营或紧挨着的格子里，直接补满
-        let hqs = [headquarters(self.cols, self.rows, Faction::Blue), headquarters(self.cols, self.rows, Faction::Red)];
+        let hqs = [self.terrain.hq(Faction::Blue), self.terrain.hq(Faction::Red)];
         for u in self.units.iter_mut().filter(|u| u.strength > 0.0 && is_combat(u.kind)) {
             if hex_distance(u.pos, hqs[if u.faction == Faction::Blue { 0 } else { 1 }]) <= 1 {
                 u.supply = tpl(u.kind).max_supply;
@@ -2416,7 +2496,7 @@ impl World {
                 .filter(|e| e.faction != f && e.strength > 0.0)
                 .min_by_key(|e| (hex_distance(e.pos, pos), e.pos.q, e.pos.r))
                 .map(|e| e.pos)
-                .unwrap_or_else(|| headquarters(self.cols, self.rows, f.enemy()));
+                .unwrap_or_else(|| self.terrain.hq(f.enemy()));
             if let Some(d) = hex_dir_toward(pos, foe) {
                 plan.push((ti, d, f));
             }
@@ -2658,12 +2738,13 @@ impl World {
             let eff_def = lead_tpl.defense * def_str_ratio;
             let mut hits: Vec<(usize, f64)> = Vec::new();
             let mut dmg = 0.0;
+            let (cover, mul) = (self.terrain.cover(g.target), self.attack_mul[side_no(g.shooter_faction)]);
             if g.fire {
                 let mut sum = 0.0;
                 for (k, &a) in shot_atk.iter().enumerate() {
                     let lvl = self.trench_vs(lead, self.units[g.shooters[k]].pos);
                     let up = self.terrain.uphill_factor(self.units[g.shooters[k]].pos, g.target);
-                    sum += compute_casualties(a, eff_def) * entrench_factor_fire(lvl) * up;
+                    sum += compute_casualties(a, eff_def) * entrench_factor_fire(lvl) * up * cover * mul;
                 }
                 let d = sum * self.roll_damage_factor();
                 hits.push((lead, d));
@@ -2680,7 +2761,7 @@ impl World {
                         sum += compute_casualties(a, eff) * k;
                     }
                     let spread = if du.deployed() { DEPLOYED_ART_FACTOR } else { 1.0 };
-                    let d = sum * factor * entrench_factor_art(du.entrench) * spread;
+                    let d = sum * factor * entrench_factor_art(du.entrench) * spread * cover * mul;
                     hits.push((d_idx, d));
                     dmg += d;
                 }
@@ -2893,11 +2974,11 @@ impl World {
                 let at = tpl(att.kind);
                 let str_ratio = f64::max(0.25, att.strength / f64::max(1.0, at.max_strength));
                 let atk = at.attack * str_ratio * att.attack_penalty * flank_bonus * unit_supply_factor(att);
-                raw_to_def += compute_casualties(atk, eff_def) * entrench_factor(self.trench_vs(lead, att.pos)) * self.terrain.uphill_factor(att.pos, c.target_pos);
+                raw_to_def += compute_casualties(atk, eff_def) * entrench_factor(self.trench_vs(lead, att.pos)) * self.terrain.uphill_factor(att.pos, c.target_pos) * self.terrain.cover(c.target_pos) * self.attack_mul[side_no(att.faction)];
                 let my_def = at.defense * str_ratio;
                 // 守方每个连的反击按冲上来的连数平分（一个连没法同时对六个方向都打出全力），进攻方再多挨 ATTACKER_LOSS_FACTOR 倍
                 let n_att = valid_att.len() as f64;
-                raw_to_att.push(def_fire.iter().map(|&f| compute_casualties(f, my_def)).sum::<f64>() / n_att * ATTACKER_LOSS_FACTOR * self.terrain.uphill_factor(c.target_pos, att.pos));
+                raw_to_att.push(def_fire.iter().map(|&f| compute_casualties(f, my_def)).sum::<f64>() / n_att * ATTACKER_LOSS_FACTOR * self.terrain.uphill_factor(c.target_pos, att.pos) * self.terrain.cover(att.pos) * self.attack_mul[side_no(att.faction.enemy())]);
             }
             for &idx in &valid_att {
                 attacking_now.insert(self.units[idx].id.clone());
@@ -3154,10 +3235,48 @@ impl World {
         moved
     }
 
+    /// 战役里到点的部队进场。
+    fn arrive(&mut self) {
+        let now = self.tick;
+        let (due, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending).into_iter().partition(|(t, _)| *t <= now);
+        self.pending = rest;
+        if let (Some((_, u)), Some(c)) = (due.first(), self.terrain.campaign) {
+            let near = c.places.iter().min_by_key(|p| hex_distance(offset_to_axial(p.1, p.2), u.pos)).map_or("", |p| p.0);
+            self.add_log(format!("【登陆】{} {} 个连在{near}上岸", c.side_name(u.faction), due.len()));
+        }
+        self.units.extend(due.into_iter().map(|(_, u)| u));
+    }
+
+    /// 战役的胜负：目标城区里没有守军、且进攻方占住中心格 = 蓝胜；守过期限 = 红胜。
+    fn check_campaign(&mut self, c: &'static crate::campaign::Campaign) {
+        let center = self.terrain.hq(Faction::Red);
+        let alive = |f: Faction| self.units.iter().filter(move |u| u.faction == f && u.strength > 0.0 && is_combat(u.kind));
+        let held = alive(Faction::Red).any(|u| self.terrain.ground(u.pos) == crate::campaign::CITY);
+        let taken = !held && alive(Faction::Blue).any(|u| u.pos == center);
+        let broken = alive(Faction::Blue).next().is_none() && self.pending.is_empty();
+        let early = battle_elapsed((c.deadline - self.tick).max(0));
+        let (a, d) = (c.side_name(Faction::Blue), c.side_name(Faction::Red));
+        let (w, why) = if self.tick >= c.deadline {
+            (Faction::Red, format!("{d}守过了历史上的失守时刻（{}），{d}胜！", c.clock(c.deadline)))
+        } else if taken {
+            (Faction::Blue, format!("{a}在 {} 攻占城区，比历史早 {early}，{a}胜！", c.clock(self.tick)))
+        } else if broken {
+            (Faction::Red, format!("{a}战斗部队全部覆没，{d}守住城区，{d}胜！"))
+        } else {
+            return;
+        };
+        self.winner = Some(w);
+        self.win_reason = why.clone();
+        self.add_log(why);
+    }
+
     fn check_victory(&mut self) {
+        if let Some(c) = self.terrain.campaign {
+            return self.check_campaign(c);
+        }
         // 攻占大本营：有部队站在敌方大本营上（守军被清空后才能开进去），并连续守满 HQ_HOLD_TICKS 回合
-        let hq_b = headquarters(self.cols, self.rows, Faction::Blue);
-        let hq_r = headquarters(self.cols, self.rows, Faction::Red);
+        let hq_b = self.terrain.hq(Faction::Blue);
+        let hq_r = self.terrain.hq(Faction::Red);
         let blue_on = self.units.iter().any(|u| u.faction == Faction::Blue && u.pos == hq_r && is_combat(u.kind));
         let red_on = self.units.iter().any(|u| u.faction == Faction::Red && u.pos == hq_b && is_combat(u.kind));
         for (k, on, who, whose) in [(0usize, blue_on, "蓝方", "红方"), (1, red_on, "红方", "蓝方")] {

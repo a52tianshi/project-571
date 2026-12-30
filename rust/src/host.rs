@@ -36,6 +36,8 @@ pub struct HostConfig {
     pub exit_when_alone: bool,
     /// 用随机起伏的地图（测试 AI 用；默认平地）。
     pub hills: bool,
+    /// 打战役（忽略 units_per_side）。
+    pub campaign: Option<&'static crate::campaign::Campaign>,
 }
 
 impl Default for HostConfig {
@@ -49,6 +51,7 @@ impl Default for HostConfig {
             start_paused: true,
             exit_when_alone: false,
             hills: false,
+            campaign: None,
         }
     }
 }
@@ -75,7 +78,10 @@ fn builtin_id(c: &Commander) -> &str {
 
 /// 新开一局：建世界与内部端口，按配置启动双方指挥官。失败时返回已建好的会话与错误说明。
 fn new_session(cfg: &HostConfig) -> (Option<Session>, Option<String>) {
-    let mut world = World::new_scaled(GameMode::Ext, doctrine_of(&cfg.blue), doctrine_of(&cfg.red), cfg.units_per_side);
+    let mut world = match cfg.campaign {
+        Some(c) => World::new_campaign(c, random_u64(), random_u64()),
+        None => World::new_scaled(GameMode::Ext, doctrine_of(&cfg.blue), doctrine_of(&cfg.red), cfg.units_per_side),
+    };
     if cfg.hills {
         world.raise_hills(random_u64());
     }
