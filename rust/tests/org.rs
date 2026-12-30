@@ -312,3 +312,37 @@ fn routing_cavalry_outruns_normal_cavalry() {
     assert_eq!(run(false), (4, vec![1, 1, 1, 1]));
     assert_eq!(run(true), (6, vec![1, 2, 1, 2]));
 }
+
+/// 溃退的安全距离改成 1 以后，运输队照样只躲 2 格以内的敌人
+#[test]
+fn transports_only_flee_from_close_enemies() {
+    let goal = |foe_row: i32| {
+        let mut w = duel();
+        w.units.push(unit("b", Faction::Blue, offset_to_axial(30, 20)));
+        w.units.push(unit("t", Faction::Blue, offset_to_axial(20, 20)));
+        w.units.push(unit("r", Faction::Red, offset_to_axial(20, foe_row)));
+        get_mut(&mut w, "b").supply = 10.0;
+        let t = get_mut(&mut w, "t");
+        t.kind = UnitKind::Transport;
+        t.supply = 100.0;
+        w.advance();
+        get(&w, "t").unwrap().path.last().copied()
+    };
+    assert_eq!(goal(16), Some(offset_to_axial(30, 20)), "敌人在 4 格外，该去送货");
+    assert_ne!(goal(18), Some(offset_to_axial(30, 20)), "敌人在 2 格内，该躲");
+}
+
+/// 不挨着敌人就能归队；挨着就继续跑
+#[test]
+fn rallies_two_hexes_from_the_enemy() {
+    let routing = |foe_col: i32| {
+        let mut w = duel();
+        w.units.push(unit("c", Faction::Blue, offset_to_axial(20, 20)));
+        w.units.push(unit("r", Faction::Red, offset_to_axial(foe_col, 20)));
+        w.routing.insert("c".into());
+        w.advance();
+        w.is_routing("c")
+    };
+    assert!(!routing(22));
+    assert!(routing(21));
+}

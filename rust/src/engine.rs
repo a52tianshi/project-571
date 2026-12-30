@@ -427,7 +427,7 @@ pub fn org_max(kind: UnitKind) -> f64 {
 /// 溃退的连挨近战时的反击系数。
 pub const ROUT_RETURN_FIRE: f64 = 0.5;
 /// 溃退要撤到这么多格内没有敌军的地方。
-pub const ROUT_SAFE: i32 = 4;
+pub const ROUT_SAFE: i32 = 1;
 /// 撤退路线最多搜这么多步；搜不到就算被围、投降。
 pub const ROUT_SEARCH: i32 = 10;
 
@@ -2137,9 +2137,9 @@ impl World {
         self.routing.contains(id)
     }
 
-    /// 每格到 `f` 的最近敌军的距离（格数），封顶 ROUT_SAFE + 1。用引擎全知信息，不看迷雾。
+    /// 每格到 `f` 的最近敌军的距离（格数），封顶在溃退、运输队躲避两个距离里大的那个 + 1。用引擎全知信息，不看迷雾。
     fn enemy_distance_map(&self, f: Faction) -> Vec<i32> {
-        let cap = ROUT_SAFE + 1;
+        let cap = ROUT_SAFE.max(TRANSPORT_FLEE_RANGE) + 1;
         let mut dist = vec![cap; (self.cols * self.rows) as usize];
         let mut queue: std::collections::VecDeque<Axial> = std::collections::VecDeque::new();
         for u in self.units.iter().filter(|u| u.strength > 0.0 && u.faction == f.enemy() && is_combat(u.kind)) {
@@ -2165,22 +2165,13 @@ impl World {
         dist
     }
 
-    /// 溃退要离敌人多远才算安全。包围圈只有几公里宽，被围部队退到不挨着敌人的地方就能收拢。
-    fn rout_safe(&self, u: &Unit) -> i32 {
-        match self.terrain.campaign.map(|c| c.goal) {
-            Some(crate::campaign::Goal::Encircle { target, .. }) if u.id.starts_with(target) => 1,
-            _ => ROUT_SAFE,
-        }
-    }
-
     /// 溃退的撤退路线（不含起点）：广度优先，不进敌占格、不进挨着敌军的格（第一步除外），
     /// 最多 ROUT_SEARCH 步，找第一个 ROUT_SAFE 格内没有敌军的格；同层取离己方大本营近的。
     /// 已经安全返回空路线；搜不到（被围）返回 None。
     fn rout_path(&self, i: usize, dist: &[i32]) -> Option<Vec<Axial>> {
         let start = self.units[i].pos;
         let cell = |a: Axial| grid_cell(a, self.cols, self.rows);
-        let near = self.rout_safe(&self.units[i]);
-        let safe = |c: i32| dist[c as usize] > near;
+        let safe = |c: i32| dist[c as usize] > ROUT_SAFE;
         let sc = cell(start);
         if sc >= 0 && safe(sc) {
             return Some(Vec::new());
@@ -2299,7 +2290,7 @@ impl World {
             }
             let d = &dists[if self.units[i].faction == Faction::Blue { 0 } else { 1 }];
             let c = grid_cell(self.units[i].pos, self.cols, self.rows);
-            if self.units[i].morale >= org_max(self.units[i].kind) * ORG_RALLY_FRAC && c >= 0 && d[c as usize] > self.rout_safe(&self.units[i]) {
+            if self.units[i].morale >= org_max(self.units[i].kind) * ORG_RALLY_FRAC && c >= 0 && d[c as usize] > ROUT_SAFE {
                 let id = self.units[i].id.clone();
                 self.routing.remove(&id);
                 let u = &mut self.units[i];
