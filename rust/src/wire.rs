@@ -363,6 +363,10 @@ impl ServerEncoder {
                     max_ticks: rules.max_ticks,
                     tick_ms: rules.tick_ms,
                     vision_range: rules.vision_range,
+                    night_vision_range: rules.night_vision_range,
+                    night_start_hour: rules.night_start_hour,
+                    night_end_hour: rules.night_end_hour,
+                    spotted_fire_factor: rules.spotted_fire_factor,
                     hq_blue: Some(hex(rules.hq_blue)),
                     hq_red: Some(hex(rules.hq_red)),
                     entrench_levels: rules.entrench_levels.clone(),
@@ -497,7 +501,7 @@ impl ServerEncoder {
         removed.sort_unstable();
         self.obs_units = now;
         let trench = trench_delta(&mut self.obs_trench, &o.trench);
-        pb::Observe { tick: o.tick, you: side(o.you), units: deltas, removed, events: o.events.iter().map(event).collect(), rejected: o.rejected.clone(), trench }
+        pb::Observe { tick: o.tick, you: side(o.you), units: deltas, removed, events: o.events.iter().map(event).collect(), rejected: o.rejected.clone(), trench, vision_range: crate::engine::vision_range(o.tick) }
     }
 
     fn frame(&mut self, f: &WatchFrame) -> pb::Frame {
@@ -705,6 +709,10 @@ impl ServerDecoder {
                         max_ticks: r.max_ticks,
                         tick_ms: r.tick_ms,
                         vision_range: r.vision_range,
+                        night_vision_range: r.night_vision_range,
+                        night_start_hour: r.night_start_hour,
+                        night_end_hour: r.night_end_hour,
+                        spotted_fire_factor: r.spotted_fire_factor,
                         hq_blue: axial_or(&r.hq_blue),
                         hq_red: axial_or(&r.hq_red),
                         entrench_levels: r.entrench_levels,

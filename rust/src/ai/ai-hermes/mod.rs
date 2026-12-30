@@ -433,7 +433,7 @@ impl<'a> Front<'a> {
         observers.dedup();
         for c in observers {
             self.board
-                .disk(c, VISION_RANGE, |n, _| self.cells[n].seen = true);
+                .disk(c, self.w.vision(), |n, _| self.cells[n].seen = true);
         }
     }
 

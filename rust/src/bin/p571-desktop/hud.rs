@@ -250,7 +250,7 @@ impl App {
         // ---- 时间
         ui.label(egui::RichText::new(battle_clock(w.tick)).size(26.0).strong());
         ui.horizontal(|ui| {
-            ui.label(format!("开战 {}", battle_elapsed(w.tick)));
+            ui.label(format!("开战 {} · {}", battle_elapsed(w.tick), daylight(&w)));
             if w.paused && w.winner.is_none() {
                 ui.colored_label(YELLOW, "⏸ 暂停中");
             }

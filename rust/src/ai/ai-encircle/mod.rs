@@ -211,7 +211,7 @@ impl Encircle {
         // ---- 大本营与视野
         let my_hq = headquarters(w.cols, w.rows, me);
         let foe_hq = headquarters(w.cols, w.rows, me.enemy());
-        let seen = crate::arena::vision_mask(w.cols, w.rows, w.units.iter().filter(|u| u.faction == me).map(|u| u.pos), VISION_RANGE);
+        let seen = crate::arena::vision_mask(w.cols, w.rows, w.units.iter().filter(|u| u.faction == me).map(|u| u.pos), w.vision());
         let in_sight = |a: Axial| g.cell(a).is_some_and(|c| seen[c]);
         // 记忆：记下看见的；视野里确认不在了、或太久没见的忘掉
         for u in w.units.iter().filter(|u| u.faction != me && u.strength > 0.0) {

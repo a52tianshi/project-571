@@ -148,7 +148,7 @@ fn full_frame(w: &World, names: &[String; 2], ids: &[String; 2], tick_ms: u64, p
         engine_ms,
         hq_blue: headquarters(w.cols, w.rows, Faction::Blue),
         hq_red: headquarters(w.cols, w.rows, Faction::Red),
-        vision_range: VISION_RANGE,
+        vision_range: w.vision(),
         ..Default::default()
     }
 }

@@ -820,7 +820,7 @@ impl Ai {
             w.cols,
             w.rows,
             w.units.iter().filter(|u| u.faction == me && u.strength > 0.0).map(|u| u.pos),
-            VISION_RANGE,
+            w.vision(),
         );
         let mut visible: Vec<&str> = Vec::new();
         for u in w.units.iter().filter(|u| u.faction != me && u.strength > 0.0) {

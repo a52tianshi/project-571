@@ -13,7 +13,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 // ---------------------------------------------------------------- 消息
 
@@ -314,6 +314,16 @@ pub struct Rules {
     /// 战争迷雾：每个单位的视野（格）。局面里只包含己方任一单位视野内的敌军。
     #[serde(default = "default_vision")]
     pub vision_range: i32,
+    /// 夜里的视野（格）与夜晚的起止钟点；开战是第 1 天 06:00，每回合 225 秒。
+    #[serde(default)]
+    pub night_vision_range: i32,
+    #[serde(default)]
+    pub night_start_hour: i32,
+    #[serde(default)]
+    pub night_end_hour: i32,
+    /// 炮兵自己看不见目标、靠友军报位置时的炮击伤害倍数。
+    #[serde(default)]
+    pub spotted_fire_factor: f64,
     /// 双方大本营（位置公开）。任何一个连开进敌方大本营即获胜。
     #[serde(default)]
     pub hq_blue: Axial,
@@ -665,7 +675,7 @@ impl Frame {
     /// 发给 `you` 的局面（战争迷雾）：只含己方任一单位视野内的敌军，且隐藏其路线、炮击目标与行军进度；
     /// 交战事件只保留发生在视野内的，射击来源只保留视野内的位置（被视野外的炮击中时，知道挨打但看不到炮位）。
     fn to_observation(&self, you: Faction, rejected: Vec<String>) -> Observation {
-        let seen = vision_mask(self.cols, self.rows, self.units.iter().filter(|u| u.faction == you).map(|u| u.pos), VISION_RANGE);
+        let seen = vision_mask(self.cols, self.rows, self.units.iter().filter(|u| u.faction == you).map(|u| u.pos), vision_range(self.tick));
         let visible = |a: Axial| {
             let (c, r) = axial_to_offset(a);
             c >= 0 && r >= 0 && c < self.cols && r < self.rows && seen[(r * self.cols + c) as usize]
@@ -1032,6 +1042,10 @@ impl Session {
             max_ticks: self.max_ticks,
             tick_ms: self.tick_ms,
             vision_range: VISION_RANGE,
+            night_vision_range: NIGHT_VISION_RANGE,
+            night_start_hour: NIGHT_START_HOUR,
+            night_end_hour: NIGHT_END_HOUR,
+            spotted_fire_factor: SPOTTED_FIRE_FACTOR,
             hq_blue: headquarters(self.world.cols, self.world.rows, Faction::Blue),
             hq_red: headquarters(self.world.cols, self.world.rows, Faction::Red),
             entrench_levels: Vec::new(),
@@ -1173,7 +1187,7 @@ impl Session {
             tick_ms: self.tick_ms,
             hq_blue: headquarters(w.cols, w.rows, Faction::Blue),
             hq_red: headquarters(w.cols, w.rows, Faction::Red),
-            vision_range: VISION_RANGE,
+            vision_range: w.vision(),
             ai: [self.sides[0].stats.ai_clock(), self.sides[1].stats.ai_clock()],
             ..Default::default()
         }

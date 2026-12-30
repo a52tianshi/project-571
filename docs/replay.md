@@ -56,7 +56,7 @@ B=$PWD/target/release/p571-bot
 
 ```
 P571REPLAY2\n
-{"protocol":4,"title":…,"blue":"Claude","red":"Gemini","result":"蓝方胜：…","ticks":1376,"frames":1378,"cols":68,"rows":56,"per_side":100,"saved":"…"}\n
+{"protocol":5,"title":…,"blue":"Claude","red":"Gemini","result":"蓝方胜：…","ticks":1376,"frames":1378,"cols":68,"rows":56,"per_side":100,"saved":"…"}\n
 deflate( varint 最近一局从第几帧开始 + 逐帧 [varint 长度 + pb.ServerMsg] )
 ```
 

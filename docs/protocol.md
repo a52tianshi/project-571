@@ -12,7 +12,7 @@
 - **对应源码**：`rust/src/wire.rs`（编码、分帧、增量）、`rust/src/arena.rs`（对战循环）、`rust/src/bin/p571-match.rs`、`rust/src/bin/p571-bot.rs`。
 - **Python 示例**：`bots/python/p571.py` 是收发与增量合并的小工具，`bots/python/charge_bot.py` 是一个示例 AI。
 
-> **当前协议版本 4**：版本 3 加了组织度 `org` 和溃退 `routing`，版本 4 加了骑兵、运输队两个兵种和补给 `supply`。
+> **当前协议版本 5**：版本 5 加了昼夜（`Observe.vision_range` 和夜晚的规则参数）；版本 3 加了组织度 `org` 和溃退 `routing`，版本 4 加了骑兵、运输队两个兵种和补给 `supply`。
 >
 > 版本 2（2026-12-22 起）由每行一条 JSON 改为 protobuf，并且局面只发变化。当时按 100 对 100、每回合 200 ms 实测，每个指挥官每秒从约 210 KB 降到约 11 KB，每个观众从约 190 KB 降到约 14 KB（`cargo run --release --example wire_size`）。
 
@@ -102,17 +102,18 @@ P571_ADDR=157.10.162.210:5710 python3 ../bots/python/charge_bot.py --vs encircle
 
 ### Welcome（本体 → 指挥官）
 
-内容：`protocol`（当前为 4）、`side`、`opponent`、`cols`、`rows`、`units_per_side`（档位 = 步兵 + 炮兵连数，骑兵和运输队另算），以及规则参数 `rules`：
+内容：`protocol`（当前为 5）、`side`、`opponent`、`cols`、`rows`、`units_per_side`（档位 = 步兵 + 炮兵连数，骑兵和运输队另算），以及规则参数 `rules`：
 - `hex_move_cost`：走一格的行军点数（一回合最多走 2 格）；
 - `infantry` / `artillery` / `cavalry` / `transport`：兵种模板，包括兵力上限、攻、防、射程、速度、补给上限 `max_supply`（运输队是满兵力时的载重，实际按兵力比例减少）；
 - `max_ticks`、`tick_ms`；
-- `vision_range`：战争迷雾的视野半径（格）；
+- `vision_range`：白天的视野半径（格）；`night_vision_range`：夜里的；`night_start_hour` / `night_end_hour`：夜晚的起止钟点（开战是第 1 天 06:00，每回合 225 秒）；
+- `spotted_fire_factor`：炮兵自己看不见目标、靠友军看着时的炮击伤害倍数；
 - `hq_blue` / `hq_red`：双方大本营位置（公开）；
 - `entrench_max` / `entrench_reduction` / `entrench_reduction_fire` / `entrench_reduction_art`：战壕规则。工事是数值 0～`entrench_max`（240），有部队停着、本回合没交战就每回合 +1；满值时近战 / 步兵直射 / 炮击分别减免这么多伤害，不满按比例。`entrench_levels` 已不用（空）。见 combat-and-stacking.md 第 8 节。单位的 `entrench` 是所在格工事最深一面的数值。
 
 ### Observe（本体 → 指挥官，每回合一条，增量）
 
-**完整局面**：己方全部存活部队，加上视野内的敌军（**战争迷雾**：己方任一单位 10 格，即 5 km 内）。敌军不带路线、炮击目标、行军进度，意图不可见。
+**完整局面**：己方全部存活部队，加上视野内的敌军（**战争迷雾**：己方任一单位白天 10 格、夜里 4 格内，当前值在 `vision_range`）。敌军不带路线、炮击目标、行军进度，意图不可见。
 
 **只发变化**：
 - 每个单位在本连接里有一个 `handle`（编号）。
@@ -141,7 +142,7 @@ P571_ADDR=157.10.162.210:5710 python3 ../bots/python/charge_bot.py --vs encircle
 |---|---|---|
 | `move_to` | 前往某格，由引擎寻路。目标有敌军时：炮兵若在射程内直接炮击，步兵走到相邻格后发起近战 | 目标越界 |
 | `path` | 按指定路线走（`HexList`，依次 q0 r0 q1 r1 …）；每步必须与上一步相邻。最后一步可以是敌占格，走到相邻格后发起近战 | 第一个不相邻 / 越界的步及之后被截断 |
-| `bombard` | 炮击某格 | 不是炮兵；距离不在 `2..=射程` 内；目标格没有敌军 |
+| `bombard` | 炮击某格 | 不是炮兵；距离不在 `2..=射程` 内；目标格没有敌军；全军都看不见目标格 |
 | `hold` | 原地固守：清空路线与炮击目标 | — |
 
 只能指挥己方存活的步兵、炮兵、骑兵；溃退中的连和运输队由引擎接管，给它们下的命令也会被拒。被拒不影响同一批里的其他命令。

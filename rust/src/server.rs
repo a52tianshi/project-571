@@ -594,7 +594,7 @@ impl SideView {
             }
         }
         let (cols, rows) = (full.cols, full.rows);
-        let mask = crate::arena::vision_mask(cols, rows, full.units.iter().filter(|u| u.faction == self.side).map(|u| u.pos), VISION_RANGE);
+        let mask = crate::arena::vision_mask(cols, rows, full.units.iter().filter(|u| u.faction == self.side).map(|u| u.pos), full.vision_range);
         let seen = |a: Axial| {
             let (c, r) = axial_to_offset(a);
             c >= 0 && r >= 0 && c < cols && r < rows && mask[(r * cols + c) as usize]

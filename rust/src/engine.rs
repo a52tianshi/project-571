@@ -977,6 +977,24 @@ pub const MAX_UNITS_PER_SIDE: i32 = 10000;
 
 /// 战争迷雾：每个单位能看到周围这么多格（10 格 ≈ 5 km）内的敌军。
 pub const VISION_RANGE: i32 = 10;
+/// 夜里的视野（4 格 ≈ 2 km）。
+pub const NIGHT_VISION_RANGE: i32 = 4;
+/// 夜晚：每天 NIGHT_START_HOUR 点到次日 NIGHT_END_HOUR 点。
+pub const NIGHT_START_HOUR: i32 = 20;
+pub const NIGHT_END_HOUR: i32 = 6;
+/// 炮兵自己看不见目标、靠友军报位置时的炮击伤害倍数。乘在伤害上：降攻击力会被伤害公式的保底吃掉。
+pub const SPOTTED_FIRE_FACTOR: f64 = 0.7;
+
+/// 第 `tick` 回合是不是夜晚。
+pub fn is_night(tick: i32) -> bool {
+    let hour = (BATTLE_START_HOUR * 3600 + tick.max(0) * SECONDS_PER_TICK) / 3600 % 24;
+    hour >= NIGHT_START_HOUR || hour < NIGHT_END_HOUR
+}
+
+/// 第 `tick` 回合每个单位看得到多远（格）。
+pub fn vision_range(tick: i32) -> i32 {
+    if is_night(tick) { NIGHT_VISION_RANGE } else { VISION_RANGE }
+}
 
 /// 攻占大本营要连续守住这么多回合才算赢：96 回合 = 6 小时。中途被赶走（格上没有己方部队）就从头算。
 pub const HQ_HOLD_TICKS: i32 = 96;
@@ -1678,7 +1696,7 @@ impl World {
         let t = tpl(kind);
         let has_enemy = self.faction_count_at(target, faction.enemy()) > 0;
         let dist = hex_distance(pos, target);
-        if kind == UnitKind::Artillery && has_enemy && dist >= 2 && dist <= t.range {
+        if kind == UnitKind::Artillery && has_enemy && dist >= 2 && dist <= t.range && self.can_spot(i, target) {
             let u = &mut self.units[i];
             u.bombard_target = Some(target);
             u.path.clear();
@@ -1758,6 +1776,22 @@ impl World {
         w
     }
 
+    /// 现在每个单位看得到多远（格）：白天 VISION_RANGE、夜里 NIGHT_VISION_RANGE。
+    pub fn vision(&self) -> i32 {
+        vision_range(self.tick)
+    }
+
+    /// `f` 一方现在有没有单位看得见 `target`。
+    pub fn sees(&self, f: Faction, target: Axial) -> bool {
+        let r = self.vision();
+        self.units.iter().any(|u| u.faction == f && u.strength > 0.0 && hex_distance(u.pos, target) <= r)
+    }
+
+    /// 第 `i` 个单位炮击 `target` 时有没有眼睛：自己看得见，或者有友军看得见。
+    fn can_spot(&self, i: usize, target: Axial) -> bool {
+        hex_distance(self.units[i].pos, target) <= self.vision() || self.sees(self.units[i].faction, target)
+    }
+
     /// 执行外部指挥官给 `faction` 下达的命令；只能指挥本方存活部队。返回被拒绝或被截断的命令说明。
     pub fn apply_orders(&mut self, faction: Faction, orders: &[Order]) -> Vec<String> {
         self.rebuild_occupancy();
@@ -1796,6 +1830,8 @@ impl World {
                     rejected.push(format!("{}：目标距离 {} 不在 2..={} 内", o.unit, d, tpl(kind).range));
                 } else if self.faction_count_at(b, faction.enemy()) == 0 {
                     rejected.push(format!("{}：目标格没有敌军", o.unit));
+                } else if !self.can_spot(i, b) {
+                    rejected.push(format!("{}：目标格看不见", o.unit));
                 } else {
                     let u = &mut self.units[i];
                     u.bombard_target = Some(b);
@@ -1893,6 +1929,9 @@ impl World {
             return;
         }
         self.tick += 1;
+        if is_night(self.tick) != is_night(self.tick - 1) {
+            self.add_log(if is_night(self.tick) { format!("【入夜】视野降到 {NIGHT_VISION_RANGE} 格") } else { format!("【天亮】视野恢复到 {VISION_RANGE} 格") });
+        }
         self.events.clear();
         self.rebuild_occupancy();
 
@@ -2433,7 +2472,7 @@ impl World {
             }
             let goal = *self.units[i].path.last().unwrap();
             let dist = hex_distance(pos, goal);
-            if dist >= 2 && dist <= t.range && self.faction_count_at(goal, faction.enemy()) > 0 {
+            if dist >= 2 && dist <= t.range && self.faction_count_at(goal, faction.enemy()) > 0 && self.can_spot(i, goal) {
                 let u = &mut self.units[i];
                 u.bombard_target = Some(goal);
                 u.path.clear();
@@ -2500,7 +2539,7 @@ impl World {
                 target_pos = self.infantry_fire_target(i, t.range);
             } else if let Some(bt) = self.units[i].bombard_target {
                 let d = hex_distance(upos, bt);
-                if d >= 2 && d <= t.range && self.faction_count_at(bt, ufaction.enemy()) > 0 {
+                if d >= 2 && d <= t.range && self.faction_count_at(bt, ufaction.enemy()) > 0 && self.can_spot(i, bt) {
                     target_pos = Some(bt);
                 } else {
                     self.units[i].bombard_target = None;
@@ -2513,7 +2552,7 @@ impl World {
                         continue;
                     }
                     let d = hex_distance(upos, e.pos);
-                    if d >= 2 && d <= t.range && d < best_dist {
+                    if d >= 2 && d <= t.range && d < best_dist && self.can_spot(i, e.pos) {
                         best_dist = d;
                         target_pos = Some(e.pos);
                     }
@@ -2567,6 +2606,7 @@ impl World {
 
             // 远程火力逐门结算：每门炮单独与目标防御比、各算一份伤害再相加。
             let mut shot_atk: Vec<f64> = Vec::with_capacity(g.shooters.len());
+            let mut spot: Vec<f64> = Vec::with_capacity(g.shooters.len()); // 炮兵自己看不见目标时打折
             let mut from_list: Vec<Axial> = Vec::new();
             let mut from_set: HashSet<Axial> = HashSet::new();
             for &s_idx in &g.shooters {
@@ -2578,6 +2618,7 @@ impl World {
                 } else {
                     shot_atk.push(sh_tpl.attack * str_ratio * sh.attack_penalty * unit_supply_factor(sh));
                 }
+                spot.push(if hex_distance(sh.pos, g.target) <= self.vision() { 1.0 } else { SPOTTED_FIRE_FACTOR });
                 if from_set.insert(sh.pos) {
                     from_list.push(sh.pos);
                 }
@@ -2604,8 +2645,8 @@ impl World {
                     let ratio = f64::max(0.25, du.strength / f64::max(1.0, dt.max_strength));
                     let eff = dt.defense * ratio;
                     let mut sum = 0.0;
-                    for &a in &shot_atk {
-                        sum += compute_casualties(a, eff);
+                    for (&a, &k) in shot_atk.iter().zip(&spot) {
+                        sum += compute_casualties(a, eff) * k;
                     }
                     let spread = if du.deployed() { DEPLOYED_ART_FACTOR } else { 1.0 };
                     let d = sum * factor * entrench_factor_art(du.entrench) * spread;

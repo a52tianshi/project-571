@@ -246,7 +246,7 @@ pub struct Template {
     pub range: i32,
     #[prost(int32, tag = "5")]
     pub speed: i32,
-    /// 补给上限（运输队是载重）
+    /// 补给上限（运输队是满兵力时的载重，实际随兵力按比例减少）
     #[prost(double, tag = "6")]
     pub max_supply: f64,
 }
@@ -291,6 +291,17 @@ pub struct Rules {
     pub cavalry: ::core::option::Option<Template>,
     #[prost(message, optional, tag = "16")]
     pub transport: ::core::option::Option<Template>,
+    /// 夜里的视野（格）；白天是 vision_range
+    #[prost(int32, tag = "17")]
+    pub night_vision_range: i32,
+    /// 夜晚起止钟点（20 点到次日 6 点）；开战是第 1 天 06:00，每回合 225 秒
+    #[prost(int32, tag = "18")]
+    pub night_start_hour: i32,
+    #[prost(int32, tag = "19")]
+    pub night_end_hour: i32,
+    /// 炮兵自己看不见目标、靠友军报位置时的炮击伤害倍数
+    #[prost(double, tag = "20")]
+    pub spotted_fire_factor: f64,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Welcome {
@@ -388,6 +399,9 @@ pub struct Observe {
     /// 格子序号按行优先（row * cols + col，偏移坐标）。第一份里发所有有工事的格子。
     #[prost(uint64, repeated, tag = "7")]
     pub trench: ::prost::alloc::vec::Vec<u64>,
+    /// 现在每个单位看得到多远（格）：白天 10、夜里 4
+    #[prost(int32, tag = "8")]
+    pub vision_range: i32,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct End {

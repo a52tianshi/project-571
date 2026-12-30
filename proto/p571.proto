@@ -198,6 +198,10 @@ message Rules {
   int32 bombard_dig_loss = 14;              // 每被炮击命中一次，挖掘进度倒退的回合数
   Template cavalry = 15;
   Template transport = 16;
+  int32 night_vision_range = 17;            // 夜里的视野（格）；白天是 vision_range
+  int32 night_start_hour = 18;              // 夜晚起止钟点（20 点到次日 6 点）；开战是第 1 天 06:00，每回合 225 秒
+  int32 night_end_hour = 19;
+  double spotted_fire_factor = 20;          // 炮兵自己看不见目标、靠友军报位置时的炮击伤害倍数
 }
 
 message Welcome {
@@ -250,6 +254,7 @@ message Observe {
   // 每个方向 1 字节（0～240），方向 0 在最低字节。方向顺序同 Hex 邻格：(+1,0) (+1,-1) (0,-1) (-1,0) (-1,+1) (0,+1)。
   // 格子序号按行优先（row * cols + col，偏移坐标）。第一份里发所有有工事的格子。
   repeated uint64 trench = 7;
+  int32 vision_range = 8;          // 现在每个单位看得到多远（格）：白天 10、夜里 4
 }
 
 message End {

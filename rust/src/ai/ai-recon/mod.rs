@@ -131,7 +131,7 @@ impl Recon {
         for u in &foes {
             self.intel.insert(u.id.clone(), Seen { pos: u.pos, tick: w.tick, strength: u.strength });
         }
-        let seen_mask = crate::arena::vision_mask(w.cols, w.rows, w.units.iter().filter(|u| u.faction == me).map(|u| u.pos), VISION_RANGE);
+        let seen_mask = crate::arena::vision_mask(w.cols, w.rows, w.units.iter().filter(|u| u.faction == me).map(|u| u.pos), w.vision());
         let visible: HashSet<&str> = foes.iter().map(|u| u.id.as_str()).collect();
         let in_sight = |a: Axial| {
             let (c, r) = axial_to_offset(a);

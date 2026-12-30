@@ -514,6 +514,7 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
     if ctrl.len() != (cols * rows) as usize {
         return;
     }
+    let night = at_night(&w);
     let blue_at = |c: i32, r: i32| ctrl[(r * cols + c) as usize] == b'b';
     let persp = app.perspective;
     let mask = sight_mask(&w, persp);
@@ -760,6 +761,7 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
                 b'r' => scale(mix(TERRAIN, TINT_RED, 0.42), 0.9 + 0.16 * nz),
                 _ => scale(TERRAIN, 0.9 + 0.16 * nz),
             };
+            let base = if night { moonlit(base) } else { base };
             let base = if seen(offset_to_axial(c, r)) { base } else { fogged(base) };
             fan(&mut tiles, &pts, pr.fog(base, depth, dist));
             if tpx > 7.0 {

@@ -299,6 +299,21 @@ fn unit_shown(mask: &Option<Vec<bool>>, persp: Option<Faction>, cols: i32, rows:
 }
 
 /// 迷雾里的格子压暗。
+/// 画面是不是在夜里：看录像里记的视野，旧录像（没有昼夜）一直是 10 格，按白天画。
+fn at_night(w: &WatchFrame) -> bool {
+    w.vision_range > 0 && w.vision_range < VISION_RANGE
+}
+
+/// 夜里的地面：压暗、偏蓝。
+fn moonlit(c: Color32) -> Color32 {
+    Color32::from_rgb((c.r() as f32 * 0.50) as u8, (c.g() as f32 * 0.56) as u8, (c.b() as f32 * 0.78) as u8)
+}
+
+/// 如“夜晚，视野 4 格”。
+fn daylight(w: &WatchFrame) -> String {
+    format!("{}，视野 {} 格", if at_night(w) { "夜晚" } else { "白天" }, w.vision_range)
+}
+
 fn fogged(c: Color32) -> Color32 {
     Color32::from_rgb((c.r() as f32 * 0.42) as u8, (c.g() as f32 * 0.42) as u8, (c.b() as f32 * 0.46) as u8)
 }
@@ -1135,6 +1150,7 @@ impl App {
                 }
             }
             ui.heading(format!("{}（开战 {}）  ·  {}", battle_clock(w.tick), battle_elapsed(w.tick), w.title.trim_start_matches("571号")));
+            ui.colored_label(if at_night(&w) { Color32::from_rgb(150, 175, 235) } else { YELLOW }, daylight(&w));
             // 对战服务器比赛中只收到一方视野内的敌军：敌方数字只是“看得见的”
             let fog_side = if self.room.is_some() && self.lobby.room(self.room.as_deref().unwrap_or("")).is_some_and(|r| r.state == "playing") { self.link.as_ref().map(|l| l.side) } else { None };
             let tag = |f: Faction| if fog_side.is_some_and(|s| s != f) { "看得见 " } else { "" };
@@ -1159,7 +1175,7 @@ impl App {
             {
                 let (bc, br) = axial_to_offset(w.hq_blue);
                 let (rc, rr) = axial_to_offset(w.hq_red);
-                ui.label(format!("大本营：蓝 ({bc},{br}) / 红 ({rc},{rr})；视野 {} 格（{} km）", w.vision_range, w.vision_range as f32 * 0.5));
+                ui.label(format!("大本营：蓝 ({bc},{br}) / 红 ({rc},{rr})"));
             }
             if let Some(l) = &self.link {
                 if l.is_replay() {
@@ -1405,6 +1421,7 @@ impl App {
             c >= col_lo && c <= col_hi && r >= row_lo && r <= row_hi
         };
 
+        let night = at_night(&w);
         // ---- 底图：只画可见格子，整片合成一个网格（Mesh）一次提交给 GPU
         let shrink = if px > 6.0 { 0.94 } else { 1.0 };
         let corners: Vec<Vec2> = (0..6).map(|k| corner(k) * HEX * shrink).collect();
@@ -1421,6 +1438,7 @@ impl App {
                     b'r' => TILE_RED,
                     _ => TILE_NEUTRAL,
                 };
+                let color = if night { moonlit(color) } else { color };
                 let color = if seen_at(&mask, cols, rows, offset_to_axial(c, r)) { color } else { fogged(color) };
                 let base = mesh.vertices.len() as u32;
                 let center = hex_center(offset_to_axial(c, r));

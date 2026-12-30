@@ -377,7 +377,7 @@ impl<'a> Front<'a> {
         observers.sort_unstable();
         observers.dedup();
         for c in observers {
-            board.disk(c, VISION_RANGE, |nb, _| f.cells[nb].seen = true);
+            board.disk(c, w.vision(), |nb, _| f.cells[nb].seen = true);
         }
 
         // 可见敌军威胁场、敌炮火力场、大本营与中场护炮优先级
@@ -1083,7 +1083,7 @@ impl Ai {
                     .iter()
                     .filter(|u| u.faction == me && u.strength > 0.0)
                     .map(|u| u.pos),
-                VISION_RANGE,
+                w.vision(),
             );
             if self.known_dug.len() != n {
                 self.known_dug = vec![[0; 6]; n];
