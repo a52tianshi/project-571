@@ -1,0 +1,175 @@
+//! 地形的样子：按海拔、江海、城区上色，3D 里按海拔隆起，战役图的公路、地名、指北针。
+//! 平地图没有这些，照旧画。
+
+use super::*;
+use project571_rs::campaign::{Campaign, CITY, TOWN, WATER};
+use project571_rs::terrain::Terrain;
+use std::cell::RefCell;
+
+/// 海拔一档（10 米）在 3D 里多高：一格 500 米宽是 HEX·√3，山再夸张到 1.8 倍才看得出来。
+const STEP_Z: f32 = HEX * SQRT3 / 50.0 * 1.8;
+
+thread_local! {
+    /// 当前画面的地形（None = 平地）。`ground()` 等到处都要用高度，放这里省得层层传。
+    static LAND: RefCell<Option<Arc<Terrain>>> = const { RefCell::new(None) };
+}
+
+/// 每帧画之前调一次。
+pub fn set(w: &WatchFrame) {
+    LAND.with(|l| *l.borrow_mut() = w.terrain.clone().filter(|t| !t.is_flat()));
+}
+
+/// 一格中心的 3D 高度。
+pub fn z(a: Axial) -> f32 {
+    LAND.with(|l| l.borrow().as_ref().map_or(0.0, |t| t.height(a) as f32 * STEP_Z))
+}
+
+/// 地面上任意一点的 3D 高度：格心正好是该格海拔，两格之间平滑过渡。
+pub fn surface(p: Vec2) -> f32 {
+    LAND.with(|l| {
+        let l = l.borrow();
+        let Some(t) = l.as_ref() else { return 0.0 };
+        let a = pixel_to_axial(p);
+        let (mut sum, mut total) = (0.0, 0.0);
+        for n in std::iter::once(a).chain(a.neighbors()) {
+            if t.cell(n).is_none() {
+                continue;
+            }
+            let k = (1.0 - (hex_center(n) - p).length() / (HEX * SQRT3)).max(0.0);
+            sum += k * t.height(n) as f32;
+            total += k;
+        }
+        if total > 0.0 { sum / total * STEP_Z } else { 0.0 }
+    })
+}
+
+/// 第 k 个角的 3D 高度：共用这个角的三格取平均，相邻格子接得上。
+pub fn corner_z(a: Axial, k: usize) -> f32 {
+    LAND.with(|l| {
+        let l = l.borrow();
+        let Some(t) = l.as_ref() else { return 0.0 };
+        let (d1, d2) = (EDGE_DIRS[(k + 5) % 6], EDGE_DIRS[k]);
+        let around = [a, Axial { q: a.q + d1.0, r: a.r + d1.1 }, Axial { q: a.q + d2.0, r: a.r + d2.1 }];
+        let hs: Vec<f32> = around.iter().filter(|&&p| t.cell(p).is_some()).map(|&p| t.height(p) as f32).collect();
+        hs.iter().sum::<f32>() / hs.len().max(1) as f32 * STEP_Z
+    })
+}
+
+fn blend(a: Color32, b: Color32, k: f32) -> Color32 {
+    let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * k) as u8;
+    Color32::from_rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
+}
+
+/// 这一格地面的颜色（没算归属、昼夜、迷雾）。
+pub fn color(t: &Terrain, a: Axial) -> Color32 {
+    const RAMP: [(f32, Color32); 5] = [
+        (0.0, Color32::from_rgb(108, 124, 86)),
+        (5.0, Color32::from_rgb(126, 130, 84)),
+        (12.0, Color32::from_rgb(142, 124, 82)),
+        (22.0, Color32::from_rgb(130, 102, 74)),
+        (40.0, Color32::from_rgb(112, 90, 76)),
+    ];
+    match t.ground(a) {
+        WATER => Color32::from_rgb(50, 92, 130),
+        CITY => Color32::from_rgb(190, 150, 112),
+        TOWN => Color32::from_rgb(170, 146, 116),
+        _ => {
+            let h = (t.height(a) as f32).min(40.0);
+            let i = (1..RAMP.len() - 1).find(|&i| h <= RAMP[i].0).unwrap_or(RAMP.len() - 1);
+            let ((h0, c0), (h1, c1)) = (RAMP[i - 1], RAMP[i]);
+            blend(c0, c1, (h - h0) / (h1 - h0))
+        }
+    }
+}
+
+/// 2D 的格子颜色：海拔颜色 + 西北来光的明暗 + 归属淡淡一层。
+pub fn tile2d(t: &Terrain, a: Axial, own: u8, north_up: bool) -> Color32 {
+    let c = blend(color(t, a), Color32::BLACK, 0.34);
+    // 屏幕左上方向的邻格
+    let d = if north_up { (1, -1) } else { (0, -1) };
+    let up = Axial { q: a.q + d.0, r: a.r + d.1 };
+    let slope = if t.cell(up).is_some() && t.ground(a) != WATER { (t.height(a) - t.height(up)) as f32 } else { 0.0 };
+    let c = if slope > 0.0 { blend(c, Color32::WHITE, (slope * 0.035).min(0.22)) } else { blend(c, Color32::BLACK, (-slope * 0.045).min(0.35)) };
+    tint(t, a, c, own, 0.38)
+}
+
+pub fn tint(t: &Terrain, a: Axial, c: Color32, own: u8, k: f32) -> Color32 {
+    let k = if t.ground(a) == WATER { k * 0.35 } else { k };
+    match own {
+        b'b' => blend(c, Color32::from_rgb(64, 104, 178), k),
+        b'r' => blend(c, Color32::from_rgb(178, 68, 58), k),
+        _ => c,
+    }
+}
+
+/// 公路：把航点之间切成小段，贴着地面走。返回一串世界坐标折线。
+pub fn roads(c: &Campaign) -> Vec<Vec<Vec2>> {
+    c.roads
+        .iter()
+        .map(|r| {
+            let p: Vec<Vec2> = r.iter().map(|&(x, y)| hex_center(offset_to_axial(x, y))).collect();
+            let mut out = vec![p[0]];
+            for s in p.windows(2) {
+                out.extend((1..=8).map(|k| s[0] + (s[1] - s[0]) * (k as f32 / 8.0)));
+            }
+            out
+        })
+        .collect()
+}
+
+pub const ROAD: Color32 = Color32::from_rgb(226, 196, 130);
+
+/// 公路和地名。`at` 把世界坐标变成屏幕坐标，`px` 是一格的屏幕像素半径。
+pub fn draw_map_marks(painter: &egui::Painter, c: &Campaign, px: f32, at: &dyn Fn(Vec2) -> Option<Pos2>) {
+    for r in roads(c) {
+        let pts: Vec<Pos2> = r.into_iter().filter_map(at).collect();
+        if pts.len() > 1 {
+            painter.add(Shape::line(pts.clone(), Stroke::new((px * 0.3).clamp(1.8, 6.0), Color32::from_rgba_unmultiplied(40, 30, 16, 150))));
+            painter.add(Shape::line(pts, Stroke::new((px * 0.16).clamp(1.0, 3.4), ROAD)));
+        }
+    }
+    for &(name, x, y) in c.places {
+        let main = matches!(name, "温州城" | "瑞安县城") || c.hq.contains(&(x, y));
+        if px < 4.0 && !main {
+            continue;
+        }
+        let Some(p) = at(hex_center(offset_to_axial(x, y))) else { continue };
+        let size = if main { (px * 1.5).clamp(13.0, 20.0) } else { (px * 1.1).clamp(10.0, 15.0) };
+        let p = p + Vec2::new(0.0, px * 0.9);
+        halo(painter, p, Align2::CENTER_TOP, name, size, if main { Color32::from_rgb(255, 240, 200) } else { Color32::from_rgb(232, 232, 222) });
+    }
+}
+
+/// 带黑边的字，压在地图上也看得清。
+fn halo(painter: &egui::Painter, p: Pos2, al: Align2, text: &str, size: f32, col: Color32) {
+    for d in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
+        painter.text(p + Vec2::new(d.0, d.1), al, text, FontId::proportional(size), Color32::from_black_alpha(190));
+    }
+    painter.text(p, al, text, FontId::proportional(size), col);
+}
+
+/// 右上角指北针 + 右下角数据来源。`north` 是屏幕上朝北的方向。
+pub fn draw_frame_marks(painter: &egui::Painter, rect: Rect, c: &Campaign, north: Vec2) {
+    let n = north.normalized();
+    let o = rect.right_top() + Vec2::new(-34.0, 40.0);
+    let side = Vec2::new(-n.y, n.x);
+    painter.circle(o, 21.0, Color32::from_black_alpha(130), Stroke::new(1.0, Color32::from_gray(150)));
+    painter.add(Shape::convex_polygon(vec![o + n * 13.0, o + side * 5.0, o - side * 5.0], Color32::from_rgb(226, 84, 70), Stroke::NONE));
+    painter.add(Shape::convex_polygon(vec![o - n * 13.0, o + side * 5.0, o - side * 5.0], Color32::from_gray(205), Stroke::NONE));
+    halo(painter, o + n * 29.0, Align2::CENTER_CENTER, "北", 13.0, Color32::WHITE);
+    halo(painter, rect.right_bottom() + Vec2::new(-8.0, -8.0), Align2::RIGHT_BOTTOM, c.credit, 10.5, Color32::from_gray(175));
+}
+
+impl App {
+    /// 新画面到了先调：记下地形；战役图转成上北下南，换回普通图时转回来。
+    pub(crate) fn orient(&mut self, w: &WatchFrame) {
+        set(w);
+        let north_up = w.campaign().is_some();
+        if north_up != self.cam.north_up {
+            self.cam.north_up = north_up;
+            self.cam_yaw = if north_up { -std::f32::consts::FRAC_PI_2 } else { 0.0 };
+            self.fit_pending = true;
+            self.fit3 = true;
+        }
+    }
+}

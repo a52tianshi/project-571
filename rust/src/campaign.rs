@@ -42,6 +42,8 @@ pub struct Campaign {
     pub side_names: [&'static str; 2],
     pub groups: &'static [Group],
     pub places: &'static [(&'static str, i32, i32)],
+    /// 地图数据来源，界面角落要写出来。
+    pub credit: &'static str,
     /// 公路（只画线，不影响走路）。
     pub roads: &'static [&'static [(i32, i32)]],
     data: &'static [u8],
@@ -73,6 +75,29 @@ impl Campaign {
     pub fn clock(&self, tick: i32) -> String {
         let mins = crate::engine::BATTLE_START_HOUR * 60 + tick.max(0) * crate::engine::SECONDS_PER_TICK / 60;
         format!("{}月{}日 {:02}:{:02}", self.month, self.day1 + mins / 1440, mins / 60 % 24, mins % 60)
+    }
+
+    /// 把通用说法换成本战役的：蓝方 → 日军、红方 → 国军、「第2天 03:00」→「4月19日 03:00」。
+    pub fn local(&self, s: &str) -> String {
+        let s = s.replace("蓝方", self.side_names[0]).replace("红方", self.side_names[1]);
+        let mut out = String::with_capacity(s.len());
+        let mut rest = s.as_str();
+        while let Some(i) = rest.find('第') {
+            let tail = &rest[i + '第'.len_utf8()..];
+            let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+            out.push_str(&rest[..i]);
+            match (tail[..digits].parse::<i32>(), tail[digits..].strip_prefix("天 ")) {
+                (Ok(d), Some(after)) if after.as_bytes().first().is_some_and(u8::is_ascii_digit) => {
+                    out.push_str(&format!("{}月{}日 ", self.month, self.day1 + d - 1));
+                    rest = after;
+                }
+                _ => {
+                    out.push('第');
+                    rest = tail;
+                }
+            }
+        }
+        out + rest
     }
 
     pub fn side_name(&self, f: Faction) -> &'static str {
@@ -127,6 +152,7 @@ pub static ALL: &[Campaign] = &[Campaign {
         ("老竹", 50, 19), ("半浦", 33, 20), ("沙园城", 8, 32), ("瞿溪", 65, 7), ("状元桥", 62, 59), ("寺前街", 52, 74), ("宁村所城", 51, 79),
         ("梅头所城", 31, 61), ("海安所城", 30, 54), ("桐溪", 42, 10), ("仙降", 21, 11), ("景山（莲花心）", 68, 28),
     ],
+    credit: "海拔 AWS Terrain Tiles · 江河 © OpenStreetMap 贡献者 · 海岸、城墙、公路据 1944 年美军测绘局 1:25 万图",
     roads: &[
         &[(19, 31), (17, 39), (18, 41), (23, 44), (26, 45), (32, 44), (37, 42), (43, 40), (49, 38), (51, 42), (55, 43), (58, 42), (62, 41), (67, 39), (70, 36)],
         &[(21, 30), (26, 31), (30, 35), (32, 35), (35, 30), (37, 30), (40, 31), (43, 31), (47, 32), (51, 35), (53, 34), (57, 35), (61, 35), (63, 33), (65, 33), (67, 35), (70, 36)],

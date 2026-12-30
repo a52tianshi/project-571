@@ -111,6 +111,11 @@ P571_ADDR=157.10.162.210:5710 python3 ../bots/python/charge_bot.py --vs encircle
 - `hq_blue` / `hq_red`：双方大本营位置（公开）；
 - `entrench_max` / `entrench_reduction` / `entrench_reduction_fire` / `entrench_reduction_art`：战壕规则。工事是数值 0～`entrench_max`（240），有部队停着、本回合没交战就每回合 +1；满值时近战 / 步兵直射 / 炮击分别减免这么多伤害，不满按比例。`entrench_levels` 已不用（空）。见 combat-and-stacking.md 第 8 节。单位的 `entrench` 是所在格工事最深一面的数值。
 
+`Welcome` 还带地图（平地图这三项都是空的）：
+- `heights`：每格海拔，一格 1 字节，单位 10 米，按 `row * cols + col` 排；
+- `ground`：每格地面，一格 1 字节：0 陆地、1 水（走不进去）、2 目标城区、3 其他城区；
+- `campaign`：战役 ID，如 `wenzhou1941`。战役的开局回合不是 0，胜负条件也不同，见 [规则总览第 12 节](./rules.md#12-地形与战役)。
+
 ### Observe（本体 → 指挥官，每回合一条，增量）
 
 **完整局面**：己方全部存活部队，加上视野内的敌军（**战争迷雾**：己方任一单位白天 10 格、夜里 4 格内，当前值在 `vision_range`）。敌军不带路线、炮击目标、行军进度，意图不可见。

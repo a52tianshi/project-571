@@ -134,3 +134,9 @@ fn commanders_and_watchers_get_the_same_map() {
     let ServerMsg::Frame(f) = dec.decode(&take_frame(&mut b).unwrap().unwrap()).unwrap() else { panic!() };
     assert_eq!(f.terrain.as_deref(), Some(&*w.terrain));
 }
+
+#[test]
+fn texts_use_the_campaign_wording() {
+    let c = project571_rs::campaign::by_id("wenzhou1941").unwrap();
+    assert_eq!(c.local("[第2天 03:00] 【红方投降】第1营 被蓝方围住"), "[4月19日 03:00] 【国军投降】第1营 被日军围住");
+}

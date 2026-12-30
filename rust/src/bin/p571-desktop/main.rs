@@ -50,6 +50,7 @@ mod hud;
 mod lobby;
 mod replay;
 mod commentary_ui;
+mod landscape;
 mod overlay;
 mod rules;
 mod solo;
@@ -344,16 +345,25 @@ fn pixel_to_axial(p: Vec2) -> Axial {
 }
 
 struct Camera {
+    /// 战役图：列是南→北，画面转 90° 变成上北下南
+    north_up: bool,
     center: Vec2, // 视口中心对应的世界坐标
     zoom: f32,    // 每个世界单位对应多少屏幕像素
 }
 
 impl Camera {
     fn to_screen(&self, rect: Rect, w: Vec2) -> Pos2 {
-        rect.center() + (w - self.center) * self.zoom
+        rect.center() + self.turn(w - self.center) * self.zoom
     }
     fn to_world(&self, rect: Rect, s: Pos2) -> Vec2 {
-        (s - rect.center()) / self.zoom + self.center
+        self.unturn((s - rect.center()) / self.zoom) + self.center
+    }
+    /// 世界方向 → 屏幕方向，以及反过来。
+    fn turn(&self, v: Vec2) -> Vec2 {
+        if self.north_up { Vec2::new(v.y, -v.x) } else { v }
+    }
+    fn unturn(&self, v: Vec2) -> Vec2 {
+        if self.north_up { Vec2::new(-v.y, v.x) } else { v }
     }
 }
 
@@ -381,6 +391,9 @@ fn spawn_host(o: &Opts) -> io::Result<(Child, String)> {
     }
     if let Some(c) = &o.red_cmd {
         cmd.args(["--red", c]);
+    }
+    if let Some(c) = o.campaign {
+        cmd.args(["--campaign", c.id]);
     }
     if o.play {
         cmd.arg("--play");
@@ -704,7 +717,7 @@ impl App {
             error,
             notice: None,
             size: opts.size,
-            cam: Camera { center: Vec2::ZERO, zoom: 1.0 },
+            cam: Camera { north_up: false, center: Vec2::ZERO, zoom: 1.0 },
             fit_pending: true,
             auto_fit: true,
             last_board_size: Vec2::ZERO,
@@ -745,6 +758,7 @@ impl App {
         }
         if let (false, Some(ai)) = (local, opts.solo.clone()) {
             app.lobby.solo_ai = ai;
+            app.lobby.solo_map = opts.campaign;
             app.lobby.solo_side = opts.view.unwrap_or(Faction::Blue);
             app.lobby.solo_size = opts.size;
             app.lobby.solo_me_ai = opts.solo_me.clone();
@@ -888,7 +902,8 @@ impl App {
                 if ui.add(egui::Slider::new(&mut pos, 0..=max).show_value(false)).changed() {
                     seek = Some(pos);
                 }
-                ui.weak(format!("{} / {}", battle_clock(p.tick), battle_clock(p.last_tick)));
+                let clock = format!("{} / {}", battle_clock(p.tick), battle_clock(p.last_tick));
+                ui.weak(self.frame.as_ref().map_or(clock.clone(), |w| w.say(&clock)));
                 if ui.button("⏮ 从头").clicked() {
                     seek = Some(0);
                 }
@@ -940,6 +955,7 @@ impl App {
                 // 坐在座位上指挥时，比赛中不能切到对方视角看
                 let seated = self.cmd.seat.as_ref().map(|s| s.side);
                 for (f, l) in [(Faction::Blue, "蓝方"), (Faction::Red, "红方")] {
+                    let l = self.frame.as_ref().map_or(l.to_string(), |w| w.say(l));
                     let allowed = !(playing && seated.is_some_and(|me| me != f));
                     if ui.add_enabled(allowed, egui::Button::selectable(self.perspective == Some(f), l)).on_disabled_hover_text("你在指挥另一方，比赛中不能看对方视角").clicked() {
                         if f != watch_side {
@@ -952,11 +968,11 @@ impl App {
             } else if let (Some(_), Some(me)) = (&self.solo, self.cmd.side()) {
                 // 单机：只发来我方视野内的东西，视角固定是我方
                 self.perspective = Some(me);
-                ui.add_enabled(false, egui::Button::selectable(true, if me == Faction::Blue { "蓝方" } else { "红方" })).on_disabled_hover_text("单机模式只有你这一方的视野");
+                ui.add_enabled(false, egui::Button::selectable(true, self.frame.as_ref().map_or(String::new(), |w| w.say(if me == Faction::Blue { "蓝方" } else { "红方" })))).on_disabled_hover_text("单机模式只有你这一方的视野");
             } else {
                 ui.selectable_value(&mut self.perspective, None, "全知");
-                ui.selectable_value(&mut self.perspective, Some(Faction::Blue), "蓝方");
-                ui.selectable_value(&mut self.perspective, Some(Faction::Red), "红方");
+                ui.selectable_value(&mut self.perspective, Some(Faction::Blue), self.frame.as_ref().map_or("蓝方".into(), |w| w.say("蓝方")));
+                ui.selectable_value(&mut self.perspective, Some(Faction::Red), self.frame.as_ref().map_or("红方".into(), |w| w.say("红方")));
             }
         });
         for c in cmds {
@@ -1114,7 +1130,7 @@ impl App {
             let replaying = self.link.as_ref().is_some_and(|l| l.is_replay());
             for (side, label, color, id, name) in [(Faction::Blue, "蓝方", BLUE_EDGE, &w.blue_doctrine, &w.blue_name), (Faction::Red, "红方", RED_EDGE, &w.red_doctrine, &w.red_name)] {
                 ui.horizontal(|ui| {
-                    ui.colored_label(color, label);
+                    ui.colored_label(color, w.say(label));
                     let text = commander_name(id, name);
                     if replaying {
                         ui.label(egui::RichText::new(text).strong());
@@ -1147,13 +1163,16 @@ impl App {
                     rs += u.strength;
                 }
             }
-            ui.heading(format!("{}（开战 {}）  ·  {}", battle_clock(w.tick), battle_elapsed(w.tick), w.title.trim_start_matches("571号")));
+            ui.heading(format!("{}（开战 {}）  ·  {}", w.say(&battle_clock(w.tick)), w.elapsed(), w.title.trim_start_matches("571号")));
             ui.colored_label(if at_night(&w) { Color32::from_rgb(150, 175, 235) } else { YELLOW }, daylight(&w));
+            if let Some(c) = w.campaign().filter(|_| w.winner.is_none()) {
+                ui.colored_label(SELECT, format!("离历史上的失守时刻 {} 还有 {}", c.clock(c.deadline), battle_elapsed(c.deadline - w.tick)));
+            }
             // 对战服务器比赛中只收到一方视野内的敌军：敌方数字只是“看得见的”
             let fog_side = if self.room.is_some() && self.lobby.room(self.room.as_deref().unwrap_or("")).is_some_and(|r| r.state == "playing") { self.link.as_ref().map(|l| l.side) } else { None };
             let tag = |f: Faction| if fog_side.is_some_and(|s| s != f) { "看得见 " } else { "" };
-            ui.colored_label(BLUE_EDGE, format!("蓝方 {}{bu} 连（兵力 {bs:.0}）+ 运输队 {} · 战损 {}", tag(Faction::Blue), trn[0], w.blue_lost));
-            ui.colored_label(RED_EDGE, format!("红方 {}{ru} 连（兵力 {rs:.0}）+ 运输队 {} · 战损 {}", tag(Faction::Red), trn[1], w.red_destroyed));
+            ui.colored_label(BLUE_EDGE, format!("{} {}{bu} 连（兵力 {bs:.0}）+ 运输队 {} · 战损 {}", w.say("蓝方"), tag(Faction::Blue), trn[0], w.blue_lost));
+            ui.colored_label(RED_EDGE, format!("{} {}{ru} 连（兵力 {rs:.0}）+ 运输队 {} · 战损 {}", w.say("红方"), tag(Faction::Red), trn[1], w.red_destroyed));
             // 对战服务器的房间里上面没有“双方指挥官”一栏，在这里写
             if self.room.is_some() {
                 ui.label(format!("指挥官：{} / {}", w.blue_name, w.red_name));
@@ -1162,6 +1181,7 @@ impl App {
             // 双方指挥官每回合的计算时间（指挥官自报：还原局面 + 出招）；命令晚到 = 比它依据的局面晚了几回合生效
             for (k, (color, side)) in [(BLUE_EDGE, "蓝方"), (RED_EDGE, "红方")].into_iter().enumerate() {
                 let c = w.ai[k];
+                let side = w.say(side);
                 let late = if c.lag > 0 { format!("，命令晚 {} 回合生效", c.lag) } else { String::new() };
                 if c.reported {
                     ui.colored_label(color, format!("{side} AI 计算 {:.1} ms（平均 {:.1}，最慢 {:.1}）{late}", c.last_ms, c.avg_ms, c.max_ms));
@@ -1173,7 +1193,7 @@ impl App {
             {
                 let (bc, br) = axial_to_offset(w.hq_blue);
                 let (rc, rr) = axial_to_offset(w.hq_red);
-                ui.label(format!("大本营：蓝 ({bc},{br}) / 红 ({rc},{rr})"));
+                ui.label(w.say(&format!("大本营：蓝方 ({bc},{br}) / 红方 ({rc},{rr})")));
             }
             if let Some(l) = &self.link {
                 if l.is_replay() {
@@ -1185,7 +1205,7 @@ impl App {
                 }
             }
             if let Some(f) = w.winner {
-                ui.colored_label(SELECT, format!("{} 胜：{}", if f == Faction::Blue { "蓝方" } else { "红方" }, w.win_reason));
+                ui.colored_label(SELECT, format!("{} 胜：{}", w.say(if f == Faction::Blue { "蓝方" } else { "红方" }), w.win_reason));
             } else if !w.win_reason.is_empty() {
                 ui.colored_label(SELECT, &w.win_reason);
             }
@@ -1249,7 +1269,8 @@ impl App {
             }
             ui.separator();
             ui.heading("战报");
-            for line in &w.logs {
+            for line in w.logs.iter().map(|l| w.say(l)) {
+                let line = &line;
                 ui.label(egui::RichText::new(line).size(12.0));
             }
         });
@@ -1272,6 +1293,7 @@ impl App {
             painter.text(rect.center(), Align2::CENTER_CENTER, "正在连接游戏本体……", FontId::proportional(18.0), Color32::GRAY);
             return;
         };
+        self.orient(&w);
         let (cols, rows) = (w.cols, w.rows);
         let ctrl_v = self.ctrl_view(&w);
         let ctrl = ctrl_v.as_slice();
@@ -1295,7 +1317,8 @@ impl App {
         }
         self.last_board_size = rect.size();
         if self.fit_pending {
-            self.cam.zoom = (rect.width() / world_size.x).min(rect.height() / world_size.y) * 0.96;
+            let shown = if self.cam.north_up { Vec2::new(world_size.y, world_size.x) } else { world_size };
+            self.cam.zoom = (rect.width() / shown.x).min(rect.height() / shown.y) * 0.96;
             self.cam.center = Vec2::new(world_size.x / 2.0 - HEX * SQRT3 / 2.0, world_size.y / 2.0 - HEX);
             self.fit_pending = false;
         }
@@ -1305,7 +1328,7 @@ impl App {
         let ordering = commanding && !self.cmd.picked.is_empty();
         let panning = if commanding { resp.dragged_by(egui::PointerButton::Middle) || (resp.dragged_by(egui::PointerButton::Secondary) && !ordering) } else { resp.dragged() };
         if panning {
-            self.cam.center -= resp.drag_delta() / self.cam.zoom;
+            self.cam.center -= self.cam.unturn(resp.drag_delta()) / self.cam.zoom;
             self.auto_fit = false;
         }
         // WASD / 方向键平移（在输入框里打字时不算）
@@ -1322,7 +1345,7 @@ impl App {
                 let dt = ui.input(|i| i.stable_dt).min(0.1);
                 let step = rect.height() * 0.9 * dt / self.cam.zoom;
                 let mv = Vec2::new((kd as i32 - ka as i32) as f32, (ks as i32 - kw as i32) as f32);
-                self.cam.center += mv * step;
+                self.cam.center += self.cam.unturn(mv) * step;
                 self.auto_fit = false;
                 ui.ctx().request_repaint();
             }
@@ -1408,8 +1431,8 @@ impl App {
 
         let cam = &self.cam;
         let px = HEX * cam.zoom; // 一格在屏幕上的像素半径
-        let tl = cam.to_world(rect, rect.min);
-        let br = cam.to_world(rect, rect.max);
+        let (p1, p2) = (cam.to_world(rect, rect.min), cam.to_world(rect, rect.max));
+        let (tl, br) = (p1.min(p2), p1.max(p2));
         let row_lo = ((tl.y / (1.5 * HEX)).floor() as i32 - 1).max(0);
         let row_hi = ((br.y / (1.5 * HEX)).ceil() as i32 + 1).min(rows - 1);
         let col_lo = ((tl.x / (SQRT3 * HEX)).floor() as i32 - 1).max(0);
@@ -1429,11 +1452,14 @@ impl App {
             mesh.reserve_vertices(n * 6);
             mesh.reserve_triangles(n * 4);
         }
+        let relief = w.terrain.as_ref().filter(|t| !t.is_flat());
         for r in row_lo..=row_hi {
             for c in col_lo..=col_hi {
-                let color = match ctrl[(r * cols + c) as usize] {
-                    b'b' => TILE_BLUE,
-                    b'r' => TILE_RED,
+                let own = ctrl[(r * cols + c) as usize];
+                let color = match (relief, own) {
+                    (Some(t), _) => landscape::tile2d(t, offset_to_axial(c, r), own, cam.north_up),
+                    (_, b'b') => TILE_BLUE,
+                    (_, b'r') => TILE_RED,
                     _ => TILE_NEUTRAL,
                 };
                 let color = if night { moonlit(color) } else { color };
@@ -1460,6 +1486,27 @@ impl App {
             }
         }
 
+        // ---- 等高线：每 50 米一道，画在跨档的两格之间；战役图再画公路、地名
+        if let Some(t) = relief.filter(|_| px > 4.0) {
+            let band = |a: Axial| t.height(a) / 5;
+            for r in row_lo..=row_hi {
+                for c in col_lo..=col_hi {
+                    let pos = offset_to_axial(c, r);
+                    for (k, (dq, dr)) in EDGE_DIRS.iter().enumerate() {
+                        let nb = Axial { q: pos.q + dq, r: pos.r + dr };
+                        if t.cell(nb).is_some() && band(pos) > band(nb) {
+                            let center = hex_center(pos);
+                            let (a, b) = (cam.to_screen(rect, center + corner(k) * HEX), cam.to_screen(rect, center + corner((k + 1) % 6) * HEX));
+                            painter.line_segment([a, b], Stroke::new(1.0, Color32::from_rgba_unmultiplied(58, 40, 22, 150)));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(c) = w.campaign() {
+            landscape::draw_map_marks(&painter, c, px, &|p| Some(cam.to_screen(rect, p)));
+        }
+
         // ---- 工事（地图属性、有朝向）：朝哪个方向挖的，就在那条边上画沙袋墙，等级越高越粗；
         //      有部队守着的亮一些，空阵地暗一些
         if w.tile_trench.len() == (cols * rows) as usize && px > 3.0 {
@@ -1481,7 +1528,7 @@ impl App {
                         }
                         let Some(k) = EDGE_DIRS.iter().position(|e| e == dir) else { continue };
                         let rr = px * 0.86;
-                        let (a, b) = (center + corner(k) * rr, center + corner((k + 1) % 6) * rr);
+                        let (a, b) = (center + cam.turn(corner(k)) * rr, center + cam.turn(corner((k + 1) % 6)) * rr);
                         let st = Stroke::new((px * 0.21 * v as f32 / ENTRENCH_MAX as f32).max(1.0), Color32::from_rgb(214, 186, 120).gamma_multiply(alpha));
                         painter.line_segment([a, b], st);
                     }
@@ -1691,6 +1738,9 @@ impl App {
             painter.add(Shape::closed_line(pts, Stroke::new(2.0, SELECT)));
         }
 
+        if let Some(c) = w.campaign() {
+            landscape::draw_frame_marks(&painter, rect, c, cam.turn(Vec2::new(1.0, 0.0)));
+        }
         // ---- 浮窗：选中部队的属性卡片、复盘解说弹框
         overlay::draw(self, ui, rect, &w, &|a: Axial| {
             let p = cam.to_screen(rect, hex_center(a));
@@ -2180,6 +2230,8 @@ struct Opts {
     replay: Option<String>,
     /// 启动即进单机模式，对手是这个 AI（我方用 --view，默认蓝方）
     solo: Option<String>,
+    /// 打哪个战役（None = 平地对杀）
+    campaign: Option<&'static project571_rs::campaign::Campaign>,
     autoplay: bool,
     solo_me: Option<String>,
     replay_tick: Option<i32>,
@@ -2194,7 +2246,7 @@ impl Opts {
 }
 
 fn parse_opts() -> Opts {
-    let mut o = Opts { size: 100, blue: "encircle".into(), red: "counter".into(), speed_ms: 1000.0, speed_set: None, play: false, blue_cmd: None, red_cmd: None, connect: None, flat: false, view: None, demo: false, record: None, record_size: None, record_until_end: false, window: None, cam_zoom: 1.0, cam_yaw: 0.0, cam_hq: false, screenshot: None, server: None, local: false, watch: None, replay: None, rules: false, solo: None, autoplay: false, solo_me: None, replay_tick: None, chain_pick: None };
+    let mut o = Opts { size: 100, blue: "encircle".into(), red: "counter".into(), speed_ms: 1000.0, speed_set: None, play: false, blue_cmd: None, red_cmd: None, connect: None, flat: false, view: None, demo: false, record: None, record_size: None, record_until_end: false, window: None, cam_zoom: 1.0, cam_yaw: 0.0, cam_hq: false, screenshot: None, server: None, local: false, watch: None, replay: None, rules: false, solo: None, campaign: None, autoplay: false, solo_me: None, replay_tick: None, chain_pick: None };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -2214,6 +2266,12 @@ fn parse_opts() -> Opts {
             "--watch" => o.watch = Some(v),
             "--replay" => o.replay = Some(v),
             "--solo" => o.solo = Some(v),
+            "--campaign" => {
+                o.campaign = project571_rs::campaign::by_id(&v);
+                if o.campaign.is_none() {
+                    eprintln!("没有战役 {v}");
+                }
+            }
             "--autoplay" => o.autoplay = v != "0",
             "--solo-me" => o.solo_me = Some(v),
             "--replay-tick" => o.replay_tick = v.parse().ok(),
@@ -2282,6 +2340,13 @@ fn parse_opts() -> Opts {
             _ => {}
         }
         i += 2;
+    }
+    if o.campaign.is_some() {
+        for (flag, slot, id) in [("--blue", &mut o.blue, lobby::CAMPAIGN_AIS[0]), ("--red", &mut o.red, lobby::CAMPAIGN_AIS[1])] {
+            if !args.iter().any(|a| a == flag) {
+                *slot = id.into();
+            }
+        }
     }
     o
 }

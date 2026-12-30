@@ -17,6 +17,7 @@
 | [ai-hermes/](./ai-hermes/) `ai-hermes` | 交换比门槛派（与 ai-gpt 同骨架） | 只打杀伤/损失比过 1.60 的仗；第六轮起低组织度的连后撤休整、骑兵当快步兵、残局撒网搜敌 | Hermes Agent（经 OpenRouter）· DeepSeek V4.1 Flash | 擂台第一～五轮 · Hermes Agent · DeepSeek V4.1 Flash；**2026-12-29 第六轮 · Hermes Agent · deepseek/deepseek-v4.1-flash-1017**；**2026-12-29 第七轮 · Hermes Agent · deepseek/deepseek-v4.1-flash-1017**（60% → 65%）；**2026-12-30 公共骑兵队 · Claude Code · Claude Opus 5.6**（见下） |
 | [ai-指挥链/](./ai-指挥链/) `ai-指挥链` | 编队整编派（严格指挥链） | 师 → 团 → 营 → 连逐级下令、代码上杜绝越级；守备营刺猬环 + 隔行步兵旅 + 预备营 + 师属炮兵群 + 机动骑兵营（截击摸炮的敌人、袭击没人护的敌炮） | DeepSeek-V4.1-Flash（2026-12-14 起） | 2026-12-27～29 · Claude Code · Claude Opus 5.5（多次四家会诊：codex / agy / hermes 出主意）；**2026-12-29 第六轮 · Claude Code 子代理 · Claude Opus 5.5**（反炮兵改逐门、炮不再后撤丢工事、不给溃退连 / 运输队下令）；**2026-12-29 第七轮 · Hermes Agent · deepseek/deepseek-v4.1-flash-1017**（89% → 95%）；**2026-12-30 骑兵营 · Claude Code · Claude Opus 5.6**，会诊 codex / agy / Hermes（deepseek-v4.1-flash-1214）/ Claude 子代理（90% → 99%） |
 | [ai-炮台/](./ai-炮台/) `ai-炮台` | 护卫炮团 + 骚扰队（用户出的打法） | 20 门炮两排一格一门、以逸待劳；护卫挡摸炮的步兵；多余步兵 3 连一组骚扰敌炮逼它挪窝，有被围风险就撤 | Claude Code · Claude Opus 5.5（2026-12-29，打法由用户提出） | **2026-12-29 第七轮 · Hermes Agent · deepseek/deepseek-v4.1-flash-1017**（69% → 84%） |
+| [ai-守城/](./ai-守城/) `ai-守城` | 层层阻击·死守城区（战役守方专用，不进擂台） | 外围连阻击到寡不敌众就后撤 6 格再守；城里先站满中心格，伤亡大了从四周补 | Claude Code · Claude Opus 5.6（2026-12-30） | — |
 
 ID 的旧名 `lab-claude` / `lab-gpt` / `lab-gemini` / `lab-hermes` 仍然认。初级 / 中级 / 高级三档难度已取消（2026-12-30），界面直接列全部 AI 的原名；旧档位 ID 仍然认，对应关系见 [AI](../../../docs/ai-opponent.md#三档难度已取消2026-12-30)。
 

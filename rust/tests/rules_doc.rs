@@ -1,5 +1,6 @@
 //! docs/rules.md 末尾的「常量对照表」必须和源码一致：改了数值没改文档，这里就会失败。
 use project571_rs::engine::*;
+use project571_rs::terrain;
 
 #[test]
 fn rules_doc_matches_constants() {
@@ -21,6 +22,13 @@ fn rules_doc_matches_constants() {
         ("HEX_MOVE_COST", HEX_MOVE_COST as f64),
         ("INFANTRY_FIRE_FACTOR", INFANTRY_FIRE_FACTOR),
         ("LETHALITY_FACTOR", LETHALITY_FACTOR),
+        ("HEIGHT_STEP_M", terrain::HEIGHT_STEP_M as f64),
+        ("CLIMB_COST", terrain::CLIMB_COST as f64),
+        ("CLIFF_STEPS", terrain::CLIFF_STEPS as f64),
+        ("SIGHT_MARGIN", terrain::SIGHT_MARGIN as f64),
+        ("UPHILL_PENALTY", terrain::UPHILL_PENALTY),
+        ("UPHILL_PENALTY_MAX", terrain::UPHILL_PENALTY_MAX),
+        ("CITY_COVER", terrain::CITY_COVER),
         ("VISION_RANGE", VISION_RANGE as f64),
         ("NIGHT_VISION_RANGE", NIGHT_VISION_RANGE as f64),
         ("NIGHT_START_HOUR", NIGHT_START_HOUR as f64),
@@ -128,4 +136,16 @@ fn every_builtin_ai_is_listed() {
     for (id, _) in project571_rs::arena::all_builtin_ais() {
         assert!(doc.contains(&format!("| `{id}` |")), "规则总览缺 {id}");
     }
+}
+
+/// 规则总览第 12 节的战役兵力、时刻、倍数和数据一致
+#[test]
+fn campaign_section_matches_data() {
+    let doc = include_str!("../../docs/rules.md");
+    let c = project571_rs::campaign::by_id("wenzhou1941").unwrap();
+    let n = |f: Faction, k: UnitKind| c.groups.iter().filter(|g| g.faction == f && g.kind == k).map(|g| g.n).sum::<usize>();
+    assert_eq!((n(Faction::Blue, UnitKind::Infantry), n(Faction::Blue, UnitKind::Artillery), n(Faction::Blue, UnitKind::Transport)), (11, 2, 3));
+    assert_eq!((n(Faction::Red, UnitKind::Infantry), n(Faction::Red, UnitKind::Transport)), (6, 1));
+    assert!(doc.contains(&format!("伤害 ×{}", c.attack[1])) && doc.contains(&format!("第 {} 回合", c.deadline)));
+    assert_eq!((c.clock(c.start_tick).as_str(), c.clock(c.deadline).as_str()), ("4月19日 03:00", "4月20日 13:00"));
 }

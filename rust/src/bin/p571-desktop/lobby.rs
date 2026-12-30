@@ -4,6 +4,8 @@
 //! 座位可以是：等人连入（别人的指挥官程序带房间名连进来）、服务器的三档自带 AI、或本机程序
 //! （本程序在你电脑上启动你写的指挥官，让它连到服务器的这个房间）。
 
+use project571_rs::ai::shoucheng;
+use project571_rs::campaign::Campaign;
 use super::*;
 use project571_rs::arena::RoomInfo;
 
@@ -18,9 +20,16 @@ pub fn speed_label(ms: u64) -> String {
 }
 
 /// 可以当对手的自带 AI：全部列出，用原名。
-pub fn opponent_ais() -> Vec<(&'static str, &'static str)> {
-    project571_rs::arena::all_builtin_ais()
+pub fn opponent_ais(map: Option<&Campaign>) -> Vec<(&'static str, &'static str)> {
+    let mut v = project571_rs::arena::all_builtin_ais();
+    if map.is_some() {
+        v.insert(0, (shoucheng::ID, shoucheng::NAME));
+    }
+    v
 }
+
+/// 打战役时双方默认的 AI：[蓝 = 攻方, 红 = 守方]
+pub const CAMPAIGN_AIS: [&str; 2] = ["ai-gemini", shoucheng::ID];
 
 /// 座位选择（本机程序在服务器看来也是“等人连入”，由房间面板里的“启动”按钮在本机启动）。
 #[derive(Clone, PartialEq, Debug)]
@@ -135,6 +144,8 @@ pub struct LobbyUi {
     pub children: Vec<Child>,
     // 单机模式
     pub solo_ai: String,
+    /// 单机打哪张图：None = 平地对杀
+    pub solo_map: Option<&'static Campaign>,
     pub solo_deploy: bool,
     /// 单机观战：我方也交给这个 AI（None = 亲手指挥）
     pub solo_me_ai: Option<String>,
@@ -158,6 +169,7 @@ impl LobbyUi {
             local_cmd: [String::new(), String::new()],
             children: Vec::new(),
             solo_ai: "encircle".into(),
+            solo_map: None,
             solo_side: Faction::Blue,
             solo_size: 100,
             solo_deploy: true,
@@ -496,7 +508,7 @@ impl App {
                 };
                 let mut pick: Option<SeatChoice> = None;
                 egui::ComboBox::from_id_salt(("seat", k)).selected_text(label(&cur)).width(180.0).show_ui(ui, |ui| {
-                    let all = std::iter::once(SeatChoice::Wait).chain(opponent_ais().into_iter().map(|(id, _)| SeatChoice::Ai(id.to_string())));
+                    let all = std::iter::once(SeatChoice::Wait).chain(opponent_ais(None).into_iter().map(|(id, _)| SeatChoice::Ai(id.to_string())));
                     for c in all {
                         if ui.selectable_label(cur == c, label(&c)).clicked() && cur != c {
                             pick = Some(c);
@@ -562,9 +574,25 @@ impl App {
     fn solo_box(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.heading("单机模式（你 vs AI）");
         ui.weak("不联网：游戏和对手 AI 都在本程序里跑，你亲手指挥一方，对手从自带 AI 里选。画面只有你这一方的视野。左键点选 / 框选部队；选中后右键单击移动（点敌军就是进攻），按住右键拖动拉出阵线布阵，左下角选阵型；⌘/Ctrl+数字编队、数字选队，H 原地固守。镜头：WASD 平移、QE 旋转、滚轮缩放，没选中部队时按住右键拖动也能转镜头。");
+        let before = (self.lobby.solo_map.map(|c| c.id), self.lobby.solo_side);
+        ui.horizontal_wrapped(|ui| {
+            ui.label("地图");
+            if ui.selectable_label(before.0.is_none(), "平地对杀").clicked() {
+                self.lobby.solo_map = None;
+            }
+            for c in project571_rs::campaign::ALL {
+                if ui.selectable_label(before.0 == Some(c.id), c.title).on_hover_text(c.desc).clicked() {
+                    self.lobby.solo_map = Some(c);
+                }
+            }
+        });
+        let map = self.lobby.solo_map;
+        if let Some(c) = map {
+            ui.weak(c.desc);
+        }
         ui.horizontal_wrapped(|ui| {
             ui.label("对手");
-            let ais = opponent_ais();
+            let ais = opponent_ais(map);
             let cur = builtin_ai_name(&self.lobby.solo_ai).unwrap_or(&self.lobby.solo_ai).to_string();
             egui::ComboBox::from_id_salt("solo_ai").selected_text(cur).width(180.0).show_ui(ui, |ui| {
                 for (id, name) in ais {
@@ -578,32 +606,45 @@ impl App {
             };
             egui::ComboBox::from_id_salt("solo_me_ai").selected_text(me_txt).width(200.0).show_ui(ui, |ui| {
                 ui.selectable_value(&mut self.lobby.solo_me_ai, None, "亲手指挥");
-                for (id, name) in opponent_ais() {
+                for (id, name) in opponent_ais(map) {
                     ui.selectable_value(&mut self.lobby.solo_me_ai, Some(id.to_string()), format!("交给 {name}（观战，全知 + 双方指挥链）"));
                 }
             });
-            ui.selectable_value(&mut self.lobby.solo_side, Faction::Blue, egui::RichText::new("蓝方").color(BLUE_EDGE));
-            ui.selectable_value(&mut self.lobby.solo_side, Faction::Red, egui::RichText::new("红方").color(RED_EDGE));
-            ui.label("规模");
-            for n in [50, 100, 250] {
-                ui.selectable_value(&mut self.lobby.solo_size, n, format!("{n} vs {n}"));
+            ui.selectable_value(&mut self.lobby.solo_side, Faction::Blue, egui::RichText::new(map.map_or("蓝方", |c| c.side_names[0])).color(BLUE_EDGE));
+            ui.selectable_value(&mut self.lobby.solo_side, Faction::Red, egui::RichText::new(map.map_or("红方", |c| c.side_names[1])).color(RED_EDGE));
+            if map.is_none() {
+                ui.label("规模");
+                for n in [50, 100, 250] {
+                    ui.selectable_value(&mut self.lobby.solo_size, n, format!("{n} vs {n}"));
+                }
             }
             ui.label("速度");
             for (l, ms) in SPEEDS {
                 ui.selectable_value(&mut self.lobby.new_speed, ms, l);
             }
-            ui.checkbox(&mut self.lobby.solo_deploy, "布阵模式").on_hover_text("开打前时钟停住，你把部队直接摆进己方部署区（不用行军），摆好点“开始战斗”");
+            // 战役的部队按史实位置登场，不能自己摆
+            ui.add_enabled(map.is_none(), egui::Checkbox::new(&mut self.lobby.solo_deploy, "布阵模式")).on_hover_text("开打前时钟停住，你把部队直接摆进己方部署区（不用行军），摆好点“开始战斗”");
             if ui.button(egui::RichText::new("▶ 开始单机").strong()).clicked() {
                 self.start_solo(ctx);
             }
         });
+        // 换了地图或换了边：对手换成合适的默认 AI
+        let now = (self.lobby.solo_map.map(|c| c.id), self.lobby.solo_side);
+        if now != before {
+            self.lobby.solo_ai = match (now.0, now.1) {
+                (None, _) if before.0.is_some() => "encircle".into(),
+                (None, _) => self.lobby.solo_ai.clone(),
+                (_, Faction::Blue) => CAMPAIGN_AIS[1].into(),
+                (_, Faction::Red) => CAMPAIGN_AIS[0].into(),
+            };
+        }
     }
 
     /// 启动单机模式：游戏本体和对手 AI 都在本程序里跑（见 solo.rs），不联网、不碰服务器。
     pub fn start_solo(&mut self, ctx: &egui::Context) {
         let side = self.lobby.solo_side;
         let me_ai = self.lobby.solo_me_ai.clone();
-        match super::solo::start(&self.lobby.solo_ai, side, self.lobby.solo_size, self.lobby.new_speed, self.lobby.solo_deploy, &self.lobby.nickname, me_ai.as_deref(), ctx.clone()) {
+        match super::solo::start(self.lobby.solo_map, &self.lobby.solo_ai, side, self.lobby.solo_size, self.lobby.new_speed, self.lobby.solo_deploy && self.lobby.solo_map.is_none(), &self.lobby.nickname, me_ai.as_deref(), ctx.clone()) {
             Ok((link, seat, shared)) => {
                 self.reset_view();
                 self.link = Some(link);

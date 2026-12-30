@@ -28,7 +28,11 @@ fn tally<'a>(units: impl Iterator<Item = &'a WatchUnit>, foes: &HashSet<Axial>) 
     let (mut inf, mut art, mut s, mut m) = (0, 0, 0.0, 0.0);
     let mut status = [0usize; 5];
     for u in units {
-        if u.kind == UnitKind::Infantry { inf += 1 } else { art += 1 }
+        match u.kind {
+            UnitKind::Artillery => art += 1,
+            UnitKind::Transport => {}
+            _ => inf += 1,
+        }
         s += u.strength;
         m += tpl(u.kind).max_strength;
         let st = unit_status(u, foes);
@@ -248,13 +252,16 @@ impl App {
         };
         let Some(side) = self.cmd.side() else { return };
         // ---- 时间
-        ui.label(egui::RichText::new(battle_clock(w.tick)).size(26.0).strong());
+        ui.label(egui::RichText::new(w.say(&battle_clock(w.tick))).size(26.0).strong());
         ui.horizontal(|ui| {
-            ui.label(format!("开战 {} · {}", battle_elapsed(w.tick), daylight(&w)));
+            ui.label(format!("开战 {} · {}", w.elapsed(), daylight(&w)));
             if w.paused && w.winner.is_none() {
                 ui.colored_label(YELLOW, "⏸ 暂停中");
             }
         });
+        if let Some(c) = w.campaign().filter(|_| w.winner.is_none()) {
+            ui.colored_label(SELECT, format!("离历史上的失守时刻 {} 还有 {}", c.clock(c.deadline), battle_elapsed(c.deadline - w.tick)));
+        }
         if let Some(f) = w.winner {
             let win = f == side;
             ui.colored_label(if win { Color32::from_rgb(120, 220, 140) } else { ERROR }, egui::RichText::new(format!("{}：{}", if win { "胜利" } else { "战败" }, w.win_reason)).size(18.0).strong());
@@ -280,7 +287,7 @@ impl App {
         let (color, label) = if side == Faction::Blue { (BLUE_EDGE, "蓝方") } else { (RED_EDGE, "红方") };
         let lost = if side == Faction::Blue { w.blue_lost } else { w.red_destroyed };
         ui.horizontal(|ui| {
-            ui.colored_label(color, egui::RichText::new(format!("师部（{label}）")).strong());
+            ui.colored_label(color, egui::RichText::new(format!("师部（{}）", w.say(label))).strong());
             ui.label(egui::RichText::new(format!("步{} 炮{} · 兵力 {:.0}% · 战损 {lost}", all.inf, all.art, all.ratio * 100.0)).size(12.0));
         });
         ui.horizontal_wrapped(|ui| {

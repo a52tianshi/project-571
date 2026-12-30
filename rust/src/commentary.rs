@@ -207,6 +207,7 @@ struct Pocket {
 
 /// 逐帧喂进来，最后 `finish()` 出解说。
 pub struct Commentator {
+    campaign: Option<&'static crate::campaign::Campaign>,
     raw: Vec<Entry>,
     frames: usize,
     cols: i32,
@@ -276,6 +277,7 @@ impl Commentator {
     pub fn new() -> Commentator {
         Commentator {
             raw: Vec::new(),
+            campaign: None,
             frames: 0,
             cols: 0,
             rows: 0,
@@ -339,6 +341,7 @@ impl Commentator {
         let t = f.tick;
         self.last_tick = t;
         self.cols = f.cols;
+        self.campaign = f.campaign();
         self.rows = f.rows;
         self.hq = [f.hq_blue, f.hq_red];
         self.names = [f.blue_name.clone(), f.red_name.clone()];
@@ -787,8 +790,14 @@ impl Commentator {
         let mut v = std::mem::take(&mut self.raw);
         // 先按时间排（同一回合按发现顺序），保证确定
         v.sort_by_key(|e| e.tick);
-        let v = merge(v);
-        trim(v, 30)
+        let mut v = trim(merge(v), 30);
+        if let Some(c) = self.campaign {
+            for e in &mut v {
+                e.text = c.local(&e.text);
+                e.clock = c.local(&e.clock);
+            }
+        }
+        v
     }
 
     fn action_near(&self, t: i32) -> Option<Axial> {

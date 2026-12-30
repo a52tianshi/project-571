@@ -264,6 +264,20 @@ pub struct WatchFrame {
 }
 
 impl WatchFrame {
+    pub fn campaign(&self) -> Option<&'static crate::campaign::Campaign> {
+        self.terrain.as_ref().and_then(|t| t.campaign)
+    }
+
+    /// 给人看的文字：战役里把蓝红方、第几天换成日军国军、几月几日。
+    pub fn say(&self, s: &str) -> String {
+        self.campaign().map_or_else(|| s.to_string(), |c| c.local(s))
+    }
+
+    /// 开战到现在过了多久。
+    pub fn elapsed(&self) -> String {
+        battle_elapsed(self.tick - self.campaign().map_or(0, |c| c.start_tick))
+    }
+
     /// `f` 一方现在看得见哪些格（按行优先）。
     pub fn seen_by(&self, f: Faction) -> Vec<bool> {
         let range = if self.vision_range > 0 { self.vision_range } else { VISION_RANGE };

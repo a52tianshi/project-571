@@ -66,7 +66,7 @@ impl V3 {
 
 fn ground(a: Axial) -> V3 {
     let c = hex_center(a);
-    v3(c.x, c.y, 0.0)
+    v3(c.x, c.y, landscape::z(a))
 }
 
 // ---------------------------------------------------------------- 相机
@@ -143,6 +143,17 @@ impl Proj {
         }
         let t = -self.eye.z / d.z;
         Some(self.eye + d * t)
+    }
+
+    /// 屏幕坐标 → 起伏地面上的点（先打到平面，再按那里的海拔修几次）。
+    fn pick(&self, s: Pos2) -> Option<V3> {
+        let mut g = self.ray_ground(s)?;
+        let d = (g - self.eye).norm();
+        for _ in 0..6 {
+            let z = landscape::surface(Vec2::new(g.x, g.y));
+            g = self.eye + d * ((z - self.eye.z) / d.z);
+        }
+        Some(g)
     }
 
     /// 深度雾：越远越接近背景色。
@@ -439,7 +450,7 @@ fn demo_camera(app: &mut App, w: &WatchFrame, rect: Rect, world_w: f32, world_h:
     let near = (fit * 0.27).max(90.0);
     let (p_def, p_low, p_top) = (DEFAULT_PITCH.to_radians(), 34f32.to_radians(), 82f32.to_radians());
     // 总览机位：默认俯瞰全图；镜头转过朝向（--cam-hq）时改成站在己方大本营身后、压低视角往敌方看
-    let (ov_center, ov_dist, ov_pitch) = if app.cam_yaw != 0.0 {
+    let (ov_center, ov_dist, ov_pitch) = if app.cam_yaw != 0.0 && w.campaign().is_none() {
         let hq = ground(if app.cam_yaw > 0.0 { w.hq_red } else { w.hq_blue });
         (hq + (map_center - hq) * 0.5, fit * 0.62, 32f32.to_radians())
     } else {
@@ -472,6 +483,53 @@ fn demo_camera(app: &mut App, w: &WatchFrame, rect: Rect, world_w: f32, world_h:
 /// 地图在屏幕上横向与纵深方向的世界尺寸（镜头转 90° 时两者互换）。
 fn view_extent(yaw: f32, world_w: f32, world_h: f32) -> (f32, f32) {
     if yaw.sin().abs() > 0.7 { (world_h, world_w) } else { (world_w, world_h) }
+}
+
+/// 起伏地面：每格 6 个三角形，按坡向打明暗；没有深度缓冲，所以按远近排好再画，近处的山自然挡住远处。
+#[allow(clippy::too_many_arguments)]
+fn relief_tiles(m: &mut Mesh, pr: &Proj, t: &project571_rs::terrain::Terrain, ctrl: &[u8], (row_lo, row_hi, col_lo, col_hi): (i32, i32, i32, i32), screen: Rect, dist: f32, light: &dyn Fn(Axial, Color32) -> Color32) {
+    let mut cells: Vec<(f32, Axial, u8)> = Vec::new();
+    for r in row_lo..=row_hi {
+        for c in col_lo..=col_hi {
+            let a = offset_to_axial(c, r);
+            let Some((sc, depth)) = pr.p(ground(a)) else { continue };
+            if screen.expand(pr.px(HEX, depth) * 2.0).contains(sc) {
+                cells.push((depth, a, ctrl[(r * t.cols + c) as usize]));
+            }
+        }
+    }
+    cells.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (depth, a, own) in cells {
+        let center = ground(a);
+        let v: [V3; 6] = std::array::from_fn(|k| {
+            let c = hex_center(a) + super::corner(k) * HEX;
+            v3(c.x, c.y, landscape::corner_z(a, k))
+        });
+        let (c, r) = axial_to_offset(a);
+        let base = landscape::tint(t, a, scale(landscape::color(t, a), 0.95 + 0.1 * noise(c, r)), own, 0.32);
+        let base = light(a, base);
+        let ps: Vec<Pos2> = v.iter().filter_map(|&p| pr.s(p)).collect();
+        let (6, Some(pc)) = (ps.len(), pr.s(center)) else { continue };
+        for k in 0..6 {
+            let j = (k + 1) % 6;
+            // 图边：把侧面补到底板
+            let nb = Axial { q: a.q + EDGE_DIRS[k].0, r: a.r + EDGE_DIRS[k].1 };
+            if t.cell(nb).is_none() && v[k].z.max(v[j].z) > 0.1 {
+                quad3(m, pr, [v[k], v[j], v3(v[j].x, v[j].y, 0.0), v3(v[k].x, v[k].y, 0.0)], pr.fog(BOARD_SIDE, depth, dist));
+            }
+            let n = (v[k] - center).cross(v[j] - center).norm();
+            let n = if n.z < 0.0 { -n } else { n };
+            let col = pr.fog(shade(base, n), depth, dist);
+            fan(m, &[pc, ps[k], ps[j]], col);
+        }
+        let tpx = pr.px(HEX, depth);
+        if tpx > 7.0 {
+            let gc = Color32::from_rgba_unmultiplied(10, 14, 18, ((tpx - 7.0) * 7.0).clamp(0.0, 60.0) as u8);
+            for k in 0..6 {
+                seg(m, ps[k], ps[(k + 1) % 6], 0.8, gc);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------- 绘制
@@ -508,6 +566,8 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
         painter.text(rect.center(), Align2::CENTER_CENTER, "正在连接游戏本体……", FontId::proportional(18.0), Color32::GRAY);
         return;
     };
+    app.orient(&w);
+    let relief = w.terrain.clone().filter(|t| !t.is_flat());
     let (cols, rows) = (w.cols, w.rows);
     let ctrl_v = app.ctrl_view(&w);
     let ctrl = ctrl_v.as_slice();
@@ -522,7 +582,7 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
     let shown = |u: &WatchUnit| unit_shown(&mask, persp, cols, rows, u);
     let disp = app.display_units();
     let anim_t = app.anim.t();
-    let at3 = |d: &Disp| v3(d.at.x, d.at.y, 0.0);
+    let at3 = |d: &Disp| v3(d.at.x, d.at.y, landscape::surface(d.at));
     let inside = |c: i32, r: i32| c >= 0 && r >= 0 && c < cols && r < rows;
     let world_w = HEX * SQRT3 * (cols as f32 + 0.5);
     let world_h = HEX * (1.5 * rows as f32 + 0.5);
@@ -626,7 +686,7 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
     pr = Proj::new(&app.cam3, rect);
     let shift = ui.input(|i| i.modifiers.shift);
     if resp.clicked() {
-        if let Some(g) = resp.interact_pointer_pos().and_then(|p| pr.ray_ground(p)) {
+        if let Some(g) = resp.interact_pointer_pos().and_then(|p| pr.pick(p)) {
             let a = pixel_to_axial(Vec2::new(g.x, g.y));
             let (c, r) = axial_to_offset(a);
             app.selected = if inside(c, r) { Some(a) } else { None };
@@ -637,7 +697,7 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
     }
     // 选中部队后：右键单击 = 移动 / 进攻；右键按住拖动 = 拉阵线布阵（全面战争式）
     if commanding && resp.clicked_by(PointerButton::Secondary) {
-        if let Some(g) = resp.interact_pointer_pos().and_then(|p| pr.ray_ground(p)) {
+        if let Some(g) = resp.interact_pointer_pos().and_then(|p| pr.pick(p)) {
             let a = pixel_to_axial(Vec2::new(g.x, g.y));
             let (c, r) = axial_to_offset(a);
             if inside(c, r) && app.cmd.active() {
@@ -647,10 +707,10 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
     }
     if ordering && resp.drag_started_by(PointerButton::Secondary) {
         let origin = ui.input(|i| i.pointer.press_origin());
-        app.cmd.line_start = origin.and_then(|p| pr.ray_ground(p)).map(|g| Vec2::new(g.x, g.y));
+        app.cmd.line_start = origin.and_then(|p| pr.pick(p)).map(|g| Vec2::new(g.x, g.y));
     }
     if let Some(a) = app.cmd.line_start {
-        let b = resp.interact_pointer_pos().or(resp.hover_pos()).and_then(|p| pr.ray_ground(p)).map(|g| Vec2::new(g.x, g.y));
+        let b = resp.interact_pointer_pos().or(resp.hover_pos()).and_then(|p| pr.pick(p)).map(|g| Vec2::new(g.x, g.y));
         if resp.drag_stopped_by(PointerButton::Secondary) || !ordering {
             if let (Some(b), true) = (b, ordering && app.cmd.active()) {
                 if (b - a).length() < HEX * 2.0 {
@@ -739,10 +799,24 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
         let c = corner(k) * HEX;
         v3(c.x, c.y, 0.0)
     }).collect();
+    // 某格第 k 个角在地面上的位置（起伏地面上三格共用一个角）
+    let vert = |a: Axial, k: usize| {
+        let c = hex_center(a) + corner(k) * HEX;
+        v3(c.x, c.y, landscape::corner_z(a, k))
+    };
     let mut tiles = Mesh::default();
     let mut grid = Mesh::default();
+    if let Some(t) = &relief {
+        relief_tiles(&mut tiles, &pr, t, ctrl, (row_lo, row_hi, col_lo, col_hi), screen, dist, &|a, c| {
+            let c = if night { moonlit(c) } else { c };
+            if seen(a) { c } else { fogged(c) }
+        });
+    }
     for r in row_lo..=row_hi {
         for c in col_lo..=col_hi {
+            if relief.is_some() {
+                break;
+            }
             let center = ground(offset_to_axial(c, r));
             let Some((sc, depth)) = pr.p(center) else { continue };
             let tpx = pr.px(HEX, depth);
@@ -774,6 +848,10 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
     }
     painter.add(Shape::mesh(tiles));
     painter.add(Shape::mesh(grid));
+    if let Some(c) = w.campaign() {
+        let px = pr.px(HEX, dist);
+        landscape::draw_map_marks(&painter, c, px, &|p| pr.s(v3(p.x, p.y, landscape::surface(p) + 0.4)).filter(|s| screen.contains(*s)));
+    }
 
     // ---- 战线：发光的立墙
     {
@@ -791,9 +869,8 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
                     if !inside(nc, nr) || !matches!(ctrl[(nr * cols + nc) as usize], b'r' | b't') {
                         continue;
                     }
-                    let center = ground(pos);
-                    let a = center + corners[k];
-                    let b = center + corners[(k + 1) % 6];
+                    let a = vert(pos, k);
+                    let b = vert(pos, (k + 1) % 6);
                     let h = v3(0.0, 0.0, 2.4);
                     if let (Some(pa), Some(pb), Some(pha), Some(phb)) = (pr.s(a), pr.s(b), pr.s(a + h), pr.s(b + h)) {
                         let bi = m.vertices.len() as u32;
@@ -850,12 +927,12 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
     // ---- 选中格 / 悬停格（贴地）
     let ring = |a: Axial, col: Color32, wd: f32| {
         let center = ground(a);
-        let pts: Vec<Pos2> = corners.iter().filter_map(|&k| pr.s(center + k * 0.92 + v3(0.0, 0.0, 0.2))).collect();
+        let pts: Vec<Pos2> = (0..6).filter_map(|k| pr.s(center + (vert(a, k) - center) * 0.92 + v3(0.0, 0.0, 0.2))).collect();
         if pts.len() == 6 {
             painter.add(Shape::closed_line(pts, Stroke::new(wd, col)));
         }
     };
-    let hover_hex = resp.hover_pos().and_then(|h| pr.ray_ground(h)).map(|g| pixel_to_axial(Vec2::new(g.x, g.y)));
+    let hover_hex = resp.hover_pos().and_then(|h| pr.pick(h)).map(|g| pixel_to_axial(Vec2::new(g.x, g.y)));
     if let Some(h) = hover_hex {
         let (c, r) = axial_to_offset(h);
         if inside(c, r) {
@@ -895,7 +972,7 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
         // 布阵：部署区边界
         if let (Some(sh), Some(me)) = (&app.solo, app.cmd.side()) {
             if sh.deploying.load(std::sync::atomic::Ordering::Relaxed) {
-                let pts: Vec<Pos2> = super::solo::deploy_border(cols, rows, me).into_iter().filter_map(|p| pr.s(v3(p.x, p.y, 0.3))).collect();
+                let pts: Vec<Pos2> = super::solo::deploy_border(cols, rows, me).into_iter().filter_map(|p| pr.s(v3(p.x, p.y, landscape::surface(p) + 0.3))).collect();
                 painter.add(Shape::line(pts, Stroke::new(3.0, Color32::from_rgb(120, 220, 140))));
             }
         }
@@ -1149,6 +1226,9 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
         ui.ctx().request_repaint(); // 弹着点 / 接战标记有呼吸动画
     }
 
+    if let Some(c) = w.campaign() {
+        landscape::draw_frame_marks(&painter, rect, c, Vec2::new(pr.r.x, -pr.u.x));
+    }
     // ---- 浮窗：选中部队的属性卡片、复盘解说弹框
     overlay::draw(app, ui, rect, &w, &|a: Axial| pr.s(ground(a)).filter(|p| rect.contains(*p)));
 

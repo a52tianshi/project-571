@@ -191,7 +191,7 @@ fn place(w: &mut World, side: Faction, orders: &[Order]) {
 /// 开一局单机：返回给界面的连接（画面 + 控制）和你的指挥座位。
 ///
 /// `me_ai` 给了就是观战模式：`side` 这一方也交给这个 AI，画面全知，界面发来的命令不执行。
-pub fn start(ai: &str, side: Faction, size: i32, tick_ms: u64, deploy: bool, nickname: &str, me_ai: Option<&str>, ctx: egui::Context) -> io::Result<(Link, command::CommandSeat, SoloShared)> {
+pub fn start(map: Option<&'static project571_rs::campaign::Campaign>, ai: &str, side: Faction, size: i32, tick_ms: u64, deploy: bool, nickname: &str, me_ai: Option<&str>, ctx: egui::Context) -> io::Result<(Link, command::CommandSeat, SoloShared)> {
     let mut brain = brain_by_id(ai).ok_or_else(|| io::Error::other(format!("未知 AI {ai}")))?;
     let mut my_brain = match me_ai {
         Some(id) => Some(brain_by_id(id).ok_or_else(|| io::Error::other(format!("未知 AI {id}")))?),
@@ -202,7 +202,10 @@ pub fn start(ai: &str, side: Faction, size: i32, tick_ms: u64, deploy: bool, nic
     let me_name = me_ai.map(|id| format!("{}（AI）", builtin_ai_name(id).unwrap_or(id)));
     let nickname = me_name.as_deref().unwrap_or(nickname);
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(571);
-    let mut world = World::new_scaled_seeded(GameMode::Ext, Doctrine::Spearhead, Doctrine::Spearhead, size, t, t.rotate_left(17) ^ 0x571);
+    let mut world = match map {
+        Some(c) => World::new_campaign(c, t, t.rotate_left(17) ^ 0x571),
+        None => World::new_scaled_seeded(GameMode::Ext, Doctrine::Spearhead, Doctrine::Spearhead, size, t, t.rotate_left(17) ^ 0x571),
+    };
     world.ai_external = true;
     let ai_side = side.enemy();
     let ai_name = format!("{}（AI）", builtin_ai_name(ai).unwrap_or(ai));
@@ -213,7 +216,9 @@ pub fn start(ai: &str, side: Faction, size: i32, tick_ms: u64, deploy: bool, nic
         ids.swap(0, 1);
     }
     let n = world.per_side;
-    let opening = if watch {
+    let opening = if let Some(c) = map {
+        format!("[{}] {}：{}【{}】对{}【{}】。{}", c.clock(c.start_tick), c.title, c.side_names[0], names[0], c.side_names[1], names[1], c.desc)
+    } else if watch {
         format!("[T+00] {n} vs {n} {}单机观战：蓝方【{}】对红方【{}】。", echelon_name(n), names[0], names[1])
     } else {
         format!("[T+00] {n} vs {n} {}单机：你指挥{}，对手【{ai_name}】。{}", echelon_name(n), if side == Faction::Blue { "蓝方" } else { "红方" }, if deploy { "布阵中：把部队摆进己方部署区，摆好点“开始战斗”。" } else { "" })
@@ -417,7 +422,7 @@ mod tests {
 
     #[test]
     fn deploy_then_fight() {
-        let (mut link, mut seat, sh) = start("counter", Faction::Blue, 50, 5, true, "测试", None, egui::Context::default()).unwrap();
+        let (mut link, mut seat, sh) = start(None, "counter", Faction::Blue, 50, 5, true, "测试", None, egui::Context::default()).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(300));
         let f0 = latest(&link);
         assert_eq!(f0.tick, 0);
@@ -443,7 +448,7 @@ mod tests {
 
     #[test]
     fn watch_mode_shows_both_sides_and_chains() {
-        let (link, _seat, sh) = start("ai-claude", Faction::Red, 50, 2, true, "测试", Some("ai-指挥链"), egui::Context::default()).unwrap();
+        let (link, _seat, sh) = start(None, "ai-claude", Faction::Red, 50, 2, true, "测试", Some("ai-指挥链"), egui::Context::default()).unwrap();
         assert!(sh.watch);
         let t0 = Instant::now();
         while sh.chain.lock().unwrap().range(CHAIN_EVERY..).next().is_none() {
@@ -488,7 +493,7 @@ mod tests {
                 let me = if std::env::var("P571_BENCH_SIDE").as_deref() == Ok("red") { Faction::Red } else { Faction::Blue };
                 // P571_BENCH_MS：每回合毫秒数（默认 2；太快时自动锁敌收不齐画面，约每 8 回合才下一次命令，比真人开着它弱）
                 let ms: u64 = std::env::var("P571_BENCH_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
-                let (_link, seat, _sh) = start(ai, me, 100, ms, false, "测试", None, egui::Context::default()).unwrap();
+                let (_link, seat, _sh) = start(None, ai, me, 100, ms, false, "测试", None, egui::Context::default()).unwrap();
                 let mut cmd = command::Command { seat: Some(seat), ..Default::default() };
                 let link = _link;
                 let mut last = -1;

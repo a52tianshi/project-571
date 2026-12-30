@@ -356,6 +356,7 @@ impl Report {
             Some(w) => format!("{}胜：{}", if w == Faction::Blue { "蓝方" } else { "红方" }, l.win_reason),
             None => l.win_reason.clone(),
         };
+        let result = l.say(&result);
         Meta {
             protocol: PROTOCOL_VERSION,
             title: l.title.clone(),
@@ -383,7 +384,7 @@ impl Report {
             None => "录像结束时尚未分出胜负".into(),
         };
         s.push_str(&format!("- 结果：{result}\n"));
-        s.push_str(&format!("- 时间：{} 开战，{} 结束（第 {} 回合，历时 {}）\n", battle_clock(f.tick), battle_clock(l.tick), l.tick, battle_elapsed(l.tick)));
+        s.push_str(&format!("- 时间：{} 开战，{} 结束（第 {} 回合，历时 {}）\n", battle_clock(f.tick), battle_clock(l.tick), l.tick, l.elapsed()));
         s.push_str(&format!("- 战损：蓝方 {} 个连，红方 {} 个连\n", l.blue_lost, l.red_destroyed));
         let ai = |k: usize, name: &str| {
             let c = l.ai[k];
@@ -403,7 +404,7 @@ impl Report {
         for line in &self.logs {
             s.push_str(&format!("- {line}\n"));
         }
-        s
+        l.say(&s)
     }
 }
 
