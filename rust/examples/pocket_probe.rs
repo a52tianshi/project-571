@@ -1,0 +1,35 @@
+//! 孟良崮：被围部队每 4 小时的状况（连数、兵力、补给、工事、溃退、敌我在阵地附近的兵力）。
+//! 用法：cargo run --release --example pocket_probe -- [国军 AI] [解放军 AI] [种子]
+use project571_rs::arena::{brain_by_id, fogged_world};
+use project571_rs::engine::*;
+fn main() {
+    let a: Vec<String> = std::env::args().skip(1).collect();
+    let g = |i: usize, d: &str| a.get(i).cloned().unwrap_or_else(|| d.into());
+    let seed: u64 = g(2, "0").parse().unwrap();
+    let c = project571_rs::campaign::by_id("menglianggu").unwrap();
+    let mut w = World::new_campaign(c, 1000 + seed, 7 * seed + 3);
+    w.ai_external = true;
+    let (mut b, mut r) = (brain_by_id(&g(0, "ai-解围")).unwrap(), brain_by_id(&g(1, "ai-gpt")).unwrap());
+    let hq = w.terrain.hq(Faction::Blue);
+    while w.winner.is_none() {
+        if (w.tick - c.start_tick) % 64 == 0 {
+            let v: Vec<&Unit> = w.units.iter().filter(|u| u.id.starts_with("b74-") && u.kind == UnitKind::Infantry).collect();
+            let n = v.len().max(1) as f64;
+            let avg = |f: &dyn Fn(&Unit) -> f64| v.iter().map(|u| f(u)).sum::<f64>() / n;
+            let red: f64 = w.units.iter().filter(|u| u.faction == Faction::Red && is_combat(u.kind) && hex_distance(u.pos, hq) <= 14).map(|u| u.strength).sum();
+            println!(
+                "{} 74师 {:>3} 连 兵力均 {:>3.0} 补给均 {:>3.0} 工事均 {:>3.0} 溃退 {:>2} 投降累计 {:?} | 14格内解放军兵力 {:>6.0} | 援军 {:>3} 连，最近 {} 格 | 断联 {}",
+                c.clock(w.tick), v.len(), avg(&|u| u.strength), avg(&|u| u.supply), avg(&|u| u.entrench as f64),
+                v.iter().filter(|u| w.is_routing(&u.id)).count(), w.surrendered, red,
+                w.units.iter().filter(|u| u.faction == Faction::Blue && !u.id.starts_with("b74-") && is_combat(u.kind)).count(),
+                w.units.iter().filter(|u| u.faction == Faction::Blue && !u.id.starts_with("b74-") && is_combat(u.kind)).map(|u| hex_distance(u.pos, hq)).min().unwrap_or(-1), w.cut
+            );
+        }
+        let ob = b.plan(&mut fogged_world(&w, Faction::Blue, 11 + seed), Faction::Blue);
+        let or = r.plan(&mut fogged_world(&w, Faction::Red, 29 + seed), Faction::Red);
+        w.apply_orders(Faction::Blue, &ob);
+        w.apply_orders(Faction::Red, &or);
+        w.advance();
+    }
+    println!("{}", w.win_reason);
+}

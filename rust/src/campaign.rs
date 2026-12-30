@@ -42,7 +42,7 @@ pub enum Goal {
     /// 蓝方到期前攻占红方城区算蓝胜，守过期限算红胜。
     City,
     /// 围歼对解围：蓝方编号以 `target` 开头的部队被围。到期前战斗兵力只剩开战时的 `left` 倍以下算红胜；
-    /// 撑过期限，或者被切断过以后又和援军会师（见 `World::relief_near`）并保持 `hold` 回合，算蓝胜。
+    /// 撑过期限，或者合围以后援军又打通出路会师（见 `World::corridor_open`、`relief_near`）并保持 `hold` 回合，算蓝胜。
     Encircle { target: &'static str, left: f64, hold: i32 },
 }
 
@@ -96,7 +96,7 @@ impl std::fmt::Debug for Campaign {
 /// 会师：援军的连 `LINK` 格内有至少 `LINK_UNITS` 个被围部队的连才算数，这样的援军也要有 `LINK_UNITS` 个。
 pub const LINK: i32 = 5;
 pub const LINK_UNITS: usize = 5;
-/// 援军断了这么多回合（6 小时）才算被切断过；之前挨着友军不算会师。
+/// 所有出路连续被堵这么多回合（6 小时）才算合围；合围以后再打通才算解围。
 pub const CUT_TICKS: i32 = 96;
 
 impl Campaign {

@@ -38,6 +38,10 @@ pub mod paotai;
 // ---- 战役专用（不进擂台、不进普通对战的下拉框）
 #[path = "ai-守城/mod.rs"]
 pub mod shoucheng;
+#[path = "ai-解围/mod.rs"]
+pub mod jiewei;
+#[path = "ai-围歼/mod.rs"]
+pub mod weijian;
 
 /// 旧 ID（第一、二轮叫 `lab-*`；以前的三档难度 `easy` / `medium` / `hard`）换成现在的 ID；其它原样返回。
 pub fn canonical_id(id: &str) -> &str {

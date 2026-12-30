@@ -67,20 +67,40 @@ fn holding_out_wins_for_the_defender() {
     assert_eq!(w.winner, Some(Faction::Blue), "{}", w.win_reason);
 }
 
-#[test]
-fn relief_counts_only_after_being_cut_off_and_must_hold() {
-    let Goal::Encircle { hold, .. } = c().goal else { panic!() };
+/// 用解放军在师部外面围一圈（半径 7），圈里 74 师、圈外援军
+fn ringed() -> World {
     let mut w = small(60);
     let hill = w.terrain.hq(Faction::Blue);
-    let join = |w: &mut World, p: Axial| for u in w.units.iter_mut().filter(|u| !u.id.starts_with("b74-")) { u.pos = p };
-    // 开战就挨着：不算会师
-    join(&mut w, hill);
-    for _ in 0..hold + 5 { w.advance(); }
-    assert_eq!(w.winner, None);
-    // 切断 6 小时后再连上，保持 2 小时才算
-    join(&mut w, offset_to_axial(5, 5));
-    for _ in 0..CUT_TICKS { w.advance(); }
-    join(&mut w, hill);
+    let red = war().units.iter().find(|u| u.faction == Faction::Red && u.kind == UnitKind::Infantry).unwrap().clone();
+    let ring: Vec<Axial> = w.tiles.iter().map(|t| t.pos).filter(|&p| hex_distance(p, hill) == 7).collect();
+    for (k, p) in ring.into_iter().enumerate() {
+        w.units.push(Unit { id: format!("r99-{k:02}"), pos: p, ..red.clone() });
+    }
+    w.rebuild_occupancy();
+    w
+}
+
+#[test]
+fn being_far_from_relief_is_not_an_encirclement() {
+    let mut w = small(60);
+    for _ in 0..CUT_TICKS + 5 { w.advance(); }
+    assert_eq!((w.cut, w.linked), (0, 0), "没人围着不算合围");
+}
+
+#[test]
+fn relief_wins_only_after_breaking_a_real_encirclement() {
+    let Goal::Encircle { hold, .. } = c().goal else { panic!() };
+    let mut w = ringed();
+    assert!(!w.corridor_open(c(), "b74-"));
+    // 围满 6 小时（直接拨表，免得双方打起来）
+    w.cut = CUT_TICKS;
+    let hill = w.terrain.hq(Faction::Blue);
+    for u in w.units.iter_mut().filter(|u| u.faction == Faction::Blue && !u.id.starts_with("b74-")) { u.pos = hill }
+    w.advance();
+    assert_eq!(w.linked, 0, "圈没打开，援军在里面也不算");
+    w.units.retain(|u| u.faction == Faction::Blue);
+    w.rebuild_occupancy();
+    assert!(w.corridor_open(c(), "b74-"));
     for _ in 0..hold - 1 { w.advance(); }
     assert_eq!(w.winner, None);
     w.advance();
@@ -163,4 +183,46 @@ fn relief_troops_do_not_flee_into_the_pocket() {
     let own = w.units.iter().find(|u| u.id.starts_with("b74-")).unwrap();
     assert_ne!(w.home(relief), w.terrain.hq(Faction::Blue));
     assert_eq!(w.home(own), w.terrain.hq(Faction::Blue));
+}
+
+/// 圈里还有地方退就不投降；挤得没有一格不挨敌人才投降
+#[test]
+fn routed_companies_rally_inside_the_pocket() {
+    let run = |far: i32| {
+        let mut w = small(60);
+        let hill = w.terrain.hq(Faction::Blue);
+        let red = war().units.iter().find(|u| u.faction == Faction::Red && u.kind == UnitKind::Infantry).unwrap().clone();
+        w.units.retain(|u| u.id.starts_with("b74-"));
+        for (k, p) in w.tiles.iter().map(|t| t.pos).filter(|&p| hex_distance(p, hill) == far).collect::<Vec<_>>().into_iter().enumerate() {
+            w.units.push(Unit { id: format!("r99-{k:02}"), pos: p, ..red.clone() });
+        }
+        w.units[0].morale = 0.0;
+        let id = w.units[0].id.clone();
+        w.routing.insert(id.clone());
+        w.rebuild_occupancy();
+        assert!(w.is_routing(&id));
+        w.advance();
+        w.surrendered[0]
+    };
+    assert_eq!(run(4), 0, "圈里有空地，不该投降");
+    assert_eq!(run(1), 1, "四面贴着敌人，没有退路");
+}
+
+/// 两家专用 AI 打 10 小时：74 师基本完整地收进阵地，解放军已经围上来
+#[test]
+fn both_campaign_ais_play_their_part() {
+    use project571_rs::arena::{brain_by_id, fogged_world};
+    let mut w = war();
+    let (mut b, mut r) = (brain_by_id("ai-解围").unwrap(), brain_by_id("ai-围歼").unwrap());
+    for _ in 0..160 {
+        let ob = b.plan(&mut fogged_world(&w, Faction::Blue, 1), Faction::Blue);
+        let or = r.plan(&mut fogged_world(&w, Faction::Red, 2), Faction::Red);
+        assert!(w.apply_orders(Faction::Blue, &ob).is_empty());
+        w.apply_orders(Faction::Red, &or);
+        w.advance();
+    }
+    let hill = w.terrain.hq(Faction::Blue);
+    let own: Vec<_> = w.units.iter().filter(|u| u.id.starts_with("b74-") && is_combat(u.kind)).collect();
+    assert!(own.len() > 180 && own.iter().filter(|u| hex_distance(u.pos, hill) <= 18).count() > 160, "74 师没收拢：{}", own.len());
+    assert!(w.units.iter().filter(|u| u.faction == Faction::Red && hex_distance(u.pos, hill) <= 16).count() > 100, "解放军没围上来");
 }

@@ -2165,13 +2165,22 @@ impl World {
         dist
     }
 
+    /// 溃退要离敌人多远才算安全。包围圈只有几公里宽，被围部队退到不挨着敌人的地方就能收拢。
+    fn rout_safe(&self, u: &Unit) -> i32 {
+        match self.terrain.campaign.map(|c| c.goal) {
+            Some(crate::campaign::Goal::Encircle { target, .. }) if u.id.starts_with(target) => 1,
+            _ => ROUT_SAFE,
+        }
+    }
+
     /// 溃退的撤退路线（不含起点）：广度优先，不进敌占格、不进挨着敌军的格（第一步除外），
     /// 最多 ROUT_SEARCH 步，找第一个 ROUT_SAFE 格内没有敌军的格；同层取离己方大本营近的。
     /// 已经安全返回空路线；搜不到（被围）返回 None。
     fn rout_path(&self, i: usize, dist: &[i32]) -> Option<Vec<Axial>> {
-        let (start, faction) = (self.units[i].pos, self.units[i].faction);
+        let start = self.units[i].pos;
         let cell = |a: Axial| grid_cell(a, self.cols, self.rows);
-        let safe = |c: i32| dist[c as usize] > ROUT_SAFE;
+        let near = self.rout_safe(&self.units[i]);
+        let safe = |c: i32| dist[c as usize] > near;
         let sc = cell(start);
         if sc >= 0 && safe(sc) {
             return Some(Vec::new());
@@ -2290,7 +2299,7 @@ impl World {
             }
             let d = &dists[if self.units[i].faction == Faction::Blue { 0 } else { 1 }];
             let c = grid_cell(self.units[i].pos, self.cols, self.rows);
-            if self.units[i].morale >= org_max(self.units[i].kind) * ORG_RALLY_FRAC && c >= 0 && d[c as usize] > ROUT_SAFE {
+            if self.units[i].morale >= org_max(self.units[i].kind) * ORG_RALLY_FRAC && c >= 0 && d[c as usize] > self.rout_safe(&self.units[i]) {
                 let id = self.units[i].id.clone();
                 self.routing.remove(&id);
                 let u = &mut self.units[i];
@@ -3341,6 +3350,40 @@ impl World {
         blue(false).filter(|u| ring.iter().filter(|&&p| hex_distance(p, u.pos) <= LINK).count() >= LINK_UNITS).count()
     }
 
+    /// 被围部队有没有出路：从师部出发、不进挨着敌军战斗部队的格子，能不能走到任何一个还开着的援军补给点。
+    pub fn corridor_open(&self, c: &'static crate::campaign::Campaign, target: &str) -> bool {
+        let n = self.tiles.len();
+        let mut shut = vec![false; n];
+        for u in self.units.iter().filter(|u| u.faction == Faction::Red && u.strength > 0.0 && is_combat(u.kind)) {
+            for p in std::iter::once(u.pos).chain(u.pos.neighbors()) {
+                let k = grid_cell(p, self.cols, self.rows);
+                if k >= 0 {
+                    shut[k as usize] = true;
+                }
+            }
+        }
+        let goals: Vec<Axial> = c.depots.iter().filter(|d| d.faction == Faction::Blue && d.prefix != target && self.depot_open(d)).map(|d| offset_to_axial(d.at.0, d.at.1)).collect();
+        // 师部本身哪怕贴着敌人也从这里出发
+        let hq = self.terrain.hq(Faction::Blue);
+        let mut queue = vec![hq];
+        let mut k = 0;
+        while k < queue.len() {
+            let p = queue[k];
+            k += 1;
+            if goals.contains(&p) {
+                return true;
+            }
+            for nb in p.neighbors() {
+                let c = grid_cell(nb, self.cols, self.rows);
+                if c >= 0 && !shut[c as usize] && self.terrain.cell(nb).is_some() && !self.terrain.cliff(p, nb) {
+                    shut[c as usize] = true;
+                    queue.push(nb);
+                }
+            }
+        }
+        false
+    }
+
     /// 补给点易手写进战报（几系部队共用的只写一次）。
     fn note_depots(&mut self, c: &'static crate::campaign::Campaign) {
         for (k, d) in c.depots.iter().enumerate() {
@@ -3367,20 +3410,22 @@ impl World {
     fn check_encircle(&mut self, c: &'static crate::campaign::Campaign, target: &str, left: f64, hold: i32) {
         let alive: f64 = self.units.iter().filter(|u| u.id.starts_with(target) && is_combat(u.kind)).map(|u| u.strength.max(0.0)).sum();
         let share = alive / c.muster(target);
-        if self.relief_near(target) >= crate::campaign::LINK_UNITS {
-            if self.cut >= crate::campaign::CUT_TICKS {
+        if self.corridor_open(c, target) {
+            if self.cut < crate::campaign::CUT_TICKS {
+                self.cut = 0;
+            } else if self.relief_near(target) < crate::campaign::LINK_UNITS {
+                self.linked = 0;
+            } else {
                 if self.linked == 0 {
                     self.add_log(format!("【会师】援军打到被围部队身边，再保持 {} 就解围！", battle_elapsed(hold)));
                 }
                 self.linked += 1;
-            } else {
-                self.cut = 0;
             }
         } else {
             self.cut += 1;
             self.linked = 0;
             if self.cut == crate::campaign::CUT_TICKS {
-                self.add_log("【合围】被围部队和援军断了联系已满 6 小时".to_string());
+                self.add_log("【合围】所有出路被切断已满 6 小时，被围部队陷入包围".to_string());
             }
         }
         let (b, r) = (c.side_name(Faction::Blue), c.side_name(Faction::Red));

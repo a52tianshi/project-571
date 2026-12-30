@@ -1574,6 +1574,8 @@ pub enum Brain {
     AiPaotai(Box<crate::ai::paotai::Ai>),
     /// 战役专用
     AiShoucheng(Box<crate::ai::shoucheng::Ai>),
+    AiJiewei(Box<crate::ai::jiewei::Ai>),
+    AiWeijian(Box<crate::ai::weijian::Ai>),
     /// 上面某个 AI，骑兵交给公共骑兵队指挥（见 ai/cavalry.rs）
     WithCavalry(Box<Brain>, crate::ai::cavalry::Corps),
 }
@@ -1598,6 +1600,8 @@ impl Brain {
             Brain::AiZhihuilian(a) => a.plan(local, me),
             Brain::AiPaotai(a) => a.plan(local, me),
             Brain::AiShoucheng(a) => a.plan(local, me),
+            Brain::AiJiewei(a) => a.plan(local, me),
+            Brain::AiWeijian(a) => a.plan(local, me),
             Brain::WithCavalry(b, corps) => {
                 let orders = b.think(local, me);
                 corps.take_over(local, me, orders)
@@ -1661,6 +1665,8 @@ fn bare_brain(id: &str) -> Option<Brain> {
         crate::ai::hermes::ID => return Some(Brain::AiHermes(Box::default())),
         crate::ai::zhihuilian::ID => return Some(Brain::AiZhihuilian(Box::default())),
         crate::ai::shoucheng::ID => return Some(Brain::AiShoucheng(Box::default())),
+        crate::ai::jiewei::ID => return Some(Brain::AiJiewei(Box::default())),
+        crate::ai::weijian::ID => return Some(Brain::AiWeijian(Box::default())),
         crate::ai::paotai::ID => return Some(Brain::AiPaotai(Box::default())),
         _ => {}
     }
@@ -1672,6 +1678,12 @@ pub fn builtin_ai_name(id: &str) -> Option<&'static str> {
     let id = crate::ai::canonical_id(id);
     if id == crate::ai::shoucheng::ID {
         return Some(crate::ai::shoucheng::NAME);
+    }
+    if id == crate::ai::jiewei::ID {
+        return Some(crate::ai::jiewei::NAME);
+    }
+    if id == crate::ai::weijian::ID {
+        return Some(crate::ai::weijian::NAME);
     }
     all_builtin_ais().into_iter().find(|(i, _)| *i == id).map(|(_, n)| n)
 }
