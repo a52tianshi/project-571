@@ -46,8 +46,18 @@ pub enum Goal {
     Encircle { target: &'static str, left: f64, hold: i32 },
 }
 
+/// 补给点：编号以 `prefix` 开头的部队到这里补满、装货；格子被敌人占着就关，夺回来再开。
+pub struct Depot {
+    pub faction: Faction,
+    pub prefix: &'static str,
+    pub name: &'static str,
+    pub at: (i32, i32),
+}
+
 pub struct Campaign {
     pub goal: Goal,
+    /// 空 = 大本营就是仓库。
+    pub depots: &'static [Depot],
     pub id: &'static str,
     pub title: &'static str,
     pub desc: &'static str,
@@ -90,6 +100,16 @@ pub const LINK_UNITS: usize = 5;
 pub const CUT_TICKS: i32 = 96;
 
 impl Campaign {
+    /// 这支部队认哪一系的补给点：前缀最长的那一系。
+    pub fn depot_class(&self, f: Faction, id: &str) -> &'static str {
+        self.depots.iter().filter(|d| d.faction == f && id.starts_with(d.prefix)).map(|d| d.prefix).max_by_key(|p| p.len()).unwrap_or("")
+    }
+
+    pub fn depots_of(&self, f: Faction, id: &str) -> impl Iterator<Item = &'static Depot> {
+        let class = self.depot_class(f, id);
+        self.depots.iter().filter(move |d| d.faction == f && d.prefix == class)
+    }
+
     /// 开战时一批部队的满编兵力之和（只算战斗单位）。
     pub fn muster(&self, prefix: &str) -> f64 {
         self.groups.iter().filter(|g| g.id.starts_with(prefix) && crate::engine::is_combat(g.kind)).map(|g| g.n as f64 * g.strength.min(crate::engine::tpl(g.kind).max_strength)).sum()
@@ -188,6 +208,7 @@ const WEST_ROADS: &[&[(i32, i32)]] = &[
 pub static ALL: &[Campaign] = &[
     Campaign {
     goal: Goal::City,
+    depots: &[],
     id: "wenzhou1941",
     title: "温州第一次沦陷 · 1941 年 4 月",
     desc: "日军在瑞安一带登陆，分两路北犯温州。4 月 20 日 13:00 之前攻占城区算日军胜，守过这个时刻算国军胜。",
@@ -245,6 +266,7 @@ pub static ALL: &[Campaign] = &[
 },
     Campaign {
         goal: Goal::City,
+    depots: &[],
         id: "wenzhou1942",
         title: "温州第二次沦陷 · 1942 年 7 月",
         desc: "浙赣会战末尾，日军小薗江旅团夜渡瓯江，从西面打温州，陆战队在寺前街登陆策应。7 月 11 日 22:30 之前攻占城区算日军胜，守过这个时刻算国军胜。",
@@ -296,6 +318,7 @@ pub static ALL: &[Campaign] = &[
     },
     Campaign {
         goal: Goal::City,
+    depots: &[],
         id: "wenzhou1944",
         title: "温州第三次沦陷 · 1944 年 9 月",
         desc: "日军甲支队渡过瓯江，翻天长岭东进，国军守备部队在城西沿途堵截。9 月 9 日 08:00 之前攻占城区算日军胜，守过这个时刻算国军胜。",
@@ -358,6 +381,19 @@ pub static ALL: &[Campaign] = &[
 /// 还没做完的战役：命令行能开（`--campaign`），不进大厅和文档。
 pub static DRAFT: &[Campaign] = &[Campaign {
     goal: Goal::Encircle { target: "b74-", left: 0.1, hold: 32 },
+    // 除垛庄外的位置都是推测：各部队来路上的图边
+    depots: &[
+        Depot { faction: B, prefix: "b74-", name: "垛庄", at: (37, 75) },
+        Depot { faction: B, prefix: "b25-", name: "桃墟", at: (11, 55) },
+        Depot { faction: B, prefix: "b65-", name: "桃墟", at: (11, 55) },
+        Depot { faction: B, prefix: "b83-", name: "南路兵站", at: (55, 91) },
+        Depot { faction: B, prefix: "b07-", name: "东南兵站", at: (83, 84) },
+        Depot { faction: B, prefix: "b48-", name: "东南兵站", at: (83, 84) },
+        Depot { faction: R, prefix: "", name: "坦埠", at: (48, 10) },
+        Depot { faction: R, prefix: "", name: "西北兵站", at: (12, 20) },
+        Depot { faction: R, prefix: "", name: "东北兵站", at: (80, 25) },
+        Depot { faction: R, prefix: "", name: "西南兵站", at: (8, 90) },
+    ],
     id: "menglianggu",
     title: "孟良崮 · 1947 年 5 月",
     desc: "解放军围歼整编 74 师。5 月 16 日 16:30 之前吃掉它算解放军胜；74 师撑过这个时刻，或者援军打进来会师，算国军胜。",

@@ -927,6 +927,8 @@ pub struct World {
     /// 围歼对解围的战役：援军断了联系多少回合、会师后保持了多少回合。
     pub cut: i32,
     pub linked: i32,
+    /// 哪些补给点丢了（第 k 位 = 战役的第 k 个补给点）。
+    pub depots_lost: u32,
     pub started_at: String,
     pub tiles: Vec<Tile>,
     pub units: Vec<Unit>,
@@ -1206,6 +1208,7 @@ impl World {
             hq_hold: [0, 0],
             cut: 0,
             linked: 0,
+            depots_lost: 0,
             started_at: now_rfc3339(),
             tiles,
             units: Vec::with_capacity((lay.per_side * 2) as usize),
@@ -1786,6 +1789,7 @@ impl World {
             hq_hold: [0, 0],
             cut: 0,
             linked: 0,
+            depots_lost: 0,
             started_at: String::new(),
             tiles,
             units,
@@ -1877,6 +1881,10 @@ impl World {
         // 开战前全境都在守方手里，进攻方只有登陆点
         for t in &mut w.tiles {
             t.controller = Faction::Red;
+        }
+        for d in c.depots {
+            let k = grid_cell(offset_to_axial(d.at.0, d.at.1), c.cols, c.rows) as usize;
+            w.tiles[k].controller = d.faction;
         }
         let city = c.goal == crate::campaign::Goal::City;
         for i in 0..w.units.len() {
@@ -2168,7 +2176,7 @@ impl World {
         if sc >= 0 && safe(sc) {
             return Some(Vec::new());
         }
-        let hq = self.terrain.hq(faction);
+        let hq = self.home(&self.units[i]);
         let mut prev: std::collections::HashMap<i32, Axial> = std::collections::HashMap::new();
         prev.insert(sc, start);
         let mut layer = vec![start];
@@ -2220,7 +2228,7 @@ impl World {
             Some(escape) => {
                 // 有退路就一直往己方大本营跑（撤到安全处也不停）：先按退路脱离接触，脱离后直奔大本营
                 let (pos, faction) = (self.units[i].pos, self.units[i].faction);
-                let hq = self.terrain.hq(faction);
+                let hq = self.home(&self.units[i]);
                 let p = if !escape.is_empty() {
                     escape
                 } else if pos == hq {
@@ -2296,6 +2304,33 @@ impl World {
         out
     }
 
+    /// 补给点还在自己手里。
+    pub fn depot_open(&self, d: &crate::campaign::Depot) -> bool {
+        let c = grid_cell(offset_to_axial(d.at.0, d.at.1), self.cols, self.rows);
+        c >= 0 && self.tiles[c as usize].controller == d.faction
+    }
+
+    /// 离 `u` 最近、还开着的己方仓库；没有专门补给点的对局就是大本营，全丢了返回 None。
+    pub fn depot_for(&self, u: &Unit) -> Option<Axial> {
+        match self.terrain.campaign.filter(|c| !c.depots.is_empty()) {
+            None => Some(self.terrain.hq(u.faction)),
+            Some(c) => c
+                .depots_of(u.faction, &u.id)
+                .filter(|d| self.depot_open(d))
+                .map(|d| offset_to_axial(d.at.0, d.at.1))
+                .min_by_key(|&p| (hex_distance(p, u.pos), p.q, p.r)),
+        }
+    }
+
+    /// 溃退往哪跑：有专门补给点的战役里，被围部队以外的都往自己的补给点跑，其余往大本营跑。
+    pub fn home(&self, u: &Unit) -> Axial {
+        let hq = self.terrain.hq(u.faction);
+        match self.terrain.campaign.map(|c| c.goal) {
+            Some(crate::campaign::Goal::Encircle { target, .. }) if !u.id.starts_with(target) => self.depot_for(u).unwrap_or(hq),
+            _ => hq,
+        }
+    }
+
     /// 运输队闲着时停的地方：大本营往己方后方挪 2 列（不占大本营那一格，免得当肉盾）。
     pub fn transport_park(&self, f: Faction) -> Axial {
         let hq = self.terrain.hq(f);
@@ -2332,6 +2367,9 @@ impl World {
             }
         }
         drop(idx_of);
+        // 有专门补给点的战役：运输队只给自己这一系的部队送
+        let lines = self.terrain.campaign.filter(|c| !c.depots.is_empty());
+        let same_line = |a: &Unit, b: &Unit| lines.is_none_or(|c| c.depot_class(a.faction, &a.id) == c.depot_class(b.faction, &b.id));
         let dists = [self.enemy_distance_map(Faction::Blue), self.enemy_distance_map(Faction::Red)];
         let mut taken: HashSet<usize> = target.values().copied().collect();
         // 每方缺补给的连，一次排好
@@ -2348,7 +2386,8 @@ impl World {
             }
             let (pos, faction, id) = (self.units[i].pos, self.units[i].faction, self.units[i].id.clone());
             let side = if faction == Faction::Blue { 0 } else { 1 };
-            if pos == self.terrain.hq(faction) {
+            let depot = self.depot_for(&self.units[i]);
+            if depot == Some(pos) {
                 self.units[i].supply = supply_cap(UnitKind::Transport, self.units[i].strength);
             }
             // 送货：贴着目标就交付，有货接着挑下一个
@@ -2359,7 +2398,7 @@ impl World {
                     }
                     let mut best: Option<(f64, i32, usize)> = None;
                     for &(gap, k) in &needy[side] {
-                        if taken.contains(&k) || !needs(&self.units[k]) {
+                        if taken.contains(&k) || !needs(&self.units[k]) || !same_line(&self.units[i], &self.units[k]) {
                             continue;
                         }
                         let d = hex_distance(self.units[k].pos, pos);
@@ -2391,14 +2430,16 @@ impl World {
             let c = grid_cell(pos, self.cols, self.rows);
             let threat = c >= 0 && dists[side][c as usize] <= TRANSPORT_FLEE_RANGE;
             let near_target = target.get(&id).is_some_and(|&ci| hex_distance(self.units[ci].pos, pos) <= TRANSPORT_FLEE_RANGE);
+            // 仓库全丢了就停在原地
+            let park = if lines.is_some() { depot.unwrap_or(pos) } else { self.transport_park(faction) };
             let goal = if threat && !near_target {
-                self.transport_park(faction)
+                park
             } else if let (Some(&ci), true) = (target.get(&id), self.units[i].supply > 0.0) {
                 self.units[ci].pos
             } else if self.units[i].supply <= 0.0 {
-                self.terrain.hq(faction)
+                depot.unwrap_or(pos)
             } else {
-                self.transport_park(faction)
+                park
             };
             self.route_transport(i, goal);
         }
@@ -2481,10 +2522,11 @@ impl World {
             }
         }
         // 大本营是无限仓库：站在己方大本营或紧挨着的格子里，直接补满
-        let hqs = [self.terrain.hq(Faction::Blue), self.terrain.hq(Faction::Red)];
-        for u in self.units.iter_mut().filter(|u| u.strength > 0.0 && is_combat(u.kind)) {
-            if hex_distance(u.pos, hqs[if u.faction == Faction::Blue { 0 } else { 1 }]) <= 1 {
-                u.supply = tpl(u.kind).max_supply;
+        // （有专门补给点的战役改认自己的补给点）
+        for i in 0..self.units.len() {
+            let u = &self.units[i];
+            if u.strength > 0.0 && is_combat(u.kind) && self.depot_for(u).is_some_and(|d| hex_distance(u.pos, d) <= 1) {
+                self.units[i].supply = tpl(self.units[i].kind).max_supply;
             }
         }
     }
@@ -3277,8 +3319,16 @@ impl World {
         self.pending = rest;
         if let (Some((_, u)), Some(c)) = (due.first(), self.terrain.campaign) {
             let near = c.places.iter().min_by_key(|p| hex_distance(offset_to_axial(p.1, p.2), u.pos)).map_or("", |p| p.0);
-            let (what, how) = if c.goal == crate::campaign::Goal::City { ("登陆", "上岸") } else { ("增援", "附近进入战场") };
-            self.add_log(format!("【{what}】{} {} 个连在{near}{how}", c.side_name(u.faction), due.len()));
+            let who = c.side_name(u.faction);
+            if c.goal == crate::campaign::Goal::City {
+                self.add_log(format!("【登陆】{who} {} 个连在{near}上岸", due.len()));
+            } else {
+                let (x, y) = axial_to_offset(u.pos);
+                let ew = if x * 3 < c.cols { "西" } else if x * 3 > c.cols * 2 { "东" } else { "" };
+                let ns = if y * 3 < c.rows { "北" } else if y * 3 > c.rows * 2 { "南" } else { "" };
+                let n = due.iter().filter(|(_, u)| is_combat(u.kind)).count();
+                self.add_log(format!("【增援】{who} {n} 个连从{ew}{ns}边 ({x},{y}) 一带进入战场"));
+            }
         }
         self.units.extend(due.into_iter().map(|(_, u)| u));
     }
@@ -3289,6 +3339,28 @@ impl World {
         let blue = |inside: bool| self.units.iter().filter(move |u| u.faction == Faction::Blue && u.strength > 0.0 && is_combat(u.kind) && u.id.starts_with(target) == inside);
         let ring: Vec<Axial> = blue(true).map(|u| u.pos).collect();
         blue(false).filter(|u| ring.iter().filter(|&&p| hex_distance(p, u.pos) <= LINK).count() >= LINK_UNITS).count()
+    }
+
+    /// 补给点易手写进战报（几系部队共用的只写一次）。
+    fn note_depots(&mut self, c: &'static crate::campaign::Campaign) {
+        for (k, d) in c.depots.iter().enumerate() {
+            let (was, lost) = (self.depots_lost >> k & 1 == 1, !self.depot_open(d));
+            if was == lost {
+                continue;
+            }
+            self.depots_lost ^= 1 << k;
+            if c.depots[..k].iter().any(|e| e.at == d.at) {
+                continue;
+            }
+            let who = c.side_name(d.faction);
+            self.add_log(if lost {
+                let others = c.depots.iter().any(|e| e.faction == d.faction && e.prefix == d.prefix && self.depot_open(e));
+                let then = if others { "只能改从别处补给" } else { "靠它补给的部队只剩随身的存量" };
+                format!("【补给点失守】{who}丢了{} ({},{})，{then}", d.name, d.at.0, d.at.1)
+            } else {
+                format!("【补给点夺回】{who}夺回{} ({},{})，恢复补给", d.name, d.at.0, d.at.1)
+            });
+        }
     }
 
     /// 围歼对解围的胜负。
@@ -3352,6 +3424,7 @@ impl World {
 
     fn check_victory(&mut self) {
         if let Some(c) = self.terrain.campaign {
+            self.note_depots(c);
             return match c.goal {
                 crate::campaign::Goal::City => self.check_campaign(c),
                 crate::campaign::Goal::Encircle { target, left, hold } => self.check_encircle(c, target, left, hold),

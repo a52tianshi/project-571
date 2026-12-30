@@ -132,7 +132,7 @@ pub fn roads(c: &Campaign) -> Vec<Vec<Vec2>> {
 pub const ROAD: Color32 = Color32::from_rgb(226, 196, 130);
 
 /// 公路和地名。`at` 把世界坐标变成屏幕坐标，`px` 是一格的屏幕像素半径。
-pub fn draw_map_marks(painter: &egui::Painter, c: &Campaign, px: f32, at: &dyn Fn(Vec2) -> Option<Pos2>) {
+pub fn draw_map_marks(painter: &egui::Painter, w: &project571_rs::arena::WatchFrame, c: &Campaign, px: f32, at: &dyn Fn(Vec2) -> Option<Pos2>) {
     for r in roads(c) {
         let pts: Vec<Pos2> = r.into_iter().filter_map(at).collect();
         if pts.len() > 1 {
@@ -142,6 +142,29 @@ pub fn draw_map_marks(painter: &egui::Painter, c: &Campaign, px: f32, at: &dyn F
     }
     if px > 9.0 {
         plants(painter, px, at);
+    }
+    // 补给点：开着画小仓库，丢了画红叉
+    let mut seen = Vec::new();
+    for d in c.depots {
+        if seen.contains(&d.at) {
+            continue;
+        }
+        seen.push(d.at);
+        let Some(p) = at(hex_center(offset_to_axial(d.at.0, d.at.1))) else { continue };
+        let owner = w.tile_ctrl.as_bytes().get((d.at.1 * c.cols + d.at.0) as usize).copied();
+        let open = owner.is_none_or(|o| (o == b'b') == (d.faction == project571_rs::engine::Faction::Blue));
+        let k = (px * 0.5).clamp(4.0, 12.0);
+        let col = if open { crate::flag::edge(d.faction) } else { Color32::from_rgb(120, 120, 120) };
+        let body = [(-1.0, 0.8), (-1.0, -0.2), (0.0, -1.0), (1.0, -0.2), (1.0, 0.8)].map(|(x, y)| p + Vec2::new(x, y) * k);
+        painter.add(Shape::convex_polygon(body.to_vec(), col, Stroke::new(1.5, Color32::from_black_alpha(220))));
+        if !open {
+            let red = Stroke::new((k * 0.4).max(2.0), Color32::from_rgb(240, 60, 50));
+            painter.line_segment([p + Vec2::new(-k, -k), p + Vec2::new(k, k)], red);
+            painter.line_segment([p + Vec2::new(k, -k), p + Vec2::new(-k, k)], red);
+        }
+        if !c.places.iter().any(|q| (q.1, q.2) == d.at) && px >= 4.0 {
+            halo(painter, p + Vec2::new(0.0, px * 0.9), Align2::CENTER_TOP, d.name, (px * 1.1).clamp(10.0, 15.0), Color32::from_rgb(232, 232, 222));
+        }
     }
     for &(name, x, y) in c.places {
         let main = matches!(name, "温州城" | "瑞安县城") || c.hq.contains(&(x, y));

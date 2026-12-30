@@ -853,7 +853,7 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
     painter.add(Shape::mesh(grid));
     if let Some(c) = w.campaign() {
         let px = pr.px(HEX, dist);
-        landscape::draw_map_marks(&painter, c, px, &|p| pr.s(v3(p.x, p.y, landscape::surface(p) + 0.4)).filter(|s| screen.contains(*s)));
+        landscape::draw_map_marks(&painter, &w, c, px, &|p| pr.s(v3(p.x, p.y, landscape::surface(p) + 0.4)).filter(|s| screen.contains(*s)));
     }
 
     // ---- 战线：发光的立墙

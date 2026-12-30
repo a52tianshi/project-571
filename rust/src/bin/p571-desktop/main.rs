@@ -1508,7 +1508,7 @@ impl App {
             }
         }
         if let Some(c) = w.campaign() {
-            landscape::draw_map_marks(&painter, c, px, &|p| Some(cam.to_screen(rect, p)));
+            landscape::draw_map_marks(&painter, &w, c, px, &|p| Some(cam.to_screen(rect, p)));
         }
 
         // ---- 工事（地图属性、有朝向）：朝哪个方向挖的，就在那条边上画沙袋墙，等级越高越粗；

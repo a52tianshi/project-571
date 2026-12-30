@@ -467,6 +467,11 @@ impl Commentator {
                 let victim = attacker.enemy();
                 let at = self.hq[si(victim)];
                 self.add(t, Importance::Critical, "大本营", Some(victim), at, format!("{}大本营失守：{body}", side_name(victim)));
+            } else if let Some(tag) = ["补给点失守", "补给点夺回", "合围", "会师", "增援"].into_iter().find(|t| line.contains(&format!("【{t}】"))) {
+                let body = line.split('】').next_back().unwrap_or("").trim().to_string();
+                let at = coord_in(line).unwrap_or(self.hq[0]);
+                let imp = if tag == "增援" || tag == "补给点夺回" { Importance::Major } else { Importance::Critical };
+                self.add(t, imp, tag, None, at, format!("{body}。"));
             } else if line.contains("【大本营收复】") {
                 let body = line.split("【大本营收复】").nth(1).unwrap_or("").trim().to_string();
                 let owner = if body.starts_with("蓝方") { Faction::Blue } else { Faction::Red };

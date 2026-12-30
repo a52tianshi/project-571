@@ -95,3 +95,72 @@ fn bare_rock_takes_only_half_a_trench() {
     for _ in 0..ENTRENCH_MAX { w.advance(); }
     assert_eq!(w.units.iter().filter(|u| u.pos == hill).map(|u| u.entrench).max(), Some(ENTRENCH_MAX / 2));
 }
+
+fn at(c: i32, r: i32) -> Axial { offset_to_axial(c, r) }
+
+fn one(w: &World, prefix: &str, kind: UnitKind, pos: Axial, supply: f64) -> Unit {
+    let mut u = w.units.iter().find(|u| u.id.starts_with(prefix) && u.kind == kind).unwrap().clone();
+    u.pos = pos;
+    u.supply = supply;
+    u
+}
+
+fn town(name: &str) -> Axial {
+    let p = c().places.iter().find(|p| p.0 == name).unwrap();
+    at(p.1, p.2)
+}
+
+#[test]
+fn the_division_is_supplied_from_duozhuang_not_from_its_hq() {
+    let mut w = war();
+    let (hill, dz) = (w.terrain.hq(Faction::Blue), town("垛庄"));
+    w.units = vec![one(&w, "b74-1", UnitKind::Infantry, hill, 10.0), one(&w, "b74-2", UnitKind::Infantry, dz, 10.0), one(&w, "b25-", UnitKind::Infantry, dz, 10.0)];
+    w.pending.clear();
+    w.ai_external = true;
+    w.advance();
+    assert!(w.units[0].supply < 10.0, "师部不是仓库");
+    assert_eq!(w.units[1].supply, 100.0, "垛庄能补满");
+    assert!(w.units[2].supply < 10.0, "25 师有自己的补给点，不吃 74 师的");
+}
+
+#[test]
+fn losing_duozhuang_cuts_supply_and_retaking_it_restores() {
+    let mut w = war();
+    let dz = town("垛庄");
+    let mut us = vec![one(&w, "b74-1", UnitKind::Infantry, dz.neighbors()[0], 10.0), one(&w, "b74-", UnitKind::Transport, dz.neighbors()[1], 0.0)];
+    // 其余 74 师的连留在原地，免得一开局就判全歼
+    let first = us[0].id.clone();
+    us.extend(w.units.iter().filter(|u| u.id.starts_with("b74-") && u.kind == UnitKind::Infantry && u.id != first).cloned());
+    w.units = us;
+    w.pending.clear();
+    let k = w.tiles.iter().position(|t| t.pos == dz).unwrap();
+    assert!(w.depot_open(c().depots.iter().find(|d| d.prefix == "b74-").unwrap()));
+    w.tiles[k].controller = Faction::Red;
+    for _ in 0..3 { w.advance(); }
+    assert!(w.winner.is_none() && w.units[..2].iter().all(|u| u.supply < 10.0), "垛庄丢了还能补给");
+    assert!(w.logs.iter().any(|l| l.contains("【补给点失守】") && l.contains("垛庄")), "没写进战报");
+    w.tiles[k].controller = Faction::Blue;
+    w.advance();
+    assert_eq!(w.units[0].supply, 100.0);
+    assert!(w.logs.iter().any(|l| l.contains("【补给点夺回】")));
+}
+
+#[test]
+fn every_depot_is_reachable_and_every_unit_has_one() {
+    let w = war();
+    for u in w.units.iter().chain(w.pending.iter().map(|p| &p.1)) {
+        let d: Vec<_> = c().depots_of(u.faction, &u.id).collect();
+        assert!(!d.is_empty(), "{} 没有补给点", u.name);
+        assert!(d.iter().any(|d| w.terrain.connected(u.pos, at(d.at.0, d.at.1))));
+    }
+    assert!(c().depots.iter().all(|d| w.depot_open(d)), "开局补给点都开着");
+}
+
+#[test]
+fn relief_troops_do_not_flee_into_the_pocket() {
+    let w = war();
+    let relief = w.units.iter().find(|u| u.id.starts_with("b25-")).unwrap();
+    let own = w.units.iter().find(|u| u.id.starts_with("b74-")).unwrap();
+    assert_ne!(w.home(relief), w.terrain.hq(Faction::Blue));
+    assert_eq!(w.home(own), w.terrain.hq(Faction::Blue));
+}
