@@ -1875,8 +1875,13 @@ impl World {
             if w.units[i].faction == Faction::Blue {
                 let k = grid_cell(w.units[i].pos, c.cols, c.rows) as usize;
                 w.tiles[k].controller = Faction::Blue;
+            } else if is_combat(w.units[i].kind) {
+                // 开战时已经在位的守军早就挖好了环形阵地；后来赶到的没有
+                let k = grid_cell(w.units[i].pos, c.cols, c.rows) as usize;
+                w.tiles[k].dug = [ENTRENCH_MAX; 6];
             }
         }
+        w.refresh_unit_entrench();
         w.add_log(format!("{} 开战。{}", c.clock(c.start_tick), c.desc));
         w
     }

@@ -1,5 +1,5 @@
 //! 战役测算：各家 AI 打战役的双方，看按时破城的比例和破城时刻。
-//! 用法：cargo run --release --example campaign_probe -- [--id wenzhou1941] [--blue a,b] [--red a,b] [--games 每组局数，默认 4] [--seed0 N] [--red-attack 倍数] [--blue-attack 倍数]
+//! 用法：cargo run --release --example campaign_probe -- [--id wenzhou1941] [--blue a,b] [--red a,b] [--games 每组局数，默认 4] [--seed0 N] [--n 批次=连数,批次=连数（只能减）]
 use project571_rs::arena::{brain_by_id, fogged_world};
 use project571_rs::engine::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -13,8 +13,7 @@ fn main() {
     let (blue, red) = (list("--blue"), list("--red"));
     let games: usize = get("--games").and_then(|v| v.parse().ok()).unwrap_or(4);
     let seed0: u64 = get("--seed0").and_then(|v| v.parse().ok()).unwrap_or(0);
-    let mul: Option<f64> = get("--red-attack").and_then(|v| v.parse().ok());
-    let mul0: Option<f64> = get("--blue-attack").and_then(|v| v.parse().ok());
+    let cut: Vec<(String, usize)> = get("--n").map_or(Vec::new(), |v| v.split(',').map(|x| x.split_once('=').map(|(a, b)| (a.to_string(), b.parse().unwrap())).unwrap()).collect());
     let c = project571_rs::campaign::by_id(&get("--id").unwrap_or_else(|| "wenzhou1941".into())).expect("没有这个战役");
     let jobs: Vec<(usize, usize, u64)> = (0..games as u64).flat_map(|s| (0..blue.len()).flat_map(move |b| (0..list("--red").len()).map(move |r| (b, r, s)))).collect();
     let next = AtomicUsize::new(0);
@@ -27,11 +26,11 @@ fn main() {
                     let seed = seed0 + s;
                     let mut w = World::new_campaign(c, 1000 + seed, 7 * seed + 3);
                     w.ai_external = true;
-                    if let Some(m) = mul {
-                        w.attack_mul[1] = m;
-                    }
-                    if let Some(m) = mul0 {
-                        w.attack_mul[0] = m;
+                    let keep = |id: &str| !cut.iter().any(|(g, n)| id[..id.len() - 2] == *g && id[id.len() - 2..].parse::<usize>().unwrap() > *n);
+                    if !cut.is_empty() {
+                        w.units.retain(|u| keep(&u.id));
+                        w.pending.retain(|(_, u)| keep(&u.id));
+                        w.rebuild_occupancy();
                     }
                     let (mut b, mut r) = (brain_by_id(&blue[bi]).unwrap(), brain_by_id(&red[ri]).unwrap());
                     while w.winner.is_none() {

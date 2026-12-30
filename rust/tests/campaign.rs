@@ -30,7 +30,7 @@ fn clock_and_deadline_match_history() {
 fn order_of_battle_and_landings() {
     let mut w = war();
     let n = |w: &World, f: Faction, k: UnitKind| w.units.iter().filter(|u| u.faction == f && u.kind == k).count();
-    assert_eq!((n(&w, Faction::Blue, UnitKind::Infantry), n(&w, Faction::Blue, UnitKind::Artillery), n(&w, Faction::Red, UnitKind::Infantry)), (8, 2, 34));
+    assert_eq!((n(&w, Faction::Blue, UnitKind::Infantry), n(&w, Faction::Blue, UnitKind::Artillery), n(&w, Faction::Red, UnitKind::Infantry)), (8, 2, 53));
     for u in &w.units {
         assert_ne!(w.terrain.ground(u.pos), WATER, "{} 掉进水里", u.name);
     }
@@ -40,7 +40,7 @@ fn order_of_battle_and_landings() {
     assert_eq!(n(&w, Faction::Blue, UnitKind::Infantry), 8, "05:00 之前西路没到");
     w.advance();
     assert_eq!(wz().clock(w.tick), "4月19日 05:00");
-    assert_eq!(n(&w, Faction::Blue, UnitKind::Infantry), 12);
+    assert_eq!(n(&w, Faction::Blue, UnitKind::Infantry), 16);
     assert!(w.pending.is_empty());
 }
 
@@ -155,7 +155,7 @@ fn roads_run_dry_through_the_paddies() {
     assert!(wet * 5 < path.len(), "{} 格里有 {wet} 格是水田", path.len());
 }
 
-/// 日军约 2000 人、国军约 4000 人（兵力 100 = 150 人），温州城防不足千人
+/// 日军约 2500 人、国军约 8000 人（兵力 100 = 150 人），温州城防约千人
 #[test]
 fn headcount_matches_the_sources() {
     let men = |f: Faction, near: Option<Axial>| {
@@ -165,11 +165,11 @@ fn headcount_matches_the_sources() {
             .map(|g| g.n as f64 * if g.kind == UnitKind::Artillery { 100.0 } else { g.strength * 1.5 }).sum();
         sum
     };
-    assert_eq!(men(Faction::Blue, None), 2000.0);
+    assert_eq!(men(Faction::Blue, None).round(), 2500.0);
     let red = men(Faction::Red, None);
-    assert!((3800.0..=4200.0).contains(&red), "国军 {red}");
+    assert!((7800.0..=8200.0).contains(&red), "国军 {red}");
     let city = men(Faction::Red, Some(cell(71, 35)));
-    assert!((600.0..1000.0).contains(&city), "城防 {city}");
+    assert!((600.0..1100.0).contains(&city), "城防 {city}");
 }
 
 #[test]
@@ -205,9 +205,12 @@ fn rivers_split_the_land() {
 fn attackers_do_not_stall_at_the_river() {
     let mut w = war();
     let mut b = project571_rs::arena::brain_by_id("recon").unwrap();
+    let mut r = project571_rs::arena::brain_by_id("ai-守城").unwrap();
     while w.tick < wz().start_tick + 320 && w.winner.is_none() {
         let o = b.plan(&mut fogged_world(&w, Faction::Blue, 5), Faction::Blue);
+        let p = r.plan(&mut fogged_world(&w, Faction::Red, 6), Faction::Red);
         w.apply_orders(Faction::Blue, &o);
+        w.apply_orders(Faction::Red, &p);
         w.advance();
     }
     let far = w.units.iter().filter(|u| u.faction == Faction::Blue && is_combat(u.kind)).filter(|u| axial_to_offset(u.pos).0 >= 40).count();
@@ -247,10 +250,10 @@ fn second_and_third_battles_follow_the_sources() {
     let men = |c: &Campaign, f: Faction| -> f64 { c.groups.iter().filter(|g| g.faction == f && is_combat(g.kind)).map(|g| g.n as f64 * if g.kind == UnitKind::Artillery { 100.0 } else { g.strength * 1.5 }).sum() };
     let c = by_id("wenzhou1942").unwrap();
     assert_eq!((c.clock(c.start_tick).as_str(), c.clock(c.deadline).as_str()), ("7月11日 05:00", "7月11日 17:00"));
-    assert_eq!(men(c, Faction::Blue), 2225.0);
+    assert_eq!(men(c, Faction::Blue), 4000.0);
     let c = by_id("wenzhou1944").unwrap();
     assert_eq!((c.clock(c.start_tick).as_str(), c.clock(c.deadline).as_str()), ("9月8日 15:00", "9月9日 08:00"));
-    assert_eq!(men(c, Faction::Blue), 3000.0);
+    assert_eq!(men(c, Faction::Blue), 8000.0);
 }
 
 /// 瓯江把两岸隔开（西边窄处也不漏）
@@ -275,4 +278,25 @@ fn attackers_march_until_contact() {
     let n = o.iter().filter(|o| o.path.as_ref().is_some_and(|p| p.last() == Some(&city))).count();
     assert!(n >= 4, "只有 {n} 个连上路");
     assert_eq!(wz().march, 0);
+}
+
+/// 每场战役国军人数不低于日军（平衡的硬性要求）
+#[test]
+fn defenders_are_never_outnumbered() {
+    for c in project571_rs::campaign::ALL {
+        let men = |f: Faction| -> f64 { c.groups.iter().filter(|g| g.faction == f && is_combat(g.kind)).map(|g| g.n as f64 * if g.kind == UnitKind::Artillery { 100.0 } else { g.strength * 1.5 }).sum() };
+        assert_eq!(c.attack, [1.0, 1.0], "{}：双方伤害必须一样，平衡靠增减国军步兵连", c.id);
+        assert!(men(Faction::Red) >= men(Faction::Blue), "{}：国军 {} 日军 {}", c.id, men(Faction::Red), men(Faction::Blue));
+    }
+}
+
+/// 开战时在位的守军有挖满的工事；日军和后来赶到的没有
+#[test]
+fn defenders_start_dug_in() {
+    for c in project571_rs::campaign::ALL {
+        let w = World::new_campaign(c, 1, 2);
+        for u in w.units.iter().filter(|u| is_combat(u.kind)) {
+            assert_eq!(u.entrench, if u.faction == Faction::Red { ENTRENCH_MAX } else { 0 }, "{} {}", c.id, u.name);
+        }
+    }
 }

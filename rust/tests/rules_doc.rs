@@ -152,9 +152,9 @@ fn campaign_section_matches_data() {
     let doc = include_str!("../../docs/rules.md");
     let c = project571_rs::campaign::by_id("wenzhou1941").unwrap();
     let n = |f: Faction, k: UnitKind| c.groups.iter().filter(|g| g.faction == f && g.kind == k).map(|g| g.n).sum::<usize>();
-    assert_eq!((n(Faction::Blue, UnitKind::Infantry), n(Faction::Blue, UnitKind::Artillery), n(Faction::Blue, UnitKind::Transport)), (12, 2, 3));
-    assert_eq!((n(Faction::Red, UnitKind::Infantry), n(Faction::Red, UnitKind::Transport)), (34, 2));
-    assert!(doc.contains(&format!("伤害 ×{}", c.attack[1])) && doc.contains(&format!("第 {} 回合", c.deadline)));
+    assert_eq!((n(Faction::Blue, UnitKind::Infantry), n(Faction::Blue, UnitKind::Artillery), n(Faction::Blue, UnitKind::Transport)), (16, 2, 3));
+    assert_eq!((n(Faction::Red, UnitKind::Infantry), n(Faction::Red, UnitKind::Transport)), (53, 2));
+    assert!(doc.contains(&format!("伤害 ×{:.1}", c.attack[1])) && doc.contains(&format!("第 {} 回合", c.deadline)));
     assert_eq!((c.clock(c.start_tick).as_str(), c.clock(c.deadline).as_str()), ("4月19日 03:00", "4月20日 13:00"));
 }
 
