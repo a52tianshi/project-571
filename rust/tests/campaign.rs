@@ -213,3 +213,66 @@ fn attackers_do_not_stall_at_the_river() {
     let far = w.units.iter().filter(|u| u.faction == Faction::Blue && is_combat(u.kind)).filter(|u| axial_to_offset(u.pos).0 >= 40).count();
     assert!(far >= 6, "20 小时后只有 {far} 个连过了塘下以北");
 }
+
+/// 三个战役都要满足：部队落在陆地上、每路日军走得到城区、公路不下水也没有陡崖、地名在图内
+#[test]
+fn every_campaign_is_playable() {
+    for c in project571_rs::campaign::ALL {
+        let t = c.terrain();
+        let city = t.hq(Faction::Red);
+        assert_eq!(t.ground(city), CITY, "{}", c.id);
+        assert_eq!(c.heights().len() + c.ground().len(), 2 * (c.cols * c.rows) as usize);
+        let mut ids = std::collections::HashSet::new();
+        for g in c.groups {
+            assert!(ids.insert(g.id), "{} 编号重复 {}", c.id, g.id);
+            assert!(g.tick >= c.start_tick && g.tick < c.deadline);
+            let p = cell(g.at.0, g.at.1);
+            assert_ne!(t.ground(p), WATER, "{} {} 在水里", c.id, g.name);
+            assert!(g.faction == Faction::Red || t.connected(p, city), "{} {} 走不到城区", c.id, g.name);
+        }
+        for &(n, x, y) in c.places {
+            assert!(t.cell(cell(x, y)).is_some(), "{} {n}", c.id);
+        }
+        let mut w = World::new_campaign(c, 1, 2);
+        for u in w.units.clone() {
+            assert_ne!(w.terrain.ground(u.pos), WATER, "{} {}", c.id, u.name);
+        }
+        let from = c.groups[0].at;
+        assert_eq!(w.find_route(cell(from.0, from.1), Faction::Blue, city).last(), Some(&city));
+    }
+}
+
+#[test]
+fn second_and_third_battles_follow_the_sources() {
+    let men = |c: &Campaign, f: Faction| -> f64 { c.groups.iter().filter(|g| g.faction == f && is_combat(g.kind)).map(|g| g.n as f64 * if g.kind == UnitKind::Artillery { 100.0 } else { g.strength * 1.5 }).sum() };
+    let c = by_id("wenzhou1942").unwrap();
+    assert_eq!((c.clock(c.start_tick).as_str(), c.clock(c.deadline).as_str()), ("7月11日 05:00", "7月11日 17:00"));
+    assert_eq!(men(c, Faction::Blue), 2225.0);
+    let c = by_id("wenzhou1944").unwrap();
+    assert_eq!((c.clock(c.start_tick).as_str(), c.clock(c.deadline).as_str()), ("9月8日 15:00", "9月9日 08:00"));
+    assert_eq!(men(c, Faction::Blue), 3000.0);
+}
+
+/// 瓯江把两岸隔开（西边窄处也不漏）
+#[test]
+fn the_ou_river_is_closed_on_the_western_map() {
+    let t = by_id("wenzhou1942").unwrap().terrain();
+    let city = t.hq(Faction::Red);
+    for (c, r) in [(30, 4), (35, 25), (63, 36)] {
+        assert!(!t.connected(cell(c, r), city), "({c},{r}) 该隔着江");
+    }
+}
+
+/// 行军令：没碰上敌人的日军沿路往城里走，不在渡口排队形；国军和第一次战役不受影响
+#[test]
+fn attackers_march_until_contact() {
+    let c = by_id("wenzhou1942").unwrap();
+    let mut w = World::new_campaign(c, 1, 2);
+    w.ai_external = true;
+    let city = w.terrain.hq(Faction::Red);
+    let mut b = project571_rs::arena::brain_by_id("ai-claude").unwrap();
+    let o = b.plan(&mut fogged_world(&w, Faction::Blue, 5), Faction::Blue);
+    let n = o.iter().filter(|o| o.path.as_ref().is_some_and(|p| p.last() == Some(&city))).count();
+    assert!(n >= 4, "只有 {n} 个连上路");
+    assert_eq!(wz().march, 0);
+}

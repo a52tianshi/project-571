@@ -40,6 +40,8 @@ pub struct Campaign {
     pub desc: &'static str,
     pub cols: i32,
     pub rows: i32,
+    /// 列号从南往北数的地图（攻方从南往北打）：画的时候转成上北下南。
+    pub turned: bool,
     /// 开局回合（战场时钟从第 1 天 06:00 = 0 起算）和分胜负的回合。
     pub start_tick: i32,
     pub deadline: i32,
@@ -48,6 +50,8 @@ pub struct Campaign {
     pub day1: i32,
     /// 蓝、红大本营（列、行）；红方的就是目标城区的中心格。
     pub hq: [(i32, i32); 2],
+    /// 行军令：交给 AI 的蓝方部队，这么多格内看不见敌人就沿路往城里走，不停下来排队形；0 = 不用。
+    pub march: i32,
     /// 双方打出去的伤害倍数 [蓝, 红]（编制、素质、弹药的差别都折在这里）。
     pub attack: [f64; 2],
     pub side_names: [&'static str; 2],
@@ -77,9 +81,9 @@ impl Campaign {
 
     /// 本战役的地形（整个进程共用一份，视线表只算一次）。
     pub fn terrain(&'static self) -> Arc<Terrain> {
-        static T: OnceLock<Vec<Arc<Terrain>>> = OnceLock::new();
-        let all = T.get_or_init(|| ALL.iter().map(|c| Terrain::build(c.cols, c.rows, c.heights().to_vec(), c.ground().to_vec(), Some(c))).collect());
-        all[ALL.iter().position(|c| c.id == self.id).unwrap()].clone()
+        static T: [OnceLock<Arc<Terrain>>; 8] = [const { OnceLock::new() }; 8];
+        let k = ALL.iter().position(|c| c.id == self.id).unwrap();
+        T[k].get_or_init(|| Terrain::build(self.cols, self.rows, self.heights().to_vec(), self.ground().to_vec(), Some(self))).clone()
     }
 
     /// 「4月19日 03:00」
@@ -132,22 +136,42 @@ const INF: UnitKind = UnitKind::Infantry;
 const ART: UnitKind = UnitKind::Artillery;
 const TRN: UnitKind = UnitKind::Transport;
 
-/// 4 月 18 日 06:00 是第 0 回合；一小时 16 回合。
-const fn at(day: i32, hour: i32) -> i32 {
-    ((day - 18) * 24 + hour - 6) * 16
+/// 第 `day` 天 `hour` 点是第几回合：第 1 天 06:00 是第 0 回合，一小时 16 回合。
+const fn hm(day: i32, hour: i32) -> i32 {
+    ((day - 1) * 24 + hour - 6) * 16
 }
 
-pub static ALL: &[Campaign] = &[Campaign {
+/// 第一次温州战役：4 月 18 日是第 1 天。
+const fn at(day: i32, hour: i32) -> i32 {
+    hm(day - 17, hour)
+}
+
+/// 第二、三次温州战役共用的地图：藤桥、瞿溪到永强，列从西往东，行从北往南。
+const WEST: &[u8] = include_bytes!("campaigns/wenzhou_west.bin");
+const CREDIT: &str = "海拔 AWS Terrain Tiles · 江河 © OpenStreetMap 贡献者 · 海岸、城墙、公路、水田据 1944 年美军测绘局 1:25 万图 · 树林按 © ESA WorldCover 2021 推测";
+const WEST_PLACES: &[(&str, i32, i32)] = &[
+    ("温州城", 40, 32), ("藤桥", 10, 19), ("宝昌岭头", 18, 19), ("天长岭", 16, 29), ("馒头处", 16, 27), ("上戍", 12, 11), ("岩门", 27, 22), ("瞿溪", 16, 40), ("白塔地", 21, 38), ("郭溪", 24, 38), ("任桥", 22, 41), ("阳岙", 32, 40), ("渚浦岭", 32, 36), ("莲花心", 34, 36), ("潘桥", 24, 49), ("白象", 46, 54), ("状元桥", 61, 43), ("寺前街", 73, 55), ("宁村所城", 78, 56),
+];
+const WEST_ROADS: &[&[(i32, i32)]] = &[
+    &[(0, 2), (2, 2), (6, 3), (12, 4), (15, 2), (18, 2), (20, 4), (20, 7), (20, 11), (22, 11), (22, 13), (25, 15), (26, 17), (26, 21), (27, 26), (28, 28), (29, 30), (32, 32), (34, 31), (37, 31)],
+    &[(6, 3), (7, 6), (8, 9), (9, 11), (10, 13), (11, 15), (10, 19), (13, 19), (17, 19), (18, 22), (17, 25), (16, 27), (15, 29), (13, 31), (14, 34), (14, 37), (16, 40), (18, 39), (20, 41), (22, 41), (23, 43), (25, 46), (26, 46), (27, 44), (30, 42), (31, 41), (33, 38), (35, 38), (36, 37), (38, 34)],
+    &[(46, 56), (47, 51), (46, 48), (45, 43), (43, 37), (41, 34)],
+];
+
+pub static ALL: &[Campaign] = &[
+    Campaign {
     id: "wenzhou1941",
     title: "温州第一次沦陷 · 1941 年 4 月",
     desc: "日军在瑞安一带登陆，分两路北犯温州。4 月 20 日 13:00 之前攻占城区算日军胜，守过这个时刻算国军胜。",
     cols: 86,
     rows: 90,
+    turned: true,
     start_tick: at(19, 3),
     deadline: at(20, 13),
     month: 4,
     day1: 18,
     hq: [(15, 33), (71, 35)],
+    march: 0,
     // 国军 1.6：8 家 AI 打日军、ai-守城 打国军实测，按时破城约一半（见 docs/rules.md 12.4）
     attack: [1.0, 1.6],
     side_names: ["日军", "国军"],
@@ -184,10 +208,94 @@ pub static ALL: &[Campaign] = &[Campaign {
         ("老竹", 50, 19), ("半浦", 33, 20), ("沙园城", 8, 32), ("瞿溪", 65, 7), ("状元桥", 62, 59), ("寺前街", 52, 74), ("宁村所城", 51, 79),
         ("梅头所城", 31, 61), ("海安所城", 30, 54), ("桐溪", 42, 10), ("仙降", 21, 11), ("景山（莲花心）", 68, 28),
     ],
-    credit: "海拔 AWS Terrain Tiles · 江河 © OpenStreetMap 贡献者 · 海岸、城墙、公路、水田据 1944 年美军测绘局 1:25 万图 · 树林按 © ESA WorldCover 2021 推测",
+    credit: CREDIT,
     roads: &[
         &[(19, 31), (17, 39), (18, 41), (23, 44), (26, 45), (32, 44), (37, 42), (43, 40), (49, 38), (51, 42), (55, 43), (58, 42), (62, 41), (67, 39), (70, 36)],
         &[(21, 30), (26, 31), (30, 35), (32, 35), (35, 30), (37, 30), (40, 31), (43, 31), (47, 32), (51, 35), (53, 34), (57, 35), (61, 35), (63, 33), (65, 33), (67, 35), (70, 36)],
     ],
     data: include_bytes!("campaigns/wenzhou.bin"),
-}];
+},
+    Campaign {
+        id: "wenzhou1942",
+        title: "温州第二次沦陷 · 1942 年 7 月",
+        desc: "浙赣会战末尾，日军小薗江旅团夜渡瓯江，从西面打温州，陆战队在寺前街登陆策应。7 月 11 日 17:00 之前攻占城区算日军胜，守过这个时刻算国军胜。",
+        cols: 84,
+        rows: 62,
+        turned: false,
+        start_tick: hm(2, 5),
+        deadline: hm(2, 17),
+        month: 7,
+        day1: 10,
+        hq: [(18, 2), (40, 32)],
+        // 国军倍数：8 家 AI 打日军、ai-守城 打国军实测，按时破城约一半（见 docs/rules.md）
+        march: 8,
+        attack: [1.0, 4.4],
+        side_names: ["日军", "国军"],
+        groups: &[
+            Group { tick: hm(2, 5), faction: B, kind: INF, n: 4, strength: 100.0, id: "b-inf-01", name: "日军步兵第1大队", at: (18, 2), zone: 0 },
+            Group { tick: hm(2, 7), faction: B, kind: INF, n: 4, strength: 100.0, id: "b-inf-02", name: "日军步兵第2大队", at: (20, 4), zone: 0 },
+            Group { tick: hm(2, 8), faction: B, kind: INF, n: 4, strength: 100.0, id: "b-inf-03", name: "日军步兵第3大队", at: (20, 7), zone: 0 },
+            Group { tick: hm(2, 8), faction: B, kind: ART, n: 2, strength: 100.0, id: "b-art-01", name: "日军山炮兵", at: (20, 5), zone: 0 },
+            Group { tick: hm(2, 8), faction: B, kind: TRN, n: 3, strength: 100.0, id: "b-trn-01", name: "日军辎重", at: (18, 2), zone: 0 },
+            Group { tick: hm(2, 5), faction: B, kind: INF, n: 1, strength: 75.0, id: "b-inf-04", name: "日军先头队", at: (10, 19), zone: 0 },
+            Group { tick: hm(2, 8), faction: B, kind: INF, n: 1, strength: 75.0, id: "b-inf-05", name: "日军陆战队", at: (74, 54), zone: 0 },
+            // 温州城里只有师部和第 1 团第 3 营
+            Group { tick: hm(2, 5), faction: R, kind: INF, n: 2, strength: 75.0, id: "r-inf-01", name: "暂33师第1团第3营", at: (40, 32), zone: 0 },
+            Group { tick: hm(2, 5), faction: R, kind: INF, n: 2, strength: 75.0, id: "r-inf-02", name: "暂33师第1团第3营（莲花心）", at: (33, 36), zone: 0 },
+            Group { tick: hm(2, 5), faction: R, kind: INF, n: 1, strength: 75.0, id: "r-inf-03", name: "暂33师师部直属连", at: (39, 31), zone: 0 },
+            Group { tick: hm(2, 5), faction: R, kind: TRN, n: 1, strength: 100.0, id: "r-trn-01", name: "国军辎重", at: (41, 33), zone: 0 },
+            // 第 2 营挡在白塔地、郭溪，一部在寺前街
+            Group { tick: hm(2, 5), faction: R, kind: INF, n: 3, strength: 75.0, id: "r-inf-04", name: "暂33师第1团第2营", at: (21, 38), zone: 0 },
+            Group { tick: hm(2, 5), faction: R, kind: INF, n: 1, strength: 75.0, id: "r-inf-05", name: "暂33师第1团第2营（寺前街）", at: (72, 54), zone: 4 },
+            // 第 1 营留在南白象，没赶上城区的仗
+            Group { tick: hm(2, 5), faction: R, kind: INF, n: 4, strength: 75.0, id: "r-inf-06", name: "暂33师第1团第1营", at: (46, 54), zone: 4 },
+            Group { tick: hm(2, 5), faction: R, kind: ART, n: 1, strength: 100.0, id: "r-art-01", name: "海军瓯江炮台", at: (77, 56), zone: 1 },
+        ],
+        places: WEST_PLACES,
+        credit: CREDIT,
+        roads: WEST_ROADS,
+        data: WEST,
+    },
+    Campaign {
+        id: "wenzhou1944",
+        title: "温州第三次沦陷 · 1944 年 9 月",
+        desc: "日军甲支队渡过瓯江，翻天长岭东进，国军守备部队在城西沿途堵截。9 月 9 日 08:00 之前攻占城区算日军胜，守过这个时刻算国军胜。",
+        cols: 84,
+        rows: 62,
+        turned: false,
+        start_tick: hm(1, 15),
+        deadline: hm(2, 8),
+        month: 9,
+        day1: 8,
+        hq: [(10, 15), (40, 32)],
+        // 国军倍数：8 家 AI 打日军、ai-守城 打国军实测，按时破城约一半（见 docs/rules.md）
+        march: 8,
+        attack: [1.0, 1.0],
+        side_names: ["日军", "国军"],
+        groups: &[
+            Group { tick: hm(1, 15), faction: B, kind: INF, n: 4, strength: 100.0, id: "b-inf-01", name: "日军甲支队第1大队", at: (10, 19), zone: 0 },
+            Group { tick: hm(1, 15), faction: B, kind: INF, n: 4, strength: 100.0, id: "b-inf-02", name: "日军甲支队第2大队", at: (10, 16), zone: 0 },
+            Group { tick: hm(1, 15), faction: B, kind: INF, n: 2, strength: 100.0, id: "b-inf-05", name: "日军工兵队", at: (10, 13), zone: 0 },
+            Group { tick: hm(1, 15), faction: B, kind: ART, n: 2, strength: 100.0, id: "b-art-01", name: "日军炮兵", at: (10, 15), zone: 0 },
+            Group { tick: hm(1, 15), faction: B, kind: INF, n: 4, strength: 100.0, id: "b-inf-03", name: "日军甲支队第3大队", at: (20, 7), zone: 0 },
+            Group { tick: hm(1, 15), faction: B, kind: INF, n: 4, strength: 100.0, id: "b-inf-04", name: "日军甲支队第4大队", at: (20, 4), zone: 0 },
+            Group { tick: hm(1, 15), faction: B, kind: ART, n: 1, strength: 100.0, id: "b-art-02", name: "日军炮兵（沿江）", at: (20, 5), zone: 0 },
+            Group { tick: hm(1, 15), faction: B, kind: TRN, n: 4, strength: 100.0, id: "b-trn-01", name: "日军辎重", at: (9, 11), zone: 0 },
+            // 守备部队大多西调，城里空虚
+            Group { tick: hm(1, 15), faction: R, kind: INF, n: 2, strength: 75.0, id: "r-inf-01", name: "温州城防部队", at: (40, 32), zone: 0 },
+            Group { tick: hm(1, 15), faction: R, kind: TRN, n: 2, strength: 100.0, id: "r-trn-01", name: "国军辎重", at: (41, 33), zone: 0 },
+            Group { tick: hm(1, 15), faction: R, kind: INF, n: 3, strength: 75.0, id: "r-inf-02", name: "浙保四团（天长岭）", at: (16, 27), zone: 0 },
+            Group { tick: hm(1, 15), faction: R, kind: INF, n: 3, strength: 75.0, id: "r-inf-03", name: "浙保四团（瞿溪）", at: (14, 35), zone: 0 },
+            Group { tick: hm(1, 15), faction: R, kind: INF, n: 3, strength: 75.0, id: "r-inf-04", name: "浙保独立第8大队", at: (26, 17), zone: 0 },
+            Group { tick: hm(1, 15), faction: R, kind: INF, n: 3, strength: 75.0, id: "r-inf-05", name: "暂33师（渚浦岭）", at: (32, 36), zone: 0 },
+            // 暂 33 师主力驻桐岭一带，守着防区
+            Group { tick: hm(1, 15), faction: R, kind: INF, n: 4, strength: 75.0, id: "r-inf-06", name: "暂33师桐岭守备", at: (24, 49), zone: 4 },
+            // 从丽水追来的突击队，8 日夜里才到天长岭西麓
+            Group { tick: hm(1, 21), faction: R, kind: INF, n: 3, strength: 75.0, id: "r-inf-07", name: "突击总队第3突击队", at: (12, 22), zone: 4 },
+        ],
+        places: WEST_PLACES,
+        credit: CREDIT,
+        roads: WEST_ROADS,
+        data: WEST,
+    },
+];

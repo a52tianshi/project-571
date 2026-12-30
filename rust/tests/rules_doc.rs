@@ -157,3 +157,15 @@ fn campaign_section_matches_data() {
     assert!(doc.contains(&format!("伤害 ×{}", c.attack[1])) && doc.contains(&format!("第 {} 回合", c.deadline)));
     assert_eq!((c.clock(c.start_tick).as_str(), c.clock(c.deadline).as_str()), ("4月19日 03:00", "4月20日 13:00"));
 }
+
+/// 三个战役的倍数、期限回合都和规则总览对得上
+#[test]
+fn every_campaign_is_documented() {
+    let doc = include_str!("../../docs/rules.md");
+    for c in project571_rs::campaign::ALL {
+        let at = doc.find(&format!("（`{}`）", c.id)).unwrap_or_else(|| panic!("规则总览缺 {}", c.id));
+        let part = doc[at..].split("\n### ").next().unwrap();
+        assert!(part.contains(&format!("伤害 ×{:.1}", c.attack[1])), "{} 倍数", c.id);
+        assert!(part.contains(&format!("第 {} 回合", c.deadline)), "{} 期限 {}", c.id, c.deadline);
+    }
+}

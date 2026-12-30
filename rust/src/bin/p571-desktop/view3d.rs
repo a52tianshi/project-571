@@ -1227,7 +1227,10 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
     }
 
     if let Some(c) = w.campaign() {
-        landscape::draw_frame_marks(&painter, rect, c, Vec2::new(pr.r.x, -pr.u.x));
+        landscape::draw_frame_marks(&painter, rect, c, {
+            let n = landscape::north(c);
+            Vec2::new(pr.r.x * n.x + pr.r.y * n.y, -(pr.u.x * n.x + pr.u.y * n.y))
+        });
     }
     // ---- 浮窗：选中部队的属性卡片、复盘解说弹框
     overlay::draw(app, ui, rect, &w, &|a: Axial| pr.s(ground(a)).filter(|p| rect.contains(*p)));

@@ -574,6 +574,34 @@ fn ignore_unreachable(local: &mut World, me: Faction) {
     }
 }
 
+/// 战役的行军令（`Campaign::march`）：攻方没碰上敌人的部队沿路往目标城走。各家 AI 习惯先铺开战线再推进，
+/// 在一边是江、一边是山的窄路上会堵在原地；附近看得见敌人以后仍由 AI 自己打。
+fn march_on(local: &mut World, me: Faction, mut orders: Vec<Order>) -> Vec<Order> {
+    let r = local.terrain.campaign.map_or(0, |c| c.march);
+    if r == 0 || me != Faction::Blue {
+        return orders;
+    }
+    let goal = local.terrain.hq(me.enemy());
+    let foes: Vec<Axial> = local.units.iter().filter(|u| u.faction != me && u.strength > 0.0).map(|u| u.pos).collect();
+    let go: Vec<usize> = (0..local.units.len())
+        .filter(|&i| {
+            let u = &local.units[i];
+            u.faction == me && u.strength > 0.0 && is_combat(u.kind) && !local.is_routing(&u.id) && u.pos != goal && foes.iter().all(|&f| hex_distance(f, u.pos) > r)
+        })
+        .collect();
+    for i in go {
+        let (id, pos) = (local.units[i].id.clone(), local.units[i].pos);
+        orders.retain(|o| o.unit != id);
+        if local.units[i].path.last() != Some(&goal) {
+            let path = local.find_route(pos, me, goal);
+            if !path.is_empty() {
+                orders.push(Order { unit: id, path: Some(path), ..Default::default() });
+            }
+        }
+    }
+    orders
+}
+
 /// 内置流派在迷雾下的出招：看得见敌军就按流派打；一个都看不见时，全军保持横向队形向敌方大本营推进，
 /// 到达大本营所在列后再向大本营靠拢。（只是外面加的一层，流派本身的代码不变。）
 pub fn plan_doctrine(local: &mut World, me: Faction, d: Doctrine) -> Vec<Order> {
@@ -1554,6 +1582,11 @@ impl Brain {
     /// 按 `local`（指挥官在迷雾下还原的局面）为 `me` 出招。
     pub fn plan(&mut self, local: &mut World, me: Faction) -> Vec<Order> {
         ignore_unreachable(local, me);
+        let orders = self.think(local, me);
+        march_on(local, me, orders)
+    }
+
+    fn think(&mut self, local: &mut World, me: Faction) -> Vec<Order> {
         match self {
             Brain::Doctrine(d) => plan_doctrine(local, me, *d),
             Brain::Encircle(e) => e.plan(local, me),
@@ -1566,7 +1599,7 @@ impl Brain {
             Brain::AiPaotai(a) => a.plan(local, me),
             Brain::AiShoucheng(a) => a.plan(local, me),
             Brain::WithCavalry(b, corps) => {
-                let orders = b.plan(local, me);
+                let orders = b.think(local, me);
                 corps.take_over(local, me, orders)
             }
         }

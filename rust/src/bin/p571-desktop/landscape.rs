@@ -108,6 +108,11 @@ pub fn tint(t: &Terrain, a: Axial, c: Color32, own: u8, k: f32) -> Color32 {
     }
 }
 
+/// 世界坐标里哪边是北：列号从南往北数的图是 +x，其余是 −y。
+pub fn north(c: &Campaign) -> Vec2 {
+    if c.turned { Vec2::new(1.0, 0.0) } else { Vec2::new(0.0, -1.0) }
+}
+
 /// 公路：把航点之间切成小段，贴着地面走。返回一串世界坐标折线。
 pub fn roads(c: &Campaign) -> Vec<Vec<Vec2>> {
     c.roads
@@ -234,7 +239,7 @@ impl App {
     /// 新画面到了先调：记下地形；战役图转成上北下南，换回普通图时转回来。
     pub(crate) fn orient(&mut self, w: &WatchFrame) {
         set(w);
-        let north_up = w.campaign().is_some();
+        let north_up = w.campaign().is_some_and(|c| c.turned);
         if north_up != self.cam.north_up {
             self.cam.north_up = north_up;
             self.cam_yaw = if north_up { -std::f32::consts::FRAC_PI_2 } else { 0.0 };

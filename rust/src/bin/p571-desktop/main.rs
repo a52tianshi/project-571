@@ -1742,7 +1742,7 @@ impl App {
         }
 
         if let Some(c) = w.campaign() {
-            landscape::draw_frame_marks(&painter, rect, c, cam.turn(Vec2::new(1.0, 0.0)));
+            landscape::draw_frame_marks(&painter, rect, c, cam.turn(landscape::north(c)));
         }
         // ---- 浮窗：选中部队的属性卡片、复盘解说弹框
         overlay::draw(self, ui, rect, &w, &|a: Axial| {

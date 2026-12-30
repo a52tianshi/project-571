@@ -22,7 +22,7 @@ cd rust && cargo build --release
 ./target/release/p571-desktop --blue encircle --red counter --speed 100 --play   # 本机看两个 AI 对打
 ./target/release/p571-desktop --red-cmd "python3 ../bots/python/charge_bot.py"   # 红方换成你写的程序
 ./target/release/p571-desktop --solo counter                                     # 单机：你指挥一方，对手是这个 AI
-./target/release/p571-desktop --solo ai-守城 --campaign wenzhou1941               # 温州战役：你指挥日军（--view red 指挥国军）
+./target/release/p571-desktop --solo ai-守城 --campaign wenzhou1941               # 温州战役：你指挥日军（--view red 指挥国军）；另有 wenzhou1942、wenzhou1944
 ./target/release/p571-desktop --replay 文件.p571                                 # 放复盘（带解说）
 ```
 
