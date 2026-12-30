@@ -14,6 +14,7 @@ B=$PWD/target/release/p571-bot
   --blue "$B --doctrine ai-claude --name Claude" --red "$B --doctrine ai-gemini --name Gemini"
 ```
 
+- **指挥链**：双方里有带编制的 AI（目前是 `ai-指挥链`）时，`p571-match --replay` 会在旁边多存一份 `<复盘>.chain.txt`，放复盘时右侧能看到每个编队的状态和上级给它的命令。对战服务器和本机主机模式录的复盘没有这份记录。
 - **对战服务器**：每局结束自动存一份，公开下载（大厅“最近结束”里的 **下载复盘**、后台网页、`GET /replays` 列表与 `GET /replays/<文件名>`），见 [对战服务器](./server.md#复盘每局自动保存公开下载)。外部 AI 可以用脚本批量下载服务器上的对局来训练。
 
 ## 放
@@ -22,18 +23,32 @@ B=$PWD/target/release/p571-bot
 - 顶栏原来的 暂停 / 继续 / 倍速 / ⏭ +1 照常用；多出一条进度条，可拖到任意时刻，⏮ 从头。放完再点继续就从头放。
 - 视角可以切全知 / 蓝方 / 红方（复盘里有全部信息，按所选一方的视野画迷雾）。
 - 放复盘时点 **导出战报**，在复盘文件旁边重新生成战报。
+- **解说**：右侧「复盘解说」自动挑出 10～30 个关键时刻（炮战、突破、包围、补给、大本营、转折、终局），点一条跳到那一刻；播到时地图上也会弹框。
+- **指挥链面板**：点一个编队，它的部队在地图上高亮；`--chain-pick <编队名>` 启动时就选好。
+
+## 录成视频
+
+需要装 `ffmpeg`。镜头自动巡游、对准打得最密的地方，录到分出胜负后 4 秒停止：
+
+```bash
+./target/release/p571-desktop --replay 文件.p571 --speed 90 --demo --window 1512x850 \
+  --record 演示.mp4 --record-size 2560x1440 --record-until-end --record-secs 160
+```
+
+`--speed` 是每回合毫秒数，决定成片多长（1277 回合 × 90 毫秒约 2 分钟）；`--record-secs` 是时长上限，要比整局长。
 
 ## 战报（Markdown）
 
 - 对阵、地图、结果、开战与结束的战场时钟、双方战损、双方 AI 每回合平均 / 最慢计算时间。
 - 兵力变化表：每个战场小时一行（步兵连数、炮兵连数、总兵力）。
+- 「解说」一节：和客户端里的复盘解说相同。
 - 完整战报日志（按时间顺序，跨帧去重）。
 
 ## 外部程序读复盘（训练用）
 
 - 第一行 `P571REPLAY2`，第二行 JSON 文件头，之后整个是 raw deflate（zlib 的 `inflateInit2(-15)` / Python `zlib.decompress(data, -15)`）。
 - 解压后：varint 开局帧号，然后每帧 `varint 长度 + pb.ServerMsg`，用仓库里的 `proto/p571.proto` 生成解析代码；`ServerMsg.frame` 是增量，按顺序把单位增量合并进上一帧（Rust 可直接用 `project571_rs::replay::{decode, Player}`）。
-- 每帧有全部单位（位置、兵力、行军路线下一步、炮击目标、工事、是否展开）、本回合交战、新增战报，以及双方 AI 的计算时间。
+- 每帧有全部单位（位置、兵力、组织度、是否溃退、补给、行军路线下一步、炮击目标、工事、是否展开）、本回合交战、新增战报，以及双方 AI 的计算时间。
 
 ## 文件格式（`.p571`，自包含，可以直接发给别人）
 
@@ -41,7 +56,7 @@ B=$PWD/target/release/p571-bot
 
 ```
 P571REPLAY2\n
-{"protocol":2,"title":…,"blue":"Claude","red":"Gemini","result":"蓝方胜：…","ticks":1376,"frames":1378,"cols":92,"rows":64,"per_side":100,"saved":"…"}\n
+{"protocol":4,"title":…,"blue":"Claude","red":"Gemini","result":"蓝方胜：…","ticks":1376,"frames":1378,"cols":68,"rows":56,"per_side":100,"saved":"…"}\n
 deflate( varint 最近一局从第几帧开始 + 逐帧 [varint 长度 + pb.ServerMsg] )
 ```
 

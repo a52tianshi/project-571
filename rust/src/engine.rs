@@ -994,7 +994,7 @@ pub fn limit_reason(max_ticks: i32) -> String {
     }
 }
 
-/// 大本营位置：己方后方正中（与地图中心点对称）。任何一个连开进敌方大本营即获胜。
+/// 大本营位置：己方后方正中（与地图中心点对称）。战斗单位开进敌方大本营并连续守满 HQ_HOLD_TICKS 回合即获胜。
 pub fn headquarters(cols: i32, rows: i32, f: Faction) -> Axial {
     let col = REAR_MARGIN_COLS * MAP_SCALE / 2;
     match f {

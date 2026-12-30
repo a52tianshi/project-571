@@ -91,3 +91,37 @@ fn match_limit_is_seven_days_everywhere() {
     assert_eq!(project571_rs::arena::MatchConfig::default().max_ticks, MATCH_MAX_TICKS);
     assert_eq!(project571_rs::server::ServerConfig::default().max_ticks, MATCH_MAX_TICKS);
 }
+
+/// 默认开局的部署位置和文档写的一样（规则总览第 9 节、兵种与开局第 2 节）
+#[test]
+fn default_deployment_matches_docs() {
+    let w = World::new_scaled_seeded(GameMode::Ext, Doctrine::Spearhead, Doctrine::Spearhead, 100, 1, 2);
+    let span = |f: Faction, k: UnitKind| {
+        let p: Vec<(i32, i32)> = w.units.iter().filter(|u| u.faction == f && u.kind == k).map(|u| axial_to_offset(u.pos)).collect();
+        let (c, r): (Vec<i32>, Vec<i32>) = p.iter().copied().unzip();
+        (p.len(), *c.iter().min().unwrap(), *c.iter().max().unwrap(), *r.iter().min().unwrap(), *r.iter().max().unwrap())
+    };
+    assert_eq!(span(Faction::Blue, UnitKind::Infantry), (80, 13, 16, 18, 37));
+    assert_eq!(span(Faction::Red, UnitKind::Infantry), (80, 51, 54, 18, 37));
+    assert_eq!(span(Faction::Blue, UnitKind::Artillery), (20, 12, 12, 18, 37));
+    assert_eq!(span(Faction::Red, UnitKind::Artillery), (20, 55, 55, 18, 37));
+    assert_eq!(span(Faction::Blue, UnitKind::Cavalry).0, 4);
+    assert_eq!(span(Faction::Blue, UnitKind::Transport).0, 15);
+    for (doc, words) in [
+        (include_str!("../../docs/rules.md"), ["前沿之间空 34 列", "南北各留 18 行", "(6,28)", "(61,27)"]),
+        (include_str!("../../docs/units-and-templates.md"), ["第 13 ~ 16 列", "第 51 ~ 54 列", "(6, 28)", "(61, 27)"]),
+    ] {
+        for x in words {
+            assert!(doc.contains(x), "文档里找不到「{x}」");
+        }
+    }
+}
+
+/// 规则总览第 10 节列全了自带 AI
+#[test]
+fn every_builtin_ai_is_listed() {
+    let doc = include_str!("../../docs/rules.md");
+    for (id, _) in project571_rs::arena::all_builtin_ais() {
+        assert!(doc.contains(&format!("| `{id}` |")), "规则总览缺 {id}");
+    }
+}

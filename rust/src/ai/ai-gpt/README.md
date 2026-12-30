@@ -34,7 +34,7 @@ cargo build --release --example lab_tournament
 ./target/release/examples/lab_tournament --games 4 --max-ticks 3000 --players ai-指挥链,ai-gpt,ai-hermes,ai-gemini,ai-claude,spearhead,ai-炮台
 ```
 
-加上 `--focus ai-gpt` 可只复跑与 ai-gpt 有关的对局。完整积分榜、试验记录和测试结果见 [LAB_REPORT.md](../../../../LAB_REPORT.md)。
+加上 `--focus ai-gpt` 可只复跑与 ai-gpt 有关的对局。完整积分榜、试验记录和测试结果见 当时的实验报告 LAB_REPORT.md（没有收进仓库）。
 
 ## 第七轮：适配新规则（2026-12-29，Hermes Agent · deepseek-v4.1-flash）
 

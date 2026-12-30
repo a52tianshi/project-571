@@ -12,7 +12,9 @@
 - **对应源码**：`rust/src/wire.rs`（编码、分帧、增量）、`rust/src/arena.rs`（对战循环）、`rust/src/bin/p571-match.rs`、`rust/src/bin/p571-bot.rs`。
 - **Python 示例**：`bots/python/p571.py` 是收发与增量合并的小工具，`bots/python/charge_bot.py` 是一个示例 AI。
 
-> 协议版本 2（2026-12-22 起）：由每行一条 JSON 改为 protobuf，并且局面只发变化。按 100 对 100、每回合 200 ms 实测，每个指挥官每秒从约 210 KB 降到约 11 KB，每个观众从约 190 KB 降到约 14 KB（`cargo run --release --example wire_size`）。
+> **当前协议版本 4**：版本 3 加了组织度 `org` 和溃退 `routing`，版本 4 加了骑兵、运输队两个兵种和补给 `supply`。
+>
+> 版本 2（2026-12-22 起）由每行一条 JSON 改为 protobuf，并且局面只发变化。当时按 100 对 100、每回合 200 ms 实测，每个指挥官每秒从约 210 KB 降到约 11 KB，每个观众从约 190 KB 降到约 14 KB（`cargo run --release --example wire_size`）。
 
 ---
 
@@ -42,7 +44,8 @@ P571_ADDR=157.10.162.210:5710 python3 ../bots/python/charge_bot.py --vs encircle
 - `--max-ticks`：默认 2688（7 天）；
 - `--tick-ms`：每回合间隔（默认 100）；
 - `--seed A,B`：固定开局随机种子；
-- `--blue` / `--red`：自动启动的指挥官命令。
+- `--blue` / `--red`：自动启动的指挥官命令；
+- `--replay 文件.p571`：录复盘并生成战报，见 [复盘与战报](./replay.md)。
 
 用 `--blue` / `--red` 启动的进程会拿到环境变量：
 - `P571_ADDR`：要连的地址，如 `127.0.0.1:58425`；
@@ -99,9 +102,9 @@ P571_ADDR=157.10.162.210:5710 python3 ../bots/python/charge_bot.py --vs encircle
 
 ### Welcome（本体 → 指挥官）
 
-内容：`protocol`（当前为 4）、`side`、`opponent`、`cols`、`rows`、`units_per_side`，以及规则参数 `rules`：
-- `hex_move_cost`：走一格的行军点数；
-- `infantry` / `artillery`：兵种模板，包括兵力上限、攻、防、射程、速度；
+内容：`protocol`（当前为 4）、`side`、`opponent`、`cols`、`rows`、`units_per_side`（档位 = 步兵 + 炮兵连数，骑兵和运输队另算），以及规则参数 `rules`：
+- `hex_move_cost`：走一格的行军点数（一回合最多走 2 格）；
+- `infantry` / `artillery` / `cavalry` / `transport`：兵种模板，包括兵力上限、攻、防、射程、速度、补给上限 `max_supply`（运输队是满兵力时的载重，实际按兵力比例减少）；
 - `max_ticks`、`tick_ms`；
 - `vision_range`：战争迷雾的视野半径（格）；
 - `hq_blue` / `hq_red`：双方大本营位置（公开）；
@@ -117,7 +120,6 @@ P571_ADDR=157.10.162.210:5710 python3 ../bots/python/charge_bot.py --vs encircle
 - `org`：组织度（步兵上限 20、炮兵 10）。**满组织度时不发这个字段**，所以第一次出现时没带 `org` = 满值（按兵种）。`routing`：组织度归零、溃退中，由引擎接管撤退，给它下的命令会被拒收（理由「溃退中，不听指挥」）。规则见 [规则总览 4.5 节](./rules.md#45-组织度参考钢铁雄心)。
 - `kind`：`INFANTRY` / `ARTILLERY` / `CAVALRY`（骑兵，属性同步兵、每回合 1 格）/ `TRANSPORT`（运输队，引擎自动调度，给它下的命令会被拒收，理由「运输队由引擎调度」）。
 - `supply`：补给（运输队是车上的货）。**满补给时不发**，第一次出现没带 = 满（按兵种）。敌军只有离我方任一单位 **2 格以内**（侦察距离）才带真实补给，更远的发 `-1` = 看不到。规则见 [规则总览 4.6 节](./rules.md#46-补给与运输队)。
-- 规则参数 `rules` 里另有 `cavalry`、`transport` 两个兵种模板；每个模板多了 `max_supply`（补给上限）。
 - 路线有两种更新方式：`path` 给出新路线；`path_pop = k` 表示沿原路线走掉了开头 k 格。
 - `clear_bombard` 表示炮击目标被清除。
 - `removed` 列出离开视野或被消灭的单位。
@@ -142,7 +144,7 @@ P571_ADDR=157.10.162.210:5710 python3 ../bots/python/charge_bot.py --vs encircle
 | `bombard` | 炮击某格 | 不是炮兵；距离不在 `2..=射程` 内；目标格没有敌军 |
 | `hold` | 原地固守：清空路线与炮击目标 | — |
 
-只能指挥己方存活部队，否则被拒。被拒不影响同一批里的其他命令。
+只能指挥己方存活的步兵、炮兵、骑兵；溃退中的连和运输队由引擎接管，给它们下的命令也会被拒。被拒不影响同一批里的其他命令。
 
 ### End（本体 → 指挥官）
 
