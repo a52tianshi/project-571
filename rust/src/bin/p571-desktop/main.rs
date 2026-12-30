@@ -1167,7 +1167,7 @@ impl App {
             ui.heading(format!("{}（开战 {}）  ·  {}", w.say(&battle_clock(w.tick)), w.elapsed(), w.title.trim_start_matches("571号")));
             ui.colored_label(if at_night(&w) { Color32::from_rgb(150, 175, 235) } else { YELLOW }, daylight(&w));
             if let Some(c) = w.campaign().filter(|_| w.winner.is_none()) {
-                ui.colored_label(SELECT, format!("离历史上的失守时刻 {} 还有 {}", c.clock(c.deadline), battle_elapsed(c.deadline - w.tick)));
+                ui.colored_label(SELECT, format!("离历史上的结束时刻 {} 还有 {}", c.clock(c.deadline), battle_elapsed(c.deadline - w.tick)));
             }
             // 对战服务器比赛中只收到一方视野内的敌军：敌方数字只是“看得见的”
             let fog_side = if self.room.is_some() && self.lobby.room(self.room.as_deref().unwrap_or("")).is_some_and(|r| r.state == "playing") { self.link.as_ref().map(|l| l.side) } else { None };
@@ -1783,10 +1783,11 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        flag::set_war(self.frame.as_ref().is_some_and(|w| w.campaign().is_some()));
+        flag::set_war(self.frame.as_ref().and_then(|w| w.campaign()));
         if let Some((path, after)) = self.screenshot.clone() {
             if self.started_at.elapsed().as_secs_f32() >= after {
                 self.screenshot = None;
+                eprintln!("[p571-desktop] 画面 {:.0} 帧/秒（{:.1} ms/帧）", 1000.0 / self.frame_ms.max(0.1), self.frame_ms);
                 ui.ctx().request_screenshot(move |img| {
                     let [w, h] = img.resolution();
                     let mut rgba = Vec::with_capacity(w * h * 4);

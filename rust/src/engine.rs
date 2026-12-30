@@ -924,6 +924,9 @@ pub struct World {
     pub red_destroyed: i32,
     /// 双方各自已连续占住敌方大本营多少回合（蓝, 红）；守满 HQ_HOLD_TICKS 才算攻占。
     pub hq_hold: [i32; 2],
+    /// 围歼对解围的战役：援军断了联系多少回合、会师后保持了多少回合。
+    pub cut: i32,
+    pub linked: i32,
     pub started_at: String,
     pub tiles: Vec<Tile>,
     pub units: Vec<Unit>,
@@ -1201,6 +1204,8 @@ impl World {
             blue_lost: 0,
             red_destroyed: 0,
             hq_hold: [0, 0],
+            cut: 0,
+            linked: 0,
             started_at: now_rfc3339(),
             tiles,
             units: Vec::with_capacity((lay.per_side * 2) as usize),
@@ -1779,6 +1784,8 @@ impl World {
             blue_lost: 0,
             red_destroyed: 0,
             hq_hold: [0, 0],
+            cut: 0,
+            linked: 0,
             started_at: String::new(),
             tiles,
             units,
@@ -1871,11 +1878,12 @@ impl World {
         for t in &mut w.tiles {
             t.controller = Faction::Red;
         }
+        let city = c.goal == crate::campaign::Goal::City;
         for i in 0..w.units.len() {
             if w.units[i].faction == Faction::Blue {
                 let k = grid_cell(w.units[i].pos, c.cols, c.rows) as usize;
                 w.tiles[k].controller = Faction::Blue;
-            } else if is_combat(w.units[i].kind) {
+            } else if city && is_combat(w.units[i].kind) {
                 // 开战时已经在位的守军早就挖好了环形阵地；后来赶到的没有
                 let k = grid_cell(w.units[i].pos, c.cols, c.rows) as usize;
                 w.tiles[k].dug = [ENTRENCH_MAX; 6];
@@ -2537,7 +2545,8 @@ impl World {
                 continue;
             }
             let t = &mut self.tiles[ti];
-            t.dug[d] = (t.dug[d] + 1).min(ENTRENCH_MAX);
+            let most = if self.terrain.ground(t.pos) == crate::campaign::ROCK { ENTRENCH_MAX / 2 } else { ENTRENCH_MAX };
+            t.dug[d] = (t.dug[d] + 1).min(most.max(t.dug[d]));
         }
         self.refresh_unit_entrench();
     }
@@ -3268,9 +3277,54 @@ impl World {
         self.pending = rest;
         if let (Some((_, u)), Some(c)) = (due.first(), self.terrain.campaign) {
             let near = c.places.iter().min_by_key(|p| hex_distance(offset_to_axial(p.1, p.2), u.pos)).map_or("", |p| p.0);
-            self.add_log(format!("【登陆】{} {} 个连在{near}上岸", c.side_name(u.faction), due.len()));
+            let (what, how) = if c.goal == crate::campaign::Goal::City { ("登陆", "上岸") } else { ("增援", "附近进入战场") };
+            self.add_log(format!("【{what}】{} {} 个连在{near}{how}", c.side_name(u.faction), due.len()));
         }
         self.units.extend(due.into_iter().map(|(_, u)| u));
+    }
+
+    /// 有几个援军的连已经和被围部队挨上：`LINK` 格内有至少 `LINK_UNITS` 个被围的连。
+    pub fn relief_near(&self, target: &str) -> usize {
+        use crate::campaign::{LINK, LINK_UNITS};
+        let blue = |inside: bool| self.units.iter().filter(move |u| u.faction == Faction::Blue && u.strength > 0.0 && is_combat(u.kind) && u.id.starts_with(target) == inside);
+        let ring: Vec<Axial> = blue(true).map(|u| u.pos).collect();
+        blue(false).filter(|u| ring.iter().filter(|&&p| hex_distance(p, u.pos) <= LINK).count() >= LINK_UNITS).count()
+    }
+
+    /// 围歼对解围的胜负。
+    fn check_encircle(&mut self, c: &'static crate::campaign::Campaign, target: &str, left: f64, hold: i32) {
+        let alive: f64 = self.units.iter().filter(|u| u.id.starts_with(target) && is_combat(u.kind)).map(|u| u.strength.max(0.0)).sum();
+        let share = alive / c.muster(target);
+        if self.relief_near(target) >= crate::campaign::LINK_UNITS {
+            if self.cut >= crate::campaign::CUT_TICKS {
+                if self.linked == 0 {
+                    self.add_log(format!("【会师】援军打到被围部队身边，再保持 {} 就解围！", battle_elapsed(hold)));
+                }
+                self.linked += 1;
+            } else {
+                self.cut = 0;
+            }
+        } else {
+            self.cut += 1;
+            self.linked = 0;
+            if self.cut == crate::campaign::CUT_TICKS {
+                self.add_log("【合围】被围部队和援军断了联系已满 6 小时".to_string());
+            }
+        }
+        let (b, r) = (c.side_name(Faction::Blue), c.side_name(Faction::Red));
+        let now = c.clock(self.tick);
+        let (w, why) = if share <= left {
+            (Faction::Red, format!("{r}在 {now} 吃掉了被围部队，比历史早 {}，{r}胜！", battle_elapsed((c.deadline - self.tick).max(0))))
+        } else if self.linked >= hold {
+            (Faction::Blue, format!("{b}援军在 {now} 打通包围圈会师，{b}胜！"))
+        } else if self.tick >= c.deadline {
+            (Faction::Blue, format!("被围部队撑过了历史上的覆没时刻（{}），还剩 {:.0}% 兵力，{b}胜！", c.clock(c.deadline), share * 100.0))
+        } else {
+            return;
+        };
+        self.winner = Some(w);
+        self.win_reason = why.clone();
+        self.add_log(why);
     }
 
     /// 战役的胜负：目标城区里没有守军、且进攻方占住中心格 = 蓝胜；守过期限 = 红胜。
@@ -3298,7 +3352,10 @@ impl World {
 
     fn check_victory(&mut self) {
         if let Some(c) = self.terrain.campaign {
-            return self.check_campaign(c);
+            return match c.goal {
+                crate::campaign::Goal::City => self.check_campaign(c),
+                crate::campaign::Goal::Encircle { target, left, hold } => self.check_encircle(c, target, left, hold),
+            };
         }
         // 攻占大本营：有部队站在敌方大本营上（守军被清空后才能开进去），并连续守满 HQ_HOLD_TICKS 回合
         let hq_b = self.terrain.hq(Faction::Blue);

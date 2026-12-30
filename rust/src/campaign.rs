@@ -14,10 +14,12 @@ pub const TOWN: u8 = 3;
 pub const PADDY: u8 = 4;
 pub const SCRUB: u8 = 5;
 pub const WOOD: u8 = 6;
+/// 裸岩：挖不深，工事最多一半。
+pub const ROCK: u8 = 7;
 
 /// 地面叫什么（界面用）。
 pub fn ground_name(g: u8) -> &'static str {
-    ["旱地", "水面", "城区", "城镇", "水田", "灌丛疏林", "密林"].get(g as usize).copied().unwrap_or("旱地")
+    ["旱地", "水面", "城区", "城镇", "水田", "灌丛疏林", "密林", "裸岩"].get(g as usize).copied().unwrap_or("旱地")
 }
 
 /// 一批部队：到 `tick` 时出现在 `at`（列、行）附近，每格一个牌子。兵力 100 = 150 人。
@@ -34,7 +36,18 @@ pub struct Group {
     pub zone: i32,
 }
 
+/// 怎么分胜负。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Goal {
+    /// 蓝方到期前攻占红方城区算蓝胜，守过期限算红胜。
+    City,
+    /// 围歼对解围：蓝方编号以 `target` 开头的部队被围。到期前战斗兵力只剩开战时的 `left` 倍以下算红胜；
+    /// 撑过期限，或者被切断过以后又和援军会师（见 `World::relief_near`）并保持 `hold` 回合，算蓝胜。
+    Encircle { target: &'static str, left: f64, hold: i32 },
+}
+
 pub struct Campaign {
+    pub goal: Goal,
     pub id: &'static str,
     pub title: &'static str,
     pub desc: &'static str,
@@ -70,7 +83,18 @@ impl std::fmt::Debug for Campaign {
     }
 }
 
+/// 会师：援军的连 `LINK` 格内有至少 `LINK_UNITS` 个被围部队的连才算数，这样的援军也要有 `LINK_UNITS` 个。
+pub const LINK: i32 = 5;
+pub const LINK_UNITS: usize = 5;
+/// 援军断了这么多回合（6 小时）才算被切断过；之前挨着友军不算会师。
+pub const CUT_TICKS: i32 = 96;
+
 impl Campaign {
+    /// 开战时一批部队的满编兵力之和（只算战斗单位）。
+    pub fn muster(&self, prefix: &str) -> f64 {
+        self.groups.iter().filter(|g| g.id.starts_with(prefix) && crate::engine::is_combat(g.kind)).map(|g| g.n as f64 * g.strength.min(crate::engine::tpl(g.kind).max_strength)).sum()
+    }
+
     pub fn heights(&self) -> &'static [u8] {
         &self.data[..(self.cols * self.rows) as usize]
     }
@@ -82,7 +106,7 @@ impl Campaign {
     /// 本战役的地形（整个进程共用一份，视线表只算一次）。
     pub fn terrain(&'static self) -> Arc<Terrain> {
         static T: [OnceLock<Arc<Terrain>>; 8] = [const { OnceLock::new() }; 8];
-        let k = ALL.iter().position(|c| c.id == self.id).unwrap();
+        let k = ALL.iter().chain(DRAFT).position(|c| c.id == self.id).unwrap();
         T[k].get_or_init(|| Terrain::build(self.cols, self.rows, self.heights().to_vec(), self.ground().to_vec(), Some(self))).clone()
     }
 
@@ -127,8 +151,11 @@ impl Campaign {
 }
 
 pub fn by_id(id: &str) -> Option<&'static Campaign> {
-    ALL.iter().find(|c| c.id == id)
+    ALL.iter().chain(DRAFT).find(|c| c.id == id)
 }
+
+#[path = "campaigns/menglianggu.rs"]
+mod menglianggu;
 
 const B: Faction = Faction::Blue;
 const R: Faction = Faction::Red;
@@ -160,6 +187,7 @@ const WEST_ROADS: &[&[(i32, i32)]] = &[
 
 pub static ALL: &[Campaign] = &[
     Campaign {
+    goal: Goal::City,
     id: "wenzhou1941",
     title: "温州第一次沦陷 · 1941 年 4 月",
     desc: "日军在瑞安一带登陆，分两路北犯温州。4 月 20 日 13:00 之前攻占城区算日军胜，守过这个时刻算国军胜。",
@@ -216,6 +244,7 @@ pub static ALL: &[Campaign] = &[
     data: include_bytes!("campaigns/wenzhou.bin"),
 },
     Campaign {
+        goal: Goal::City,
         id: "wenzhou1942",
         title: "温州第二次沦陷 · 1942 年 7 月",
         desc: "浙赣会战末尾，日军小薗江旅团夜渡瓯江，从西面打温州，陆战队在寺前街登陆策应。7 月 11 日 22:30 之前攻占城区算日军胜，守过这个时刻算国军胜。",
@@ -266,6 +295,7 @@ pub static ALL: &[Campaign] = &[
         data: WEST,
     },
     Campaign {
+        goal: Goal::City,
         id: "wenzhou1944",
         title: "温州第三次沦陷 · 1944 年 9 月",
         desc: "日军甲支队渡过瓯江，翻天长岭东进，国军守备部队在城西沿途堵截。9 月 9 日 08:00 之前攻占城区算日军胜，守过这个时刻算国军胜。",
@@ -324,3 +354,27 @@ pub static ALL: &[Campaign] = &[
         data: WEST,
     },
 ];
+
+/// 还没做完的战役：命令行能开（`--campaign`），不进大厅和文档。
+pub static DRAFT: &[Campaign] = &[Campaign {
+    goal: Goal::Encircle { target: "b74-", left: 0.1, hold: 32 },
+    id: "menglianggu",
+    title: "孟良崮 · 1947 年 5 月",
+    desc: "解放军围歼整编 74 师。5 月 16 日 16:30 之前吃掉它算解放军胜；74 师撑过这个时刻，或者援军打进来会师，算国军胜。",
+    cols: 85,
+    rows: 94,
+    turned: false,
+    start_tick: hm(1, 19),
+    deadline: hm(4, 16) + 8,
+    month: 5,
+    day1: 13,
+    hq: [(44, 67), (48, 5)],
+    march: 0,
+    attack: [1.0, 1.0],
+    side_names: ["国军", "解放军"],
+    groups: menglianggu::GROUPS,
+    places: menglianggu::PLACES,
+    credit: "海拔 AWS Terrain Tiles · 地名 © OpenStreetMap 贡献者 · 部队位置和部分人数为推测",
+    roads: &[],
+    data: menglianggu::DATA,
+}];

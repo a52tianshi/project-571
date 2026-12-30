@@ -260,7 +260,7 @@ impl App {
             }
         });
         if let Some(c) = w.campaign().filter(|_| w.winner.is_none()) {
-            ui.colored_label(SELECT, format!("离历史上的失守时刻 {} 还有 {}", c.clock(c.deadline), battle_elapsed(c.deadline - w.tick)));
+            ui.colored_label(SELECT, format!("离历史上的结束时刻 {} 还有 {}", c.clock(c.deadline), battle_elapsed(c.deadline - w.tick)));
         }
         if let Some(f) = w.winner {
             let win = f == side;

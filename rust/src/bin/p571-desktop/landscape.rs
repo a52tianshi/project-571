@@ -2,7 +2,7 @@
 //! 平地图没有这些，照旧画。
 
 use super::*;
-use project571_rs::campaign::{CITY, Campaign, PADDY, SCRUB, TOWN, WATER, WOOD};
+use project571_rs::campaign::{CITY, Campaign, PADDY, ROCK, SCRUB, TOWN, WATER, WOOD};
 use project571_rs::terrain::Terrain;
 use std::cell::RefCell;
 
@@ -82,6 +82,7 @@ pub fn color(t: &Terrain, a: Axial) -> Color32 {
             match g {
                 WOOD => blend(Color32::from_rgb(38, 84, 46), c, 0.12),
                 SCRUB => blend(Color32::from_rgb(124, 140, 66), c, 0.3),
+                ROCK => blend(Color32::from_rgb(150, 146, 138), c, 0.35),
                 _ => c,
             }
         }
@@ -205,6 +206,7 @@ pub fn describe(t: &Terrain, a: Axial) -> Option<String> {
         fx.push(format!("里面挨打 ×{}", t.cover(a)));
     }
     match g {
+        ROCK => fx.push("石头山，工事最多挖一半".to_string()),
         WOOD => fx.push(format!("{WOOD_HIDE} 格内才被发现，挡视线")),
         SCRUB => fx.push(format!("{SCRUB_HIDE} 格内才被发现")),
         _ => {}
