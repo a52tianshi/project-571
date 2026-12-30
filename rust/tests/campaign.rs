@@ -30,17 +30,17 @@ fn clock_and_deadline_match_history() {
 fn order_of_battle_and_landings() {
     let mut w = war();
     let n = |w: &World, f: Faction, k: UnitKind| w.units.iter().filter(|u| u.faction == f && u.kind == k).count();
-    assert_eq!((n(&w, Faction::Blue, UnitKind::Infantry), n(&w, Faction::Blue, UnitKind::Artillery), n(&w, Faction::Red, UnitKind::Infantry)), (7, 2, 6));
+    assert_eq!((n(&w, Faction::Blue, UnitKind::Infantry), n(&w, Faction::Blue, UnitKind::Artillery), n(&w, Faction::Red, UnitKind::Infantry)), (8, 2, 34));
     for u in &w.units {
         assert_ne!(w.terrain.ground(u.pos), WATER, "{} 掉进水里", u.name);
     }
     for _ in 0..31 {
         w.advance();
     }
-    assert_eq!(n(&w, Faction::Blue, UnitKind::Infantry), 7, "05:00 之前西路没到");
+    assert_eq!(n(&w, Faction::Blue, UnitKind::Infantry), 8, "05:00 之前西路没到");
     w.advance();
     assert_eq!(wz().clock(w.tick), "4月19日 05:00");
-    assert_eq!(n(&w, Faction::Blue, UnitKind::Infantry), 11);
+    assert_eq!(n(&w, Faction::Blue, UnitKind::Infantry), 12);
     assert!(w.pending.is_empty());
 }
 
@@ -72,6 +72,7 @@ fn city_houses_cut_damage() {
         let mut atk = w.units.iter().find(|u| u.id == "b-inf-101").unwrap().clone();
         let mut def = w.units.iter().find(|u| u.id == "r-inf-101").unwrap().clone();
         def.pos = at;
+        def.strength = 100.0;
         atk.pos = at.neighbors()[0];
         assert_eq!(w.terrain.height(atk.pos), w.terrain.height(def.pos));
         w.units = vec![atk, def];
@@ -139,4 +140,76 @@ fn commanders_and_watchers_get_the_same_map() {
 fn texts_use_the_campaign_wording() {
     let c = project571_rs::campaign::by_id("wenzhou1941").unwrap();
     assert_eq!(c.local("[第2天 03:00] 【红方投降】第1营 被蓝方围住"), "[4月19日 03:00] 【国军投降】第1营 被日军围住");
+}
+
+/// 两条公路全程不踩水田树林；步兵从登陆点到温州会顺着公路走
+#[test]
+fn roads_run_dry_through_the_paddies() {
+    use project571_rs::campaign::PADDY;
+    let mut w = war();
+    let t = w.terrain.clone();
+    let n = t.ground_map().iter().filter(|&&g| g == PADDY).count();
+    assert!(n > 2000, "水田 {n} 格");
+    let path = w.find_route(cell(17, 39), Faction::Blue, t.hq(Faction::Red));
+    let wet = path.iter().filter(|&&p| t.ground(p) == PADDY).count();
+    assert!(wet * 5 < path.len(), "{} 格里有 {wet} 格是水田", path.len());
+}
+
+/// 日军约 2000 人、国军约 4000 人（兵力 100 = 150 人），温州城防不足千人
+#[test]
+fn headcount_matches_the_sources() {
+    let men = |f: Faction, near: Option<Axial>| {
+        let sum: f64 = wz().groups.iter().filter(|g| g.faction == f && is_combat(g.kind))
+            .filter(|g| near.is_none_or(|p| hex_distance(p, cell(g.at.0, g.at.1)) <= 8 && g.zone == 0))
+            // 炮兵满编也按 100 人一个连算
+            .map(|g| g.n as f64 * if g.kind == UnitKind::Artillery { 100.0 } else { g.strength * 1.5 }).sum();
+        sum
+    };
+    assert_eq!(men(Faction::Blue, None), 2000.0);
+    let red = men(Faction::Red, None);
+    assert!((3800.0..=4200.0).contains(&red), "国军 {red}");
+    let city = men(Faction::Red, Some(cell(71, 35)));
+    assert!((600.0..1000.0).contains(&city), "城防 {city}");
+}
+
+#[test]
+fn garrisons_stay_in_their_zone_and_live_off_local_stores() {
+    let mut w = war();
+    let u = w.units.iter().find(|u| u.id == "r-inf-0701").unwrap().clone();
+    let (c, r) = w.zone_of(&u).expect("寺前街守备有防区");
+    let city = w.terrain.hq(Faction::Red);
+    let path = w.find_route(u.pos, Faction::Red, city);
+    let no = w.apply_orders(Faction::Red, &[Order { unit: u.id.clone(), path: Some(path), ..Default::default() }]);
+    assert!(no.iter().any(|m| m.contains("防区")), "{no:?}");
+    for _ in 0..100 {
+        w.advance();
+    }
+    let u = w.units.iter().find(|x| x.id == u.id).unwrap();
+    assert!(hex_distance(u.pos, c) <= r && u.pos != c, "在防区里能动，出不去");
+    assert_eq!(u.supply, INFANTRY.max_supply);
+    let free = w.units.iter().find(|u| u.id == "r-inf-0101" || u.id == "r-inf-101").unwrap();
+    assert!(w.zone_of(free).is_none());
+}
+
+#[test]
+fn rivers_split_the_land() {
+    let t = wz().terrain();
+    let city = t.hq(Faction::Red);
+    for (name, c, r, ok) in [("东山村", 15, 33, true), ("半浦", 33, 20, true), ("沙园城", 8, 32, false), ("瓯江北岸", 78, 35, false)] {
+        assert_eq!(t.connected(cell(c, r), city), ok, "{name}");
+    }
+}
+
+/// 日军 AI 不会隔着飞云江和南岸守军对峙一整天
+#[test]
+fn attackers_do_not_stall_at_the_river() {
+    let mut w = war();
+    let mut b = project571_rs::arena::brain_by_id("recon").unwrap();
+    while w.tick < wz().start_tick + 320 && w.winner.is_none() {
+        let o = b.plan(&mut fogged_world(&w, Faction::Blue, 5), Faction::Blue);
+        w.apply_orders(Faction::Blue, &o);
+        w.advance();
+    }
+    let far = w.units.iter().filter(|u| u.faction == Faction::Blue && is_combat(u.kind)).filter(|u| axial_to_offset(u.pos).0 >= 40).count();
+    assert!(far >= 6, "20 小时后只有 {far} 个连过了塘下以北");
 }

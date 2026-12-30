@@ -559,6 +559,21 @@ pub fn fogged_world(w: &World, me: Faction, seed: u64) -> World {
     world_from_observation(&observe(w, me, Vec::new()), &w.terrain, w.per_side, seed)
 }
 
+/// 战役图上隔着江海、陆路走不到的敌军不交给 AI 当目标（不然会隔江对峙一整天）；
+/// 离我方 2 格以内、能互相直射的照样算。只用公开的地图和已经看得见的敌军。
+fn ignore_unreachable(local: &mut World, me: Faction) {
+    if local.terrain.campaign.is_none() {
+        return;
+    }
+    let mine: Vec<Axial> = local.units.iter().filter(|u| u.faction == me && u.strength > 0.0).map(|u| u.pos).collect();
+    let t = local.terrain.clone();
+    let n = local.units.len();
+    local.units.retain(|u| u.faction == me || mine.iter().any(|&p| t.connected(p, u.pos) || hex_distance(p, u.pos) <= 2));
+    if local.units.len() != n {
+        local.rebuild_occupancy();
+    }
+}
+
 /// 内置流派在迷雾下的出招：看得见敌军就按流派打；一个都看不见时，全军保持横向队形向敌方大本营推进，
 /// 到达大本营所在列后再向大本营靠拢。（只是外面加的一层，流派本身的代码不变。）
 pub fn plan_doctrine(local: &mut World, me: Faction, d: Doctrine) -> Vec<Order> {
@@ -1538,6 +1553,7 @@ pub enum Brain {
 impl Brain {
     /// 按 `local`（指挥官在迷雾下还原的局面）为 `me` 出招。
     pub fn plan(&mut self, local: &mut World, me: Faction) -> Vec<Order> {
+        ignore_unreachable(local, me);
         match self {
             Brain::Doctrine(d) => plan_doctrine(local, me, *d),
             Brain::Encircle(e) => e.plan(local, me),

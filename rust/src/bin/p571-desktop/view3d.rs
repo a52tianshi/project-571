@@ -506,7 +506,7 @@ fn relief_tiles(m: &mut Mesh, pr: &Proj, t: &project571_rs::terrain::Terrain, ct
             v3(c.x, c.y, landscape::corner_z(a, k))
         });
         let (c, r) = axial_to_offset(a);
-        let base = landscape::tint(t, a, scale(landscape::color(t, a), 0.95 + 0.1 * noise(c, r)), own, 0.32);
+        let base = landscape::tint(t, a, scale(landscape::color(t, a), 0.95 + 0.1 * noise(c, r)), own, 0.18);
         let base = light(a, base);
         let ps: Vec<Pos2> = v.iter().filter_map(|&p| pr.s(p)).collect();
         let (6, Some(pc)) = (ps.len(), pr.s(center)) else { continue };

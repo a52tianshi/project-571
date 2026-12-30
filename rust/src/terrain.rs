@@ -2,7 +2,7 @@
 //! 规则见 docs/rules.md「高度」。
 
 use crate::engine::{axial_to_offset, hex_distance, offset_to_axial, Axial, Pcg, VISION_RANGE};
-use crate::campaign::{Campaign, CITY, LAND, TOWN, WATER};
+use crate::campaign::{Campaign, CITY, LAND, PADDY, SCRUB, TOWN, WATER, WOOD};
 use crate::engine::Faction;
 use std::sync::{Arc, OnceLock};
 
@@ -21,6 +21,18 @@ pub const UPHILL_PENALTY: f64 = 0.03;
 pub const UPHILL_PENALTY_MAX: f64 = 0.30;
 /// 打城区里的部队（近战、直射、炮击），伤害乘这个数。
 pub const CITY_COVER: f64 = 0.7;
+/// 走进水田、灌丛疏林、密林，各多要多少行军进度。
+pub const PADDY_COST: i32 = 3;
+pub const SCRUB_COST: i32 = 1;
+pub const WOOD_COST: i32 = 3;
+/// 打灌丛疏林、密林里的部队，伤害乘这个数。
+pub const SCRUB_COVER: f64 = 0.9;
+pub const WOOD_COVER: f64 = 0.8;
+/// 灌丛疏林、密林里的部队，最远几格才被发现。
+pub const SCRUB_HIDE: i32 = 6;
+pub const WOOD_HIDE: i32 = 4;
+/// 密林有几档高（20 米），会挡住后面；视线两头的树不算。
+pub const WOOD_TALL: u8 = 2;
 /// 走路用的高度表里水面的高度：和任何陆地都差出陡崖，所以走不进去。
 const WALL: u8 = 255;
 
@@ -66,6 +78,17 @@ fn rays() -> &'static Rays {
     })
 }
 
+/// 走进这种地面多要的行军进度。
+#[inline]
+pub fn rough(g: u8) -> i32 {
+    match g {
+        PADDY => PADDY_COST,
+        SCRUB => SCRUB_COST,
+        WOOD => WOOD_COST,
+        _ => 0,
+    }
+}
+
 fn round(q: f64, r: f64) -> Axial {
     let s = -q - r;
     let (mut rq, mut rr, rs) = (q.round(), r.round(), s.round());
@@ -89,6 +112,8 @@ pub struct Terrain {
     ground: Vec<u8>,
     /// 走路用的高度表：同 `h`，水面是一堵墙。
     walk: Vec<u8>,
+    /// 每格属于哪一片走得通的陆地（同片互相走得到）；平地图为空。
+    land: Vec<u16>,
     pub campaign: Option<&'static Campaign>,
 }
 
@@ -106,7 +131,7 @@ impl std::fmt::Debug for Terrain {
 
 impl Terrain {
     pub fn flat(cols: i32, rows: i32) -> Arc<Terrain> {
-        Arc::new(Terrain { cols, rows, h: Vec::new(), vis: Vec::new(), ground: Vec::new(), walk: Vec::new(), campaign: None })
+        Arc::new(Terrain { cols, rows, h: Vec::new(), vis: Vec::new(), ground: Vec::new(), walk: Vec::new(), land: Vec::new(), campaign: None })
     }
 
     /// 按给定海拔建地形（全平或长度不对时当平地图）。
@@ -132,12 +157,19 @@ impl Terrain {
                 *w = WALL;
             }
         }
-        let mut t = Terrain { cols, rows, h, vis: Vec::new(), ground, walk, campaign };
+        let mut tops = h.clone();
+        for (z, &g) in tops.iter_mut().zip(&ground) {
+            if g == WOOD {
+                *z = z.saturating_add(WOOD_TALL);
+            }
+        }
+        let mut t = Terrain { cols, rows, h, vis: Vec::new(), ground, walk, land: Vec::new(), campaign };
+        t.land = t.lands();
         let mut vis = vec![[0u64; WORDS]; t.h.len()];
         for (i, v) in vis.iter_mut().enumerate() {
             let from = offset_to_axial(i as i32 % cols, i as i32 / cols);
             for (k, (d, steps)) in rays().list.iter().enumerate() {
-                if t.clear_line(i, from, *d, steps) {
+                if t.clear_line(i, from, *d, steps, &tops) {
                     v[k / 64] |= 1 << (k % 64);
                 }
             }
@@ -146,14 +178,22 @@ impl Terrain {
         Arc::new(t)
     }
 
-    fn clear_line(&self, i: usize, from: Axial, d: Axial, steps: &[[Axial; 2]]) -> bool {
+    fn clear_line(&self, i: usize, from: Axial, d: Axial, steps: &[[Axial; 2]], tops: &[u8]) -> bool {
         let Some(j) = self.cell(Axial { q: from.q + d.q, r: from.r + d.r }) else { return false };
         let n = steps.len() as i32 + 1;
+        let hide = match self.ground.get(j) {
+            Some(&WOOD) => WOOD_HIDE,
+            Some(&SCRUB) => SCRUB_HIDE,
+            _ => R,
+        };
+        if n > hide {
+            return false;
+        }
         let (ha, hb) = (self.h[i] as i32, self.h[j] as i32);
         !steps.iter().enumerate().any(|(k, pair)| {
             let line = ha * (n - 1 - k as i32) + hb * (k as i32 + 1) + SIGHT_MARGIN * n;
             // 图外的格子不挡
-            pair.iter().all(|p| self.cell(Axial { q: from.q + p.q, r: from.r + p.r }).is_some_and(|c| self.h[c] as i32 * n > line))
+            pair.iter().all(|p| self.cell(Axial { q: from.q + p.q, r: from.r + p.r }).is_some_and(|c| tops[c] as i32 * n > line))
         })
     }
 
@@ -195,10 +235,15 @@ impl Terrain {
         }
     }
 
-    /// 打 `a` 格里的部队，伤害因城区房屋打几折。
+    /// 打 `a` 格里的部队，伤害因房屋、树林打几折。
     #[inline]
     pub fn cover(&self, a: Axial) -> f64 {
-        if matches!(self.ground(a), CITY | TOWN) { CITY_COVER } else { 1.0 }
+        match self.ground(a) {
+            CITY | TOWN => CITY_COVER,
+            WOOD => WOOD_COVER,
+            SCRUB => SCRUB_COVER,
+            _ => 1.0,
+        }
     }
 
     #[inline]
@@ -213,6 +258,37 @@ impl Terrain {
         if self.h.is_empty() { 0 } else { self.cell(a).map_or(0, |c| self.h[c] as i32) }
     }
 
+    /// 按「走不过去」把地图分成一片片陆地。
+    fn lands(&self) -> Vec<u16> {
+        let mut out = vec![0u16; self.h.len()];
+        let mut id = 0;
+        for s in 0..out.len() {
+            if out[s] != 0 {
+                continue;
+            }
+            id = u16::saturating_add(id, 1);
+            out[s] = id;
+            let mut todo = vec![offset_to_axial(s as i32 % self.cols, s as i32 / self.cols)];
+            while let Some(p) = todo.pop() {
+                for nb in p.neighbors() {
+                    if let Some(c) = self.cell(nb).filter(|&c| out[c] == 0 && !self.cliff(p, nb)) {
+                        out[c] = id;
+                        todo.push(nb);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// 从 a 走不走得到 b（不管敌军）。
+    pub fn connected(&self, a: Axial, b: Axial) -> bool {
+        match (self.cell(a), self.cell(b)) {
+            (Some(x), Some(y)) => self.land.is_empty() || self.land[x] == self.land[y],
+            _ => false,
+        }
+    }
+
     /// 相邻两格之间是不是走不过去：陡崖，或者一边是水。
     #[inline]
     pub fn cliff(&self, a: Axial, b: Axial) -> bool {
@@ -223,10 +299,10 @@ impl Terrain {
         (at(a) - at(b)).abs() > CLIFF_STEPS
     }
 
-    /// 从 a 走到相邻的 b，因上坡多要的行军进度；下坡和平地为 0。
+    /// 从 a 走到相邻的 b，因上坡和 b 的地貌多要的行军进度；下坡、旱地为 0。
     #[inline]
-    pub fn climb(&self, a: Axial, b: Axial) -> i32 {
-        (self.height(b) - self.height(a)).max(0) * CLIMB_COST
+    pub fn extra_cost(&self, a: Axial, b: Axial) -> i32 {
+        (self.height(b) - self.height(a)).max(0) * CLIMB_COST + if self.ground.is_empty() { 0 } else { rough(self.ground(b)) }
     }
 
     /// 从 from 打到 to 的伤害倍数：目标更高就打折，往低处打没有加成。
@@ -234,7 +310,7 @@ impl Terrain {
         1.0 - (UPHILL_PENALTY * (self.height(to) - self.height(from)).max(0) as f64).min(UPHILL_PENALTY_MAX)
     }
 
-    /// a 在 range 格内看不看得见 b（range 最多 VISION_RANGE）。a 看得见 b，b 就看得见 a。
+    /// a 在 range 格内看不看得见 b（range 最多 VISION_RANGE）。地势上互相看得见，但藏在树林里的一方能看见别人、别人要走近才看得见它。
     #[inline]
     pub fn sees(&self, a: Axial, b: Axial, range: i32) -> bool {
         let d = hex_distance(a, b);

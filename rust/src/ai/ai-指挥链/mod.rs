@@ -244,7 +244,7 @@ struct Grid<'t> {
 
 /// 上坡折成步数：30～80 米算 1 步，90～100 米算 2 步（平地一步 = 6 点行军进度）。
 fn climb_steps(g: Grid, a: Axial, b: Axial) -> i32 {
-    (g.terrain.climb(a, b) + 3) / 6
+    (g.terrain.extra_cost(a, b) + 3) / 6
 }
 
 impl<'t> Grid<'t> {

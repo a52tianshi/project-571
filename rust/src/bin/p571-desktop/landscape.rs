@@ -2,7 +2,7 @@
 //! 平地图没有这些，照旧画。
 
 use super::*;
-use project571_rs::campaign::{Campaign, CITY, TOWN, WATER};
+use project571_rs::campaign::{CITY, Campaign, PADDY, SCRUB, TOWN, WATER, WOOD};
 use project571_rs::terrain::Terrain;
 use std::cell::RefCell;
 
@@ -63,8 +63,8 @@ fn blend(a: Color32, b: Color32, k: f32) -> Color32 {
 /// 这一格地面的颜色（没算归属、昼夜、迷雾）。
 pub fn color(t: &Terrain, a: Axial) -> Color32 {
     const RAMP: [(f32, Color32); 5] = [
-        (0.0, Color32::from_rgb(108, 124, 86)),
-        (5.0, Color32::from_rgb(126, 130, 84)),
+        (0.0, Color32::from_rgb(172, 160, 116)),
+        (5.0, Color32::from_rgb(162, 146, 102)),
         (12.0, Color32::from_rgb(142, 124, 82)),
         (22.0, Color32::from_rgb(130, 102, 74)),
         (40.0, Color32::from_rgb(112, 90, 76)),
@@ -73,24 +73,30 @@ pub fn color(t: &Terrain, a: Axial) -> Color32 {
         WATER => Color32::from_rgb(50, 92, 130),
         CITY => Color32::from_rgb(190, 150, 112),
         TOWN => Color32::from_rgb(170, 146, 116),
-        _ => {
+        PADDY => Color32::from_rgb(116, 158, 142),
+        g => {
             let h = (t.height(a) as f32).min(40.0);
             let i = (1..RAMP.len() - 1).find(|&i| h <= RAMP[i].0).unwrap_or(RAMP.len() - 1);
             let ((h0, c0), (h1, c1)) = (RAMP[i - 1], RAMP[i]);
-            blend(c0, c1, (h - h0) / (h1 - h0))
+            let c = blend(c0, c1, (h - h0) / (h1 - h0));
+            match g {
+                WOOD => blend(Color32::from_rgb(38, 84, 46), c, 0.12),
+                SCRUB => blend(Color32::from_rgb(124, 140, 66), c, 0.3),
+                _ => c,
+            }
         }
     }
 }
 
 /// 2D 的格子颜色：海拔颜色 + 西北来光的明暗 + 归属淡淡一层。
 pub fn tile2d(t: &Terrain, a: Axial, own: u8, north_up: bool) -> Color32 {
-    let c = blend(color(t, a), Color32::BLACK, 0.34);
+    let c = blend(color(t, a), Color32::BLACK, 0.2);
     // 屏幕左上方向的邻格
     let d = if north_up { (1, -1) } else { (0, -1) };
     let up = Axial { q: a.q + d.0, r: a.r + d.1 };
     let slope = if t.cell(up).is_some() && t.ground(a) != WATER { (t.height(a) - t.height(up)) as f32 } else { 0.0 };
     let c = if slope > 0.0 { blend(c, Color32::WHITE, (slope * 0.035).min(0.22)) } else { blend(c, Color32::BLACK, (-slope * 0.045).min(0.35)) };
-    tint(t, a, c, own, 0.38)
+    tint(t, a, c, own, 0.2)
 }
 
 pub fn tint(t: &Terrain, a: Axial, c: Color32, own: u8, k: f32) -> Color32 {
@@ -128,6 +134,9 @@ pub fn draw_map_marks(painter: &egui::Painter, c: &Campaign, px: f32, at: &dyn F
             painter.add(Shape::line(pts, Stroke::new((px * 0.16).clamp(1.0, 3.4), ROAD)));
         }
     }
+    if px > 9.0 {
+        plants(painter, px, at);
+    }
     for &(name, x, y) in c.places {
         let main = matches!(name, "温州城" | "瑞安县城") || c.hq.contains(&(x, y));
         if px < 4.0 && !main {
@@ -138,6 +147,67 @@ pub fn draw_map_marks(painter: &egui::Painter, c: &Campaign, px: f32, at: &dyn F
         let p = p + Vec2::new(0.0, px * 0.9);
         halo(painter, p, Align2::CENTER_TOP, name, size, if main { Color32::from_rgb(255, 240, 200) } else { Color32::from_rgb(232, 232, 222) });
     }
+}
+
+/// 放大后画上小树、灌丛和秧田线，不用只靠颜色认。
+fn plants(painter: &egui::Painter, px: f32, at: &dyn Fn(Vec2) -> Option<Pos2>) {
+    let Some(t) = LAND.with(|l| l.borrow().clone()) else { return };
+    let clip = painter.clip_rect().expand(px * 2.0);
+    let k = px * 0.2;
+    for (i, &g) in t.ground_map().iter().enumerate() {
+        if !matches!(g, PADDY | SCRUB | WOOD) {
+            continue;
+        }
+        let i = i as i32;
+        let Some(p) = at(hex_center(offset_to_axial(i % t.cols, i / t.cols))).filter(|p| clip.contains(*p)) else { continue };
+        match g {
+            WOOD => {
+                for (x, y) in [(-1.9, 0.6), (0.0, -1.3), (1.9, 0.6)] {
+                    let o = p + Vec2::new(x, y) * k;
+                    painter.add(Shape::convex_polygon(vec![o + Vec2::new(0.0, -1.5) * k, o + Vec2::new(0.9, 0.9) * k, o + Vec2::new(-0.9, 0.9) * k], Color32::from_rgba_unmultiplied(16, 48, 24, 210), Stroke::NONE));
+                }
+            }
+            SCRUB => {
+                for (x, y) in [(-1.6, 0.8), (1.3, -0.9)] {
+                    painter.circle_filled(p + Vec2::new(x, y) * k, k * 0.55, Color32::from_rgba_unmultiplied(66, 84, 30, 190));
+                }
+            }
+            _ => {
+                for y in [-1.2, 1.2] {
+                    painter.line_segment([p + Vec2::new(-1.8, y) * k, p + Vec2::new(1.8, y) * k], Stroke::new((px * 0.05).max(0.8), Color32::from_rgba_unmultiplied(206, 232, 226, 90)));
+                }
+            }
+        }
+    }
+}
+
+/// 「密林，海拔 320 米：走进去 +3，挨打 ×0.8，4 格内才被发现」；平地图返回 None。
+pub fn describe(t: &Terrain, a: Axial) -> Option<String> {
+    use project571_rs::terrain::{rough, HEIGHT_STEP_M, SCRUB_HIDE, WOOD_HIDE};
+    if t.is_flat() {
+        return None;
+    }
+    let g = t.ground(a);
+    let mut s = format!("{}，海拔 {} 米", project571_rs::campaign::ground_name(g), t.height(a) * HEIGHT_STEP_M);
+    let mut fx = Vec::new();
+    if g == WATER {
+        fx.push("走不进去".to_string());
+    }
+    if rough(g) > 0 {
+        fx.push(format!("走进去多要 {} 点", rough(g)));
+    }
+    if t.cover(a) < 1.0 {
+        fx.push(format!("里面挨打 ×{}", t.cover(a)));
+    }
+    match g {
+        WOOD => fx.push(format!("{WOOD_HIDE} 格内才被发现，挡视线")),
+        SCRUB => fx.push(format!("{SCRUB_HIDE} 格内才被发现")),
+        _ => {}
+    }
+    if !fx.is_empty() {
+        s += &format!("：{}", fx.join("，"));
+    }
+    Some(s)
 }
 
 /// 带黑边的字，压在地图上也看得清。

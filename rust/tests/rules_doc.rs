@@ -29,6 +29,14 @@ fn rules_doc_matches_constants() {
         ("UPHILL_PENALTY", terrain::UPHILL_PENALTY),
         ("UPHILL_PENALTY_MAX", terrain::UPHILL_PENALTY_MAX),
         ("CITY_COVER", terrain::CITY_COVER),
+        ("PADDY_COST", terrain::PADDY_COST as f64),
+        ("SCRUB_COST", terrain::SCRUB_COST as f64),
+        ("WOOD_COST", terrain::WOOD_COST as f64),
+        ("SCRUB_COVER", terrain::SCRUB_COVER),
+        ("WOOD_COVER", terrain::WOOD_COVER),
+        ("SCRUB_HIDE", terrain::SCRUB_HIDE as f64),
+        ("WOOD_HIDE", terrain::WOOD_HIDE as f64),
+        ("WOOD_TALL", terrain::WOOD_TALL as f64),
         ("VISION_RANGE", VISION_RANGE as f64),
         ("NIGHT_VISION_RANGE", NIGHT_VISION_RANGE as f64),
         ("NIGHT_START_HOUR", NIGHT_START_HOUR as f64),
@@ -144,8 +152,8 @@ fn campaign_section_matches_data() {
     let doc = include_str!("../../docs/rules.md");
     let c = project571_rs::campaign::by_id("wenzhou1941").unwrap();
     let n = |f: Faction, k: UnitKind| c.groups.iter().filter(|g| g.faction == f && g.kind == k).map(|g| g.n).sum::<usize>();
-    assert_eq!((n(Faction::Blue, UnitKind::Infantry), n(Faction::Blue, UnitKind::Artillery), n(Faction::Blue, UnitKind::Transport)), (11, 2, 3));
-    assert_eq!((n(Faction::Red, UnitKind::Infantry), n(Faction::Red, UnitKind::Transport)), (6, 1));
+    assert_eq!((n(Faction::Blue, UnitKind::Infantry), n(Faction::Blue, UnitKind::Artillery), n(Faction::Blue, UnitKind::Transport)), (12, 2, 3));
+    assert_eq!((n(Faction::Red, UnitKind::Infantry), n(Faction::Red, UnitKind::Transport)), (34, 2));
     assert!(doc.contains(&format!("伤害 ×{}", c.attack[1])) && doc.contains(&format!("第 {} 回合", c.deadline)));
     assert_eq!((c.clock(c.start_tick).as_str(), c.clock(c.deadline).as_str()), ("4月19日 03:00", "4月20日 13:00"));
 }

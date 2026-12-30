@@ -331,7 +331,7 @@ impl<'a> Front<'a> {
         } else {
             congestion * if gun { 5 } else { 3 }
         };
-        let climb = self.w.terrain.climb(self.board.positions[c], self.board.positions[n]) * 10 / 6;
+        let climb = self.w.terrain.extra_cost(self.board.positions[c], self.board.positions[n]) * 10 / 6;
         10 + climb + shell + threat + slow + extra
     }
 

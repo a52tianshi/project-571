@@ -50,6 +50,10 @@ impl Ai {
                 self.stand.remove(&id);
                 continue;
             }
+            if w.zone_of(&w.units[i]).is_some() {
+                hold(w, i, &mut orders);
+                continue;
+            }
             let Some(&at) = self.stand.get(&id) else {
                 garrison.push(i);
                 continue;

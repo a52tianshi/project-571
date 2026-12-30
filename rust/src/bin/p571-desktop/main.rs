@@ -1221,6 +1221,9 @@ impl App {
                     let here: Vec<&WatchUnit> = w.units.iter().filter(|u| u.pos == a && unit_shown(&mask, self.perspective, w.cols, w.rows, u)).collect();
                     let (c, r) = axial_to_offset(a);
                     ui.label(format!("格子 ({c}, {r})，驻军 {} 个连", here.len()));
+                    if let Some(s) = w.terrain.as_ref().and_then(|t| landscape::describe(t, a)) {
+                        ui.label(s);
+                    }
                     if !here.is_empty() {
                         let dep = here.iter().filter(|u| u.deployed).count();
                         if dep > 0 {

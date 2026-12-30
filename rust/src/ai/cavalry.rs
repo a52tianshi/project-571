@@ -106,7 +106,7 @@ impl Map {
                     if self.foes[n] > 0 || avoid && self.zoc[n] || self.terrain.cliff(p, nb) {
                         continue;
                     }
-                    let nd = d + 6 + 6 * i32::from(self.zoc[n]) + self.terrain.climb(p, nb);
+                    let nd = d + 6 + 6 * i32::from(self.zoc[n]) + self.terrain.extra_cost(p, nb);
                     if nd < dist[n] {
                         dist[n] = nd;
                         prev.insert(n, p);

@@ -62,8 +62,8 @@ fn climbing_costs_one_point_per_ten_metres_and_cliffs_stop_you() {
     assert_eq!(ticks_to_step(UnitKind::Infantry, 10), 6); // 16 点，每回合 3 点
     assert_eq!(ticks_to_step(UnitKind::Infantry, 11), 0);
     let t = by_col(|c| if c >= 9 { 6 } else { 0 });
-    assert_eq!(t.climb(at(8, 5), at(9, 5)), 6);
-    assert_eq!(t.climb(at(9, 5), at(8, 5)), 0, "下坡不加");
+    assert_eq!(t.extra_cost(at(8, 5), at(9, 5)), 6);
+    assert_eq!(t.extra_cost(at(9, 5), at(8, 5)), 0, "下坡不加");
 }
 
 #[test]
@@ -188,4 +188,53 @@ fn heights_reach_watchers_and_old_frames_stay_flat() {
     let (got, second) = send(Some(t.clone()));
     assert_eq!(got.as_deref(), Some(&*t), "之后的帧不重发，仍然记得");
     assert!(second + 200 < first);
+}
+
+mod vegetation {
+    use super::*;
+    use project571_rs::campaign::{LAND, PADDY, SCRUB, WOOD};
+
+    fn with(cells: &[(i32, i32, u8)]) -> std::sync::Arc<Terrain> {
+        let mut g = vec![LAND; 20 * 12];
+        for &(c, r, v) in cells {
+            g[(r * 20 + c) as usize] = v;
+        }
+        Terrain::build(20, 12, Vec::new(), g, None)
+    }
+
+    #[test]
+    fn rough_ground_costs_more_to_enter_not_to_leave() {
+        let t = with(&[(5, 5, PADDY), (6, 5, SCRUB), (7, 5, WOOD)]);
+        assert_eq!(t.extra_cost(at(4, 5), at(5, 5)), 3);
+        assert_eq!(t.extra_cost(at(5, 5), at(6, 5)), 1);
+        assert_eq!(t.extra_cost(at(6, 5), at(7, 5)), 3);
+        assert_eq!(t.extra_cost(at(7, 5), at(8, 5)), 0);
+    }
+
+    #[test]
+    fn woods_give_cover_paddies_do_not() {
+        let t = with(&[(5, 5, PADDY), (6, 5, SCRUB), (7, 5, WOOD)]);
+        assert_eq!([4, 5, 6, 7].map(|c| t.cover(at(c, 5))), [1.0, 1.0, 0.9, 0.8]);
+    }
+
+    #[test]
+    fn troops_in_woods_are_only_seen_close_up_but_see_out() {
+        let t = with(&[(8, 5, WOOD), (8, 8, SCRUB), (8, 2, PADDY)]);
+        for (row, near) in [(5, 4), (8, 6), (2, 10)] {
+            assert!(t.sees(at(8 - near.min(8), row), at(8, row), 10));
+            if near < 8 {
+                assert!(!t.sees(at(8 - near - 1, row), at(8, row), 10), "第 {row} 行");
+                assert!(t.sees(at(8, row), at(8 - near - 1, row), 10), "林子里往外看不受影响");
+            }
+            let mask = t.seen_mask([at(0, row)].into_iter(), 10);
+            assert_eq!(mask[(row * 20 + 8) as usize], t.sees(at(0, row), at(8, row), 10));
+        }
+    }
+
+    #[test]
+    fn only_dense_woods_block_the_view_behind() {
+        assert!(!with(&[(5, 5, WOOD)]).sees(at(3, 5), at(7, 5), 10));
+        assert!(with(&[(5, 5, SCRUB)]).sees(at(3, 5), at(7, 5), 10));
+        assert!(with(&[(5, 5, PADDY)]).sees(at(3, 5), at(7, 5), 10));
+    }
 }

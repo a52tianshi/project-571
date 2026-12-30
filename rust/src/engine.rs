@@ -738,7 +738,7 @@ impl PathScratch {
         self.ensure_grid(cols, rows);
         self.reset((cols * rows) as usize);
 
-        let h_at = terrain.walk_heights();
+        let (h_at, ground) = (terrain.walk_heights(), terrain.ground_map());
         let (gq, gr, gs) = (self.cq[goal_cell as usize], self.cr[goal_cell as usize], self.cs[goal_cell as usize]);
         let h = |cq: &[i32], cr: &[i32], cs: &[i32], cell: i32| -> i32 {
             let c = cell as usize;
@@ -788,6 +788,9 @@ impl PathScratch {
                         continue;
                     }
                     cost += up.max(0) * CLIMB_COST;
+                    if !ground.is_empty() {
+                        cost += crate::terrain::rough(ground[ncu]);
+                    }
                 }
                 if nc != goal_cell {
                     if enemy_cnt[ncu] > 0 {
@@ -1896,6 +1899,11 @@ impl World {
     }
 
     /// 执行外部指挥官给 `faction` 下达的命令；只能指挥本方存活部队。返回被拒绝或被截断的命令说明。
+    /// 战役里的驻防部队只能在防区内活动；被打散逃出防区的不再受限。
+    pub fn zone_of(&self, u: &Unit) -> Option<(Axial, i32)> {
+        self.terrain.campaign.and_then(|c| c.zone(&u.id)).filter(|&(c, r)| hex_distance(c, u.pos) <= r)
+    }
+
     pub fn apply_orders(&mut self, faction: Faction, orders: &[Order]) -> Vec<String> {
         self.rebuild_occupancy();
         let mut rejected = Vec::new();
@@ -1950,7 +1958,12 @@ impl World {
                     None => p,
                 };
                 let mut ok: Vec<Axial> = Vec::with_capacity(p.len());
+                let zone = self.zone_of(&self.units[i]);
                 for &step in p {
+                    if zone.is_some_and(|(c, r)| hex_distance(c, step) > r) {
+                        rejected.push(format!("{}：驻防部队，不能离开防区，已截断", o.unit));
+                        break;
+                    }
                     if hex_distance(cur, step) != 1 || self.grid_index(step) < 0 {
                         rejected.push(format!("{}：路线第 {} 步 ({},{}) 不相邻或越界，已截断", o.unit, ok.len() + 1, step.q, step.r));
                         break;
@@ -2445,6 +2458,14 @@ impl World {
                 SupplyState::Rest
             };
             u.supply = f64::max(0.0, u.supply - supply_use_per_hour(u.kind, st) * hours);
+        }
+        // 驻防部队在防区里有自己的仓库
+        if self.terrain.campaign.is_some() {
+            for i in 0..self.units.len() {
+                if self.units[i].strength > 0.0 && self.zone_of(&self.units[i]).is_some() {
+                    self.units[i].supply = tpl(self.units[i].kind).max_supply;
+                }
+            }
         }
         // 大本营是无限仓库：站在己方大本营或紧挨着的格子里，直接补满
         let hqs = [self.terrain.hq(Faction::Blue), self.terrain.hq(Faction::Red)];
@@ -3188,7 +3209,7 @@ impl World {
                 let c = grid_cell(a, self.cols, self.rows);
                 c >= 0 && zoc[foe][c as usize]
             };
-            let cost = if in_zoc(pos) && in_zoc(next) { HEX_MOVE_COST * ZOC_MOVE_MULT } else { HEX_MOVE_COST } + self.terrain.climb(pos, next);
+            let cost = if in_zoc(pos) && in_zoc(next) { HEX_MOVE_COST * ZOC_MOVE_MULT } else { HEX_MOVE_COST } + self.terrain.extra_cost(pos, next);
             let speed = self.current_speed(i);
             let u = &mut self.units[i];
             u.move_required = cost;
@@ -3219,7 +3240,7 @@ impl World {
                 u.move_progress -= u.move_required;
                 u.path.remove(0);
                 if !u.path.is_empty() {
-                    u.move_required = HEX_MOVE_COST + self.terrain.climb(next, u.path[0]);
+                    u.move_required = HEX_MOVE_COST + self.terrain.extra_cost(next, u.path[0]);
                 } else {
                     u.move_progress = 0;
                     u.move_required = 0;

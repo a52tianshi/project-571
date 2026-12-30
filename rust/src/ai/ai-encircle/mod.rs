@@ -1136,7 +1136,7 @@ impl AStar {
                 if foe_cnt[bc] > 0 && bc != gc {
                     continue;
                 }
-                let climb = self.terrain.as_ref().map_or(0, |t| t.climb(self.positions[c], self.positions[bc])) * 10 / 6;
+                let climb = self.terrain.as_ref().map_or(0, |t| t.extra_cost(self.positions[c], self.positions[bc])) * 10 / 6;
                 let ng = gcost + self.step_cost[bc] + climb;
                 if self.stamp[bc] != self.epoch || ng < self.g[bc] {
                     self.stamp[bc] = self.epoch;
