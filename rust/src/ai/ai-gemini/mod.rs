@@ -78,7 +78,7 @@ impl Board {
             let (c, r) = axial_to_offset(p);
             board
                 .neighbors
-                .push(neighbors_for(p, me).map(|n| board.cell(n)));
+                .push(neighbors_for(p, me).map(|n| board.cell(n).filter(|_| !w.terrain.cliff(p, n))));
             board.depth.push(if me == Faction::Blue {
                 c
             } else {
@@ -481,7 +481,8 @@ impl<'a> Front<'a> {
         } else {
             congestion * if gun { 6 } else { 3 }
         };
-        10 + shell + threat + zoc_slow + rifle_slow + extra
+        let climb = self.w.terrain.climb(self.board.positions[c], self.board.positions[n]) * 10 / 6;
+        10 + climb + shell + threat + zoc_slow + rifle_slow + extra
     }
 
     fn go(&mut self, i: usize, goal: usize) {
@@ -1076,15 +1077,7 @@ impl Ai {
 
         // 刷新已知 6 向工事地图（视野内格子由引擎在 `w.tiles` 传入，视野外保留记忆）
         {
-            let seen_now = crate::arena::vision_mask(
-                w.cols,
-                w.rows,
-                w.units
-                    .iter()
-                    .filter(|u| u.faction == me && u.strength > 0.0)
-                    .map(|u| u.pos),
-                w.vision(),
-            );
+            let seen_now = w.seen_by(me);
             if self.known_dug.len() != n {
                 self.known_dug = vec![[0; 6]; n];
             }
@@ -2504,6 +2497,7 @@ impl Ai {
             );
             sim.disable_variance = true;
             sim.ai_external = true;
+            sim.terrain = f.w.terrain.clone();
             for id in prev_attacking {
                 sim.attacking.insert(id.clone());
             }

@@ -63,6 +63,11 @@ fn main() {
                 let p: Vec<u64> = v.split(',').map(|x| x.trim().parse().expect("--seed A,B")).collect();
                 cfg.seed = Some((p[0], *p.get(1).unwrap_or(&571)));
             }
+            "--terrain" => {
+                assert!(v == "flat" || v == "hills", "--terrain flat 或 hills");
+                cfg.hills = v == "hills";
+                hcfg.hills = cfg.hills;
+            }
             "--replay" => cfg.replay = Some(v.into()),
             "--blue" => cmds.push(("blue".into(), v)),
             "--red" => cmds.push(("red".into(), v)),

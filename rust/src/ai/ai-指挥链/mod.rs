@@ -13,7 +13,6 @@
 
 mod chain;
 
-use crate::arena::vision_mask;
 use crate::engine::*;
 use chain::{Co, Fid, Org, Orders};
 use std::collections::HashMap;
@@ -237,14 +236,20 @@ fn eff(u: &Unit) -> f64 {
 }
 
 #[derive(Clone, Copy)]
-struct Grid {
+struct Grid<'t> {
     cols: i32,
     rows: i32,
+    terrain: &'t Terrain,
 }
 
-impl Grid {
-    fn of(w: &World) -> Grid {
-        Grid { cols: w.cols, rows: w.rows }
+/// 上坡折成步数：30～80 米算 1 步，90～100 米算 2 步（平地一步 = 6 点行军进度）。
+fn climb_steps(g: Grid, a: Axial, b: Axial) -> i32 {
+    (g.terrain.climb(a, b) + 3) / 6
+}
+
+impl<'t> Grid<'t> {
+    fn of(w: &'t World) -> Grid<'t> {
+        Grid { cols: w.cols, rows: w.rows, terrain: &w.terrain }
     }
     #[inline]
     fn cell(&self, a: Axial) -> Option<usize> {
@@ -267,9 +272,9 @@ fn build_field(g: Grid, goal: Axial, foe_cnt: &[i32], zoc: &[bool], threat: &[i3
     let mut dist = vec![i32::MAX; n];
     let Some(start) = g.cell(goal) else { return dist };
     dist[start] = 0;
-    // 进入同一格的代价与来向无关，第一次入队已得到最短距离。
-    // 边权为 1..=4，用 5 个循环桶代替堆。
-    let mut buckets: [Vec<usize>; 5] = std::array::from_fn(|_| Vec::new());
+    // 平地上进入同一格的代价与来向无关，第一次入队已得到最短距离；有坡时可能再改短，旧的出队时跳过。
+    // 边权为 1..=6，用 7 个循环桶代替堆。
+    let mut buckets: [Vec<usize>; 7] = std::array::from_fn(|_| Vec::new());
     buckets[0].push(start);
     let mut pending = 1;
     let mut distance = 0usize;
@@ -277,13 +282,20 @@ fn build_field(g: Grid, goal: Axial, foe_cnt: &[i32], zoc: &[bool], threat: &[i3
         let bucket = distance % buckets.len();
         while let Some(c) = buckets[bucket].pop() {
             pending -= 1;
-            for nb in g.pos(c).neighbors() {
+            if dist[c] != distance as i32 {
+                continue;
+            }
+            let here = g.pos(c);
+            for nb in here.neighbors() {
                 let Some(nc) = g.cell(nb) else { continue };
-                if dist[nc] != i32::MAX || foe_cnt[nc] > 0 {
+                if foe_cnt[nc] > 0 || g.terrain.cliff(nb, here) {
                     continue;
                 }
-                let step = 1 + usize::from(zoc[nc]) + 2 * usize::from(threat[nc] > 0);
+                let step = 1 + usize::from(zoc[nc]) + 2 * usize::from(threat[nc] > 0) + climb_steps(g, nb, here) as usize;
                 let next = distance + step;
+                if next as i32 >= dist[nc] {
+                    continue;
+                }
                 dist[nc] = next as i32;
                 let next_bucket = next % buckets.len();
                 buckets[next_bucket].push(nc);
@@ -320,17 +332,18 @@ fn route(g: Grid, dist: &[i32], from: Axial) -> Vec<Axial> {
     let mut guard = 0;
     while cur_d > 0 && cur_d != i32::MAX && guard < 400 {
         guard += 1;
-        let mut next: Option<(i32, Axial)> = None;
+        let mut next: Option<(i32, i32, Axial)> = None;
         for nb in g.pos(cur).neighbors() {
             if let Some(nc) = g.cell(nb) {
                 let d = dist[nc];
-                if d < cur_d && next.is_none_or(|(nd, _)| d < nd) {
-                    next = Some((d, nb));
+                let score = d.saturating_add(climb_steps(g, g.pos(cur), nb));
+                if d < cur_d && !g.terrain.cliff(g.pos(cur), nb) && next.is_none_or(|(best, _, _)| score < best) {
+                    next = Some((score, d, nb));
                 }
             }
         }
         match next {
-            Some((d, nb)) => {
+            Some((_, d, nb)) => {
                 path.push(nb);
                 cur = g.cell(nb).unwrap();
                 cur_d = d;
@@ -816,12 +829,7 @@ impl Ai {
         }
 
         // ---- 视野与敌情记忆
-        let seen = vision_mask(
-            w.cols,
-            w.rows,
-            w.units.iter().filter(|u| u.faction == me && u.strength > 0.0).map(|u| u.pos),
-            w.vision(),
-        );
+        let seen = w.seen_by(me);
         let mut visible: Vec<&str> = Vec::new();
         for u in w.units.iter().filter(|u| u.faction != me && u.strength > 0.0) {
             visible.push(u.id.as_str());
@@ -834,7 +842,7 @@ impl Ai {
         let mut zoc = vec![false; n];
         for e in w.units.iter().filter(|u| u.faction != me && u.strength > 0.0 && foot(u.kind)) {
             if e.deployed() {
-                for nb in e.pos.neighbors() {
+                for nb in e.pos.neighbors().into_iter().filter(|&nb| !w.terrain.cliff(e.pos, nb)) {
                     if let Some(c) = g.cell(nb) {
                         zoc[c] = true;
                     }

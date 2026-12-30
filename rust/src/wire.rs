@@ -292,6 +292,7 @@ struct FrameEnc {
     handles: Handles,
     units: HashMap<u32, WatchUnit>,
     strings: Option<[String; 7]>,
+    terrain: Option<std::sync::Arc<Terrain>>,
     tiles: Vec<u8>,
     trench: Vec<u64>,
     logs: Vec<String>,
@@ -347,7 +348,8 @@ impl ServerEncoder {
     pub fn encode(&mut self, m: &ServerMsg) -> Vec<u8> {
         use pb::server_msg::Msg;
         let msg = match m {
-            ServerMsg::Welcome { protocol, side: s, opponent, cols, rows, units_per_side, rules } => Msg::Welcome(pb::Welcome {
+            ServerMsg::Welcome { protocol, side: s, opponent, cols, rows, units_per_side, rules, heights } => Msg::Welcome(pb::Welcome {
+                heights: heights.clone(),
                 protocol: *protocol,
                 side: side(*s),
                 opponent: opponent.clone(),
@@ -367,6 +369,10 @@ impl ServerEncoder {
                     night_start_hour: rules.night_start_hour,
                     night_end_hour: rules.night_end_hour,
                     spotted_fire_factor: rules.spotted_fire_factor,
+                    climb_cost: rules.climb_cost,
+                    cliff_steps: rules.cliff_steps,
+                    uphill_penalty: rules.uphill_penalty,
+                    uphill_penalty_max: rules.uphill_penalty_max,
                     hq_blue: Some(hex(rules.hq_blue)),
                     hq_red: Some(hex(rules.hq_red)),
                     entrench_levels: rules.entrench_levels.clone(),
@@ -537,6 +543,14 @@ impl ServerEncoder {
             ..Default::default()
         };
         st.strings = Some(strings);
+        if let Some(t) = &f.terrain {
+            if !st.terrain.as_ref().is_some_and(|old| std::sync::Arc::ptr_eq(old, t)) {
+                if st.terrain.is_some() || !t.is_flat() {
+                    out.heights = Some(t.heights().to_vec());
+                }
+                st.terrain = Some(t.clone());
+            }
+        }
         // 单位
         let mut now: HashMap<u32, WatchUnit> = HashMap::with_capacity(f.units.len());
         for u in &f.units {
@@ -700,6 +714,7 @@ impl ServerDecoder {
                     cols: w.cols,
                     rows: w.rows,
                     units_per_side: w.units_per_side,
+                    heights: w.heights,
                     rules: Rules {
                         hex_move_cost: r.hex_move_cost,
                         infantry: template_view(&r.infantry),
@@ -713,6 +728,10 @@ impl ServerDecoder {
                         night_start_hour: r.night_start_hour,
                         night_end_hour: r.night_end_hour,
                         spotted_fire_factor: r.spotted_fire_factor,
+                        climb_cost: r.climb_cost,
+                        cliff_steps: r.cliff_steps,
+                        uphill_penalty: r.uphill_penalty,
+                        uphill_penalty_max: r.uphill_penalty_max,
                         hq_blue: axial_or(&r.hq_blue),
                         hq_red: axial_or(&r.hq_red),
                         entrench_levels: r.entrench_levels,
@@ -920,6 +939,9 @@ impl ServerDecoder {
         w.hq_blue = axial_or(&f.hq_blue);
         w.hq_red = axial_or(&f.hq_red);
         w.vision_range = f.vision_range;
+        if let Some(h) = f.heights {
+            w.terrain = Some(Terrain::new(f.cols, f.rows, h));
+        }
         w.units = self.frame_units.values().cloned().collect();
         w.events = f.events.iter().map(event_view).collect();
         // 地图归属

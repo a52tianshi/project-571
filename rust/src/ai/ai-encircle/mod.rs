@@ -206,12 +206,12 @@ impl Encircle {
         } else {
             MAX_PATH_EXPANSIONS
         };
-        self.astar.begin_turn(&g, &own_cnt, &block_cnt, path_limit);
+        self.astar.begin_turn(&w.terrain, &g, &own_cnt, &block_cnt, path_limit);
 
         // ---- 大本营与视野
         let my_hq = headquarters(w.cols, w.rows, me);
         let foe_hq = headquarters(w.cols, w.rows, me.enemy());
-        let seen = crate::arena::vision_mask(w.cols, w.rows, w.units.iter().filter(|u| u.faction == me).map(|u| u.pos), w.vision());
+        let seen = w.seen_by(me);
         let in_sight = |a: Axial| g.cell(a).is_some_and(|c| seen[c]);
         // 记忆：记下看见的；视野里确认不在了、或太久没见的忘掉
         for u in w.units.iter().filter(|u| u.faction != me && u.strength > 0.0) {
@@ -1066,6 +1066,7 @@ struct AStar {
     positions: Vec<Axial>,
     neighbors: Vec<[Option<usize>; 6]>,
     step_cost: Vec<i32>,
+    terrain: Option<std::sync::Arc<Terrain>>,
     expansion_limit: usize,
     g: Vec<i32>,
     from: Vec<i32>,
@@ -1074,7 +1075,7 @@ struct AStar {
 }
 
 impl AStar {
-    fn begin_turn(&mut self, grid: &Grid, own_cnt: &[i32], foe_cnt: &[i32], expansion_limit: usize) {
+    fn begin_turn(&mut self, terrain: &std::sync::Arc<Terrain>, grid: &Grid, own_cnt: &[i32], foe_cnt: &[i32], expansion_limit: usize) {
         self.expansion_limit = expansion_limit;
         let n = own_cnt.len();
         if self.positions.len() != n || self.cols != grid.cols {
@@ -1083,8 +1084,9 @@ impl AStar {
                 .map(|c| offset_to_axial(c % grid.cols, c / grid.cols))
                 .collect();
             self.neighbors = self.positions.iter()
-                .map(|a| a.neighbors().map(|b| grid.cell(b)))
+                .map(|a| a.neighbors().map(|b| grid.cell(b).filter(|_| !terrain.cliff(*a, b))))
                 .collect();
+            self.terrain = Some(terrain.clone());
             self.step_cost.resize(n, 0);
             self.g.resize(n, 0);
             self.from.resize(n, -1);
@@ -1134,7 +1136,8 @@ impl AStar {
                 if foe_cnt[bc] > 0 && bc != gc {
                     continue;
                 }
-                let ng = gcost + self.step_cost[bc];
+                let climb = self.terrain.as_ref().map_or(0, |t| t.climb(self.positions[c], self.positions[bc])) * 10 / 6;
+                let ng = gcost + self.step_cost[bc] + climb;
                 if self.stamp[bc] != self.epoch || ng < self.g[bc] {
                     self.stamp[bc] = self.epoch;
                     self.g[bc] = ng;

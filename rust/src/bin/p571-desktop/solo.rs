@@ -7,7 +7,7 @@
 //! - 每回合录一份全知画面，打完自动存复盘（和服务器复盘同一格式）。
 
 use super::*;
-use project571_rs::arena::{brain_by_id, fogged_world, vision_mask, EventView};
+use project571_rs::arena::{brain_by_id, fogged_world, EventView};
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 
@@ -60,7 +60,7 @@ struct SideView {
 impl SideView {
     fn observe(&mut self, full: &WatchFrame) -> WatchFrame {
         let (cols, rows) = (full.cols, full.rows);
-        let mask = vision_mask(cols, rows, full.units.iter().filter(|u| u.faction == self.side).map(|u| u.pos), full.vision_range);
+        let mask = full.seen_by(self.side);
         let seen = |a: Axial| {
             let (c, r) = axial_to_offset(a);
             c >= 0 && r >= 0 && c < cols && r < rows && mask[(r * cols + c) as usize]
@@ -149,6 +149,7 @@ fn full_frame(w: &World, names: &[String; 2], ids: &[String; 2], tick_ms: u64, p
         hq_blue: headquarters(w.cols, w.rows, Faction::Blue),
         hq_red: headquarters(w.cols, w.rows, Faction::Red),
         vision_range: w.vision(),
+        terrain: Some(w.terrain.clone()),
         ..Default::default()
     }
 }

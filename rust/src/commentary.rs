@@ -1002,6 +1002,7 @@ mod tests {
         }
         let tile_ctrl: String = (0..rows).flat_map(|_| (0..cols).map(|c| if c < cols / 2 { 'b' } else { 'r' })).collect();
         WatchFrame {
+            terrain: None,
             tick: 0,
             cols,
             rows,

@@ -253,9 +253,7 @@ impl App {
 
 /// 当前视角下的视野掩码（全知视角返回 None）。
 fn sight_mask(w: &WatchFrame, persp: Option<Faction>) -> Option<Vec<bool>> {
-    let f = persp?;
-    let range = if w.vision_range > 0 { w.vision_range } else { VISION_RANGE };
-    Some(project571_rs::arena::vision_mask(w.cols, w.rows, w.units.iter().filter(|u| u.faction == f).map(|u| u.pos), range))
+    Some(w.seen_by(persp?))
 }
 
 /// 指挥官的显示名：自带 AI 写它的原名，外部指挥官写它自报的名字。

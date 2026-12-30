@@ -202,6 +202,10 @@ message Rules {
   int32 night_start_hour = 18;              // 夜晚起止钟点（20 点到次日 6 点）；开战是第 1 天 06:00，每回合 225 秒
   int32 night_end_hour = 19;
   double spotted_fire_factor = 20;          // 炮兵自己看不见目标、靠友军报位置时的炮击伤害倍数
+  int32 climb_cost = 21;             // 上坡每升 10 米多要的行军进度
+  int32 cliff_steps = 22;            // 相邻两格差超过这么多个 10 米就是陡崖，走不过去
+  double uphill_penalty = 23;        // 往高处打，目标每高 10 米伤害减多少
+  double uphill_penalty_max = 24;    // 最多减多少
 }
 
 message Welcome {
@@ -212,6 +216,7 @@ message Welcome {
   int32 rows = 5;
   int32 units_per_side = 6;
   Rules rules = 7;
+  bytes heights = 8;  // 全图海拔（按行优先，每格 1 字节，单位 10 米）；空 = 平地图
 }
 
 // 指挥官看到的一个单位的变化。
@@ -315,6 +320,7 @@ message Frame {
   int32 vision_range = 26;
   repeated uint64 trench = 27;       // 工事有变化的格子，格式同 Observe.trench
   repeated AiClock ai = 28;          // 双方指挥官的计算时间：[蓝, 红]
+  optional bytes heights = 29;       // 全图海拔（格式同 Welcome.heights）；第一帧和换图时发，没发过 = 平地图
 }
 
 // 一方指挥官的计算时间（指挥官自报，毫秒）与命令晚到的回合数。

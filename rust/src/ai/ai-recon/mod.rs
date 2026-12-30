@@ -131,7 +131,7 @@ impl Recon {
         for u in &foes {
             self.intel.insert(u.id.clone(), Seen { pos: u.pos, tick: w.tick, strength: u.strength });
         }
-        let seen_mask = crate::arena::vision_mask(w.cols, w.rows, w.units.iter().filter(|u| u.faction == me).map(|u| u.pos), w.vision());
+        let seen_mask = w.seen_by(me);
         let visible: HashSet<&str> = foes.iter().map(|u| u.id.as_str()).collect();
         let in_sight = |a: Axial| {
             let (c, r) = axial_to_offset(a);
@@ -203,7 +203,8 @@ impl Recon {
         };
         let rest_set: HashSet<&str> = resting.iter().map(|u| u.id.as_str()).collect();
         let sub_units: Vec<Unit> = w.units.iter().filter(|u| if u.faction == me { !scout_set.contains(u.id.as_str()) && !engine_owned.contains(u.id.as_str()) && !rest_set.contains(u.id.as_str()) } else { shown(u) }).cloned().collect();
-        let sub = World::from_units(GameMode::Ext, w.cols, w.rows, w.tick, w.per_side_count(), sub_units, 1, 2);
+        let mut sub = World::from_units(GameMode::Ext, w.cols, w.rows, w.tick, w.per_side_count(), sub_units, 1, 2);
+        sub.terrain = w.terrain.clone();
         for id in self.overridden.drain() {
             self.tac.forget_route(&id);
         }
@@ -253,7 +254,7 @@ impl Recon {
             self.overridden.insert(u.id.clone());
             orders.remove(&u.id);
             mine.retain(|o| o.unit != u.id);
-            let mut p = path_to(&g, &foes, u.pos, t);
+            let mut p = path_to(&w.terrain, &g, &foes, u.pos, t);
             if p.last() == Some(&t) {
                 p.pop();
             }
@@ -266,7 +267,7 @@ impl Recon {
                 }
                 self.overridden.insert(u.id.clone());
                 orders.remove(&u.id);
-                if u.pos == post { hold(&mut mine, u) } else { push_path(&mut mine, u, path_to(&g, &foes, u.pos, post)) }
+                if u.pos == post { hold(&mut mine, u) } else { push_path(&mut mine, u, path_to(&w.terrain, &g, &foes, u.pos, post)) }
             }
         }
 
@@ -298,7 +299,7 @@ impl Recon {
                     hold(&mut mine, u);
                     continue;
                 }
-                let mut p = path_to(&g, &foes, u.pos, foe_hq);
+                let mut p = path_to(&w.terrain, &g, &foes, u.pos, foe_hq);
                 p.truncate(8);
                 push_path(&mut mine, u, p);
             }
@@ -312,7 +313,7 @@ impl Recon {
             let d = near_foe(u.pos);
             let hq_free = in_sight(foe_hq) && !foes.iter().any(|f| f.pos == foe_hq);
             if hex_distance(u.pos, foe_hq) <= 4 && hq_free {
-                push_path(&mut mine, u, path_to(&g, &foes, u.pos, foe_hq));
+                push_path(&mut mine, u, path_to(&w.terrain, &g, &foes, u.pos, foe_hq));
                 continue;
             }
             if d < SCOUT_KEEP - 2 {
@@ -331,7 +332,7 @@ impl Recon {
             // 沿航道前进；到了敌大本营所在列就折向大本营
             let (c, r) = axial_to_offset(u.pos);
             let goal = if (c - hq_col).abs() <= 2 { foe_hq } else if (r - lane).abs() > 1 { offset_to_axial(c + fwd * 2, lane) } else { offset_to_axial(hq_col, lane) };
-            let mut p = path_to(&g, &foes, u.pos, goal);
+            let mut p = path_to(&w.terrain, &g, &foes, u.pos, goal);
             // 不走进敌人 SCOUT_KEEP 格内
             if let Some(k) = p.iter().position(|&a| near_foe(a) < SCOUT_KEEP) {
                 p.truncate(k);
@@ -404,7 +405,7 @@ fn push_path(orders: &mut Vec<Order>, u: &Unit, path: Vec<Axial>) {
 }
 
 /// 简单的直线逐格寻路：每步走到离目标最近、且不是敌占格的邻格（行军用，战斗寻路由战术层负责）。
-fn path_to(g: &Grid, foes: &[&Unit], from: Axial, goal: Axial) -> Vec<Axial> {
+fn path_to(t: &Terrain, g: &Grid, foes: &[&Unit], from: Axial, goal: Axial) -> Vec<Axial> {
     let occupied: HashSet<Axial> = foes.iter().map(|f| f.pos).collect();
     let mut path = Vec::new();
     let mut cur = from;
@@ -414,7 +415,7 @@ fn path_to(g: &Grid, foes: &[&Unit], from: Axial, goal: Axial) -> Vec<Axial> {
         if cur == goal {
             break;
         }
-        let next = cur.neighbors().into_iter().filter(|&b| g.inside(b) && !occupied.contains(&b) && !seen.contains(&b)).min_by_key(|&b| (hex_distance(b, goal), b.q, b.r));
+        let next = cur.neighbors().into_iter().filter(|&b| g.inside(b) && !t.cliff(cur, b) && !occupied.contains(&b) && !seen.contains(&b)).min_by_key(|&b| (hex_distance(b, goal), b.q, b.r));
         let Some(b) = next else { break };
         if hex_distance(b, goal) >= hex_distance(cur, goal) && path.len() > 2 {
             break;

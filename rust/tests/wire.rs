@@ -192,7 +192,7 @@ fn enemy_supply_only_within_scout_range() {
     assert_eq!(sup("b"), Some(100.0));
     assert_eq!(sup("ra"), Some(10.0));
     assert_eq!(sup("rb"), None);
-    let local = world_from_observation(&obs, w.cols, w.rows, w.per_side, 1);
+    let local = world_from_observation(&obs, &w.terrain, w.per_side, 1);
     assert_eq!(local.units.iter().find(|u| u.id == "rb").unwrap().supply, 100.0);
     // 过线以后也一样
     let got = match decode_one(&mut ServerDecoder::new(), ServerEncoder::new().encode_observe(&obs)) {

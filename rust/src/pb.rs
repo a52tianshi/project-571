@@ -302,6 +302,18 @@ pub struct Rules {
     /// 炮兵自己看不见目标、靠友军报位置时的炮击伤害倍数
     #[prost(double, tag = "20")]
     pub spotted_fire_factor: f64,
+    /// 上坡每升 10 米多要的行军进度
+    #[prost(int32, tag = "21")]
+    pub climb_cost: i32,
+    /// 相邻两格差超过这么多个 10 米就是陡崖，走不过去
+    #[prost(int32, tag = "22")]
+    pub cliff_steps: i32,
+    /// 往高处打，目标每高 10 米伤害减多少
+    #[prost(double, tag = "23")]
+    pub uphill_penalty: f64,
+    /// 最多减多少
+    #[prost(double, tag = "24")]
+    pub uphill_penalty_max: f64,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Welcome {
@@ -319,6 +331,9 @@ pub struct Welcome {
     pub units_per_side: i32,
     #[prost(message, optional, tag = "7")]
     pub rules: ::core::option::Option<Rules>,
+    /// 全图海拔（按行优先，每格 1 字节，单位 10 米）；空 = 平地图
+    #[prost(bytes = "vec", tag = "8")]
+    pub heights: ::prost::alloc::vec::Vec<u8>,
 }
 /// 指挥官看到的一个单位的变化。
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -524,6 +539,9 @@ pub struct Frame {
     /// 双方指挥官的计算时间：\[蓝, 红\]
     #[prost(message, repeated, tag = "28")]
     pub ai: ::prost::alloc::vec::Vec<AiClock>,
+    /// 全图海拔（格式同 Welcome.heights）；第一帧和换图时发，没发过 = 平地图
+    #[prost(bytes = "vec", optional, tag = "29")]
+    pub heights: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
 }
 /// 一方指挥官的计算时间（指挥官自报，毫秒）与命令晚到的回合数。
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]

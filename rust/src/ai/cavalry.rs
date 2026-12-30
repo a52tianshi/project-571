@@ -52,7 +52,11 @@ struct Map {
     foes: Vec<i32>,
     foot: Vec<i32>,
     zoc: Vec<bool>,
+    terrain: std::sync::Arc<Terrain>,
 }
+
+/// 一步最多 6 + 控制区 6 + 上坡 10 点，桶要比它多
+const BUCKETS: usize = 24;
 
 impl Map {
     fn cell(&self, p: Axial) -> Option<usize> {
@@ -76,12 +80,12 @@ impl Map {
         let (start, end) = (self.cell(from)?, self.cell(goal)?);
         let mut dist = vec![i32::MAX; self.foes.len()];
         let mut prev: HashMap<usize, Axial> = HashMap::new();
-        let mut buckets: [Vec<Axial>; 3] = Default::default();
+        let mut buckets: [Vec<Axial>; BUCKETS] = std::array::from_fn(|_| Vec::new());
         dist[start] = 0;
         buckets[0].push(from);
         let (mut d, mut empty) = (0i32, 0);
-        while empty < 3 {
-            let mut now = std::mem::take(&mut buckets[(d % 3) as usize]);
+        while empty < BUCKETS {
+            let mut now = std::mem::take(&mut buckets[d as usize % BUCKETS]);
             empty = if now.is_empty() { empty + 1 } else { 0 };
             while let Some(p) = now.pop() {
                 let c = self.cell(p).unwrap();
@@ -99,14 +103,14 @@ impl Map {
                 }
                 for nb in p.neighbors() {
                     let Some(n) = self.cell(nb) else { continue };
-                    if self.foes[n] > 0 || avoid && self.zoc[n] {
+                    if self.foes[n] > 0 || avoid && self.zoc[n] || self.terrain.cliff(p, nb) {
                         continue;
                     }
-                    let nd = d + 1 + i32::from(self.zoc[n]);
+                    let nd = d + 6 + 6 * i32::from(self.zoc[n]) + self.terrain.climb(p, nb);
                     if nd < dist[n] {
                         dist[n] = nd;
                         prev.insert(n, p);
-                        buckets[(nd % 3) as usize].push(nb);
+                        buckets[nd as usize % BUCKETS].push(nb);
                     }
                 }
             }
@@ -134,7 +138,7 @@ impl Corps {
         let line = depths.get(depths.len() / 2).copied().unwrap_or(depth(hq) + HQ_R);
         let foes: Vec<&Unit> = w.units.iter().filter(|u| u.faction != me && u.strength > 0.0).collect();
         let n = (w.cols * w.rows) as usize;
-        let mut m = Map { cols: w.cols, rows: w.rows, foes: vec![0; n], foot: vec![0; n], zoc: vec![false; n] };
+        let mut m = Map { cols: w.cols, rows: w.rows, foes: vec![0; n], foot: vec![0; n], zoc: vec![false; n], terrain: w.terrain.clone() };
         for u in &foes {
             let Some(c) = m.cell(u.pos) else { continue };
             m.foes[c] += 1;

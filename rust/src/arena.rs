@@ -134,6 +134,9 @@ pub enum ServerMsg {
         rows: i32,
         units_per_side: i32,
         rules: Rules,
+        /// 全图海拔（档，按行优先），空 = 平地图
+        #[serde(default)]
+        heights: Vec<u8>,
     },
     Observe(Observation),
     End {
@@ -249,6 +252,21 @@ pub struct WatchFrame {
     /// 双方指挥官的计算时间：[蓝, 红]。
     #[serde(default)]
     pub ai: [AiClock; 2],
+    /// 全图高度；旧复盘没有，按平地。
+    #[serde(skip)]
+    pub terrain: Option<Arc<Terrain>>,
+}
+
+impl WatchFrame {
+    /// `f` 一方现在看得见哪些格（按行优先）。
+    pub fn seen_by(&self, f: Faction) -> Vec<bool> {
+        let range = if self.vision_range > 0 { self.vision_range } else { VISION_RANGE };
+        let eyes = self.units.iter().filter(|u| u.faction == f).map(|u| u.pos);
+        match &self.terrain {
+            Some(t) => t.seen_mask(eyes, range),
+            None => vision_mask(self.cols, self.rows, eyes, range),
+        }
+    }
 }
 
 /// 一方指挥官的计算时间（指挥官自报，毫秒）与命令晚到的回合数。
@@ -324,6 +342,15 @@ pub struct Rules {
     /// 炮兵自己看不见目标、靠友军报位置时的炮击伤害倍数。
     #[serde(default)]
     pub spotted_fire_factor: f64,
+    /// 高度：上坡每升 10 米多要的行军进度；差几个 10 米以上是陡崖；往高处打每 10 米减多少、最多减多少
+    #[serde(default)]
+    pub climb_cost: i32,
+    #[serde(default)]
+    pub cliff_steps: i32,
+    #[serde(default)]
+    pub uphill_penalty: f64,
+    #[serde(default)]
+    pub uphill_penalty_max: f64,
     /// 双方大本营（位置公开）。任何一个连开进敌方大本营即获胜。
     #[serde(default)]
     pub hq_blue: Axial,
@@ -468,7 +495,8 @@ pub fn observe(w: &World, you: Faction, rejected: Vec<String>) -> Observation {
 }
 
 /// 指挥官按局面在自己进程里还原的世界（只含看得见的部队）。
-pub fn world_from_observation(obs: &Observation, cols: i32, rows: i32, per_side: i32, seed: u64) -> World {
+pub fn world_from_observation(obs: &Observation, terrain: &Arc<Terrain>, per_side: i32, seed: u64) -> World {
+    let (cols, rows) = (terrain.cols, terrain.rows);
     let units: Vec<Unit> = obs
         .units
         .iter()
@@ -492,6 +520,7 @@ pub fn world_from_observation(obs: &Observation, cols: i32, rows: i32, per_side:
         })
         .collect();
     let mut w = World::from_units(GameMode::Ext, cols, rows, obs.tick, per_side, units, seed ^ obs.tick as u64, seed.rotate_left(13));
+    w.terrain = terrain.clone();
     w.routing = obs.units.iter().filter(|v| v.routing).map(|v| v.id.clone()).collect();
     if obs.trench.len() == w.tiles.len() {
         for (t, &code) in w.tiles.iter_mut().zip(&obs.trench) {
@@ -507,7 +536,7 @@ pub fn world_from_observation(obs: &Observation, cols: i32, rows: i32, per_side:
 
 /// `me` 一方在迷雾下看到的世界（评估工具用；与真实对局中指挥官看到的一致）。
 pub fn fogged_world(w: &World, me: Faction, seed: u64) -> World {
-    world_from_observation(&observe(w, me, Vec::new()), w.cols, w.rows, w.per_side, seed)
+    world_from_observation(&observe(w, me, Vec::new()), &w.terrain, w.per_side, seed)
 }
 
 /// 内置流派在迷雾下的出招：看得见敌军就按流派打；一个都看不见时，全军保持横向队形向敌方大本营推进，
@@ -629,6 +658,7 @@ impl Conn {
 
 /// 一回合的局面数据（不区分阵营）。写线程按各自阵营遮掉敌方意图后再序列化。
 struct Frame {
+    terrain: Arc<Terrain>,
     tick: i32,
     cols: i32,
     rows: i32,
@@ -640,6 +670,7 @@ struct Frame {
 impl Frame {
     fn from_world(w: &World) -> Frame {
         Frame {
+            terrain: w.terrain.clone(),
             trench: w.tiles.iter().map(|t| trench_code(&t.dug)).collect(),
             tick: w.tick,
             cols: w.cols,
@@ -675,7 +706,7 @@ impl Frame {
     /// 发给 `you` 的局面（战争迷雾）：只含己方任一单位视野内的敌军，且隐藏其路线、炮击目标与行军进度；
     /// 交战事件只保留发生在视野内的，射击来源只保留视野内的位置（被视野外的炮击中时，知道挨打但看不到炮位）。
     fn to_observation(&self, you: Faction, rejected: Vec<String>) -> Observation {
-        let seen = vision_mask(self.cols, self.rows, self.units.iter().filter(|u| u.faction == you).map(|u| u.pos), vision_range(self.tick));
+        let seen = self.terrain.seen_mask(self.units.iter().filter(|u| u.faction == you).map(|u| u.pos), vision_range(self.tick));
         let visible = |a: Axial| {
             let (c, r) = axial_to_offset(a);
             c >= 0 && r >= 0 && c < self.cols && r < self.rows && seen[(r * self.cols + c) as usize]
@@ -896,11 +927,13 @@ pub struct MatchConfig {
     pub seed: Option<(u64, u64)>,
     /// 给了就把整局录成复盘文件（旁边再生成一份 Markdown 战报）。
     pub replay: Option<std::path::PathBuf>,
+    /// 用随机起伏的地图（测试 AI 用；默认平地）。
+    pub hills: bool,
 }
 
 impl Default for MatchConfig {
     fn default() -> Self {
-        MatchConfig { units_per_side: DEFAULT_UNITS_PER_SIDE, max_ticks: MATCH_MAX_TICKS, tick_ms: 100, connect_timeout: Duration::from_secs(60), seed: None, replay: None }
+        MatchConfig { units_per_side: DEFAULT_UNITS_PER_SIDE, max_ticks: MATCH_MAX_TICKS, tick_ms: 100, connect_timeout: Duration::from_secs(60), seed: None, replay: None, hills: false }
     }
 }
 
@@ -1046,6 +1079,10 @@ impl Session {
             night_start_hour: NIGHT_START_HOUR,
             night_end_hour: NIGHT_END_HOUR,
             spotted_fire_factor: SPOTTED_FIRE_FACTOR,
+            climb_cost: crate::terrain::CLIMB_COST,
+            cliff_steps: crate::terrain::CLIFF_STEPS,
+            uphill_penalty: crate::terrain::UPHILL_PENALTY,
+            uphill_penalty_max: crate::terrain::UPHILL_PENALTY_MAX,
             hq_blue: headquarters(self.world.cols, self.world.rows, Faction::Blue),
             hq_red: headquarters(self.world.cols, self.world.rows, Faction::Red),
             entrench_levels: Vec::new(),
@@ -1096,6 +1133,7 @@ impl Session {
             rows: self.world.rows,
             units_per_side: self.world.per_side,
             rules: self.rules(),
+            heights: self.world.terrain.heights().to_vec(),
         });
         if self.started {
             remote.post_observe(Arc::new(Frame::from_world(&self.world)), Vec::new());
@@ -1188,6 +1226,7 @@ impl Session {
             hq_blue: headquarters(w.cols, w.rows, Faction::Blue),
             hq_red: headquarters(w.cols, w.rows, Faction::Red),
             vision_range: w.vision(),
+            terrain: Some(w.terrain.clone()),
             ai: [self.sides[0].stats.ai_clock(), self.sides[1].stats.ai_clock()],
             ..Default::default()
         }
@@ -1389,6 +1428,9 @@ pub fn run_match(listener: TcpListener, cfg: &MatchConfig) -> io::Result<MatchSu
     });
     let mut world = World::new_scaled_seeded(GameMode::Ext, Doctrine::Spearhead, Doctrine::Spearhead, cfg.units_per_side, s1, s2);
     world.mode = GameMode::Ext;
+    if cfg.hills {
+        world.raise_hills(s1);
+    }
     let mut sess = Session::new(world, listener, cfg.tick_ms, cfg.max_ticks);
 
     let deadline = Instant::now() + cfg.connect_timeout;
@@ -1565,12 +1607,12 @@ pub fn run_bot(addr: &str, name: &str, side: Option<Faction>, brain: impl Into<B
     let welcome = loop {
         let Some(f) = conn.recv_frame(&mut buf, far())? else { continue };
         match dec.decode(&f)? {
-            ServerMsg::Welcome { side, cols, rows, units_per_side, .. } => break (side, cols, rows, units_per_side),
+            ServerMsg::Welcome { side, cols, rows, units_per_side, heights, .. } => break (side, Terrain::new(cols, rows, heights), units_per_side),
             ServerMsg::End { tick, winner, reason } => return Ok(BotSummary { side: side.unwrap_or(Faction::Blue), ticks: tick, winner, reason, orders_sent: 0 }),
             _ => {}
         }
     };
-    let (me, cols, rows, per_side) = welcome;
+    let (me, terrain, per_side) = welcome;
     let mut sent = 0usize;
     // 录像时每 8 回合记一份指挥链（没有编制的 AI 不写）
     let mut chain_log = std::env::var(crate::replay::CHAIN_ENV).ok().and_then(|p| std::fs::File::create(p).ok());
@@ -1593,7 +1635,7 @@ pub fn run_bot(addr: &str, name: &str, side: Option<Faction>, brain: impl Into<B
             Ok(ServerMsg::Observe(obs)) => {
                 // 计时从拿到局面开始：还原局面 + 出招，就是这一方 AI 每回合的计算时间
                 let t0 = Instant::now();
-                let mut local = world_from_observation(&obs, cols, rows, per_side, seed);
+                let mut local = world_from_observation(&obs, &terrain, per_side, seed);
                 let orders = brain.plan(&mut local, me);
                 let think_us = t0.elapsed().as_micros().clamp(1, u32::MAX as u128) as u32;
                 sent += orders.len();

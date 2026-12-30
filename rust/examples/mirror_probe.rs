@@ -27,6 +27,7 @@ fn main() {
     let games: usize = get("--games").and_then(|v| v.parse().ok()).unwrap_or(36);
     let seed0: u64 = get("--seed0").and_then(|v| v.parse().ok()).unwrap_or(0);
     let players: Vec<String> = get("--players").unwrap_or_else(|| "ai-指挥链,ai-炮台,ai-gemini,ai-gpt,ai-claude,ai-hermes,encircle,recon,counter,spearhead,dispersed,attrition".into()).split(',').map(String::from).collect();
+    let hills = args.iter().any(|a| a == "--hills");
     let cut = get("--cut").map(|c| {
         let (k, n) = c.split_once(':').expect("--cut art:4");
         let kind = match k { "inf" => UnitKind::Infantry, "art" => UnitKind::Artillery, "cav" => UnitKind::Cavalry, _ => UnitKind::Transport };
@@ -41,6 +42,9 @@ fn main() {
                     let seed = seed0 + s;
                     let mut w = World::new_scaled_seeded(GameMode::Ext, Doctrine::Spearhead, Doctrine::Spearhead, 100, 1000 + seed, 7 * seed + 3);
                     w.ai_external = true;
+                    if hills {
+                        w.raise_hills(seed);
+                    }
                     let weak = if (s + p as u64) % 2 == 0 { Faction::Blue } else { Faction::Red };
                     if let Some((kind, n)) = cut {
                         let mut left = n;

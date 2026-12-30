@@ -90,7 +90,7 @@ impl Board {
             let (c, r) = axial_to_offset(p);
             board
                 .neighbors
-                .push(neighbors_for(p, me).map(|n| board.cell(n)));
+                .push(neighbors_for(p, me).map(|n| board.cell(n).filter(|_| !w.terrain.cliff(p, n))));
             board.depth.push(if me == Faction::Blue {
                 c
             } else {
@@ -331,7 +331,8 @@ impl<'a> Front<'a> {
         } else {
             congestion * if gun { 5 } else { 3 }
         };
-        10 + shell + threat + slow + extra
+        let climb = self.w.terrain.climb(self.board.positions[c], self.board.positions[n]) * 10 / 6;
+        10 + climb + shell + threat + slow + extra
     }
 
     fn go(&mut self, i: usize, goal: usize) {

@@ -728,6 +728,7 @@ impl PathScratch {
         own_cnt: &[i32],
         crowd: i32,
         rot: usize, // 邻格遍历起始偏移：红方用 3（方向顺序旋转 180°）
+        terrain: &Terrain,
     ) -> Vec<Axial> {
         let start_cell = grid_cell(start, cols, rows);
         let goal_cell = grid_cell(goal, cols, rows);
@@ -737,6 +738,7 @@ impl PathScratch {
         self.ensure_grid(cols, rows);
         self.reset((cols * rows) as usize);
 
+        let h_at = terrain.heights();
         let (gq, gr, gs) = (self.cq[goal_cell as usize], self.cr[goal_cell as usize], self.cs[goal_cell as usize]);
         let h = |cq: &[i32], cr: &[i32], cs: &[i32], cell: i32| -> i32 {
             let c = cell as usize;
@@ -780,6 +782,13 @@ impl PathScratch {
                 }
                 let ncu = nc as usize;
                 let mut cost = HEX_MOVE_COST;
+                if !h_at.is_empty() {
+                    let up = h_at[ncu] as i32 - h_at[cc] as i32;
+                    if up.abs() > CLIFF_STEPS {
+                        continue;
+                    }
+                    cost += up.max(0) * CLIMB_COST;
+                }
                 if nc != goal_cell {
                     if enemy_cnt[ncu] > 0 {
                         cost += 24;
@@ -933,6 +942,8 @@ pub struct World {
     pub transport_target: std::collections::HashMap<String, String>,
     /// 统计：每方被歼灭的运输队数。
     pub transports_lost: [i32; 2],
+    /// 全图高度与视线（整局不变，复制世界时共用）；默认平地，`raise_hills` 换成随机起伏。
+    pub terrain: std::sync::Arc<Terrain>,
 
     blue_count: Vec<i32>,
     red_count: Vec<i32>,
@@ -965,6 +976,8 @@ pub const GROUP_ASSAULT_RADIUS: i32 = 3;
 /// 作为本模块的子模块编进来（要直接读 `World` 的内部状态）。
 #[path = "ai/ai-doctrines/mod.rs"]
 mod doctrines;
+pub use crate::terrain::Terrain;
+use crate::terrain::{CLIFF_STEPS, CLIMB_COST};
 pub use doctrines::{BREACH_DIST_WEIGHT, BREACH_RADIUS, BREACH_SECTOR_RADIUS, COUNTER_DENSITY_BONUS, COUNTER_HOLD_RADIUS, COUNTER_HOLD_TICKS};
 
 /// 地图留白（单位：格）。
@@ -1026,7 +1039,7 @@ fn go_round_div(a: i32, b: i32) -> i32 {
     (a + b - 1) / b
 }
 
-fn random_u64() -> u64 {
+pub fn random_u64() -> u64 {
     use std::io::Read;
     let mut buf = [0u8; 8];
     if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
@@ -1190,6 +1203,7 @@ impl World {
             rout_strength_sum: [0.0; 2],
             transport_target: std::collections::HashMap::new(),
             transports_lost: [0; 2],
+            terrain: Terrain::flat(cols, rows),
             blue_count: Vec::new(),
             red_count: Vec::new(),
             blue_units: Vec::new(),
@@ -1529,7 +1543,7 @@ impl World {
             (&self.blue_count, &self.red_count)
         };
         self.scratch
-            .find_path_cells(self.cols, self.rows, pos, goal, enemy_cnt, own_cnt, crowd_weight, if faction == Faction::Red { 3 } else { 0 })
+            .find_path_cells(self.cols, self.rows, pos, goal, enemy_cnt, own_cnt, crowd_weight, if faction == Faction::Red { 3 } else { 0 }, &self.terrain)
     }
 
     /// 供外部指挥官使用的寻路（与引擎内部同一套 A*：绕开敌占格、避开己方拥挤处）。
@@ -1765,6 +1779,7 @@ impl World {
             rout_strength_sum: [0.0; 2],
             transport_target: std::collections::HashMap::new(),
             transports_lost: [0; 2],
+            terrain: Terrain::flat(cols, rows),
             blue_count: Vec::new(),
             red_count: Vec::new(),
             blue_units: Vec::new(),
@@ -1781,15 +1796,26 @@ impl World {
         vision_range(self.tick)
     }
 
+    /// `f` 一方现在看得见哪些格（按行优先）：离任一单位在视野内、没被地形挡住。
+    pub fn seen_by(&self, f: Faction) -> Vec<bool> {
+        self.terrain.seen_mask(self.units.iter().filter(|u| u.faction == f && u.strength > 0.0).map(|u| u.pos), self.vision())
+    }
+
+    /// 换成随机起伏的地图（同种子同地图，红蓝对称）。开局时调用。
+    pub fn raise_hills(&mut self, seed: u64) {
+        let lay = scenario_layout(self.per_side);
+        self.terrain = Terrain::hills(self.cols, self.rows, lay.rear_cols + lay.art_cols + lay.inf_cols - 1, seed);
+    }
+
     /// `f` 一方现在有没有单位看得见 `target`。
     pub fn sees(&self, f: Faction, target: Axial) -> bool {
         let r = self.vision();
-        self.units.iter().any(|u| u.faction == f && u.strength > 0.0 && hex_distance(u.pos, target) <= r)
+        self.units.iter().any(|u| u.faction == f && u.strength > 0.0 && self.terrain.sees(u.pos, target, r))
     }
 
     /// 第 `i` 个单位炮击 `target` 时有没有眼睛：自己看得见，或者有友军看得见。
     fn can_spot(&self, i: usize, target: Axial) -> bool {
-        hex_distance(self.units[i].pos, target) <= self.vision() || self.sees(self.units[i].faction, target)
+        self.terrain.sees(self.units[i].pos, target, self.vision()) || self.sees(self.units[i].faction, target)
     }
 
     /// 执行外部指挥官给 `faction` 下达的命令；只能指挥本方存活部队。返回被拒绝或被截断的命令说明。
@@ -1850,6 +1876,10 @@ impl World {
                 for &step in p {
                     if hex_distance(cur, step) != 1 || self.grid_index(step) < 0 {
                         rejected.push(format!("{}：路线第 {} 步 ({},{}) 不相邻或越界，已截断", o.unit, ok.len() + 1, step.q, step.r));
+                        break;
+                    }
+                    if self.terrain.cliff(cur, step) {
+                        rejected.push(format!("{}：路线第 {} 步 ({},{}) 是陡崖，已截断", o.unit, ok.len() + 1, step.q, step.r));
                         break;
                     }
                     ok.push(step);
@@ -2043,7 +2073,7 @@ impl World {
             for &p in &layer {
                 for nb in p.neighbors() {
                     let c = cell(nb);
-                    if c < 0 || prev.contains_key(&c) || dist[c as usize] == 0 || (depth > 1 && dist[c as usize] <= 1) {
+                    if c < 0 || self.terrain.cliff(p, nb) || prev.contains_key(&c) || dist[c as usize] == 0 || (depth > 1 && dist[c as usize] <= 1) {
                         continue;
                     }
                     prev.insert(c, p);
@@ -2487,7 +2517,7 @@ impl World {
     fn infantry_fire_target(&self, i: usize, rng: i32) -> Option<Axial> {
         let u = &self.units[i];
         let enemy = u.faction.enemy();
-        if !u.path.is_empty() && hex_distance(u.pos, u.path[0]) == 1 && self.faction_count_at(u.path[0], enemy) > 0 {
+        if !u.path.is_empty() && hex_distance(u.pos, u.path[0]) == 1 && self.faction_count_at(u.path[0], enemy) > 0 && !self.terrain.cliff(u.pos, u.path[0]) {
             return None;
         }
         let mut best_dist = 999;
@@ -2501,10 +2531,10 @@ impl World {
                 let (dq, dr) = (sgn * dq0, sgn * dr0);
                 let p = Axial { q: u.pos.q + dq, r: u.pos.r + dr };
                 let d = hex_distance(u.pos, p);
-                if d < 2 || d > rng || d >= best_dist {
+                if d < 1 || d > rng || d >= best_dist || (d == 1 && !self.terrain.cliff(u.pos, p)) {
                     continue;
                 }
-                if self.faction_count_at(p, enemy) > 0 {
+                if self.faction_count_at(p, enemy) > 0 && self.terrain.sees(u.pos, p, rng) {
                     best_dist = d;
                     best = Some(p);
                 }
@@ -2618,7 +2648,7 @@ impl World {
                 } else {
                     shot_atk.push(sh_tpl.attack * str_ratio * sh.attack_penalty * unit_supply_factor(sh));
                 }
-                spot.push(if hex_distance(sh.pos, g.target) <= self.vision() { 1.0 } else { SPOTTED_FIRE_FACTOR });
+                spot.push(if self.terrain.sees(sh.pos, g.target, self.vision()) { 1.0 } else { SPOTTED_FIRE_FACTOR });
                 if from_set.insert(sh.pos) {
                     from_list.push(sh.pos);
                 }
@@ -2632,7 +2662,8 @@ impl World {
                 let mut sum = 0.0;
                 for (k, &a) in shot_atk.iter().enumerate() {
                     let lvl = self.trench_vs(lead, self.units[g.shooters[k]].pos);
-                    sum += compute_casualties(a, eff_def) * entrench_factor_fire(lvl);
+                    let up = self.terrain.uphill_factor(self.units[g.shooters[k]].pos, g.target);
+                    sum += compute_casualties(a, eff_def) * entrench_factor_fire(lvl) * up;
                 }
                 let d = sum * self.roll_damage_factor();
                 hits.push((lead, d));
@@ -2733,7 +2764,7 @@ impl World {
                 continue;
             }
             let next = u.path[0];
-            if hex_distance(u.pos, next) != 1 {
+            if hex_distance(u.pos, next) != 1 || self.terrain.cliff(u.pos, next) {
                 continue;
             }
             let faction = u.faction;
@@ -2862,11 +2893,11 @@ impl World {
                 let at = tpl(att.kind);
                 let str_ratio = f64::max(0.25, att.strength / f64::max(1.0, at.max_strength));
                 let atk = at.attack * str_ratio * att.attack_penalty * flank_bonus * unit_supply_factor(att);
-                raw_to_def += compute_casualties(atk, eff_def) * entrench_factor(self.trench_vs(lead, att.pos));
+                raw_to_def += compute_casualties(atk, eff_def) * entrench_factor(self.trench_vs(lead, att.pos)) * self.terrain.uphill_factor(att.pos, c.target_pos);
                 let my_def = at.defense * str_ratio;
                 // 守方每个连的反击按冲上来的连数平分（一个连没法同时对六个方向都打出全力），进攻方再多挨 ATTACKER_LOSS_FACTOR 倍
                 let n_att = valid_att.len() as f64;
-                raw_to_att.push(def_fire.iter().map(|&f| compute_casualties(f, my_def)).sum::<f64>() / n_att * ATTACKER_LOSS_FACTOR);
+                raw_to_att.push(def_fire.iter().map(|&f| compute_casualties(f, my_def)).sum::<f64>() / n_att * ATTACKER_LOSS_FACTOR * self.terrain.uphill_factor(c.target_pos, att.pos));
             }
             for &idx in &valid_att {
                 attacking_now.insert(self.units[idx].id.clone());
@@ -3027,7 +3058,7 @@ impl World {
     /// 相邻 6 格里有没有敌方战斗单位。
     fn next_to_enemy(&self, i: usize) -> bool {
         let u = &self.units[i];
-        self.units.iter().any(|e| e.faction != u.faction && e.strength > 0.0 && is_combat(e.kind) && hex_distance(e.pos, u.pos) == 1)
+        self.units.iter().any(|e| e.faction != u.faction && e.strength > 0.0 && is_combat(e.kind) && hex_distance(e.pos, u.pos) == 1 && !self.terrain.cliff(e.pos, u.pos))
     }
 
     /// 同时移动一步，每个单位最多进 1 格，返回进了格的单位下标。敌方占用判断与重新寻路都基于本步开始时的占位；
@@ -3038,9 +3069,9 @@ impl World {
         let mut zoc = [vec![false; n], vec![false; n]];
         for u in self.units.iter().filter(|u| u.strength > 0.0 && matches!(u.kind, UnitKind::Infantry | UnitKind::Cavalry) && u.deployed()) {
             let side = if u.faction == Faction::Blue { 0 } else { 1 };
-            for d in AXIAL_DIRS.iter() {
-                let c = grid_cell(Axial { q: u.pos.q + d.q, r: u.pos.r + d.r }, self.cols, self.rows);
-                if c >= 0 {
+            for nb in u.pos.neighbors() {
+                let c = grid_cell(nb, self.cols, self.rows);
+                if c >= 0 && !self.terrain.cliff(u.pos, nb) {
                     zoc[side][c as usize] = true;
                 }
             }
@@ -3055,7 +3086,7 @@ impl World {
             }
             let mut next = self.units[i].path[0];
             let (pos, faction) = (self.units[i].pos, self.units[i].faction);
-            if hex_distance(pos, next) != 1 {
+            if hex_distance(pos, next) != 1 || self.terrain.cliff(pos, next) {
                 let goal = *self.units[i].path.last().unwrap();
                 let path = self.plan_path(pos, faction, goal, 0);
                 let u = &mut self.units[i];
@@ -3076,7 +3107,7 @@ impl World {
                 let c = grid_cell(a, self.cols, self.rows);
                 c >= 0 && zoc[foe][c as usize]
             };
-            let cost = if in_zoc(pos) && in_zoc(next) { HEX_MOVE_COST * ZOC_MOVE_MULT } else { HEX_MOVE_COST };
+            let cost = if in_zoc(pos) && in_zoc(next) { HEX_MOVE_COST * ZOC_MOVE_MULT } else { HEX_MOVE_COST } + self.terrain.climb(pos, next);
             let speed = self.current_speed(i);
             let u = &mut self.units[i];
             u.move_required = cost;
@@ -3107,7 +3138,7 @@ impl World {
                 u.move_progress -= u.move_required;
                 u.path.remove(0);
                 if !u.path.is_empty() {
-                    u.move_required = HEX_MOVE_COST;
+                    u.move_required = HEX_MOVE_COST + self.terrain.climb(next, u.path[0]);
                 } else {
                     u.move_progress = 0;
                     u.move_required = 0;

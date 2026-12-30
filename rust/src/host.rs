@@ -34,6 +34,8 @@ pub struct HostConfig {
     pub start_paused: bool,
     /// 有过观众、且观众全部断开后退出（桌面程序启动的本体用，避免残留进程）。
     pub exit_when_alone: bool,
+    /// 用随机起伏的地图（测试 AI 用；默认平地）。
+    pub hills: bool,
 }
 
 impl Default for HostConfig {
@@ -46,6 +48,7 @@ impl Default for HostConfig {
             max_ticks: i32::MAX,
             start_paused: true,
             exit_when_alone: false,
+            hills: false,
         }
     }
 }
@@ -72,7 +75,10 @@ fn builtin_id(c: &Commander) -> &str {
 
 /// 新开一局：建世界与内部端口，按配置启动双方指挥官。失败时返回已建好的会话与错误说明。
 fn new_session(cfg: &HostConfig) -> (Option<Session>, Option<String>) {
-    let world = World::new_scaled(GameMode::Ext, doctrine_of(&cfg.blue), doctrine_of(&cfg.red), cfg.units_per_side);
+    let mut world = World::new_scaled(GameMode::Ext, doctrine_of(&cfg.blue), doctrine_of(&cfg.red), cfg.units_per_side);
+    if cfg.hills {
+        world.raise_hills(random_u64());
+    }
     let listener = match TcpListener::bind("127.0.0.1:0") {
         Ok(l) => l,
         Err(e) => return (None, Some(format!("无法开指挥官端口：{e}"))),
