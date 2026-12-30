@@ -1446,6 +1446,8 @@ pub enum Brain {
     AiHermes(Box<crate::ai::hermes::Ai>),
     AiZhihuilian(Box<crate::ai::zhihuilian::Ai>),
     AiPaotai(Box<crate::ai::paotai::Ai>),
+    /// 上面某个 AI，骑兵交给公共骑兵队指挥（见 ai/cavalry.rs）
+    WithCavalry(Box<Brain>, crate::ai::cavalry::Corps),
 }
 
 impl Brain {
@@ -1461,6 +1463,10 @@ impl Brain {
             Brain::AiHermes(a) => a.plan(local, me),
             Brain::AiZhihuilian(a) => a.plan(local, me),
             Brain::AiPaotai(a) => a.plan(local, me),
+            Brain::WithCavalry(b, corps) => {
+                let orders = b.plan(local, me);
+                corps.take_over(local, me, orders)
+            }
         }
     }
 
@@ -1498,6 +1504,15 @@ pub fn all_builtin_ais() -> Vec<(&'static str, &'static str)> {
 /// 按 ID 取自带 AI 的大脑；未知 ID 返回 None。
 pub fn brain_by_id(id: &str) -> Option<Brain> {
     let id = crate::ai::canonical_id(id);
+    let brain = bare_brain(id)?;
+    if crate::ai::cavalry::USERS.contains(&id) {
+        return Some(Brain::WithCavalry(Box::new(brain), Default::default()));
+    }
+    Some(brain)
+}
+
+/// 不带骑兵队的 AI 本体。
+fn bare_brain(id: &str) -> Option<Brain> {
     if id == crate::ai::encircle::ID {
         return Some(Brain::Encircle(crate::ai::encircle::Encircle::new()));
     }

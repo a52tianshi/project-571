@@ -27,7 +27,7 @@
 //!   --connect 127.0.0.1:5800：不启动本体，连接一个已在运行的 `p571-match --host`
 //!   --server 地址:端口：大厅默认连的对战服务器（默认 571 官方服务器）
 //!   --watch 房间名：启动后直接进对战服务器的这个房间观战（配合 --view red 以红方视角）
-//!   --replay 文件.p571：打开复盘（对局中点“导出复盘”存下的文件，默认在 ~/Documents/p571复盘）
+//!   --replay 文件.p571：打开复盘（可配 --speed 每回合毫秒、--record 录成视频；对局中点“导出复盘”存下的文件，默认在 ~/Documents/p571复盘）
 //!   --solo <AI>：启动直接进单机模式（你亲手指挥，对手是这个 AI；--view red 打红方，--size 规模）
 //!   --solo-me <AI>：配合 --solo，单机观战：我方也交给这个 AI（全知画面 + 右边显示双方指挥链）
 //!   --replay-tick <回合>：配合 --replay，打开后跳到该回合并暂停（配合 --screenshot 截关键回合）
@@ -653,6 +653,9 @@ impl App {
         let (link, error) = if let Some(path) = &opts.replay {
             match Link::replay(std::path::Path::new(path), ctx.clone()) {
                 Ok(l) => {
+                    if let (Some(ms), Some((tx, _))) = (opts.speed_set, l.replay.as_ref()) {
+                        let _ = tx.send(replay::Cmd::Speed(ms));
+                    }
                     if let (Some(t), Some((tx, _))) = (opts.replay_tick, l.replay.as_ref()) {
                         let _ = tx.send(replay::Cmd::SeekTick(t));
                     }
@@ -2128,6 +2131,8 @@ struct Opts {
     blue: String,
     red: String,
     speed_ms: f64,
+    /// 明确给了 --speed 才有值（看回放时用它定播放速度）
+    speed_set: Option<u64>,
     /// 启动时打开规则窗口
     rules: bool,
     play: bool,
@@ -2171,7 +2176,7 @@ impl Opts {
 }
 
 fn parse_opts() -> Opts {
-    let mut o = Opts { size: 100, blue: "encircle".into(), red: "counter".into(), speed_ms: 1000.0, play: false, blue_cmd: None, red_cmd: None, connect: None, flat: false, view: None, demo: false, record: None, record_size: None, record_until_end: false, window: None, cam_zoom: 1.0, cam_yaw: 0.0, cam_hq: false, screenshot: None, server: None, local: false, watch: None, replay: None, rules: false, solo: None, autoplay: false, solo_me: None, replay_tick: None, chain_pick: None };
+    let mut o = Opts { size: 100, blue: "encircle".into(), red: "counter".into(), speed_ms: 1000.0, speed_set: None, play: false, blue_cmd: None, red_cmd: None, connect: None, flat: false, view: None, demo: false, record: None, record_size: None, record_until_end: false, window: None, cam_zoom: 1.0, cam_yaw: 0.0, cam_hq: false, screenshot: None, server: None, local: false, watch: None, replay: None, rules: false, solo: None, autoplay: false, solo_me: None, replay_tick: None, chain_pick: None };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
@@ -2180,7 +2185,10 @@ fn parse_opts() -> Opts {
             "--size" => o.size = v.parse().unwrap_or(100),
             "--blue" => o.blue = v,
             "--red" => o.red = v,
-            "--speed" => o.speed_ms = v.parse().unwrap_or(1000.0),
+            "--speed" => {
+                o.speed_ms = v.parse().unwrap_or(1000.0);
+                o.speed_set = Some(o.speed_ms as u64);
+            }
             "--blue-cmd" => o.blue_cmd = Some(v),
             "--red-cmd" => o.red_cmd = Some(v),
             "--connect" => o.connect = Some(v),

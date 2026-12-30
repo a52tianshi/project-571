@@ -11,6 +11,9 @@
 //! | `ai-炮台` | Claude Opus 5.5（用户出的打法：护卫炮团 + 骚扰队） | `ai-炮台/` |
 //!
 //! 旧 ID `lab-claude` / `lab-gpt` / `lab-gemini` / `lab-hermes` 仍然认。比赛：`examples/lab_tournament.rs`。
+/// 公共模块：骑兵截击 / 袭炮
+pub mod cavalry;
+
 // ---- 内置 AI（随游戏发布）
 #[path = "ai-encircle/mod.rs"]
 pub mod encircle;
