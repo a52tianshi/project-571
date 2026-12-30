@@ -417,18 +417,26 @@ fn demo_camera(app: &mut App, w: &WatchFrame, rect: Rect, world_w: f32, world_h:
     let aspect = rect.width() / rect.height().max(1.0);
     let (across, depth) = view_extent(app.cam_yaw, world_w, world_h);
     let fit = (across / (2.0 * half * aspect)).max(depth * 0.92 / (2.0 * half)) * 1.12;
-    // 关注点：本回合交战位置的中心；没有交战就看双方部队的中心
+    // 关注点：本回合交战最密的地方（偏向镜头正看着的一带，免得来回跳）；没有交战就看双方部队的中心
     // 某方视角下只跟随这一方看得见的交战（不把镜头带进迷雾）
     let mask = sight_mask(w, app.perspective);
     let (cols, rows) = (w.cols, w.rows);
     let ev: Vec<V3> = w.events.iter().filter(|e| seen_at(&mask, cols, rows, e.at)).map(|e| ground(e.at)).collect();
-    let pts: Vec<V3> = if !ev.is_empty() {
+    let fighting = !ev.is_empty();
+    let pts: Vec<V3> = if fighting {
         ev
     } else {
         w.units.iter().filter(|u| unit_shown(&mask, app.perspective, cols, rows, u)).map(|u| ground(u.pos)).collect()
     };
+    let gap = |a: V3, b: V3| { let d = a + b * -1.0; (d.x * d.x + d.y * d.y + d.z * d.z).sqrt() };
+    let reach = HEX * SQRT3 * 5.0;
+    let hot = |p: V3| pts.iter().filter(|&&q| gap(p, q) <= reach).count() as f32 - gap(p, app.cam3.target) / (reach * 2.0);
+    let pts: Vec<V3> = match fighting.then(|| pts.iter().copied().max_by(|&a, &b| hot(a).total_cmp(&hot(b)))).flatten() {
+        Some(c) => pts.iter().copied().filter(|&q| gap(c, q) <= reach).collect(),
+        None => pts,
+    };
     let focus = if pts.is_empty() { map_center } else { pts.iter().fold(V3::default(), |a, &b| a + b) * (1.0 / pts.len() as f32) };
-    let near = (fit * 0.2).max(90.0);
+    let near = (fit * 0.27).max(90.0);
     let (p_def, p_low, p_top) = (DEFAULT_PITCH.to_radians(), 34f32.to_radians(), 82f32.to_radians());
     // 总览机位：默认俯瞰全图；镜头转过朝向（--cam-hq）时改成站在己方大本营身后、压低视角往敌方看
     let (ov_center, ov_dist, ov_pitch) = if app.cam_yaw != 0.0 {

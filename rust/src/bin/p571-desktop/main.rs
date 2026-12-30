@@ -1163,7 +1163,9 @@ impl App {
             }
             if let Some(l) = &self.link {
                 if l.is_replay() {
-                    ui.weak(format!("复盘文件 {}", l.addr));
+                    // 只写文件名：完整路径带用户名，录视频 / 截图发出去会泄露
+                    let name = std::path::Path::new(&l.addr).file_name().map_or(l.addr.clone(), |n| n.to_string_lossy().into_owned());
+                    ui.weak(format!("复盘文件 {name}")).on_hover_text(&l.addr);
                 } else {
                     ui.weak(format!("游戏本体 {}{}", l.addr, if l.child.is_some() { "（由本程序启动）" } else { "" }));
                 }
