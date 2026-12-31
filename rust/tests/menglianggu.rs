@@ -30,10 +30,13 @@ fn small(n: usize) -> World {
 }
 
 #[test]
-fn it_is_a_draft_with_about_1400_counters() {
+fn it_is_a_draft_with_all_the_relief_divisions() {
     assert!(ALL.iter().all(|x| x.id != "menglianggu"), "没做完，不进大厅");
     let n: usize = c().groups.iter().map(|g| g.n).sum();
-    assert!((1350..1450).contains(&n), "{n}");
+    assert!((2300..2700).contains(&n), "{n}");
+    for d in ["b25-", "b83-", "b65-", "b11-", "b07-", "b48-", "b20-", "b05-"] {
+        assert!(c().muster(d) >= 6400.0, "{d} 兵力不足");
+    }
     assert_eq!((c().clock(c().start_tick).as_str(), c().clock(c().deadline).as_str()), ("5月13日 19:00", "5月16日 16:30"));
     assert_eq!(c().deadline - c().start_tick, 1112);
 }
@@ -223,6 +226,8 @@ fn both_campaign_ais_play_their_part() {
     }
     let hill = w.terrain.hq(Faction::Blue);
     let own: Vec<_> = w.units.iter().filter(|u| u.id.starts_with("b74-") && is_combat(u.kind)).collect();
-    assert!(own.len() > 180 && own.iter().filter(|u| hex_distance(u.pos, hill) <= 18).count() > 160, "74 师没收拢：{}", own.len());
+    let all: usize = c().groups.iter().filter(|g| g.id.starts_with("b74-") && is_combat(g.kind)).map(|g| g.n).sum();
+    let home = own.iter().filter(|u| hex_distance(u.pos, hill) <= 18).count();
+    assert!(own.len() * 10 > all * 8 && home * 10 > own.len() * 9, "74 师没收拢：{all} 连剩 {}，收拢 {home}", own.len());
     assert!(w.units.iter().filter(|u| u.faction == Faction::Red && hex_distance(u.pos, hill) <= 16).count() > 100, "解放军没围上来");
 }

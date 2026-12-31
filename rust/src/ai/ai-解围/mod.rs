@@ -1,5 +1,5 @@
 //! ai-解围：给「围歼对解围」战役的蓝方用（孟良崮的国军）。
-//! 被围部队一开战就往里收，在师部和补给点四周站成两圈环形阵地，早到早挖工事，多出来的当预备队堵口子、反击；
+//! 被围部队一开战就往里收，贴着师部到补给点一线站成又小又厚的环形阵地（一格四个连），早到早挖工事，多出来的当预备队堵口子、反击；
 //! 援军按批次抱团往包围圈打，附近兵力压得过才上，压不过就停下等后面的跟上。
 //! 只看自己在迷雾下看得见的东西；分不清批次以外的任何内情。
 
@@ -10,8 +10,12 @@ use std::collections::{HashMap, HashSet};
 pub const ID: &str = "ai-解围";
 pub const NAME: &str = "收缩固守·援军打进去";
 
-/// 环形阵地离师部、补给点（以及两点连线）几格；里圈再往里 2 格。
-const RING: i32 = 5;
+/// 环形阵地离师部、补给点（以及两点连线）几格，每格放几个连；中间那条线上再各放一个。
+/// 圈大了一格只有一个连，处处被六打一：半径 5 单层撑不过 14 日晚，半径 2 四层能到 15 日早上。
+const RING: i32 = 2;
+const DEEP: usize = 4;
+/// 被围的炮离师部这么近就开火，不再往里撤。
+const GUN_IN: i32 = 5;
 /// 预备队管阵地外多远的敌人；数兵力时看周围 PACK 格。
 const SORTIE: i32 = 3;
 const PACK: i32 = 4;
@@ -70,19 +74,22 @@ impl Ai {
     fn hold_ring(&mut self, w: &mut World, me: Faction, hq: Axial, team: &[usize], foes: &[(Axial, f64)], orders: &mut Vec<Order>) {
         let alive: HashSet<&str> = team.iter().map(|&i| w.units[i].id.as_str()).collect();
         self.post.retain(|id, _| alive.contains(id.as_str()));
-        let mut held: HashSet<Axial> = self.post.values().copied().collect();
+        let mut held: HashMap<Axial, usize> = HashMap::new();
+        for &p in self.post.values() {
+            *held.entry(p).or_default() += 1;
+        }
         // 空着的阵地：外圈在前；每处派最近的没岗位的连
         let mut free: Vec<usize> = team.iter().copied().filter(|&i| !self.post.contains_key(&w.units[i].id)).collect();
         for &p in &self.ring {
             if free.is_empty() {
                 break;
             }
-            if held.contains(&p) {
+            if held.get(&p).copied().unwrap_or(0) >= self.ring.iter().filter(|&&x| x == p).count() {
                 continue;
             }
             let k = (0..free.len()).min_by_key(|&k| (hex_distance(w.units[free[k]].pos, p), free[k])).unwrap();
             self.post.insert(w.units[free.swap_remove(k)].id.clone(), p);
-            held.insert(p);
+            *held.entry(p).or_default() += 1;
         }
         free.sort_unstable();
         let mut taken: HashMap<Axial, usize> = HashMap::new();
@@ -145,7 +152,7 @@ impl Ai {
         let inside = w.units[i].id.starts_with(target);
         let shot = foes.iter().filter(|f| (2..=range).contains(&hex_distance(f.0, pos))).max_by(|a, b| near(foes, a.0, 0).total_cmp(&near(foes, b.0, 0)).then((b.0.q, b.0.r).cmp(&(a.0.q, a.0.r)))).map(|f| f.0);
         // 被围的炮先撤进阵地再开火
-        if let Some(t) = shot.filter(|_| !inside || hex_distance(pos, hq) <= RING) {
+        if let Some(t) = shot.filter(|_| !inside || hex_distance(pos, hq) <= GUN_IN) {
             orders.push(Order { unit: w.units[i].id.clone(), bombard: Some(t), ..Default::default() });
             return;
         }
@@ -177,8 +184,10 @@ fn ring(w: &World, camp: Option<&'static Campaign>, me: Faction, target: &str, h
         v
     };
     let mut out: Vec<Axial> = depot.into_iter().chain([hq]).collect();
-    out.extend(layer(RING));
-    out.extend(layer(RING - 2));
+    for _ in 0..DEEP {
+        out.extend(layer(RING));
+    }
+    out.extend(layer(0));
     out
 }
 

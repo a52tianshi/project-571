@@ -1,5 +1,5 @@
 //! 孟良崮：被围部队每 4 小时的状况（连数、兵力、补给、工事、溃退、敌我在阵地附近的兵力）。
-//! 用法：cargo run --release --example pocket_probe -- [国军 AI] [解放军 AI] [种子]
+//! 用法：cargo run --release --example pocket_probe -- [国军 AI] [解放军 AI] [种子] [国军伤害倍数] [解放军伤害倍数] [主攻第2、3师晚到几小时，如 24,44]
 use project571_rs::arena::{brain_by_id, fogged_world};
 use project571_rs::engine::*;
 fn main() {
@@ -9,6 +9,25 @@ fn main() {
     let c = project571_rs::campaign::by_id("menglianggu").unwrap();
     let mut w = World::new_campaign(c, 1000 + seed, 7 * seed + 3);
     w.ai_external = true;
+    w.attack_mul[0] = g(3, "1.0").parse().unwrap();
+    w.attack_mul[1] = g(4, "1.0").parse().unwrap();
+    // 试验：主攻纵队的第 2、3 师晚到几小时（1 纵 3 师要挡 65 师，不推迟）
+    let late: Vec<i32> = g(5, "0,0").split(',').map(|x| x.parse().unwrap()).collect();
+    if late.iter().any(|&h| h > 0) {
+        let wave = |id: &str| -> i32 {
+            let main = ["r04-", "r09-", "r01-", "r08-", "r06-"].iter().any(|p| id.starts_with(p));
+            match id.as_bytes().get(4) {
+                Some(b'2') if main => late[0],
+                Some(b'3') if main && !id.starts_with("r01-") => late[1],
+                _ => 0,
+            }
+        };
+        let (now, then): (Vec<Unit>, Vec<Unit>) = w.units.drain(..).partition(|u| wave(&u.id) == 0);
+        w.units = now;
+        w.pending.extend(then.into_iter().map(|u| (c.start_tick + wave(&u.id) * 16, u)));
+        w.pending.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.id.cmp(&b.1.id)));
+        w.rebuild_occupancy();
+    }
     let (mut b, mut r) = (brain_by_id(&g(0, "ai-解围")).unwrap(), brain_by_id(&g(1, "ai-gpt")).unwrap());
     let hq = w.terrain.hq(Faction::Blue);
     while w.winner.is_none() {

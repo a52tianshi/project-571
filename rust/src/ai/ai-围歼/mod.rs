@@ -21,8 +21,12 @@ const READY: i32 = 2;
 const TIRED: f64 = 0.4;
 const FRESH: f64 = 0.8;
 const WORN: f64 = 25.0;
-/// 阻援：站在离包围圈这么远的地方；附近兵力达到敌人这么多倍才主动打。
-const SCREEN: i32 = 13;
+/// 阻援的部队（自己的编制）：2、3、7、10 纵、鲁南军区，加 1 纵 3 师。原地堵路；附近兵力达到敌人这么多倍才主动打。
+const SCREENS: [&str; 6] = ["r02-", "r03-", "r07-", "r10-", "r90-", "r01-3"];
+/// 敌人比自己更靠近包围圈这么多格，就算被绕过去了，往回撤着堵。
+const SLIP: i32 = 2;
+/// 看不见敌人时最远守到离包围圈几格；从图边赶来的先走到这个距离。
+const SCREEN: i32 = 45;
 const EDGE: f64 = 1.5;
 
 #[derive(Default)]
@@ -73,7 +77,7 @@ impl Ai {
             // 打残的留在后面，敌人找上门才还手
             if self.resting.contains(&u.id) || u.strength < WORN {
                 self.rest(w, me, i, &foes, &mut orders);
-            } else if ["r02", "r07", "r90"].iter().any(|p| u.id.starts_with(p)) {
+            } else if SCREENS.iter().any(|p| u.id.starts_with(p)) {
                 screen.push(i);
             } else {
                 main.push(i);
@@ -156,7 +160,7 @@ impl Ai {
                     let (a, b) = (sum(&mut ours.iter().copied(), t, 4), sum(&mut outer.iter().map(|f| (f.pos, f.power)), t, 2));
                     if a >= b * EDGE { walk(w, me, i, t, orders) } else { hold(w, i, orders) }
                 }
-                _ if off(pos) > SCREEN => {
+                _ if off(pos) > SCREEN || foe.is_some_and(|t| hex_distance(t, pos) <= 14 && off(t) + SLIP < off(pos)) => {
                     let goal = self.axis.iter().copied().min_by_key(|&a| (hex_distance(a, pos), a.q, a.r)).unwrap_or(pos);
                     walk(w, me, i, goal, orders);
                 }
