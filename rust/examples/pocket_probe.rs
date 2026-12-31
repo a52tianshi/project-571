@@ -4,6 +4,7 @@ use project571_rs::arena::{brain_by_id, fogged_world};
 use project571_rs::engine::*;
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
+    let haul_auto = std::env::var("HAUL").is_ok_and(|v| v == "auto");
     let g = |i: usize, d: &str| a.get(i).cloned().unwrap_or_else(|| d.into());
     let seed: u64 = g(2, "0").parse().unwrap();
     let c = project571_rs::campaign::by_id("menglianggu").unwrap();
@@ -30,7 +31,17 @@ fn main() {
     }
     let (mut b, mut r) = (brain_by_id(&g(0, "ai-解围")).unwrap(), brain_by_id(&g(1, "ai-gpt")).unwrap());
     let hq = w.terrain.hq(Faction::Blue);
+    // [74 师, 援军] 贴近敌人（3 格内）的连次、其中补给不到一半的
+    let mut thin = [[0usize; 2]; 2];
     while w.winner.is_none() {
+        if (w.tick - c.start_tick) % 16 == 0 {
+            let foes: Vec<Axial> = w.units.iter().filter(|u| u.faction == Faction::Red && is_combat(u.kind)).map(|u| u.pos).collect();
+            for u in w.units.iter().filter(|u| u.faction == Faction::Blue && is_combat(u.kind) && foes.iter().any(|&f| hex_distance(f, u.pos) <= 3)) {
+                let k = !u.id.starts_with("b74-") as usize;
+                thin[k][0] += 1;
+                thin[k][1] += (u.supply < tpl(u.kind).max_supply * SUPPLY_FULL_ATTACK) as usize;
+            }
+        }
         if (w.tick - c.start_tick) % 64 == 0 {
             let v: Vec<&Unit> = w.units.iter().filter(|u| u.id.starts_with("b74-") && u.kind == UnitKind::Infantry).collect();
             let n = v.len().max(1) as f64;
@@ -44,11 +55,16 @@ fn main() {
                 w.units.iter().filter(|u| u.faction == Faction::Blue && !u.id.starts_with("b74-") && is_combat(u.kind)).map(|u| hex_distance(u.pos, hq)).min().unwrap_or(-1), w.cut
             );
         }
-        let ob = b.plan(&mut fogged_world(&w, Faction::Blue, 11 + seed), Faction::Blue);
+        let mut ob = b.plan(&mut fogged_world(&w, Faction::Blue, 11 + seed), Faction::Blue);
         let or = r.plan(&mut fogged_world(&w, Faction::Red, 29 + seed), Faction::Red);
+        // 环境变量 HAUL=auto：去掉 AI 给运输队的命令，全由引擎自动送
+        if haul_auto {
+            ob.retain(|o| !o.unit.contains("-trn-"));
+        }
         w.apply_orders(Faction::Blue, &ob);
         w.apply_orders(Faction::Red, &or);
         w.advance();
     }
+    println!("前线缺补给：74师 {}/{} 援军 {}/{} 国军运输队损失 {}", thin[0][1], thin[0][0], thin[1][1], thin[1][0], w.transports_lost[0]);
     println!("{}", w.win_reason);
 }

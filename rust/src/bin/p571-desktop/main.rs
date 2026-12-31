@@ -1106,7 +1106,7 @@ impl App {
                 if !self.cmd.active() {
                     ui.weak(if seat.is_over() { "本局已结束，等房主开下一局" } else { "已就位，等房主开局" });
                 }
-                ui.weak("左键点选 / 拖框选 · Shift 加选 · ⌘/Ctrl+A 全选 · Esc 取消\n右键空地：开过去（自动铺开）· 右键敌军：进攻 / 炮击 · H 固守 · T 朝鼠标那面挖战壕\n镜头：WASD 平移 · Q/E 旋转 · 滚轮缩放 · 中键拖动平移\n没选中部队时按住右键拖动转镜头");
+                ui.weak("左键点选 / 拖框选 · Shift 加选 · ⌘/Ctrl+A 全选 · Esc 取消\n右键空地：开过去（自动铺开）· 右键敌军：进攻 / 炮击 · H 固守 · T 朝鼠标那面挖战壕\n只选运输队：右键部队送货 · 右键空地停过去 · Y 交回自动\n镜头：WASD 平移 · Q/E 旋转 · 滚轮缩放 · 中键拖动平移\n没选中部队时按住右键拖动转镜头");
                 let rj: Vec<String> = seat.rejected.lock().unwrap().iter().rev().take(4).cloned().collect();
                 for r in rj {
                     ui.colored_label(ERROR, egui::RichText::new(r).size(12.0));
@@ -1864,6 +1864,11 @@ impl eframe::App for App {
             if let Some(w) = self.frame.clone() {
                 if all {
                     self.cmd.pick_all(&w);
+                }
+            }
+            if self.cmd.active() && !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Y)) {
+                if let Some(w) = self.frame.clone() {
+                    self.cmd.cart_auto(&w);
                 }
             }
             if h && self.cmd.active() {

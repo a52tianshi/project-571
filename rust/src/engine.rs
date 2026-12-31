@@ -923,6 +923,18 @@ pub struct Order {
     /// 战壕朝哪面挖：0..=5（`AXIAL_DIRS` 的序号），-1 = 交回引擎自动。一直有效，直到改令或离开这一格。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dig: Option<i32>,
+    /// 只给运输队：送货给这个己方连；和 path 一起下 = 走这条路去送；空字符串 = 交回引擎自动调度。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deliver: Option<String>,
+}
+
+/// 运输队身上的命令；没有命令的由引擎自动调度。
+#[derive(Clone, Debug, PartialEq)]
+pub enum Haul {
+    /// 照给定的路线走，走完停在那里等下一条命令。
+    Park,
+    /// 送货给这个连，送到就交回自动。`via` = 正照指挥官给的路线走，走完了再由引擎寻路。
+    Deliver { to: String, via: bool },
 }
 
 pub struct World {
@@ -971,6 +983,8 @@ pub struct World {
     pub rout_strength_sum: [f64; 2],
     /// 运输队当前要送货的对象（运输队 id → 连 id）。
     pub transport_target: std::collections::HashMap<String, String>,
+    /// 指挥官给运输队下的命令（运输队 id → 命令）；不在里面的由引擎自动调度。
+    pub hauls: std::collections::HashMap<String, Haul>,
     /// 统计：每方被歼灭的运输队数。
     pub transports_lost: [i32; 2],
     /// 全图高度与视线（整局不变，复制世界时共用）；默认平地，`raise_hills` 换成随机起伏。
@@ -1253,6 +1267,7 @@ impl World {
             surrendered: [0; 2],
             rout_strength_sum: [0.0; 2],
             transport_target: std::collections::HashMap::new(),
+            hauls: Default::default(),
             transports_lost: [0; 2],
             terrain: Terrain::flat(cols, rows),
             attack_mul: [1.0; 2],
@@ -1842,6 +1857,7 @@ impl World {
             surrendered: [0; 2],
             rout_strength_sum: [0.0; 2],
             transport_target: std::collections::HashMap::new(),
+            hauls: Default::default(),
             transports_lost: [0; 2],
             terrain: Terrain::flat(cols, rows),
             attack_mul: [1.0; 2],
@@ -1958,6 +1974,129 @@ impl World {
         self.terrain.sees(self.units[i].pos, target, self.vision()) || self.sees(self.units[i].faction, target)
     }
 
+    /// 核对第 `i` 个单位的指定路线：在第一个不合法的步之前截断。
+    fn check_path(&self, i: usize, p: &[Axial], rejected: &mut Vec<String>) -> Vec<Axial> {
+        let id = &self.units[i].id;
+        let mut cur = self.units[i].pos;
+        // 命令迟到时部队可能已沿这条路线走了几步：若路线里含当前位置，跳过已走过的那一段
+        let p: &[Axial] = match p.iter().position(|&x| x == cur) {
+            Some(k) => &p[k + 1..],
+            None => p,
+        };
+        let mut ok: Vec<Axial> = Vec::with_capacity(p.len());
+        let zone = self.zone_of(&self.units[i]);
+        for &step in p {
+            if zone.is_some_and(|(c, r)| hex_distance(c, step) > r) {
+                rejected.push(format!("{}：驻防部队，不能离开防区，已截断", id));
+                break;
+            }
+            if hex_distance(cur, step) != 1 || self.grid_index(step) < 0 {
+                rejected.push(format!("{}：路线第 {} 步 ({},{}) 不相邻或越界，已截断", id, ok.len() + 1, step.q, step.r));
+                break;
+            }
+            if self.terrain.cliff(cur, step) {
+                rejected.push(format!("{}：路线第 {} 步 ({},{}) 是陡崖，已截断", id, ok.len() + 1, step.q, step.r));
+                break;
+            }
+            ok.push(step);
+            cur = step;
+        }
+        ok
+    }
+
+    /// 给运输队下命令：hold / path / move = 听指挥，停着等下一条；deliver = 送货给某个连。
+    fn order_transport(&mut self, i: usize, o: &Order, index: &std::collections::HashMap<String, usize>, rejected: &mut Vec<String>) {
+        let id = o.unit.clone();
+        if o.bombard.is_some() || o.dig.is_some() {
+            rejected.push(format!("{id}：运输队不能炮击、挖战壕"));
+            return;
+        }
+        let haul = match o.deliver.as_deref() {
+            Some("") => {
+                self.hauls.remove(&id);
+                return;
+            }
+            Some(to) => {
+                let ok = index.get(to).is_some_and(|&k| {
+                    let (t, u) = (&self.units[k], &self.units[i]);
+                    t.faction == u.faction && t.strength > 0.0 && is_combat(t.kind) && self.same_line(t, u)
+                });
+                if !ok {
+                    rejected.push(format!("{id}：不能送货给 {to}（要是己方存活、同一补给线的战斗部队）"));
+                    return;
+                }
+                // 空车先回去装货，指定的路线用不上
+                Haul::Deliver { to: to.to_string(), via: o.path.is_some() && self.units[i].supply > 0.0 }
+            }
+            None => Haul::Park,
+        };
+        let path = if o.hold {
+            Some(Vec::new())
+        } else if let Some(p) = &o.path {
+            Some(self.check_path(i, p, rejected))
+        } else if let Some(t) = o.move_to {
+            if self.grid_index(t) < 0 {
+                rejected.push(format!("{id}：目标 ({},{}) 越界", t.q, t.r));
+                return;
+            }
+            Some(self.find_route(self.units[i].pos, self.units[i].faction, t))
+        } else if haul == Haul::Park {
+            rejected.push(format!("{id}：空命令（运输队要 hold / path / move / deliver 之一）"));
+            return;
+        } else {
+            None
+        };
+        self.hauls.insert(id, haul);
+        // 只说送给谁、没给路线：旧路线作废，由引擎重新寻路
+        self.set_safe_path(i, path.unwrap_or_default());
+    }
+
+    /// `a` 格的敌军挡不挡第 `i` 个单位的路。运输队挡不住溃退的连：被围、断退路只看战斗部队。
+    fn blocked_for(&self, i: usize, a: Axial) -> bool {
+        let (u, k) = (&self.units[i], self.grid_index(a));
+        if k < 0 {
+            return false;
+        }
+        let there = if u.faction == Faction::Blue { &self.red_units } else { &self.blue_units };
+        let any = !there[k as usize].is_empty();
+        any && (!self.routing.contains(&u.id) || there[k as usize].iter().any(|&e| is_combat(self.units[e].kind)))
+    }
+
+    /// 换路线，在第一个敌占格之前停下。
+    fn set_safe_path(&mut self, i: usize, mut path: Vec<Axial>) {
+        if let Some(k) = path.iter().position(|&a| self.blocked_for(i, a)) {
+            path.truncate(k);
+        }
+        self.set_path(i, path);
+    }
+
+    /// 换路线：第一步没变就保留行军进度。
+    fn set_path(&mut self, i: usize, path: Vec<Axial>) {
+        let u = &mut self.units[i];
+        if u.path.first() != path.first() {
+            u.move_progress = 0;
+        }
+        u.move_required = if path.is_empty() { 0 } else { HEX_MOVE_COST };
+        u.path = path;
+    }
+
+    /// 手里的路线上有了敌军：在它前一格停下。
+    fn trim_path(&mut self, i: usize) {
+        if let Some(k) = self.units[i].path.iter().position(|&a| self.blocked_for(i, a)) {
+            let u = &mut self.units[i];
+            u.path.truncate(k);
+            if k == 0 {
+                u.move_progress = 0;
+                u.move_required = 0;
+            }
+        }
+    }
+
+    /// 有专门补给点的战役：运输队只给自己这一系的部队送。
+    pub fn same_line(&self, a: &Unit, b: &Unit) -> bool {
+        self.terrain.campaign.filter(|c| !c.depots.is_empty()).is_none_or(|c| c.depot_class(a.faction, &a.id) == c.depot_class(b.faction, &b.id))
+    }
+
     /// 执行外部指挥官给 `faction` 下达的命令；只能指挥本方存活部队。返回被拒绝或被截断的命令说明。
     /// 战役里的驻防部队只能在防区内活动；被打散逃出防区的不再受限。
     pub fn zone_of(&self, u: &Unit) -> Option<(Axial, i32)> {
@@ -1983,7 +2122,7 @@ impl World {
                 continue;
             }
             if !is_combat(self.units[i].kind) {
-                rejected.push(format!("{}：运输队由引擎调度", o.unit));
+                self.order_transport(i, o, &index, &mut rejected);
                 continue;
             }
             if let Some(d) = o.dig {
@@ -1996,6 +2135,10 @@ impl World {
                     }
                     _ => rejected.push(format!("{}：挖掘朝向 {} 不在 -1..=5 内", o.unit, d)),
                 }
+            }
+            if o.deliver.is_some() {
+                rejected.push(format!("{}：只有运输队能送货", o.unit));
+                continue;
             }
             if o.hold {
                 let u = &mut self.units[i];
@@ -2022,30 +2165,7 @@ impl World {
                     u.move_required = 0;
                 }
             } else if let Some(p) = &o.path {
-                let mut cur = self.units[i].pos;
-                // 命令迟到时部队可能已沿这条路线走了几步：若路线里含当前位置，跳过已走过的那一段
-                let p: &[Axial] = match p.iter().position(|&x| x == cur) {
-                    Some(k) => &p[k + 1..],
-                    None => p,
-                };
-                let mut ok: Vec<Axial> = Vec::with_capacity(p.len());
-                let zone = self.zone_of(&self.units[i]);
-                for &step in p {
-                    if zone.is_some_and(|(c, r)| hex_distance(c, step) > r) {
-                        rejected.push(format!("{}：驻防部队，不能离开防区，已截断", o.unit));
-                        break;
-                    }
-                    if hex_distance(cur, step) != 1 || self.grid_index(step) < 0 {
-                        rejected.push(format!("{}：路线第 {} 步 ({},{}) 不相邻或越界，已截断", o.unit, ok.len() + 1, step.q, step.r));
-                        break;
-                    }
-                    if self.terrain.cliff(cur, step) {
-                        rejected.push(format!("{}：路线第 {} 步 ({},{}) 是陡崖，已截断", o.unit, ok.len() + 1, step.q, step.r));
-                        break;
-                    }
-                    ok.push(step);
-                    cur = step;
-                }
+                let ok = self.check_path(i, p, &mut rejected);
                 let u = &mut self.units[i];
                 u.bombard_target = None;
                 if ok.is_empty() {
@@ -2087,7 +2207,7 @@ impl World {
         self.run_faction_ai(faction, doctrine);
         let mut orders = Vec::new();
         for (i, u) in self.units.iter().enumerate() {
-            if u.faction != faction || u.strength <= 0.0 {
+            if u.faction != faction || u.strength <= 0.0 || !is_combat(u.kind) {
                 continue;
             }
             let (bp, bb) = &before[i];
@@ -2271,43 +2391,29 @@ impl World {
         self.units[i].id.clone()
     }
 
-    /// 给溃退的连设撤退路线；被围就投降。
-    fn set_rout_path(&mut self, i: usize, dist: &[i32]) -> Option<String> {
-        match self.rout_path(i, dist) {
-            None => Some(self.give_up(i)),
-            Some(escape) => {
-                // 有退路就一直往己方大本营跑（撤到安全处也不停）：先按退路脱离接触，脱离后直奔大本营
-                let (pos, faction) = (self.units[i].pos, self.units[i].faction);
-                let hq = self.home(&self.units[i]);
-                let p = if !escape.is_empty() {
-                    escape
-                } else if pos == hq {
-                    Vec::new()
-                } else if self.units[i].path.last() == Some(&hq) && !self.units[i].path.iter().any(|&a| self.faction_count_at(a, faction.enemy()) > 0) {
-                    self.units[i].path.clone()
-                } else {
-                    let mut p = self.find_route(pos, faction, hq);
-                    if let Some(k) = p.iter().position(|&a| self.faction_count_at(a, faction.enemy()) > 0) {
-                        p.truncate(k);
-                    }
-                    p
-                };
-                let u = &mut self.units[i];
-                if u.path.first() != p.first() {
-                    u.move_progress = 0;
-                }
-                u.move_required = if p.is_empty() { 0 } else { HEX_MOVE_COST };
-                u.path = p;
-                u.bombard_target = None;
-                None
+    /// 给溃退的连设撤退路线；被围就投降（返回投降的连）。要长途寻路回家的记进 `far`，攒一批一起算。
+    fn set_rout_path(&mut self, i: usize, dist: &[i32], far: &mut Vec<(usize, Axial)>) -> Option<String> {
+        let Some(escape) = self.rout_path(i, dist) else { return Some(self.give_up(i)) };
+        self.units[i].bombard_target = None;
+        // 有退路就一直往己方大本营跑（撤到安全处也不停）：先按退路脱离接触，脱离后直奔大本营
+        if !escape.is_empty() {
+            self.set_path(i, escape);
+        } else {
+            let home = self.home(&self.units[i]);
+            if self.wants_route(i, home) {
+                far.push((i, home));
+            } else if !self.units[i].path.is_empty() {
+                self.units[i].move_required = HEX_MOVE_COST;
             }
         }
+        None
     }
 
     /// 伤害结算后：组织度归零的连进入溃退。返回当场被围投降的连。
     fn start_routs(&mut self) -> Vec<String> {
         let mut out = Vec::new();
         let mut dists: [Option<Vec<i32>>; 2] = [None, None];
+        let mut far = Vec::new();
         for i in 0..self.units.len() {
             let u = &self.units[i];
             if u.strength <= 0.0 || u.morale > 0.0 || self.routing.contains(&u.id) || !is_combat(u.kind) {
@@ -2321,9 +2427,10 @@ impl World {
                 dists[side] = Some(self.enemy_distance_map(f));
             }
             let d = dists[side].take().unwrap();
-            out.extend(self.set_rout_path(i, &d));
+            out.extend(self.set_rout_path(i, &d, &mut far));
             dists[side] = Some(d);
         }
+        self.route_all(&far);
         out
     }
 
@@ -2334,6 +2441,7 @@ impl World {
         }
         let dists = [self.enemy_distance_map(Faction::Blue), self.enemy_distance_map(Faction::Red)];
         let mut out = Vec::new();
+        let mut far = Vec::new();
         for i in 0..self.units.len() {
             if self.units[i].strength <= 0.0 || !self.routing.contains(&self.units[i].id) {
                 continue;
@@ -2349,8 +2457,9 @@ impl World {
                 u.move_required = 0;
                 continue;
             }
-            out.extend(self.set_rout_path(i, d));
+            out.extend(self.set_rout_path(i, d, &mut far));
         }
+        self.route_all(&far);
         out
     }
 
@@ -2391,7 +2500,7 @@ impl World {
         if self.terrain.ground(p) == crate::campaign::WATER { hq } else { p }
     }
 
-    /// 运输队调度（公共运输池，引擎全权负责），每回合按单位下标顺序（结果确定）：
+    /// 运输队调度，每回合按单位下标顺序（结果确定）。指挥官下过命令的照命令走（见 `Haul`），其余引擎自动：
     /// 1. 在己方大本营：瞬间装满（载重随兵力，见 `supply_cap`）；
     /// 2. 贴着目标（同格或相邻）：瞬间交付，有货接着选下一个——挨着敌人也照样送；
     /// 3. TRANSPORT_FLEE_RANGE 格内有敌方战斗单位、又不是在给近处的目标送货：往停车点撤；
@@ -2416,10 +2525,15 @@ impl World {
                 }
             }
         }
+        // 指挥官的命令优先：点名送货的占住目标，停着的不派单；要送的连没了就交回自动
+        self.hauls.retain(|t, h| idx_of.contains_key(t.as_str()) && !matches!(h, Haul::Deliver { to, .. } if !idx_of.contains_key(to.as_str())));
+        let named: Vec<(String, usize)> = self.hauls.iter().filter_map(|(t, h)| if let Haul::Deliver { to, .. } = h { Some((t.clone(), idx_of[to.as_str()])) } else { None }).collect();
+        let claimed: HashSet<usize> = named.iter().map(|x| x.1).collect();
+        target.retain(|t, ci| !self.hauls.contains_key(t) && !claimed.contains(ci));
+        target.extend(named);
         drop(idx_of);
         // 有专门补给点的战役：运输队只给自己这一系的部队送
         let lines = self.terrain.campaign.filter(|c| !c.depots.is_empty());
-        let same_line = |a: &Unit, b: &Unit| lines.is_none_or(|c| c.depot_class(a.faction, &a.id) == c.depot_class(b.faction, &b.id));
         let dists = [self.enemy_distance_map(Faction::Blue), self.enemy_distance_map(Faction::Red)];
         let mut taken: HashSet<usize> = target.values().copied().collect();
         // 每方缺补给的连，一次排好
@@ -2441,6 +2555,16 @@ impl World {
             if depot == Some(pos) {
                 self.units[i].supply = supply_cap(UnitKind::Transport, self.units[i].strength);
             }
+            let c = grid_cell(pos, self.cols, self.rows);
+            let threat = c >= 0 && dists[side][c as usize] <= TRANSPORT_FLEE_RANGE;
+            if self.hauls.get(&id) == Some(&Haul::Park) {
+                if !threat {
+                    self.trim_path(i);
+                    continue;
+                }
+                // 运输队不能拿来堵路填线：敌人一靠近就跑，命令作废
+                self.hauls.remove(&id);
+            }
             // 送货：贴着目标就交付，有货接着挑下一个
             loop {
                 let Some(&ci) = target.get(&id) else {
@@ -2449,7 +2573,7 @@ impl World {
                     }
                     let mut best: Option<(f64, i32, usize)> = None;
                     for &(gap, k) in &needy[side] {
-                        if taken.contains(&k) || !needs(&self.units[k]) || !same_line(&self.units[i], &self.units[k]) {
+                        if taken.contains(&k) || !needs(&self.units[k]) || !self.same_line(&self.units[i], &self.units[k]) {
                             continue;
                         }
                         let d = hex_distance(self.units[k].pos, pos);
@@ -2470,16 +2594,27 @@ impl World {
                         None => break,
                     }
                 };
-                if hex_distance(self.units[ci].pos, pos) > 1 {
+                if hex_distance(self.units[ci].pos, pos) > 1 || self.hauls.contains_key(&id) && self.units[i].supply <= 0.0 {
                     break;
                 }
                 let give = f64::min(self.units[i].supply, tpl(self.units[ci].kind).max_supply - self.units[ci].supply).max(0.0);
                 self.units[ci].supply += give;
                 self.units[i].supply -= give;
                 target.remove(&id);
+                if self.hauls.remove(&id).is_some() {
+                    self.units[i].path.clear();
+                }
             }
-            let c = grid_cell(pos, self.cols, self.rows);
-            let threat = c >= 0 && dists[side][c as usize] <= TRANSPORT_FLEE_RANGE;
+            // 指挥官指定了路线：先走完它
+            if let Some(Haul::Deliver { via: true, .. }) = self.hauls.get(&id) {
+                self.trim_path(i);
+                if !self.units[i].path.is_empty() && !threat {
+                    continue;
+                }
+                if let Some(Haul::Deliver { via, .. }) = self.hauls.get_mut(&id) {
+                    *via = false;
+                }
+            }
             let near_target = target.get(&id).is_some_and(|&ci| hex_distance(self.units[ci].pos, pos) <= TRANSPORT_FLEE_RANGE);
             // 仓库全丢了就停在原地
             let park = if lines.is_some() { depot.unwrap_or(pos) } else { self.transport_park(faction) };
@@ -2496,7 +2631,7 @@ impl World {
                 routes.push((i, goal));
             }
         }
-        self.route_transports(&routes);
+        self.route_all(&routes);
         self.transport_target = target.into_iter().map(|(t, ci)| (t, self.units[ci].id.clone())).collect();
     }
 
@@ -2509,13 +2644,13 @@ impl World {
             u.move_required = 0;
             return false;
         }
-        let (u, foe) = (&self.units[i], self.units[i].faction.enemy());
-        u.path.last() != Some(&goal) || u.path.iter().any(|&a| self.faction_count_at(a, foe) > 0)
+        let u = &self.units[i];
+        u.path.last() != Some(&goal) || u.path.iter().any(|&a| self.blocked_for(i, a))
     }
 
-    /// 给一批运输队寻路，在第一个敌占格之前停下（不穿过敌占格）。
+    /// 给一批单位（运输队、溃退的连）寻路，在第一个敌占格之前停下（不穿过敌占格）。
     /// 每条路只看本回合的占位表，互不影响，所以分到几个线程上算，结果和一条条算完全一样。
-    fn route_transports(&mut self, jobs: &[(usize, Axial)]) {
+    fn route_all(&mut self, jobs: &[(usize, Axial)]) {
         const PER_THREAD: usize = 8;
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
         let threads = (jobs.len() / PER_THREAD).clamp(1, cores);
@@ -2551,17 +2686,8 @@ impl World {
             }
             self.scratch_pool = pool;
         }
-        for (&(i, _), mut path) in jobs.iter().zip(paths) {
-            let foe = self.units[i].faction.enemy();
-            if let Some(k) = path.iter().position(|&a| self.faction_count_at(a, foe) > 0) {
-                path.truncate(k);
-            }
-            let u = &mut self.units[i];
-            if u.path.first() != path.first() {
-                u.move_progress = 0;
-            }
-            u.move_required = if path.is_empty() { 0 } else { HEX_MOVE_COST };
-            u.path = path;
+        for (&(i, _), path) in jobs.iter().zip(paths) {
+            self.set_safe_path(i, path);
         }
     }
 
@@ -3288,6 +3414,7 @@ impl World {
             };
             self.routing.remove(&u.id);
             self.transport_target.remove(&u.id);
+            self.hauls.remove(&u.id);
             if u.kind == UnitKind::Transport {
                 self.transports_lost[if u.faction == Faction::Blue { 0 } else { 1 }] += 1;
             }
@@ -3378,7 +3505,7 @@ impl World {
                 }
                 next = u.path[0];
             }
-            if self.faction_count_at(next, faction.enemy()) > 0 {
+            if self.blocked_for(i, next) {
                 continue;
             }
             // 在敌方控制区里挪到另一个敌方控制区格：要挤过去，行军进度翻倍
@@ -3402,13 +3529,16 @@ impl World {
 
         let mut claim: std::collections::HashMap<i32, u8> = std::collections::HashMap::with_capacity(moves.len());
         for &(i, _, cell) in &moves {
+            // 低两位：战斗部队；高两位：运输队（和敌方战斗部队争一格时只有它让）
             let bit = if self.units[i].faction == Faction::Blue { 1 } else { 2 };
-            *claim.entry(cell).or_insert(0) |= bit;
+            *claim.entry(cell).or_insert(0) |= if is_combat(self.units[i].kind) { bit } else { bit << 2 };
         }
         let mut moved = Vec::with_capacity(moves.len());
         for (i, next, cell) in moves {
             let faction = self.units[i].faction;
-            if claim.get(&cell).copied() == Some(3) {
+            let (bit, all) = (if faction == Faction::Blue { 1 } else { 2 }, claim[&cell]);
+            let clash = if is_combat(self.units[i].kind) { all & 3 == 3 } else { (all | all >> 2) & (3 - bit) != 0 };
+            if clash {
                 self.units[i].move_progress = (self.units[i].move_required - self.current_speed(i)).max(0);
                 continue;
             }
@@ -3425,13 +3555,39 @@ impl World {
                 }
             }
             if let Some(ti) = self.tile_idx(next) {
-                if self.tiles[ti].controller != faction {
+                // 运输队走过不算占领
+                if self.tiles[ti].controller != faction && is_combat(self.units[i].kind) {
                     self.tiles[ti].controller = faction;
                 }
             }
             moved.push(i);
         }
+        for &i in &moved {
+            if self.routing.contains(&self.units[i].id) {
+                self.make_way(self.units[i].pos, self.units[i].faction.enemy());
+            }
+        }
         moved
+    }
+
+    /// 溃退的连冲进 `at`：站在那里的 `side` 方运输队让到旁边没有对方部队的格子；没处可让就被冲散。
+    fn make_way(&mut self, at: Axial, side: Faction) {
+        let carts: Vec<usize> = (0..self.units.len()).filter(|&k| self.units[k].pos == at && self.units[k].faction == side && self.units[k].strength > 0.0).collect();
+        if carts.is_empty() {
+            return;
+        }
+        let taken: HashSet<Axial> = self.units.iter().filter(|u| u.faction != side && u.strength > 0.0).map(|u| u.pos).collect();
+        let spot = at.neighbors().into_iter().find(|&p| self.terrain.cell(p).is_some() && self.grid_index(p) >= 0 && !self.terrain.cliff(at, p) && !taken.contains(&p));
+        for k in carts {
+            let u = &mut self.units[k];
+            u.path.clear();
+            u.move_progress = 0;
+            u.move_required = 0;
+            match spot {
+                Some(p) => u.pos = p,
+                None => u.strength = 0.0,
+            }
+        }
     }
 
     /// 战役里到点的部队进场。
@@ -3715,7 +3871,7 @@ mod routing_tests {
             })
             .collect();
         for _ in 0..3 {
-            w.route_transports(&jobs);
+            w.route_all(&jobs);
             for (k, &(i, _)) in jobs.iter().enumerate() {
                 assert_eq!(w.units[i].path, single[k]);
             }

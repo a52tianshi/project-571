@@ -85,6 +85,9 @@ pub struct Order {
     /// 战壕朝哪面挖：0..5 = 六个方向（同 trench 的方向序号），-1 = 交回引擎自动；可以单独下，也可以和上面任一种一起下
     #[prost(sint32, optional, tag = "6")]
     pub dig: ::core::option::Option<i32>,
+    /// 只给运输队：送货给这个己方连（部队 ID）；和 path 一起下 = 走这条路去送；空字符串 = 交回引擎自动调度
+    #[prost(string, optional, tag = "7")]
+    pub deliver: ::core::option::Option<::prost::alloc::string::String>,
 }
 /// 对第 tick 回合局面的应答（可以是空列表）。
 #[derive(Clone, PartialEq, ::prost::Message)]

@@ -291,12 +291,141 @@ fn transport_flees_when_attacked() {
     }
 }
 
+fn order(unit: &str) -> Order {
+    Order { unit: unit.into(), ..Default::default() }
+}
+
+/// 点名送货：送给指挥官指定的连（哪怕别的连更缺），送到就交回自动
 #[test]
-fn transport_rejects_orders() {
+fn commander_names_who_gets_the_supplies() {
+    let mut w = duel();
+    let a = offset_to_axial(20, 20);
+    w.units.push(unit_of("t", Faction::Blue, UnitKind::Transport, a));
+    for (id, c, s) in [("dry", 26, 0.0), ("pick", 14, 60.0)] {
+        let mut u = unit(id, Faction::Blue, offset_to_axial(c, 20));
+        u.supply = s;
+        w.units.push(u);
+    }
+    assert!(w.apply_orders(Faction::Blue, &[Order { deliver: Some("pick".into()), ..order("t") }]).is_empty());
+    for _ in 0..9 {
+        w.advance();
+    }
+    assert!(get(&w, "pick").unwrap().supply > 90.0);
+    assert!(get(&w, "dry").unwrap().supply < 1.0);
+    assert!(w.hauls.is_empty(), "送到就交回自动");
+    for _ in 0..20 {
+        w.advance();
+    }
+    assert!(get(&w, "dry").unwrap().supply > 90.0, "接着自动去送最缺的");
+}
+
+/// 走哪条路、停在哪也听指挥
+#[test]
+fn commander_picks_the_road_and_the_stop() {
+    let mut w = duel();
+    let a = offset_to_axial(20, 20);
+    w.units.push(unit_of("t", Faction::Blue, UnitKind::Transport, a));
+    let mut dry = unit("dry", Faction::Blue, offset_to_axial(24, 20));
+    dry.supply = 0.0;
+    w.units.push(dry);
+    // 先绕到北边两格再去送
+    let up = a.neighbors()[2];
+    let road = vec![up, up.neighbors()[2]];
+    assert!(w.apply_orders(Faction::Blue, &[Order { deliver: Some("dry".into()), path: Some(road.clone()), ..order("t") }]).is_empty());
+    let mut seen = Vec::new();
+    for _ in 0..16 {
+        w.advance();
+        seen.push(get(&w, "t").unwrap().pos);
+    }
+    assert!(seen.contains(&road[1]), "没走指定的路：{seen:?}");
+    assert!(get(&w, "dry").unwrap().supply > 90.0);
+    // 停在指定的格子，有人缺补给也不动
+    let stop = offset_to_axial(18, 22);
+    get_mut(&mut w, "dry").supply = 0.0;
+    get_mut(&mut w, "t").supply = 100.0;
+    assert!(w.apply_orders(Faction::Blue, &[Order { move_to: Some(stop), ..order("t") }]).is_empty());
+    for _ in 0..15 {
+        w.advance();
+    }
+    assert_eq!(get(&w, "t").unwrap().pos, stop);
+    // 交回自动就去送
+    assert!(w.apply_orders(Faction::Blue, &[Order { deliver: Some(String::new()), ..order("t") }]).is_empty());
+    for _ in 0..16 {
+        w.advance();
+    }
+    assert!(get(&w, "dry").unwrap().supply > 90.0);
+}
+
+#[test]
+fn transport_rejects_what_it_cannot_do() {
     let mut w = duel();
     w.units.push(unit_of("t", Faction::Blue, UnitKind::Transport, offset_to_axial(10, 10)));
-    let rej = w.apply_orders(Faction::Blue, &[Order { unit: "t".into(), hold: true, ..Default::default() }]);
-    assert!(rej.iter().any(|s| s.contains("运输队由引擎调度")), "{rej:?}");
+    for bad in [
+        Order { dig: Some(0), ..order("t") },
+        Order { bombard: Some(offset_to_axial(15, 10)), ..order("t") },
+        Order { deliver: Some("r-far".into()), ..order("t") },
+        Order { deliver: Some("t".into()), ..order("t") },
+        Order { deliver: Some("b-far".into()), ..order("b-far") },
+        order("t"),
+    ] {
+        assert_eq!(w.apply_orders(Faction::Blue, &[bad.clone()]).len(), 1, "{bad:?}");
+    }
+    assert!(w.hauls.is_empty());
+}
+
+/// 一圈运输队围不住溃退的连，也拦不下它回家
+#[test]
+fn transports_cannot_encircle_or_block_a_rout() {
+    let mut w = duel();
+    let a = offset_to_axial(30, 20);
+    let mut b = unit("b", Faction::Blue, a);
+    b.morale = 0.0;
+    b.strength = 60.0;
+    w.units.push(b);
+    w.routing.insert("b".into());
+    for (k, p) in a.neighbors().into_iter().enumerate() {
+        w.units.push(unit_of(&format!("rt{k}"), Faction::Red, UnitKind::Transport, p));
+        assert!(w.apply_orders(Faction::Red, &[Order { hold: true, ..order(&format!("rt{k}")) }]).is_empty());
+    }
+    for _ in 0..3 {
+        w.advance();
+    }
+    let u = get(&w, "b").expect("被运输队围住不该投降");
+    assert_ne!(u.pos, a, "被运输队堵住走不动");
+    assert!(w.units.iter().all(|e| e.faction == Faction::Blue || e.pos != u.pos), "两军不能同格");
+}
+
+/// 拿运输队填线没用：敌人一靠近它就跑，命令作废
+#[test]
+fn parked_transports_run_from_enemies() {
+    let mut w = duel();
+    let a = offset_to_axial(30, 20);
+    w.units.push(unit_of("t", Faction::Blue, UnitKind::Transport, a));
+    w.apply_orders(Faction::Blue, &[Order { hold: true, ..order("t") }]);
+    w.advance();
+    assert_eq!(w.hauls.len(), 1);
+    w.units.push(unit("r", Faction::Red, offset_to_axial(32, 20)));
+    w.advance();
+    w.advance();
+    assert!(w.hauls.is_empty());
+    assert_ne!(get(&w, "t").unwrap().pos, a);
+}
+
+/// 运输队走过不算占领
+#[test]
+fn transports_do_not_capture_ground() {
+    let mut w = duel();
+    let a = offset_to_axial(50, 20);
+    w.units.push(unit_of("t", Faction::Blue, UnitKind::Transport, a));
+    let k = |c: i32| (20 * 68 + c) as usize;
+    let before = w.tiles[k(52)].controller;
+    assert_eq!(before, Faction::Red);
+    w.apply_orders(Faction::Blue, &[Order { move_to: Some(offset_to_axial(54, 20)), ..order("t") }]);
+    for _ in 0..6 {
+        w.advance();
+    }
+    assert_eq!(get(&w, "t").unwrap().pos, offset_to_axial(54, 20));
+    assert_eq!(w.tiles[k(52)].controller, Faction::Red);
 }
 
 #[test]
@@ -364,7 +493,7 @@ fn builtin_ai_does_not_freeze_transport() {
     w.units = vec![unit("b-far", Faction::Blue, offset_to_axial(2, 2)), unit("r-far", Faction::Red, offset_to_axial(65, 53))];
     w.units.push(unit_of("t", Faction::Blue, UnitKind::Transport, a));
     w.units.push(unit("r", Faction::Red, d));
-    for _ in 0..10 {
+    for _ in 0..16 {
         w.advance();
     }
     if let Some(t) = get(&w, "t") {

@@ -11,6 +11,8 @@
 //!   你下的命令优先，走到了以新位置为阵位再按档位干活；
 //! - H：原地固守。
 //! - T：选中的部队朝鼠标指着的格子挖战壕（一直有效，直到改令或离开那一格）。
+//! - 运输队：平时引擎自动送货；只选中运输队时，右键己方部队 = 送货给它，右键空地 = 开过去停着，H = 停在原地，Y = 交回自动。
+//!   和战斗部队一起选中时自动剔除运输队，免得大部队一动把送货的也带走。
 //!
 //! 画面用观战连接（服务器按本方视野过滤的画面），命令走另一条指挥官连接（与 AI 程序用的协议完全一样）。
 
@@ -423,11 +425,53 @@ impl Command {
         self.picked = w.units.iter().filter(|u| u.faction == side).map(|u| u.id.clone()).collect();
     }
 
+    /// 选中的里面有战斗部队，就把运输队剔出去；只选了运输队才给它们下命令。
+    pub fn drop_carts(&mut self, w: &WatchFrame) {
+        let carts: HashSet<&str> = w.units.iter().filter(|u| u.kind == UnitKind::Transport).map(|u| u.id.as_str()).collect();
+        if self.picked.iter().any(|id| !carts.contains(id.as_str())) {
+            self.picked.retain(|id| !carts.contains(id.as_str()));
+        }
+    }
+
+    /// 只选中了运输队：右键 `target` 该下什么命令（有己方战斗部队就轮流送给它们，没有就开过去停着）。选了别的返回 None。
+    pub fn cart_orders(&self, w: &WatchFrame, target: Axial) -> Option<Vec<Order>> {
+        let side = self.side()?;
+        let mine: Vec<&WatchUnit> = w.units.iter().filter(|u| u.faction == side && self.picked.contains(&u.id)).collect();
+        if mine.is_empty() || mine.iter().any(|u| u.kind != UnitKind::Transport) {
+            return None;
+        }
+        let mut to: Vec<&WatchUnit> = w.units.iter().filter(|u| u.faction == side && u.pos == target && u.kind != UnitKind::Transport).collect();
+        to.sort_by(|a, b| a.supply.total_cmp(&b.supply).then(a.id.cmp(&b.id)));
+        Some(
+            mine.iter()
+                .enumerate()
+                .map(|(k, u)| match to.get(k % to.len().max(1)) {
+                    Some(t) => Order { unit: u.id.clone(), deliver: Some(t.id.clone()), ..Default::default() },
+                    None => Order { unit: u.id.clone(), move_to: Some(target), ..Default::default() },
+                })
+                .collect(),
+        )
+    }
+
+    /// Y：选中的运输队交回引擎自动送货。
+    pub fn cart_auto(&mut self, w: &WatchFrame) {
+        let orders: Vec<Order> = w
+            .units
+            .iter()
+            .filter(|u| u.kind == UnitKind::Transport && self.picked.contains(&u.id))
+            .map(|u| Order { unit: u.id.clone(), deliver: Some(String::new()), ..Default::default() })
+            .collect();
+        if let (Some(seat), false) = (self.seat.as_mut(), orders.is_empty()) {
+            seat.send(orders);
+        }
+    }
+
     /// 去掉已经阵亡的；到了目的地的不再画连线。开局时自动编队。
     pub fn prune(&mut self, w: &WatchFrame) {
         self.last_tick = w.tick;
         let alive: HashMap<&str, Axial> = w.units.iter().map(|u| (u.id.as_str(), u.pos)).collect();
         self.picked.retain(|id| alive.contains_key(id.as_str()));
+        self.drop_carts(w);
         self.dest.retain(|id, d| alive.get(id.as_str()).is_some_and(|p| p != d));
         for g in self.groups.iter_mut() {
             g.ids.retain(|id| alive.contains_key(id.as_str()));
@@ -622,6 +666,7 @@ impl Command {
     }
 
     pub fn order_line(&mut self, w: &WatchFrame, a: Vec2, b: Vec2) {
+        self.drop_carts(w);
         let p = self.line_plan(w, a, b);
         self.send_plan(p);
     }
@@ -636,6 +681,13 @@ impl Command {
 
     /// 右键：对目标格下命令。
     pub fn order_to(&mut self, w: &WatchFrame, target: Axial) {
+        self.drop_carts(w);
+        if let Some(orders) = self.cart_orders(w, target) {
+            if let Some(seat) = self.seat.as_mut() {
+                seat.send(orders);
+            }
+            return;
+        }
         let Some(side) = self.side() else { return };
         let mine: Vec<&WatchUnit> = w.units.iter().filter(|u| u.faction == side && self.picked.contains(&u.id)).collect();
         if mine.is_empty() {
@@ -707,6 +759,7 @@ impl Command {
     }
 
     pub fn hold(&mut self, w: &WatchFrame) {
+        self.drop_carts(w);
         let orders: Vec<Order> = self.picked.iter().map(|id| Order { unit: id.clone(), hold: true, ..Default::default() }).collect();
         for id in &self.picked {
             self.dest.remove(id);
@@ -1165,6 +1218,28 @@ mod tests {
         let mut c5 = cmd_for(Stance::Hunt, ArtPriority::Nearest, &w3);
         let o5 = c5.auto_orders(&w3, Faction::Blue);
         assert!(attacks(&c5, &o5, "i", offset_to_axial(36, 30)));
+    }
+
+    /// 运输队：和战斗部队一起选中就剔除；单独选中时右键部队送货、右键空地停过去
+    #[test]
+    fn transports_take_their_own_orders() {
+        let w = world(vec![
+            unit("b1", Faction::Blue, UnitKind::Infantry, 10, 20, 100.0),
+            unit("t1", Faction::Blue, UnitKind::Transport, 5, 20, 100.0),
+            unit("t2", Faction::Blue, UnitKind::Transport, 5, 21, 100.0),
+        ]);
+        let mut c = cmd(&w);
+        c.pick_all(&w);
+        c.drop_carts(&w);
+        assert_eq!(c.picked.iter().collect::<Vec<_>>(), ["b1"]);
+        assert!(c.cart_orders(&w, offset_to_axial(12, 20)).is_none());
+        c.picked = ["t1", "t2"].iter().map(|s| s.to_string()).collect();
+        c.drop_carts(&w);
+        assert_eq!(c.picked.len(), 2);
+        let o = c.cart_orders(&w, offset_to_axial(10, 20)).unwrap();
+        assert!(o.len() == 2 && o.iter().all(|x| x.deliver.as_deref() == Some("b1")));
+        let o = c.cart_orders(&w, offset_to_axial(7, 20)).unwrap();
+        assert!(o.iter().all(|x| x.deliver.is_none() && x.move_to == Some(offset_to_axial(7, 20))));
     }
 
     /// T：停着的连各自朝鼠标那格挖，走着的不下令

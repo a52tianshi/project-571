@@ -1381,7 +1381,7 @@ impl Session {
                 slot.stats.lag_sum += lag as i64;
                 slot.stats.lag_max = slot.stats.lag_max.max(lag);
                 slot.stats.orders += orders.len();
-                let routed = rej.iter().filter(|r| r.contains("溃退中") || r.contains("运输队由引擎调度")).count();
+                let routed = rej.iter().filter(|r| r.contains("溃退中")).count();
                 slot.stats.engine_rejected += routed;
                 slot.stats.rejected += rej.len() - routed;
                 slot.rejected.extend(rej);

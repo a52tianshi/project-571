@@ -14,6 +14,7 @@
 /// 公共模块：骑兵截击 / 袭炮
 pub mod cavalry;
 pub mod digging;
+pub mod hauling;
 
 // ---- 内置 AI（随游戏发布）
 #[path = "ai-encircle/mod.rs"]
