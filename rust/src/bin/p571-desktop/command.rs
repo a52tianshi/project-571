@@ -17,6 +17,7 @@
 //! 画面用观战连接（服务器按本方视野过滤的画面），命令走另一条指挥官连接（与 AI 程序用的协议完全一样）。
 
 use super::*;
+use project571_rs::campaign::echelons;
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
@@ -180,6 +181,13 @@ pub struct Group {
     pub ids: Vec<String>,
 }
 
+/// 番号的前 `depth` 级（不够深就到底）。
+fn head(name: &str, depth: usize) -> Vec<&str> {
+    let mut e = echelons(name);
+    e.truncate(depth);
+    e
+}
+
 /// 编队数（键盘 1..9）
 pub const GROUPS: usize = 9;
 
@@ -201,6 +209,8 @@ pub struct Command {
     pub groups: [Group; GROUPS],
     /// 这一局已经自动编过队
     pub auto_grouped: bool,
+    /// 按纵队 / 师自动编队时已经编过的部队（后到的援军补进来，你改过的编队不动）
+    pub seen: HashSet<String>,
     /// 每个连的锁敌设置（没设过的用默认：只开火、打最近的）
     pub engage: HashMap<String, Engage>,
     /// 每个连的阵位（自动锁敌出去打完回到这里）
@@ -252,6 +262,9 @@ pub enum Stance {
     /// 去打视野里最近的敌人，不回阵位；炮兵跟着推进
     Hunt,
 }
+
+/// 右键一个敌军格时，最多几个连直接包抄它（六面各两个）
+const STORM: usize = 12;
 
 /// 有限追击的范围（离阵位几格）
 pub const PURSUE_LEASH: i32 = 4;
@@ -476,9 +489,56 @@ impl Command {
         for g in self.groups.iter_mut() {
             g.ids.retain(|id| alive.contains_key(id.as_str()));
         }
-        if !self.auto_grouped && self.active() {
-            self.auto_group(w);
+        if self.active() {
+            if w.campaign().is_some_and(|c| c.goal != project571_rs::campaign::Goal::City) {
+                self.group_by_echelon(w);
+            } else if !self.auto_grouped {
+                self.auto_group(w);
+            }
         }
+    }
+
+    /// 大战役：每个纵队 / 整编师自动编成一队，满 9 队为止（其余在右边的指挥链里选）。后到的援军随到随编。
+    pub fn group_by_echelon(&mut self, w: &WatchFrame) {
+        let Some(side) = self.side() else { return };
+        for u in w.units.iter().filter(|u| u.faction == side && u.kind != UnitKind::Transport) {
+            if !self.seen.insert(u.id.clone()) {
+                continue;
+            }
+            let Some(&top) = echelons(&u.name).first() else { continue };
+            let k = (0..GROUPS).find(|&k| self.groups[k].name == top).or_else(|| (0..GROUPS).find(|&k| self.groups[k].name.is_empty()));
+            if let Some(k) = k {
+                self.groups[k].name = top.to_string();
+                self.groups[k].ids.push(u.id.clone());
+            }
+        }
+    }
+
+    /// 把选中的部队扩大一级：连 → 团 → 师（旅）→ 纵队（整编师）。
+    pub fn widen(&mut self, w: &WatchFrame) {
+        let Some(side) = self.side() else { return };
+        let mine: Vec<&WatchUnit> = w.units.iter().filter(|u| u.faction == side && u.kind != UnitKind::Transport).collect();
+        // 从最小的一级往上试，第一个能多选进部队的就是上一级
+        let deepest = mine.iter().filter(|u| self.picked.contains(&u.id)).map(|u| echelons(&u.name).len()).max().unwrap_or(0);
+        for depth in (1..=deepest).rev() {
+            let heads: HashSet<Vec<&str>> = mine.iter().filter(|u| self.picked.contains(&u.id)).map(|u| head(&u.name, depth)).collect();
+            let more: HashSet<String> = mine.iter().filter(|u| heads.contains(&head(&u.name, depth))).map(|u| u.id.clone()).collect();
+            if more.len() > self.picked.len() {
+                self.picked = more;
+                return;
+            }
+        }
+    }
+
+    /// 选中部队共同的番号（"4纵10师"）；不属于同一个单位就是 None。
+    pub fn picked_name(&self, w: &WatchFrame) -> Option<String> {
+        let mut it = w.units.iter().filter(|u| self.picked.contains(&u.id)).map(|u| echelons(&u.name));
+        let mut common = it.next()?;
+        for e in it {
+            let n = common.iter().zip(&e).take_while(|(a, b)| a == b).count();
+            common.truncate(n);
+        }
+        (!common.is_empty()).then(|| common.concat())
     }
 
     /// 自动编队：炮兵全部编进第 9 队“炮兵群”，步兵按南北位置平分成四个团（1..4 队）。
@@ -528,7 +588,11 @@ impl Command {
     pub fn picked_mix(&self, w: &WatchFrame) -> (usize, usize) {
         let mut n = (0, 0);
         for u in w.units.iter().filter(|u| self.picked.contains(&u.id)) {
-            if u.kind == UnitKind::Infantry { n.0 += 1 } else { n.1 += 1 }
+            match u.kind {
+                UnitKind::Artillery => n.1 += 1,
+                UnitKind::Transport => {}
+                _ => n.0 += 1,
+            }
         }
         n
     }
@@ -557,7 +621,7 @@ impl Command {
         let Some(side) = self.side() else { return Vec::new() };
         let f = self.effective_formation(w);
         let mine: Vec<&WatchUnit> = w.units.iter().filter(|u| u.faction == side && self.picked.contains(&u.id)).collect();
-        let (inf, art): (Vec<&WatchUnit>, Vec<&WatchUnit>) = mine.iter().partition(|u| u.kind == UnitKind::Infantry);
+        let (inf, art): (Vec<&WatchUnit>, Vec<&WatchUnit>) = mine.iter().partition(|u| u.kind != UnitKind::Artillery);
         // 步前炮后：步兵是前一块、炮兵是后一块；其它阵型所有部队一起排（步兵排前面几列）
         let blocks: Vec<(Vec<&WatchUnit>, f32, usize)> = match f {
             Formation::InfFront => vec![(inf, 1.0, 2), (art, 1.0, 1)],
@@ -573,7 +637,7 @@ impl Command {
         let row_step = col_step;
         let inside = |a: Axial| {
             let (c, r) = axial_to_offset(a);
-            c >= 0 && r >= 0 && c < w.cols && r < w.rows
+            c >= 0 && r >= 0 && c < w.cols && r < w.rows && w.terrain.as_ref().is_none_or(|t| t.ground(a) != project571_rs::campaign::WATER)
         };
         let enemy: HashSet<Axial> = w.units.iter().filter(|u| u.faction != side).map(|u| u.pos).collect();
         let mut taken: HashSet<Axial> = HashSet::new();
@@ -586,6 +650,8 @@ impl Command {
             let n = units.len();
             let cols = match width {
                 Some(wd) => ((wd / (col_step * gap)).round() as usize + 1).clamp(1, n),
+                // 团以上一起走：别拉成几十公里的长线，正面最多是纵深的三倍
+                None if n > 30 => n.div_ceil(ranks).min(((n * 3) as f32).sqrt().ceil() as usize),
                 None => n.div_ceil(ranks).max(1),
             };
             let rows = n.div_ceil(cols);
@@ -707,6 +773,17 @@ impl Command {
             let mut taken: HashSet<Axial> = w.units.iter().filter(|x| x.faction == side && !self.picked.contains(&x.id)).map(|x| x.pos).collect();
             let mut mine = mine;
             mine.sort_by_key(|u| (hex_distance(u.pos, target), u.id.clone()));
+            // 一整个团、师去打一个点：近的几个连包抄，其余在目标周围展开，不挤在一格后面
+            if mine.len() > STORM {
+                let far: HashSet<String> = mine.split_off(STORM).iter().map(|u| u.id.clone()).collect();
+                let to = hex_center(target);
+                let from = self.picked_center(w).unwrap_or(to);
+                let facing = if (to - from).length() > 1e-3 { (to - from).normalized() } else { self.toward_enemy(w, to) };
+                let all = std::mem::replace(&mut self.picked, far);
+                let plan = self.plan(w, to, facing, None);
+                self.picked = all;
+                self.send_plan(plan);
+            }
             for u in &mine {
                 let goal = if u.kind == UnitKind::Infantry && hex_distance(u.pos, target) > 1 {
                     match surround_slot(w, &foe, &taken, u.pos, target) {
@@ -1119,6 +1196,51 @@ mod tests {
         let inf_min = (0..10).map(|i| col(&format!("u{i}"))).min().unwrap();
         let art_max = (10..15).map(|i| col(&format!("u{i}"))).max().unwrap();
         assert!(art_max + 2 <= inf_min, "炮兵应在步兵后面（西边）至少两格：炮 {art_max} 步 {inf_min}");
+    }
+
+    /// 点一个连，按 G 逐级扩大到团、师、纵队；番号显示跟着变
+    #[test]
+    fn widen_climbs_the_chain() {
+        let mut us = Vec::new();
+        for (z, s, t) in [(4, 10, 1), (4, 10, 2), (4, 11, 1), (9, 25, 1)] {
+            for k in 1..=3 {
+                let mut u = unit(&format!("{z}-{s}-{t}-{k}"), Faction::Blue, UnitKind::Infantry, 10 + k, s + t, 100.0);
+                u.name = format!("{z}纵{s}师{t}团 {k}连");
+                us.push(u);
+            }
+        }
+        let mut w = world(us);
+        let mut c = cmd(&w);
+        c.picked = ["4-10-1-2".to_string()].into_iter().collect();
+        for (n, name) in [(3, "4纵10师1团"), (6, "4纵10师"), (9, "4纵"), (9, "4纵")] {
+            c.widen(&w);
+            assert_eq!((c.picked.len(), c.picked_name(&w).as_deref()), (n, Some(name)));
+        }
+        c.group_by_echelon(&w);
+        assert_eq!((c.groups[0].name.as_str(), c.groups[0].ids.len(), c.groups[1].name.as_str()), ("4纵", 9, "9纵"));
+        // 后到的连补进原来的队；你拿走的不会被塞回去
+        c.groups[0].ids.clear();
+        let mut late = unit("4-12-1-1", Faction::Blue, UnitKind::Infantry, 20, 20, 100.0);
+        late.name = "4纵12师1团 1连".into();
+        w.units.push(late);
+        c.group_by_echelon(&w);
+        assert_eq!(c.groups[0].ids, ["4-12-1-1"]);
+    }
+
+    /// 一个纵队一起走不拉成长线；一起打一个点时大部分在周围展开，不全挤向一格
+    #[test]
+    fn a_whole_column_moves_as_a_block() {
+        let w = frame(135, 0);
+        let mut c = cmd(&w);
+        let p = c.plan(&w, hex_center(offset_to_axial(50, 32)), Vec2::new(1.0, 0.0), None);
+        check(&w, &p);
+        let rows: Vec<i32> = p.iter().map(|x| axial_to_offset(x.1).1).collect();
+        assert!(rows.iter().max().unwrap() - rows.iter().min().unwrap() < 30);
+        let mut w = w;
+        w.units.push(unit("e", Faction::Red, UnitKind::Infantry, 50, 32, 100.0));
+        c.order_to(&w, offset_to_axial(50, 32));
+        let cells: HashSet<Axial> = c.dest.values().copied().collect();
+        assert!(c.dest.len() == 135 && cells.len() >= 125, "{} 个目的地", cells.len());
     }
 
     #[test]

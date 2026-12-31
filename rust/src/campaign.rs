@@ -126,7 +126,7 @@ impl Campaign {
     /// 本战役的地形（整个进程共用一份，视线表只算一次）。
     pub fn terrain(&'static self) -> Arc<Terrain> {
         static T: [OnceLock<Arc<Terrain>>; 8] = [const { OnceLock::new() }; 8];
-        let k = ALL.iter().chain(DRAFT).position(|c| c.id == self.id).unwrap();
+        let k = playable().position(|c| c.id == self.id).unwrap();
         T[k].get_or_init(|| Terrain::build(self.cols, self.rows, self.heights().to_vec(), self.ground().to_vec(), Some(self))).clone()
     }
 
@@ -170,8 +170,40 @@ impl Campaign {
     }
 }
 
+/// 大厅里能选的全部战役。
+pub fn playable() -> impl Iterator<Item = &'static Campaign> {
+    ALL.iter().chain(LARGE)
+}
+
 pub fn by_id(id: &str) -> Option<&'static Campaign> {
-    ALL.iter().chain(DRAFT).find(|c| c.id == id)
+    playable().find(|c| c.id == id)
+}
+
+/// 从部队名字拆出各级番号（从大到小，不含连）："4纵10师1团 3连" → ["4纵", "10师", "1团"]。
+/// 在“数字 + 纵 / 军 / 师 / 旅 / 团”后面断开；没有这种番号的整个算一级。
+pub fn echelons(unit: &str) -> Vec<&str> {
+    let name = unit.rsplit_once(' ').filter(|(_, c)| c.ends_with('连')).map_or(unit, |(b, _)| b);
+    let mut out = Vec::new();
+    let (mut from, mut digit) = (0, false);
+    let mut it = name.char_indices().peekable();
+    while let Some((i, ch)) = it.next() {
+        if digit && "纵军师旅团".contains(ch) {
+            let mut end = i + ch.len_utf8();
+            if ch == '师' && it.peek().is_some_and(|x| x.1 == '团') {
+                end = it.next().map_or(end, |(j, c)| j + c.len_utf8()); // 日军的“师团”是一个词
+            }
+            // 后面只剩括号里的地点说明就不断开
+            if !name[end..].starts_with('（') {
+                out.push(&name[from..end]);
+                from = end;
+            }
+        }
+        digit = ch.is_ascii_digit();
+    }
+    if from < name.len() {
+        out.push(&name[from..]);
+    }
+    out
 }
 
 #[path = "campaigns/menglianggu.rs"]
@@ -376,8 +408,8 @@ pub static ALL: &[Campaign] = &[
     },
 ];
 
-/// 还没做完的战役：命令行能开（`--campaign`），不进大厅和文档。
-pub static DRAFT: &[Campaign] = &[Campaign {
+/// 上千个连的大战役（`Goal::Encircle`），编制和规则见设计文档，不走温州那套测试。
+pub static LARGE: &[Campaign] = &[Campaign {
     goal: Goal::Encircle { target: "b74-", left: 0.1, hold: 32 },
     depots: menglianggu::DEPOTS,
     id: "menglianggu",

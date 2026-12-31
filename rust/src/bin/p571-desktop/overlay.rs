@@ -87,6 +87,9 @@ fn unit_card(app: &App, ui: &egui::Ui, rect: Rect, w: &WatchFrame, proj: &dyn Fn
         return;
     }
     units.sort_by(|a, b| is_combat(b.kind).cmp(&is_combat(a.kind)).then(b.strength.total_cmp(&a.strength)).then(a.id.cmp(&b.id)));
+    if units.len() > CARD_MAX {
+        return summary_card(app, ui, rect, w, &units);
+    }
     let Some(p) = proj(units[0].pos) else { return };
     // 卡片放在格子右边，靠近屏幕边缘时往里收
     let est = Vec2::new(230.0, 18.0 + 74.0 * units.len().min(CARD_MAX) as f32);
@@ -101,14 +104,52 @@ fn unit_card(app: &App, ui: &egui::Ui, rect: Rect, w: &WatchFrame, proj: &dyn Fn
             let (c, r) = axial_to_offset(units[0].pos);
             let title = if units.len() > 1 { format!("({c},{r}) · {} 个单位", units.len()) } else { format!("({c},{r})") };
             ui.label(egui::RichText::new(title).size(11.0).weak());
-            for (k, u) in units.iter().take(CARD_MAX).enumerate() {
+            for (k, u) in units.iter().enumerate() {
                 if k > 0 {
                     ui.separator();
                 }
                 card_body(ui, u);
             }
-            if units.len() > CARD_MAX {
-                ui.label(egui::RichText::new(format!("……还有 {} 个", units.len() - CARD_MAX)).size(11.0).weak());
+        });
+    });
+}
+
+/// 选中一大批部队（团、师、纵队）：左上角一张汇总卡，不挡地图。
+fn summary_card(app: &App, ui: &egui::Ui, rect: Rect, w: &WatchFrame, units: &[&WatchUnit]) {
+    let fight: Vec<&&WatchUnit> = units.iter().filter(|u| is_combat(u.kind)).collect();
+    let all = if fight.is_empty() { units.iter().collect() } else { fight };
+    let share = |now: &dyn Fn(&WatchUnit) -> f64, max: &dyn Fn(&WatchUnit) -> f64| all.iter().map(|u| now(u)).sum::<f64>() / all.iter().map(|u| max(u)).sum::<f64>().max(1.0);
+    let foes: HashSet<Axial> = w.units.iter().filter(|u| u.faction != units[0].faction).map(|u| u.pos).collect();
+    let count = |k: UnitKind| all.iter().filter(|u| u.kind == k).count();
+    let mix: Vec<String> = [UnitKind::Infantry, UnitKind::Cavalry, UnitKind::Artillery, UnitKind::Transport].iter().filter(|k| count(**k) > 0).map(|k| format!("{} {}", kind_name(*k), count(*k))).collect();
+    let mut doing: Vec<String> = command::STATUS_ORDER.iter().filter_map(|s| {
+        let n = all.iter().filter(|u| !u.routing && command::unit_status(u, &foes) == *s).count();
+        (n > 0).then(|| format!("{s} {n}"))
+    }).collect();
+    let rout = all.iter().filter(|u| u.routing).count();
+    if rout > 0 {
+        doing.push(format!("溃退 {rout}"));
+    }
+    let hungry = all.iter().filter(|u| is_combat(u.kind) && u.supply / tpl(u.kind).max_supply.max(1.0) < SUPPLY_FULL_ATTACK).count();
+    egui::Area::new(egui::Id::unique("unit_summary")).order(egui::Order::Foreground).fixed_pos(rect.left_top() + Vec2::new(10.0, 10.0)).interactable(false).show(ui.ctx(), |ui| {
+        egui::Frame::popup(ui.style()).show(ui, |ui| {
+            ui.set_max_width(260.0);
+            let name = app.cmd.picked_name(w).filter(|_| w.campaign().is_some()).unwrap_or_else(|| "选中的部队".into());
+            ui.label(egui::RichText::new(name).strong().color(flag::edge(units[0].faction)).size(14.0));
+            ui.label(egui::RichText::new(mix.join(" · ")).size(11.5));
+            let pct = |x: f64| format!("{:.0}%", x * 100.0);
+            let s = share(&|u| u.strength, &|u| tpl(u.kind).max_strength);
+            bar(ui, s, Color32::from_rgb(110, 190, 120), format!("兵力 {}", pct(s)));
+            let carts = all.iter().all(|u| u.kind == UnitKind::Transport);
+            if !carts {
+                let o = share(&|u| u.org, &|u| tpl(u.kind).max_morale);
+                bar(ui, o, Color32::from_rgb(74, 222, 128), format!("组织 {}", pct(o)));
+            }
+            let s = share(&|u| u.supply, &|u| supply_cap(u.kind, u.strength));
+            bar(ui, s, Color32::from_rgb(234, 179, 8), format!("{} {}", if carts { "载货" } else { "补给" }, pct(s)));
+            ui.label(egui::RichText::new(doing.join(" · ")).size(11.0).weak());
+            if hungry > 0 {
+                ui.label(egui::RichText::new(format!("{hungry} 个连补给不足，攻击打折")).size(11.0).color(Color32::from_rgb(234, 179, 8)));
             }
         });
     });

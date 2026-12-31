@@ -766,6 +766,9 @@ impl App {
                 app.lobby.new_speed = opts.speed_ms as u64;
             }
             app.start_solo(&ctx);
+            if opts.autoplay {
+                app.send(Control::Resume);
+            }
         }
         app
     }
@@ -1871,6 +1874,11 @@ impl eframe::App for App {
                     self.cmd.cart_auto(&w);
                 }
             }
+            if self.cmd.active() && !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::G)) {
+                if let Some(w) = self.frame.clone() {
+                    self.cmd.widen(&w);
+                }
+            }
             if h && self.cmd.active() {
                 if let Some(w) = self.frame.clone() {
                     self.cmd.hold(&w);
@@ -2376,8 +2384,9 @@ fn parse_opts() -> Opts {
         }
         i += 2;
     }
-    if o.campaign.is_some() {
-        for (flag, slot, id) in [("--blue", &mut o.blue, lobby::CAMPAIGN_AIS[0]), ("--red", &mut o.red, lobby::CAMPAIGN_AIS[1])] {
+    if let Some(c) = o.campaign {
+        let ais = lobby::campaign_ais(c);
+        for (flag, slot, id) in [("--blue", &mut o.blue, ais[0]), ("--red", &mut o.red, ais[1])] {
             if !args.iter().any(|a| a == flag) {
                 *slot = id.into();
             }

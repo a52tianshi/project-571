@@ -1,5 +1,5 @@
 //! 孟良崮：围歼对解围。
-use project571_rs::campaign::{by_id, Campaign, ALL, CUT_TICKS, Goal, LINK_UNITS, ROCK};
+use project571_rs::campaign::{by_id, echelons, playable, Campaign, CUT_TICKS, Goal, LINK_UNITS, ROCK};
 use project571_rs::engine::*;
 
 fn c() -> &'static Campaign {
@@ -30,8 +30,21 @@ fn small(n: usize) -> World {
 }
 
 #[test]
-fn it_is_a_draft_with_all_the_relief_divisions() {
-    assert!(ALL.iter().all(|x| x.id != "menglianggu"), "没做完，不进大厅");
+fn names_split_into_echelons() {
+    assert_eq!(echelons("4纵10师1团 3连"), ["4纵", "10师", "1团"]);
+    assert_eq!(echelons("74师51旅151团 12连"), ["74师", "51旅", "151团"]);
+    assert_eq!(echelons("7军炮兵 1连"), ["7军", "炮兵"]);
+    assert_eq!(echelons("鲁南军区 5连"), ["鲁南军区"]);
+    assert_eq!(echelons("暂33师第3团第1营（景山） 2连"), ["暂33师", "第3团", "第1营（景山）"]);
+    assert_eq!(echelons("新21师第61团"), ["新21师", "第61团"]);
+    assert_eq!(echelons("日军第70师团第1大队 1连"), ["日军第70师团", "第1大队"]);
+    let tops = |f: Faction| c().groups.iter().filter(|g| g.faction == f).map(|g| echelons(g.name)[0]).collect::<std::collections::HashSet<_>>().len();
+    assert_eq!((tops(Faction::Blue), tops(Faction::Red)), (9, 10));
+}
+
+#[test]
+fn it_is_in_the_lobby_with_all_the_relief_divisions() {
+    assert!(playable().any(|x| x.id == "menglianggu"));
     let n: usize = c().groups.iter().map(|g| g.n).sum();
     assert!((2300..2700).contains(&n), "{n}");
     for d in ["b25-", "b83-", "b65-", "b11-", "b07-", "b48-", "b20-", "b05-"] {

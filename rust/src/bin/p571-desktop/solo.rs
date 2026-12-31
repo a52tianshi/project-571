@@ -242,7 +242,8 @@ pub fn start(map: Option<&'static project571_rs::campaign::Campaign>, ai: &str, 
         let mut enc = project571_rs::wire::ServerEncoder::new();
         let mut tick_ms = tick_ms;
         // 布阵时停着等你点“开始战斗”；不布阵就直接开打
-        let mut paused = deploy;
+        // 上千个连的大战役先停着，让你看清局面、下完第一轮命令再按空格开打
+        let mut paused = deploy || (!watch && map.is_some_and(|c| c.goal != project571_rs::campaign::Goal::City));
         let mut pending: Vec<Order> = Vec::new();
         let mut next = Instant::now();
         let mut dirty = true;

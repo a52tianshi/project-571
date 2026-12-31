@@ -148,7 +148,12 @@ fn seek_and_focus(app: &mut App, tick: i32, at: Axial) {
     if let Some((tx, _)) = app.link.as_ref().and_then(|l| l.replay.as_ref()) {
         let _ = tx.send(replay::Cmd::SeekTick(tick));
     }
-    let w = hex_center(at);
+    center_on(app, hex_center(at));
+    app.selected = Some(at);
+}
+
+/// 2D / 3D 镜头都对准世界坐标 `w`，并拉近一些。
+pub fn center_on(app: &mut App, w: Vec2) {
     app.cam.center = w;
     app.cam.zoom = app.cam.zoom.max(1.8);
     app.auto_fit = false;
@@ -156,5 +161,4 @@ fn seek_and_focus(app: &mut App, tick: i32, at: Axial) {
     app.fit3 = false;
     app.demo = false;
     app.cam3.look_at(w, HEX * 45.0);
-    app.selected = Some(at);
 }

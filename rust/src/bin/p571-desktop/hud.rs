@@ -61,6 +61,89 @@ fn strength_bar(ui: &mut egui::Ui, ratio: f64, width: f32) {
     ui.painter().rect_filled(f, 1.0, col);
 }
 
+/// 指挥链里的一个单位：纵队 → 师 → 团，部队都记在各级上。
+#[derive(Default)]
+struct Node<'a> {
+    name: String,
+    units: Vec<&'a WatchUnit>,
+    subs: Vec<Node<'a>>,
+}
+
+impl<'a> Node<'a> {
+    fn add(&mut self, u: &'a WatchUnit, path: &[&str]) {
+        self.units.push(u);
+        let Some((first, rest)) = path.split_first() else { return };
+        let k = self.subs.iter().position(|n| n.name == *first).unwrap_or_else(|| {
+            self.subs.push(Node { name: first.to_string(), ..Default::default() });
+            self.subs.len() - 1
+        });
+        self.subs[k].add(u, rest);
+    }
+
+    /// 名字按番号排（"9纵" 在 "10纵" 前面）。
+    fn sort(&mut self) {
+        self.subs.sort_by_key(|n| {
+            let num: String = n.name.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).collect();
+            (num.parse::<u32>().unwrap_or(u32::MAX), n.name.clone())
+        });
+        self.subs.iter_mut().for_each(Node::sort);
+    }
+}
+
+/// 在指挥链里点了什么：选中这些部队（加选 / 顺便把镜头拉过去）。
+struct Clicked {
+    ids: Vec<String>,
+    add: bool,
+    look: bool,
+}
+
+/// 画一级单位（可展开）；点名字 = 选中整个单位，双击 = 镜头也过去。
+fn node_ui(ui: &mut egui::Ui, n: &Node, key: &str, picked: &HashSet<String>, foes: &HashSet<Axial>, out: &mut Option<Clicked>) {
+    let key = format!("{key}/{}", n.name);
+    let t = tally(n.units.iter().copied(), foes);
+    let mut men = n.units.iter().filter(|u| u.kind != UnitKind::Transport).peekable();
+    let carts = men.peek().is_none();
+    let selected = if carts { n.units.iter().all(|u| picked.contains(&u.id)) } else { men.all(|u| picked.contains(&u.id)) };
+    egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), ui.make_persistent_id(&key), false)
+        .show_header(ui, |ui| {
+            let r = ui.selectable_label(selected, egui::RichText::new(&n.name).strong()).on_hover_text("点击选中整个单位（Shift 加选），双击把镜头移过去");
+            if r.clicked() || r.double_clicked() {
+                *out = Some(Clicked { ids: n.units.iter().map(|u| u.id.clone()).collect(), add: ui.input(|i| i.modifiers.shift), look: r.double_clicked() });
+            }
+            let mix = if carts { format!("运输队{}", n.units.len()) } else if t.inf == 0 { format!("炮{}", t.art) } else if t.art > 0 { format!("步{} 炮{}", t.inf, t.art) } else { format!("步{}", t.inf) };
+            ui.label(egui::RichText::new(format!("{mix} · {:.0}%", t.ratio * 100.0)).size(11.0));
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let rout = n.units.iter().filter(|u| u.routing).count();
+            if rout > 0 {
+                ui.label(egui::RichText::new(format!("溃{rout}")).size(10.5).strong());
+            }
+            if t.status[0] > 0 {
+                status_line(ui, &[t.status[0], 0, 0, 0, 0], 10.5);
+            }
+        })
+        .body(|ui| {
+            for s in &n.subs {
+                node_ui(ui, s, &key, picked, foes, out);
+            }
+            if n.subs.is_empty() {
+                for u in &n.units {
+                    ui.horizontal(|ui| {
+                        if ui.selectable_label(picked.contains(&u.id), egui::RichText::new(u.name.rsplit(' ').next().unwrap_or(&u.name)).size(11.0)).clicked() {
+                            *out = Some(Clicked { ids: vec![u.id.clone()], add: ui.input(|i| i.modifiers.shift), look: false });
+                        }
+                        let st = if u.routing { "溃退" } else { unit_status(u, foes) };
+                        ui.label(egui::RichText::new(st).size(11.0).color(status_color(st)));
+                        ui.label(egui::RichText::new(format!("{:.0}/{:.0}", u.strength, tpl(u.kind).max_strength)).size(11.0).weak());
+                        if org_max(u.kind) > 0.0 {
+                            ui.label(egui::RichText::new(format!("组织 {:.0}", u.org)).size(11.0).color(ORG_GREEN));
+                        }
+                        ui.label(egui::RichText::new(format!("补给 {:.0}", u.supply)).size(11.0).color(SUPPLY_YELLOW));
+                    });
+                }
+            }
+        });
+}
+
 impl App {
     fn foes_seen(&self, w: &WatchFrame) -> HashSet<Axial> {
         let side = self.cmd.side().unwrap_or(Faction::Blue);
@@ -71,6 +154,7 @@ impl App {
     pub fn command_hud(&mut self, ui: &mut egui::Ui, board: Rect) {
         let Some(w) = self.frame.clone() else { return };
         let Some(side) = self.cmd.side() else { return };
+        self.cmd.drop_carts(&w);
         let foes = self.foes_seen(&w);
         let by_id: HashMap<&str, &WatchUnit> = w.units.iter().filter(|u| u.faction == side).map(|u| (u.id.as_str(), u)).collect();
         let (inf, art) = self.cmd.picked_mix(&w);
@@ -109,10 +193,14 @@ impl App {
                     }
                     // ---- 阵型
                     ui.horizontal(|ui| {
-                        if inf + art == 0 {
+                        if inf + art == 0 && !self.cmd.picked.is_empty() {
+                            ui.label(format!("选中 运输队{}", self.cmd.picked.len()));
+                            ui.weak("· 右键己方部队 = 送给它 · 右键空地 = 开过去停着 · H 停下 · Y 交回自动");
+                        } else if inf + art == 0 {
                             ui.weak("选中部队后可选阵型 · 右键单击移动 · 右键按住拖动拉阵线");
                         } else {
-                            ui.label(format!("选中 步{inf} 炮{art}　阵型"));
+                            let who = self.cmd.picked_name(&w).filter(|_| w.campaign().is_some()).unwrap_or_default();
+                            ui.label(format!("选中 {who} 步{inf} 炮{art}　阵型"));
                             let cur = self.cmd.effective_formation(&w);
                             for f in Formation::options(inf, art) {
                                 if ui.selectable_label(cur == f, f.name()).on_hover_text(format!("{}\n点一下：选中的部队就地按这个阵型重排", f.hint())).clicked() {
@@ -120,7 +208,7 @@ impl App {
                                     reform = true;
                                 }
                             }
-                            ui.weak("· 右键单击移动 · 按住右键拖动拉阵线 · H 固守 · T 朝鼠标那面挖");
+                            ui.weak("· 右键单击移动 · 按住右键拖动拉阵线 · H 固守 · T 朝鼠标那面挖 · G 扩大到上一级");
                         }
                         ui.separator();
                         if ui
@@ -234,6 +322,32 @@ impl App {
         }
     }
 
+    /// 战役的指挥链：按番号分级（纵队 → 师 → 团 → 连），点哪级就指挥哪级。
+    fn echelon_tree(&mut self, ui: &mut egui::Ui, mine: &[&WatchUnit], foes: &HashSet<Axial>) {
+        let mut root = Node::default();
+        for u in mine {
+            root.add(u, &project571_rs::campaign::echelons(&u.name));
+        }
+        root.sort();
+        let mut hit = None;
+        egui::ScrollArea::vertical().id_salt("chain").auto_shrink([false, true]).show(ui, |ui| {
+            for n in &root.subs {
+                node_ui(ui, n, "echelon", &self.cmd.picked, foes, &mut hit);
+            }
+        });
+        let Some(hit) = hit else { return };
+        if !hit.add {
+            self.cmd.picked.clear();
+        }
+        if hit.look {
+            let at: Vec<Vec2> = mine.iter().filter(|u| hit.ids.contains(&u.id)).map(|u| hex_center(u.pos)).collect();
+            if !at.is_empty() {
+                commentary_ui::center_on(self, at.iter().fold(Vec2::ZERO, |a, b| a + *b) / at.len() as f32);
+            }
+        }
+        self.cmd.picked.extend(hit.ids);
+    }
+
     /// 右边：时间 + 指挥链（师部 → 各队 → 各连），别的都不放。
     pub fn command_panel(&mut self, ui: &mut egui::Ui) {
         if let Some(err) = &self.error {
@@ -287,13 +401,18 @@ impl App {
         let (color, label) = if side == Faction::Blue { (flag::edge(Faction::Blue), "蓝方") } else { (flag::edge(Faction::Red), "红方") };
         let lost = if side == Faction::Blue { w.blue_lost } else { w.red_destroyed };
         ui.horizontal(|ui| {
-            ui.colored_label(color, egui::RichText::new(format!("师部（{}）", w.say(label))).strong());
+            ui.colored_label(color, egui::RichText::new(if w.campaign().is_some() { format!("全军（{}）", w.say(label)) } else { format!("师部（{label}）") }).strong());
             ui.label(egui::RichText::new(format!("步{} 炮{} · 兵力 {:.0}% · 战损 {lost}", all.inf, all.art, all.ratio * 100.0)).size(12.0));
         });
         ui.horizontal_wrapped(|ui| {
             ui.add_space(14.0);
             status_line(ui, &all.status, 12.0);
         });
+        if w.campaign().is_some() {
+            ui.label(egui::RichText::new("点单位名选中整个单位（Shift 加选），双击镜头过去；地图上点一个连，按 G 逐级扩大到团、师").size(11.0).weak());
+            self.echelon_tree(ui, &mine, &foes);
+            return;
+        }
         let mut pick: Option<(usize, bool)> = None;
         let mut pick_unit: Option<String> = None;
         let mut grouped: HashSet<String> = HashSet::new();

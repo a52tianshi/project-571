@@ -4,8 +4,8 @@
 //! 座位可以是：等人连入（别人的指挥官程序带房间名连进来）、服务器的三档自带 AI、或本机程序
 //! （本程序在你电脑上启动你写的指挥官，让它连到服务器的这个房间）。
 
-use project571_rs::ai::shoucheng;
-use project571_rs::campaign::Campaign;
+use project571_rs::ai::{jiewei, shoucheng, weijian};
+use project571_rs::campaign::{Campaign, Goal};
 use super::*;
 use project571_rs::arena::RoomInfo;
 
@@ -19,8 +19,11 @@ pub fn speed_label(ms: u64) -> String {
     SPEEDS.iter().find(|s| s.1 == ms).map(|s| s.0.to_string()).unwrap_or_else(|| format!("{ms} ms/回合"))
 }
 
-/// 可以当对手的自带 AI：全部列出，用原名。
-pub fn opponent_ais(map: Option<&Campaign>) -> Vec<(&'static str, &'static str)> {
+/// 能替 `side` 这一方下令的自带 AI：全部列出，用原名。孟良崮只有各自的专用 AI 会打。
+pub fn opponent_ais(map: Option<&Campaign>, side: Faction) -> Vec<(&'static str, &'static str)> {
+    if map.is_some_and(|c| c.goal != Goal::City) {
+        return vec![if side == Faction::Blue { (jiewei::ID, jiewei::NAME) } else { (weijian::ID, weijian::NAME) }];
+    }
     let mut v = project571_rs::arena::all_builtin_ais();
     if map.is_some() {
         v.insert(0, (shoucheng::ID, shoucheng::NAME));
@@ -28,8 +31,10 @@ pub fn opponent_ais(map: Option<&Campaign>) -> Vec<(&'static str, &'static str)>
     v
 }
 
-/// 打战役时双方默认的 AI：[蓝 = 攻方, 红 = 守方]
-pub const CAMPAIGN_AIS: [&str; 2] = ["ai-gemini", shoucheng::ID];
+/// 打战役时双方默认的 AI：[蓝, 红]
+pub fn campaign_ais(c: &Campaign) -> [&'static str; 2] {
+    if c.goal == Goal::City { ["ai-gemini", shoucheng::ID] } else { [jiewei::ID, weijian::ID] }
+}
 
 /// 座位选择（本机程序在服务器看来也是“等人连入”，由房间面板里的“启动”按钮在本机启动）。
 #[derive(Clone, PartialEq, Debug)]
@@ -508,7 +513,7 @@ impl App {
                 };
                 let mut pick: Option<SeatChoice> = None;
                 egui::ComboBox::from_id_salt(("seat", k)).selected_text(label(&cur)).width(180.0).show_ui(ui, |ui| {
-                    let all = std::iter::once(SeatChoice::Wait).chain(opponent_ais(None).into_iter().map(|(id, _)| SeatChoice::Ai(id.to_string())));
+                    let all = std::iter::once(SeatChoice::Wait).chain(opponent_ais(None, Faction::Blue).into_iter().map(|(id, _)| SeatChoice::Ai(id.to_string())));
                     for c in all {
                         if ui.selectable_label(cur == c, label(&c)).clicked() && cur != c {
                             pick = Some(c);
@@ -580,7 +585,7 @@ impl App {
             if ui.selectable_label(before.0.is_none(), "平地对杀").clicked() {
                 self.lobby.solo_map = None;
             }
-            for c in project571_rs::campaign::ALL {
+            for c in project571_rs::campaign::playable() {
                 if ui.selectable_label(before.0 == Some(c.id), c.title).on_hover_text(c.desc).clicked() {
                     self.lobby.solo_map = Some(c);
                 }
@@ -592,7 +597,7 @@ impl App {
         }
         ui.horizontal_wrapped(|ui| {
             ui.label("对手");
-            let ais = opponent_ais(map);
+            let ais = opponent_ais(map, self.lobby.solo_side.enemy());
             let cur = builtin_ai_name(&self.lobby.solo_ai).unwrap_or(&self.lobby.solo_ai).to_string();
             egui::ComboBox::from_id_salt("solo_ai").selected_text(cur).width(180.0).show_ui(ui, |ui| {
                 for (id, name) in ais {
@@ -606,7 +611,7 @@ impl App {
             };
             egui::ComboBox::from_id_salt("solo_me_ai").selected_text(me_txt).width(200.0).show_ui(ui, |ui| {
                 ui.selectable_value(&mut self.lobby.solo_me_ai, None, "亲手指挥");
-                for (id, name) in opponent_ais(map) {
+                for (id, name) in opponent_ais(map, self.lobby.solo_side) {
                     ui.selectable_value(&mut self.lobby.solo_me_ai, Some(id.to_string()), format!("交给 {name}（观战，全知 + 双方指挥链）"));
                 }
             });
@@ -631,12 +636,15 @@ impl App {
         // 换了地图或换了边：对手换成合适的默认 AI
         let now = (self.lobby.solo_map.map(|c| c.id), self.lobby.solo_side);
         if now != before {
-            self.lobby.solo_ai = match (now.0, now.1) {
-                (None, _) if before.0.is_some() => "encircle".into(),
-                (None, _) => self.lobby.solo_ai.clone(),
-                (_, Faction::Blue) => CAMPAIGN_AIS[1].into(),
-                (_, Faction::Red) => CAMPAIGN_AIS[0].into(),
-            };
+            let (map, side) = (self.lobby.solo_map, now.1);
+            match map {
+                Some(c) => self.lobby.solo_ai = campaign_ais(c)[if side == Faction::Blue { 1 } else { 0 }].into(),
+                None if before.0.is_some() => self.lobby.solo_ai = "encircle".into(),
+                None => {}
+            }
+            if self.lobby.solo_me_ai.as_deref().is_some_and(|id| opponent_ais(map, side).iter().all(|a| a.0 != id)) {
+                self.lobby.solo_me_ai = None;
+            }
         }
     }
 

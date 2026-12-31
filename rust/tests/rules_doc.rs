@@ -162,6 +162,8 @@ fn campaign_section_matches_data() {
 #[test]
 fn every_campaign_is_documented() {
     let doc = include_str!("../../docs/rules.md");
+    let big = project571_rs::campaign::by_id("menglianggu").unwrap();
+    assert!(doc.contains(&format!("第 {} 回合", big.deadline)) && doc.contains(&format!("国军伤害 ×{:.1}，解放军伤害 ×{:.1}", big.attack[0], big.attack[1])), "孟良崮 {}", big.deadline);
     for c in project571_rs::campaign::ALL {
         let at = doc.find(&format!("（`{}`）", c.id)).unwrap_or_else(|| panic!("规则总览缺 {}", c.id));
         let part = doc[at..].split("\n### ").next().unwrap();
