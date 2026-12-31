@@ -14,6 +14,11 @@ pub struct Extra {
     /// 大河、铁路（今天的）：格子坐标的折线。只画出来，还不影响走路。
     pub rivers: Vec<Vec<(f32, f32)>>,
     pub rails: Vec<Vec<(f32, f32)>>,
+    /// 双方大本营 [蓝, 红] 和战线都在哪些城市；全国地图没写，用下面的默认值。
+    #[serde(default)]
+    pub hq: Vec<String>,
+    #[serde(default)]
+    pub fronts: Vec<Vec<String>>,
 }
 
 pub struct Nation {
@@ -40,9 +45,15 @@ impl Nation {
         z.read_exact(&mut ground)?;
         let mut rest = Vec::new();
         z.read_to_end(&mut rest)?;
-        let extra: Extra = serde_json::from_slice(&rest).map_err(|e| bad(&e.to_string()))?;
+        let mut extra: Extra = serde_json::from_slice(&rest).map_err(|e| bad(&e.to_string()))?;
+        if extra.hq.len() != 2 {
+            extra.hq = ["南京", "北平"].map(String::from).to_vec();
+        }
+        if extra.fronts.is_empty() {
+            extra.fronts = FRONTS.iter().map(|f| f.iter().map(|c| c.to_string()).collect()).collect();
+        }
         let at = |name: &str| extra.cities.iter().find(|c| c.0 == name).map(|c| offset_to_axial(c.1, c.2)).ok_or_else(|| bad("缺少城市"));
-        let hq = [at("南京")?, at("北平")?];
+        let hq = [at(&extra.hq[0])?, at(&extra.hq[1])?];
         Ok(Nation { terrain: Terrain::wide(cols, rows, h, ground, hq), extra })
     }
 
@@ -54,7 +65,7 @@ impl Nation {
 /// 一个团多少个连，其中多少个炮兵连。
 pub const REGIMENT: usize = 50;
 const GUNS: usize = 5;
-/// 三条战线，从西往东；红方在北，蓝方在南。只是为了把部队摆开，不是史实。
+/// 全国的三条战线，从西往东；红方在北，蓝方在南。只是为了把部队摆开，不是史实。
 const FRONTS: [&[&str]; 3] = [&["承德", "锦州", "沈阳"], &["延安", "太原", "石家庄", "济南", "青岛"], &["兰州", "宝鸡", "西安", "洛阳", "郑州", "徐州", "蚌埠", "南京"]];
 
 /// 双方各 `per_side` 个连，沿三条战线面对面摆开。
@@ -62,7 +73,7 @@ pub fn mock_world(map: &Nation, per_side: usize, seed: u64) -> World {
     let t = &map.terrain;
     let regiments = per_side.div_ceil(REGIMENT);
     // 战线上均匀取点
-    let lines: Vec<Vec<(f64, f64)>> = FRONTS.iter().map(|f| f.iter().map(|c| map.city(c)).collect()).collect();
+    let lines: Vec<Vec<(f64, f64)>> = map.extra.fronts.iter().map(|f| f.iter().map(|c| map.city(c)).collect()).collect();
     let seg = |a: (f64, f64), b: (f64, f64)| ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
     let total: f64 = lines.iter().flat_map(|l| l.windows(2)).map(|w| seg(w[0], w[1])).sum();
     let mut spots = Vec::new();

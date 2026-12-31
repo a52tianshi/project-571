@@ -1,5 +1,5 @@
 //! 全国地图观战：500 米一格，双方各几万个假连。远看是底图加部队色块，拉近才画格子和兵牌。
-//! 用法：cargo run --release --bin p571-nation -- [--units 每方连数] [--speed 每秒几回合] [--at 城市] [--zoom 每格几像素] [--shot 文件.ppm 第几秒]
+//! 用法：cargo run --release --bin p571-nation -- [--map 地图文件] [--units 每方连数] [--speed 每秒几回合] [--at 城市] [--zoom 每格几像素] [--shot 文件.ppm 第几秒]
 //! 地图文件 data/china.map 用 scripts/nation/pack.py 生成。
 use eframe::egui::{self, epaint::Mesh, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2};
 use project571_rs::campaign::{CITY, OUTSIDE, WATER};
@@ -143,8 +143,8 @@ fn ground_color(t: &Terrain, c: i32, r: i32, step: i32) -> Color32 {
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, o: Opts) -> App {
         fonts(&cc.egui_ctx);
-        let map = Arc::new(Nation::load(MAP_FILE).unwrap_or_else(|e| {
-            eprintln!("读不了 {MAP_FILE}：{e}\n先运行 scripts/nation/pack.py 生成地图，并在 rust 目录下启动。");
+        let map = Arc::new(Nation::load(&o.map).unwrap_or_else(|e| {
+            eprintln!("读不了 {}：{e}\n先运行 scripts/nation/pack.py 生成地图，并在 rust 目录下启动。", o.map);
             std::process::exit(1)
         }));
         let w = mock_world(&map, o.units, 1);
@@ -152,7 +152,7 @@ impl App {
         let (s, ctx) = (shared.clone(), cc.egui_ctx.clone());
         std::thread::spawn(move || simulate(w, s, ctx));
         let at = map.extra.cities.iter().find(|c| c.0 == o.at).map_or(Vec2::new(map.terrain.cols as f32 / 2.0, map.terrain.rows as f32 * ROW / 2.0), |c| Vec2::new(c.1 as f32, c.2 as f32 * ROW));
-        App { map, shared, at, zoom: o.zoom, blocks: HashMap::new(), frame: 0, picked: None, shot: o.shot, began: Instant::now(), ms: 16.0 }
+        App { zoom: if o.zoom > 0.0 { o.zoom } else { fit(&map.terrain) }, map, shared, at, blocks: HashMap::new(), frame: 0, picked: None, shot: o.shot, began: Instant::now(), ms: 16.0 }
     }
 
     fn base(&mut self, ui: &egui::Ui, rect: Rect) {
@@ -344,10 +344,10 @@ impl App {
                 ui.weak(if s.over.is_empty() { "拖动平移，滚轮缩放，点城市名跳过去，点兵牌看属性。假部队，不是史实编制。" } else { &s.over });
                 ui.horizontal_wrapped(|ui| {
                     ui.set_max_width(900.0);
-                    let names: Vec<(String, i32, i32)> = self.map.extra.cities.iter().filter(|c| ["沈阳", "锦州", "太原", "石家庄", "济南", "孟良崮", "徐州", "郑州", "洛阳", "西安", "南京"].contains(&c.0.as_str())).cloned().collect();
-                    if ui.small_button("全国").clicked() {
+                    let names: Vec<(String, i32, i32)> = self.map.extra.cities.iter().filter(|c| c.0 == "孟良崮" || self.map.extra.fronts.iter().flatten().any(|f| *f == c.0)).cloned().collect();
+                    if ui.small_button("全图").clicked() {
                         self.at = Vec2::new(self.map.terrain.cols as f32 / 2.0, self.map.terrain.rows as f32 * ROW / 2.0);
-                        self.zoom = 0.1;
+                        self.zoom = fit(&self.map.terrain);
                     }
                     for (n, c, r) in names {
                         if ui.small_button(&n).clicked() {
@@ -372,9 +372,11 @@ impl eframe::App for App {
         self.ms = self.ms * 0.95 + ui.input(|i| i.unstable_dt) * 1e3 * 0.05;
         let s = self.shared.shot.lock().unwrap().clone();
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
-        self.at -= resp.drag_delta() / self.zoom;
+        // 等着截图的时候不听鼠标
+        let free = self.shot.is_none();
+        self.at -= if free { resp.drag_delta() / self.zoom } else { Vec2::ZERO };
         let (wheel, pinch, mouse) = ui.input(|i| (i.smooth_scroll_delta().y, i.zoom_delta(), i.pointer.hover_pos()));
-        if resp.hovered() && (wheel != 0.0 || pinch != 1.0) {
+        if free && resp.hovered() && (wheel != 0.0 || pinch != 1.0) {
             let m = mouse.unwrap_or(rect.center()) - rect.center();
             let before = self.at + m / self.zoom;
             self.zoom = (self.zoom * (wheel * 0.004).exp() * pinch).clamp(0.05, 60.0);
@@ -415,7 +417,13 @@ impl eframe::App for App {
     }
 }
 
+/// 整张图刚好放进窗口的缩放。
+fn fit(t: &Terrain) -> f32 {
+    (1450.0 / t.cols as f32).min(860.0 / (t.rows as f32 * ROW))
+}
+
 struct Opts {
+    map: String,
     units: usize,
     speed: u32,
     at: String,
@@ -435,12 +443,13 @@ fn fonts(ctx: &egui::Context) {
 }
 
 fn main() -> eframe::Result {
-    let mut o = Opts { units: 50_000, speed: 5, at: String::new(), zoom: 0.1, shot: None };
+    let mut o = Opts { units: 50_000, speed: 5, at: String::new(), zoom: 0.0, shot: None, map: MAP_FILE.into() };
     let a: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < a.len() {
         let v = a.get(i + 1).cloned().unwrap_or_default();
         match a[i].as_str() {
+            "--map" => o.map = v,
             "--units" => o.units = v.parse().expect("--units"),
             "--speed" => o.speed = v.parse().expect("--speed"),
             "--at" => o.at = v,
@@ -456,6 +465,6 @@ fn main() -> eframe::Result {
         }
         i += 2;
     }
-    let options = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_title("Project 571 · 全国地图").with_inner_size([1500.0, 950.0]), ..Default::default() };
+    let options = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_title("Project 571 · 大地图").with_inner_size([1500.0, 950.0]), ..Default::default() };
     eframe::run_native("Project 571 Nation", options, Box::new(move |cc| Ok(Box::new(App::new(cc, o)))))
 }

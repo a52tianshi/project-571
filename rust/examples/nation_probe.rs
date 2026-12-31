@@ -1,5 +1,5 @@
 //! 全国地图加假部队：量内存和每回合耗时。
-//! 用法：cargo run --release --example nation_probe -- [每方连数，默认 50000] [回合数，默认 200]
+//! 用法：cargo run --release --example nation_probe -- [每方连数，默认 50000] [回合数，默认 200] [地图文件]
 use project571_rs::engine::*;
 use project571_rs::nation::*;
 use std::time::Instant;
@@ -10,7 +10,7 @@ fn main() {
     let ticks: usize = a.get(1).map_or(200, |v| v.parse().unwrap());
     let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
     let t = Instant::now();
-    let map = Nation::load(MAP_FILE).expect("先用 scripts/nation/pack.py 生成 data/china.map");
+    let map = Nation::load(a.get(2).map_or(MAP_FILE, |v| v)).expect("先用 scripts/nation/pack.py 生成 data/china.map");
     println!("读地图 {:.0} 毫秒：{}×{}，陆地 {} 万格", ms(t), map.terrain.cols, map.terrain.rows, land_cells(&map.terrain) / 10_000);
     let t = Instant::now();
     let mut w = mock_world(&map, n, 1);
