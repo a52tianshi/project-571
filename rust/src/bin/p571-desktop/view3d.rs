@@ -711,6 +711,15 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
             }
         }
     }
+    if commanding && app.cmd.active() && !typing && ui.input(|i| i.key_pressed(egui::Key::T)) {
+        if let Some(g) = resp.hover_pos().and_then(|p| pr.pick(p)) {
+            let a = pixel_to_axial(Vec2::new(g.x, g.y));
+            let (c, r) = axial_to_offset(a);
+            if inside(c, r) {
+                app.cmd.dig_toward(&w, a);
+            }
+        }
+    }
     if ordering && resp.drag_started_by(PointerButton::Secondary) {
         let origin = ui.input(|i| i.pointer.press_origin());
         app.cmd.line_start = origin.and_then(|p| pr.pick(p)).map(|g| Vec2::new(g.x, g.y));

@@ -120,7 +120,7 @@ impl App {
                                     reform = true;
                                 }
                             }
-                            ui.weak("· 右键单击移动 · 按住右键拖动拉阵线 · H 固守");
+                            ui.weak("· 右键单击移动 · 按住右键拖动拉阵线 · H 固守 · T 朝鼠标那面挖");
                         }
                         ui.separator();
                         if ui

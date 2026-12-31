@@ -31,6 +31,7 @@ pub struct Ai {
     /// 城防连分到的格子。
     post: HashMap<String, Axial>,
     started: bool,
+    digger: crate::ai::digging::Digger,
 }
 
 impl Ai {
@@ -130,6 +131,9 @@ impl Ai {
                 go(w, i, path, &mut orders);
             }
         }
+        // 城区一圈朝外挖；外围阵地敌人从哪来说不准，交给引擎自动
+        let near: Vec<usize> = mine.iter().copied().filter(|&i| hex_distance(w.units[i].pos, hq) <= GARRISON && !w.is_routing(&w.units[i].id)).collect();
+        self.digger.face_out(w, &near, hq, &mut orders);
         orders
     }
 

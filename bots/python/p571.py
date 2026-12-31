@@ -177,6 +177,11 @@ class Connection:
     def hold(unit) -> pb.Order:
         return pb.Order(unit=unit, hold=True)
 
+    @staticmethod
+    def dig(unit, face: int) -> pb.Order:
+        """战壕朝哪面挖：0..5 = 六个方向，-1 = 交回引擎自动。"""
+        return pb.Order(unit=unit, dig=face)
+
     # ---------------- 接收
     def _read_varint(self):
         n = shift = i = 0

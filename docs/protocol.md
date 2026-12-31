@@ -12,7 +12,7 @@
 - **对应源码**：`rust/src/wire.rs`（编码、分帧、增量）、`rust/src/arena.rs`（对战循环）、`rust/src/bin/p571-match.rs`、`rust/src/bin/p571-bot.rs`。
 - **Python 示例**：`bots/python/p571.py` 是收发与增量合并的小工具，`bots/python/charge_bot.py` 是一个示例 AI。
 
-> **当前协议版本 5**：版本 5 加了昼夜（`Observe.vision_range` 和夜晚的规则参数）；版本 3 加了组织度 `org` 和溃退 `routing`，版本 4 加了骑兵、运输队两个兵种和补给 `supply`。
+> **当前协议版本 6**：版本 6 加了挖掘朝向命令 `Order.dig`；版本 5 加了昼夜（`Observe.vision_range` 和夜晚的规则参数）；版本 3 加了组织度 `org` 和溃退 `routing`，版本 4 加了骑兵、运输队两个兵种和补给 `supply`。
 >
 > 版本 2（2026-12-22 起）由每行一条 JSON 改为 protobuf，并且局面只发变化。当时按 100 对 100、每回合 200 ms 实测，每个指挥官每秒从约 210 KB 降到约 11 KB，每个观众从约 190 KB 降到约 14 KB（`cargo run --release --example wire_size`）。
 
@@ -102,7 +102,7 @@ P571_ADDR=157.10.162.210:5710 python3 ../bots/python/charge_bot.py --vs encircle
 
 ### Welcome（本体 → 指挥官）
 
-内容：`protocol`（当前为 5）、`side`、`opponent`、`cols`、`rows`、`units_per_side`（档位 = 步兵 + 炮兵连数，骑兵和运输队另算），以及规则参数 `rules`：
+内容：`protocol`（当前为 6）、`side`、`opponent`、`cols`、`rows`、`units_per_side`（档位 = 步兵 + 炮兵连数，骑兵和运输队另算），以及规则参数 `rules`：
 - `hex_move_cost`：走一格的行军点数（一回合最多走 2 格）；
 - `infantry` / `artillery` / `cavalry` / `transport`：兵种模板，包括兵力上限、攻、防、射程、速度、补给上限 `max_supply`（运输队是满兵力时的载重，实际按兵力比例减少）；
 - `max_ticks`、`tick_ms`；
@@ -149,6 +149,7 @@ P571_ADDR=157.10.162.210:5710 python3 ../bots/python/charge_bot.py --vs encircle
 | `path` | 按指定路线走（`HexList`，依次 q0 r0 q1 r1 …）；每步必须与上一步相邻。最后一步可以是敌占格，走到相邻格后发起近战 | 第一个不相邻 / 越界的步及之后被截断 |
 | `bombard` | 炮击某格 | 不是炮兵；距离不在 `2..=射程` 内；目标格没有敌军；全军都看不见目标格 |
 | `hold` | 原地固守：清空路线与炮击目标 | — |
+| `dig` | 战壕朝哪面挖：0～5 是六个方向（序号同 `trench`），-1 交回引擎自动。可以单独下，也能和上面任一种一起下；一直有效，直到改令或离开这一格 | 不在 -1～5 内 |
 
 只能指挥己方存活的步兵、炮兵、骑兵；溃退中的连和运输队由引擎接管，给它们下的命令也会被拒。被拒不影响同一批里的其他命令。
 

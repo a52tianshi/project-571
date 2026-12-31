@@ -10,6 +10,7 @@
 //!   （最近 / 敌炮优先 / 集火配合 / 残兵优先）。只是替你自动下命令，只用你看得见的敌人，不改游戏规则；
 //!   你下的命令优先，走到了以新位置为阵位再按档位干活；
 //! - H：原地固守。
+//! - T：选中的部队朝鼠标指着的格子挖战壕（一直有效，直到改令或离开那一格）。
 //!
 //! 画面用观战连接（服务器按本方视野过滤的画面），命令走另一条指挥官连接（与 AI 程序用的协议完全一样）。
 
@@ -689,6 +690,22 @@ impl Command {
         }
     }
 
+    /// 选中的、停着的连朝 `target` 那面挖战壕。
+    pub fn dig_orders(&self, w: &WatchFrame, target: Axial) -> Vec<Order> {
+        w.units
+            .iter()
+            .filter(|u| self.picked.contains(&u.id) && u.path_len == 0)
+            .filter_map(|u| hex_dir_toward(u.pos, target).map(|d| Order { unit: u.id.clone(), dig: Some(d as i32), ..Default::default() }))
+            .collect()
+    }
+
+    pub fn dig_toward(&mut self, w: &WatchFrame, target: Axial) {
+        let orders = self.dig_orders(w, target);
+        if let (Some(seat), false) = (self.seat.as_mut(), orders.is_empty()) {
+            seat.send(orders);
+        }
+    }
+
     pub fn hold(&mut self, w: &WatchFrame) {
         let orders: Vec<Order> = self.picked.iter().map(|id| Order { unit: id.clone(), hold: true, ..Default::default() }).collect();
         for id in &self.picked {
@@ -1148,6 +1165,20 @@ mod tests {
         let mut c5 = cmd_for(Stance::Hunt, ArtPriority::Nearest, &w3);
         let o5 = c5.auto_orders(&w3, Faction::Blue);
         assert!(attacks(&c5, &o5, "i", offset_to_axial(36, 30)));
+    }
+
+    /// T：停着的连各自朝鼠标那格挖，走着的不下令
+    #[test]
+    fn dig_key_faces_the_cursor() {
+        let mut moving = unit("b2", Faction::Blue, UnitKind::Infantry, 12, 20, 100.0);
+        moving.path_len = 3;
+        let w = world(vec![unit("b1", Faction::Blue, UnitKind::Infantry, 10, 20, 100.0), moving]);
+        let mut c = cmd(&w);
+        c.picked = ["b1", "b2"].iter().map(|s| s.to_string()).collect();
+        let t = offset_to_axial(5, 20);
+        let o = c.dig_orders(&w, t);
+        assert_eq!(o.len(), 1);
+        assert_eq!((o[0].unit.as_str(), o[0].dig), ("b1", hex_dir_toward(offset_to_axial(10, 20), t).map(|d| d as i32)));
     }
 
     #[test]

@@ -33,6 +33,7 @@ pub struct Ai {
     /// 被围部队分到的阵地。
     post: HashMap<String, Axial>,
     ring: Vec<Axial>,
+    digger: crate::ai::digging::Digger,
 }
 
 impl Ai {
@@ -62,6 +63,7 @@ impl Ai {
         }
         let mut orders = Vec::new();
         self.hold_ring(w, me, hq, &inside, &foes, &mut orders);
+        self.digger.face_out(w, &inside, hq, &mut orders);
         // 援军的目标：离自己最近的被围连；一个都不剩就去师部
         let pocket: Vec<Axial> = inside.iter().map(|&i| w.units[i].pos).collect();
         self.break_in(w, me, hq, &relief, &pocket, &foes, &mut orders);

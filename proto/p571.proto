@@ -75,6 +75,7 @@ message Order {
   optional Hex bombard = 3;  // 炮击某格（仅炮兵）
   HexList path = 4;          // 按指定路线走（有这个字段即生效）
   optional Hex move_to = 5;  // 前往某格，由引擎寻路
+  optional sint32 dig = 6;   // 战壕朝哪面挖：0..5 = 六个方向（同 trench 的方向序号），-1 = 交回引擎自动；可以单独下，也可以和上面任一种一起下
 }
 
 // 对第 tick 回合局面的应答（可以是空列表）。

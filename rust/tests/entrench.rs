@@ -224,3 +224,50 @@ fn equally_near_enemies_share_the_digging() {
     assert_eq!(run(6), (5, 5));
     assert_eq!(run(7), (10, 0));
 }
+
+fn dig(unit: &str, d: i32) -> Order {
+    Order { unit: unit.into(), dig: Some(d), ..Default::default() }
+}
+
+/// 指挥官下令朝哪面挖就朝哪面挖，直到改令、交回自动或离开这一格
+#[test]
+fn commander_picks_the_face() {
+    let a = offset_to_axial(10, 20);
+    let mut w = world(vec![
+        unit("b1", Faction::Blue, UnitKind::Infantry, a),
+        unit("r1", Faction::Red, UnitKind::Infantry, offset_to_axial(15, 20)),
+    ]);
+    let k = (20 * 60 + 10) as usize;
+    let auto = hex_dir_toward(a, offset_to_axial(15, 20)).unwrap();
+    let back = (auto + 3) % 6;
+    assert!(w.apply_orders(Faction::Blue, &[dig("b1", back as i32)]).is_empty());
+    for _ in 0..5 {
+        w.advance();
+    }
+    assert_eq!((w.tiles[k].dug[back], w.tiles[k].dug[auto]), (5, 0));
+    assert!(w.apply_orders(Faction::Blue, &[dig("b1", -1)]).is_empty());
+    w.advance();
+    assert_eq!((w.tiles[k].dug[back], w.tiles[k].dug[auto]), (5, 1), "交回自动就朝看得见的敌人");
+    assert_eq!(w.apply_orders(Faction::Blue, &[dig("b1", 6)]).len(), 1, "方向越界要拒绝");
+    assert_eq!(w.apply_orders(Faction::Blue, &[dig("r1", 0)]).len(), 1, "不能指挥敌军");
+    // 离开那一格，命令作废
+    w.apply_orders(Faction::Blue, &[dig("b1", back as i32)]);
+    w.units[0].pos = a.neighbors()[back];
+    w.advance();
+    assert!(w.dig_face.is_empty());
+}
+
+/// 引擎自动挖时不偷看迷雾：看不见的敌人不算，朝敌方大本营挖
+#[test]
+fn automatic_digging_ignores_unseen_enemies() {
+    let a = offset_to_axial(20, 20);
+    let mut w = world(vec![
+        unit("b1", Faction::Blue, UnitKind::Infantry, a),
+        unit("r1", Faction::Red, UnitKind::Infantry, offset_to_axial(5, 20)),
+    ]);
+    w.advance();
+    let t = &w.tiles[(20 * 60 + 20) as usize];
+    let hq = hex_dir_toward(a, w.terrain.hq(Faction::Red)).unwrap();
+    assert_eq!(t.dug[hq], 1);
+    assert_eq!(t.dug.iter().sum::<i32>(), 1);
+}

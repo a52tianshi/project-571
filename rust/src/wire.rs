@@ -210,7 +210,7 @@ pub fn encode_client(m: &ClientMsg) -> Vec<u8> {
             think_us,
             orders: orders
                 .iter()
-                .map(|o| pb::Order { unit: o.unit.clone(), hold: o.hold, bombard: o.bombard.map(hex), path: o.path.as_deref().map(hexes), move_to: o.move_to.map(hex) })
+                .map(|o| pb::Order { unit: o.unit.clone(), hold: o.hold, bombard: o.bombard.map(hex), path: o.path.as_deref().map(hexes), move_to: o.move_to.map(hex), dig: o.dig })
                 .collect(),
         }),
         ClientMsg::Watch { name, room, key, side: s } => Msg::Watch(pb::Watch { name, room, key, side: side_opt(s) }),
@@ -247,7 +247,7 @@ pub fn decode_client(body: &[u8]) -> io::Result<ClientMsg> {
             orders: o
                 .orders
                 .into_iter()
-                .map(|o| Order { unit: o.unit, hold: o.hold, bombard: o.bombard.as_ref().map(axial), path: o.path.as_ref().map(axials), move_to: o.move_to.as_ref().map(axial) })
+                .map(|o| Order { unit: o.unit, hold: o.hold, bombard: o.bombard.as_ref().map(axial), path: o.path.as_ref().map(axials), move_to: o.move_to.as_ref().map(axial), dig: o.dig })
                 .collect(),
         },
         Msg::Watch(w) => ClientMsg::Watch { name: w.name, room: w.room, key: w.key, side: faction(w.side) },

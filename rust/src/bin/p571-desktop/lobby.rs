@@ -573,7 +573,7 @@ impl App {
     /// 大厅里的单机模式面板。
     fn solo_box(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.heading("单机模式（你 vs AI）");
-        ui.weak("不联网：游戏和对手 AI 都在本程序里跑，你亲手指挥一方，对手从自带 AI 里选。画面只有你这一方的视野。左键点选 / 框选部队；选中后右键单击移动（点敌军就是进攻），按住右键拖动拉出阵线布阵，左下角选阵型；⌘/Ctrl+数字编队、数字选队，H 原地固守。镜头：WASD 平移、QE 旋转、滚轮缩放，没选中部队时按住右键拖动也能转镜头。");
+        ui.weak("不联网：游戏和对手 AI 都在本程序里跑，你亲手指挥一方，对手从自带 AI 里选。画面只有你这一方的视野。左键点选 / 框选部队；选中后右键单击移动（点敌军就是进攻），按住右键拖动拉出阵线布阵，左下角选阵型；⌘/Ctrl+数字编队、数字选队，H 原地固守，T 朝鼠标指的那面挖战壕。镜头：WASD 平移、QE 旋转、滚轮缩放，没选中部队时按住右键拖动也能转镜头。");
         let before = (self.lobby.solo_map.map(|c| c.id), self.lobby.solo_side);
         ui.horizontal_wrapped(|ui| {
             ui.label("地图");
