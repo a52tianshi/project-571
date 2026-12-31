@@ -22,3 +22,7 @@ desktop = ["dep:eframe"]
 [[bin]]
 name = "p571-desktop"
 required-features = ["desktop"]
+
+[[bin]]
+name = "p571-nation"
+required-features = ["desktop"]
