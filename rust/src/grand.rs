@@ -171,6 +171,7 @@ impl Grand {
     /// 新建一个军团，返回编号。
     pub fn new_corps(&mut self, f: Faction) -> u8 {
         let v = &mut self.corps[side_no(f)];
+        // 编号只有一个字节；满了就编进最后一个
         if v.len() < 250 {
             v.push(format!("第{}军团", v.len() + 1));
         }
@@ -208,13 +209,13 @@ impl Grand {
         v.into_iter().map(|x| x.1).collect()
     }
 
-    /// 部署一个营到第 `i` 个县，编进第 `c` 军团：扣附近各县的人力、全国的工业。
-    pub fn deploy(&mut self, f: Faction, i: usize, c: u8) -> Result<u16, String> {
+    /// 部署一个营到第 `i` 个县，编进第 `c` 军团（None = 新建一个）：扣附近各县的人力、全国的工业。
+    pub fn deploy(&mut self, f: Faction, i: usize, c: Option<u8>) -> Result<u16, String> {
         let s = self.sites.get(i).ok_or("没有这个地方")?;
         if s.kind != Kind::Men || s.owner != f {
             return Err("只能部署到自己控制的县".into());
         }
-        if c as usize >= self.corps[side_no(f)].len() {
+        if c.is_some_and(|c| c as usize >= self.corps[side_no(f)].len()) {
             return Err("没有这个军团".into());
         }
         if self.industry[side_no(f)] < COST_IND {
@@ -230,7 +231,14 @@ impl Grand {
         }
         let at = s.at;
         let mut taken: HashSet<Axial> = self.world.units.iter().map(|u| u.pos).filter(|&p| hex_distance(p, at) < 200).collect();
-        let b = self.raise(i, c, &mut taken).ok_or("附近没有空地")?;
+        let fresh = c.is_none();
+        let c = c.unwrap_or_else(|| self.new_corps(f));
+        let Some(b) = self.raise(i, c, &mut taken) else {
+            if fresh {
+                self.corps[side_no(f)].pop();
+            }
+            return Err("附近没有空地".into());
+        };
         let mut left = COST_MEN;
         for k in from {
             let take = self.sites[k].pool.min(left);
@@ -469,7 +477,7 @@ impl Staff {
             }
             let at = g.sites[i].at;
             let near = groups.iter().min_by_key(|(b, x)| (hex_distance(x.mid(), at), **b)).and_then(|(b, _)| g.corps_of[side].get(b).copied()).unwrap_or(0);
-            let _ = g.deploy(self.me, i, near);
+            let _ = g.deploy(self.me, i, Some(near));
         }
     }
 

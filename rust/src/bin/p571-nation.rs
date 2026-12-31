@@ -1,15 +1,15 @@
 //! 大地图战争（500 米一格）：占县城攒人力、占工业点攒工业，攒够了手动部署新的营。半实时，可暂停、可调速。
-//! 用法：cargo run --release --bin p571-nation -- [--map 地图文件] [--side blue|red|watch] [--speed 每秒几回合] [--seed 种子] [--at 城市] [--zoom 每格几像素] [--shot 文件.ppm 第几秒]
+//! 用法：cargo run --release --bin p571-nation -- [--map 地图文件] [--side blue|red|watch] [--speed 每秒几回合] [--seed 种子] [--join 服务器地址 --room 暗号] [--at 城市] [--zoom 每格几像素] [--shot 文件.ppm 第几秒]
 //! 地图：data/zhejiang.map（浙江，默认）、data/china.map（全国，用 scripts/nation/pack.py 生成）。
 use eframe::egui::{self, epaint::Mesh, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2};
 use project571_rs::campaign::{CITY, OUTSIDE, WATER};
 use project571_rs::engine::*;
-use project571_rs::grand::{unit_battalion, Grand, Kind, Staff, BATTALION, CAP_DAYS, COST_IND, COST_MEN, LEVY, WIN_SHARE};
+use project571_rs::grand::{BATTALION, CAP_DAYS, COST_IND, COST_MEN, LEVY, WIN_SHARE};
+use project571_rs::room::{self, Cmd, Dot, Mail, Shot};
 use project571_rs::nation::Nation;
 use project571_rs::terrain::Terrain;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const BLUE: Color32 = Color32::from_rgb(70, 135, 235);
@@ -24,170 +24,9 @@ const CARD_ZOOM: f32 = 5.0;
 /// 拉近到这么多才画各县，再远只画工业点。
 const COUNTY_ZOOM: f32 = 0.5;
 
-#[derive(Clone, Copy)]
-struct Dot {
-    col: u16,
-    row: u16,
-    red: bool,
-    gun: bool,
-    routing: bool,
-    marching: bool,
-    dug: u8,
-    strength: u8,
-    org: u8,
-    group: u16,
-    no: u8,
-}
-
-/// 模拟线程每回合交出来的一张照片。
-#[derive(Default)]
-struct Shot {
-    tick: i32,
-    dots: Vec<Dot>,
-    /// 交火的格子。
-    fights: Vec<(u16, u16)>,
-    count: [usize; 2],
-    lost: [i32; 2],
-    routing: usize,
-    engine_ms: f32,
-    over: String,
-    /// 每个资源点归谁（true = 红）、攒了多少人力。先是各县，再是各工业点，顺序同地图文件。
-    owner: Vec<(bool, f32)>,
-    /// 我方各军团的名字；每个营归哪个军团。
-    corps: Vec<String>,
-    corps_of: HashMap<u16, u8>,
-    share: [f64; 2],
-    income: [[f64; 2]; 2],
-    industry: [f64; 2],
-    raised: [u32; 2],
-    news: Vec<(i32, bool, String, i32, i32)>,
-    /// 我方各营的目标。
-    goals: Vec<(u16, i32, i32)>,
-    note: String,
-}
-
-/// 玩家在窗口里下的命令，交给模拟线程执行。
-enum Cmd {
-    Send(Vec<u16>, i32, i32),
-    Halt(Vec<u16>),
-    Release(Vec<u16>),
-    Auto(bool),
-    /// 在第几个县部署、编进第几军团（None = 新建一个）。
-    Deploy(usize, Option<u8>),
-}
-
-struct Shared {
-    shot: Mutex<Arc<Shot>>,
-    cmds: Mutex<Vec<Cmd>>,
-    playing: AtomicBool,
-    /// 每秒几回合。
-    speed: AtomicU32,
-}
-
-fn photograph(g: &mut Grand, me: Option<Faction>, staff: Option<&Staff>, note: &str, engine_ms: f32) -> Shot {
-    // 亲手指挥时只画看得见的敌军
-    let seen: Option<HashSet<usize>> = me.map(|f| g.world.visible_foes(f).into_iter().collect());
-    let w = &g.world;
-    let mut s = Shot { tick: w.tick, lost: [w.blue_lost, w.red_destroyed], routing: w.routing.len(), engine_ms, over: w.win_reason.clone(), note: note.into(), ..Default::default() };
-    let show = |i: usize, u: &Unit| me.is_none_or(|f| f == u.faction) || seen.as_ref().is_some_and(|v| v.contains(&i));
-    for (i, u) in w.units.iter().enumerate() {
-        let ((c, r), t, red) = (axial_to_offset(u.pos), tpl(u.kind), u.faction == Faction::Red);
-        s.count[red as usize] += 1;
-        if show(i, u) {
-            s.dots.push(Dot {
-                col: c as u16,
-                row: r as u16,
-                red,
-                gun: u.kind == UnitKind::Artillery,
-                routing: w.is_routing(&u.id),
-                marching: !u.path.is_empty(),
-                dug: (u.entrench * 100 / ENTRENCH_MAX) as u8,
-                strength: (u.strength / t.max_strength * 100.0).ceil() as u8,
-                org: (u.morale / t.max_morale * 100.0).ceil() as u8,
-                group: unit_battalion(&u.id),
-                no: u.id[6..].parse().unwrap_or(0),
-            });
-        }
-    }
-    let known: Option<HashSet<(u16, u16)>> = me.map(|_| s.dots.iter().map(|d| (d.col, d.row)).collect());
-    s.fights = w.events.iter().map(|e| axial_to_offset(e.at)).map(|(c, r)| (c as u16, r as u16)).filter(|k| known.as_ref().is_none_or(|v| v.contains(k))).collect();
-    s.owner = g.sites.iter().map(|x| (x.owner == Faction::Red, x.pool as f32)).collect();
-    if let Some(f) = me {
-        (s.corps, s.corps_of) = (g.corps[side_no(f)].clone(), g.corps_of[side_no(f)].clone());
-    }
-    let both = [Faction::Blue, Faction::Red];
-    (s.share, s.income) = (both.map(|f| g.share(f)), both.map(|f| g.income(f)));
-    (s.industry, s.raised) = (g.industry, g.raised);
-    // 占领是公开消息；部署只告诉自己人
-    let open = |f: Faction, t: &str| me.is_none_or(|m| m == f) || t.starts_with("占领");
-    s.news = g.news.iter().rev().filter(|n| open(n.1, &n.2)).take(6).map(|n| (n.0, n.1 == Faction::Red, n.2.clone(), axial_to_offset(n.3).0, axial_to_offset(n.3).1)).collect();
-    if let Some(st) = staff {
-        let mine: HashSet<u16> = s.dots.iter().filter(|d| (d.red as usize) == side_no(st.me)).map(|d| d.group).collect();
-        s.goals = mine.into_iter().filter_map(|b| st.goal_of(b).map(axial_to_offset).map(|(c, r)| (b, c, r))).collect();
-    }
-    s
-}
-
-fn simulate(mut g: Grand, me: Option<Faction>, auto: bool, shared: Arc<Shared>, ctx: egui::Context) {
-    let mut staff = [Faction::Blue, Faction::Red].map(|f| {
-        let mut s = Staff::new(f, me != Some(f) || auto);
-        s.deploys = me != Some(f);
-        s
-    });
-    let mut note = String::new();
-    loop {
-        let t = Instant::now();
-        // 暂停时也能下令
-        let cmds = std::mem::take(&mut *shared.cmds.lock().unwrap());
-        let ordered = !cmds.is_empty();
-        if let Some(f) = me {
-            let st = &mut staff[side_no(f)];
-            for c in cmds {
-                match c {
-                    Cmd::Send(b, c, r) => {
-                        let ok = st.send(&mut g, &b, offset_to_axial(c, r));
-                        note = if ok == b.len() { format!("{ok} 个营出发") } else { format!("{ok} 个营出发，{} 个营走不到那里", b.len() - ok) };
-                    }
-                    Cmd::Halt(b) => {
-                        st.halt(&mut g, &b);
-                        note = format!("{} 个营原地固守", b.len());
-                    }
-                    Cmd::Release(b) => {
-                        st.release(&b);
-                        note = format!("{} 个营交回参谋", b.len());
-                    }
-                    Cmd::Auto(v) => st.auto = v,
-                    Cmd::Deploy(i, c) => {
-                        let c = c.unwrap_or_else(|| g.new_corps(f));
-                        note = match g.deploy(f, i, c) {
-                            Ok(b) => format!("{}部署了{b}营，编入{}", g.sites[i].name, g.corps[side_no(f)][c as usize]),
-                            Err(e) => e,
-                        };
-                    }
-                }
-            }
-        }
-        let run = shared.playing.load(Relaxed) && g.world.winner.is_none();
-        if run {
-            for s in &mut staff {
-                s.command(&mut g);
-            }
-            g.advance();
-        }
-        if run || ordered {
-            let ms = t.elapsed().as_secs_f32() * 1e3;
-            let shot = photograph(&mut g, me, me.map(|f| &staff[side_no(f)]), &note, ms);
-            *shared.shot.lock().unwrap() = Arc::new(shot);
-            ctx.request_repaint();
-        }
-        let beat = if run { Duration::from_secs_f32(1.0 / shared.speed.load(Relaxed).max(1) as f32) } else { Duration::from_millis(30) };
-        std::thread::sleep(beat.saturating_sub(t.elapsed()));
-    }
-}
-
 struct App {
     map: Arc<Nation>,
-    shared: Arc<Shared>,
+    mail: Arc<Mail>,
     /// 屏幕中心对着哪（列、行 × ROW），每格几像素。
     at: Vec2,
     zoom: f32,
@@ -196,6 +35,9 @@ struct App {
     frame: u64,
     picked: Option<(bool, u16, u8)>,
     me: Option<Faction>,
+    error: Option<String>,
+    online: bool,
+    room: String,
     auto: bool,
     /// 选中的我方各营；正在拉的选框起点。
     chosen: HashSet<u16>,
@@ -239,19 +81,23 @@ impl App {
             eprintln!("读不了 {}：{e}\n先运行 scripts/nation/pack.py 生成地图，并在 rust 目录下启动。", o.map);
             std::process::exit(1)
         }));
-        let mut g = Grand::new(&map, o.seed);
-        let first = photograph(&mut g, o.me, None, "", 0.0);
-        // 亲手指挥：先停着，看清形势、下完令再开打
-        let shared = Arc::new(Shared { shot: Mutex::new(Arc::new(first)), cmds: Mutex::default(), playing: AtomicBool::new(o.me.is_none()), speed: AtomicU32::new(o.speed) });
-        let (s, ctx) = (shared.clone(), cc.egui_ctx.clone());
-        std::thread::spawn(move || simulate(g, o.me, false, s, ctx));
+        let (mail, error) = match (&o.join, o.me) {
+            (Some(addr), Some(me)) => match room::join(&map, addr, &o.room, me) {
+                Ok(m) => (m, None),
+                // 连不上：照样开窗口，把原因写在上面
+                Err(e) => (room::solo(&map, Some(me), o.seed, 5), Some(format!("进不了 {addr} 的房间“{}”：{e}", o.room))),
+            },
+            _ => (room::solo(&map, o.me, o.seed, o.speed), None),
+        };
         let at = map.extra.cities.iter().find(|c| c.0 == o.at).map_or(Vec2::new(map.terrain.cols as f32 / 2.0, map.terrain.rows as f32 * ROW / 2.0), |c| Vec2::new(c.1 as f32, c.2 as f32 * ROW));
         let near = nearest(&map);
-        App { zoom: if o.zoom > 0.0 { o.zoom } else { fit(&map.terrain) }, map, shared, at, blocks: HashMap::new(), frame: 0, picked: None, me: o.me, auto: false, chosen: HashSet::new(), boxing: None, site: None, corps: Some(0), near, land: None, shot: o.shot, began: Instant::now(), ms: 16.0 }
+        App { zoom: if o.zoom > 0.0 { o.zoom } else { fit(&map.terrain) }, map, mail, error, online: o.join.is_some(), room: o.room, at, blocks: HashMap::new(), frame: 0, picked: None, me: o.me, auto: false, chosen: HashSet::new(), boxing: None, site: None, corps: Some(0), near, land: None, shot: o.shot, began: Instant::now(), ms: 16.0 }
     }
 
     fn send(&self, c: Cmd) {
-        self.shared.cmds.lock().unwrap().push(c);
+        if self.error.is_none() {
+            self.mail.send(c);
+        }
     }
 
     /// 势力范围：每块陆地跟着离得最近的县走。
@@ -576,13 +422,13 @@ impl App {
         area.show(ui.ctx(), |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let on = self.shared.playing.load(Relaxed);
+                    let on = s.playing;
                     if ui.button(if on { "暂停" } else { "播放" }).clicked() {
-                        self.shared.playing.store(!on, Relaxed);
+                        self.send(Cmd::Play(!on));
                     }
                     for v in [2, 5, 10, 60] {
-                        if ui.selectable_label(self.shared.speed.load(Relaxed) == v, if v == 60 { "最快".into() } else { format!("{v} 回合/秒") }).clicked() {
-                            self.shared.speed.store(v, Relaxed);
+                        if ui.selectable_label(s.speed == v, if v == 60 { "最快".into() } else { format!("{v} 回合/秒") }).clicked() {
+                            self.send(Cmd::Speed(v));
                         }
                     }
                     let min = s.tick as i64 * SECONDS_PER_TICK as i64 / 60;
@@ -609,6 +455,12 @@ impl App {
                     let (c, n) = [(BLUE, "蓝"), (RED, "红")][k];
                     let army = if mine { format!("{} 连 · 工业库存 {:.0}（够 {:.0} 个营）· 已部署 {} 营 · ", s.count[k], s.industry[k], (s.industry[k] / COST_IND).floor(), s.raised[k]) } else { String::new() };
                     ui.colored_label(c, format!("{n}{}：{army}每天产人力 {:.0}、工业 {:.0} · 损失 {} 连", if self.me.is_some() && mine { "（你）" } else { "" }, s.income[k][0], s.income[k][1], s.lost[k]));
+                }
+                if let Some(e) = &self.error {
+                    ui.colored_label(Color32::from_rgb(255, 120, 90), e);
+                } else if self.online {
+                    let foe = self.me.map_or(0, |f| 1 - side_no(f));
+                    ui.colored_label(if s.here[foe] { Color32::from_rgb(110, 225, 110) } else { Color32::from_rgb(255, 200, 80) }, format!("联机房间“{}”：{}", self.room, if s.here[foe] { "对手在线" } else { "等对手进来（让对方填同样的暗号、选另一方）" }));
                 }
                 if !s.over.is_empty() {
                     ui.strong(&s.over);
@@ -704,7 +556,9 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.frame += 1;
         self.ms = self.ms * 0.95 + ui.input(|i| i.unstable_dt) * 1e3 * 0.05;
-        let s = self.shared.shot.lock().unwrap().clone();
+        let s = self.mail.shot.lock().unwrap().clone();
+        // 画面在别的线程里更新，每秒至少看 30 次
+        ui.ctx().request_repaint_after(Duration::from_millis(33));
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         // 等着截图的时候不听鼠标
         let free = self.shot.is_none();
@@ -723,7 +577,7 @@ impl eframe::App for App {
         }
         let (space, hold, back) = ui.input(|i| (i.key_pressed(egui::Key::Space), i.key_pressed(egui::Key::H), i.key_pressed(egui::Key::Y)));
         if space {
-            self.shared.playing.fetch_xor(true, Relaxed);
+            self.send(Cmd::Play(!s.playing));
         }
         let live: HashSet<u16> = s.dots.iter().filter(|d| Some(d.red) == red).map(|d| d.group).collect();
         self.chosen.retain(|b| live.contains(b));
@@ -850,6 +704,8 @@ fn fit(t: &Terrain) -> f32 {
 struct Opts {
     map: String,
     me: Option<Faction>,
+    join: Option<String>,
+    room: String,
     seed: u64,
     speed: u32,
     at: String,
@@ -869,13 +725,15 @@ fn fonts(ctx: &egui::Context) {
 }
 
 fn main() -> eframe::Result {
-    let mut o = Opts { me: None, seed: project571_rs::engine::random_u64() % 1_000_000, speed: 5, at: String::new(), zoom: 0.0, shot: None, map: "data/zhejiang.map".into() };
+    let mut o = Opts { me: None, join: None, room: String::new(), seed: project571_rs::engine::random_u64() % 1_000_000, speed: 5, at: String::new(), zoom: 0.0, shot: None, map: "data/zhejiang.map".into() };
     let a: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < a.len() {
         let v = a.get(i + 1).cloned().unwrap_or_default();
         match a[i].as_str() {
             "--map" => o.map = v,
+            "--join" => o.join = Some(v),
+            "--room" => o.room = v,
             "--seed" => o.seed = v.parse().expect("--seed"),
             "--side" => {
                 o.me = match v.as_str() {
@@ -897,6 +755,9 @@ fn main() -> eframe::Result {
             }
         }
         i += 2;
+    }
+    if o.join.is_some() && o.me.is_none() {
+        o.me = Some(Faction::Blue);
     }
     let options = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_title("Project 571 · 浙江战争").with_inner_size([1500.0, 950.0]), ..Default::default() };
     eframe::run_native("Project 571 Nation", options, Box::new(move |cc| Ok(Box::new(App::new(cc, o)))))

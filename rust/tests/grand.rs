@@ -48,11 +48,11 @@ fn deploying_spends_nearby_men_and_national_industry() {
     let f = g.sites[i].owner;
     let k = side_no(f);
     let corps = g.new_corps(f);
-    assert!(g.deploy(f, i, corps).unwrap_err().contains("工业不够"));
+    assert!(g.deploy(f, i, Some(corps)).unwrap_err().contains("工业不够"));
     g.industry[k] = COST_IND + 1.0;
     let men = |g: &Grand| g.sites.iter().map(|s| s.pool).sum::<f64>();
     let (before, far) = (men(&g), g.sites[county(&g, "开化县")].pool);
-    let b = g.deploy(f, i, corps).unwrap();
+    let b = g.deploy(f, i, Some(corps)).unwrap();
     assert!((before - men(&g) - COST_MEN).abs() < 1e-6);
     assert!((g.industry[k] - 1.0).abs() < 1e-6);
     assert_eq!(g.sites[county(&g, "开化县")].pool, far, "几百里外的县不出人");
@@ -69,16 +69,16 @@ fn deploying_is_refused_when_it_should_be() {
     let i = county(&g, "瑞安市");
     let f = g.sites[i].owner;
     g.industry = [1e6; 2];
-    assert!(g.deploy(f.enemy(), i, 0).is_err());
+    assert!(g.deploy(f.enemy(), i, Some(0)).is_err());
     let at = g.sites[i].at;
     let foe = g.world.units.iter().position(|u| u.faction != f).unwrap();
     let home = std::mem::replace(&mut g.world.units[foe].pos, at.neighbors()[0]);
-    assert!(g.deploy(f, i, 0).unwrap_err().contains("敌军"));
+    assert!(g.deploy(f, i, Some(0)).unwrap_err().contains("敌军"));
     g.world.units[foe].pos = home;
     for s in &mut g.sites {
         s.pool = 0.0;
     }
-    assert!(g.deploy(f, i, 0).unwrap_err().contains("人力不够"));
+    assert!(g.deploy(f, i, Some(0)).unwrap_err().contains("人力不够"));
 }
 
 /// 归属：最后站上去的战斗部队说了算，走开以后还是他的；攒下的人力清空
