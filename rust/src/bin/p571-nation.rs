@@ -898,6 +898,6 @@ fn main() -> eframe::Result {
         }
         i += 2;
     }
-    let options = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_title("Project 571 · 大地图战争").with_inner_size([1500.0, 950.0]), ..Default::default() };
+    let options = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_title("Project 571 · 浙江战争").with_inner_size([1500.0, 950.0]), ..Default::default() };
     eframe::run_native("Project 571 Nation", options, Box::new(move |cc| Ok(Box::new(App::new(cc, o)))))
 }

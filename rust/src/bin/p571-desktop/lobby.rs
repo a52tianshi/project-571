@@ -333,7 +333,7 @@ impl App {
             ui.separator();
             self.grand_box(ui);
             ui.separator();
-            self.solo_box(ui, &ctx);
+            egui::CollapsingHeader::new("旧模式：平地单机").default_open(false).show(ui, |ui| self.solo_box(ui, &ctx));
             ui.separator();
 
             ui.columns(2, |cols| {
@@ -579,16 +579,14 @@ impl App {
 impl App {
     /// 大厅里的大地图战争入口：在另一个窗口里打。
     fn grand_box(&mut self, ui: &mut egui::Ui) {
-        ui.heading("大地图战争");
+        ui.heading("浙江战争");
         ui.weak("半实时，可暂停、可调速。占住县城攒人力，占住工业点攒工业，攒够了手动部署新的营；控制全图四分之三的资源就赢。");
         ui.horizontal(|ui| {
             for (l, side) in [("▶ 指挥蓝方（南）", "blue"), ("▶ 指挥红方（北）", "red"), ("观战 AI 对打", "watch")] {
-                for (m, map) in [("浙江", "data/zhejiang.map"), ("全国", "data/china.map")] {
-                    if ui.button(format!("{l} · {m}")).clicked() {
-                        let go = super::sibling("p571-nation").and_then(|p| std::process::Command::new(p).args(["--map", map, "--side", side]).spawn());
-                        if let Err(e) = go {
-                            self.error = Some(format!("大地图启动失败：{e}"));
-                        }
+                if ui.button(egui::RichText::new(l).strong()).clicked() {
+                    let go = super::sibling("p571-nation").and_then(|p| std::process::Command::new(p).args(["--side", side]).spawn());
+                    if let Err(e) = go {
+                        self.error = Some(format!("浙江战争启动失败：{e}"));
                     }
                 }
             }
