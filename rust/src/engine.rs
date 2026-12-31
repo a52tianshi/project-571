@@ -515,13 +515,15 @@ pub fn entrench_factor_art(v: i32) -> f64 {
     1.0 - ENTRENCH_REDUCTION_ART * trench_frac(v)
 }
 
-/// 从 `from` 看 `to` 落在哪个方向（0..6，AXIAL_DIRS 顺序；同格返回 None）。
+/// 从 `from` 看 `to` 落在哪个方向（0..6，AXIAL_DIRS 顺序；同格返回 None）：取夹角最小的，正好在两个方向中间取靠前的。
+/// 不能按「走哪一步离得更近」选：夹在两个方向之间的目标两步一样近，会偏出去将近 60°。
 pub fn hex_dir_toward(from: Axial, to: Axial) -> Option<usize> {
     if from == to {
         return None;
     }
-    let nb = from.neighbors();
-    (0..6).min_by_key(|&d| (hex_distance(nb[d], to), d))
+    let (q, r) = (to.q - from.q, to.r - from.r);
+    // 六个方向一样长，夹角最小 = 点积最大（轴坐标下的点积 ×2，全是整数）
+    (0..6).max_by_key(|&d| (2 * (AXIAL_DIRS[d].q * q + AXIAL_DIRS[d].r * r) + AXIAL_DIRS[d].q * r + AXIAL_DIRS[d].r * q, std::cmp::Reverse(d)))
 }
 
 /// 一格工事对从方向 `d` 来的攻击的数值：取朝 d、d±1 的工事中最深的。
@@ -2553,7 +2555,7 @@ impl World {
         }
     }
 
-    /// 战壕（地图属性、有朝向）：格子里有部队停着不动（没有行军路线），就朝最近的敌军方向
+    /// 战壕（地图属性、有朝向）：格子里有部队停着不动（没有行军路线），就朝最近的敌军战斗单位
     /// （看不到敌军就朝敌方大本营）往深里挖，每回合每格 +1。跟谁占着无关，易手不清零。
     /// 本回合交战的格不挖（见 `dig_entrenchment`）：这里只记下停着的连、要挖哪格朝哪面。
     fn plan_entrenchment(&mut self) -> Vec<(usize, usize, Faction)> {
@@ -2573,7 +2575,7 @@ impl World {
             let foe = self
                 .units
                 .iter()
-                .filter(|e| e.faction != f && e.strength > 0.0)
+                .filter(|e| e.faction != f && e.strength > 0.0 && is_combat(e.kind))
                 .min_by_key(|e| (hex_distance(e.pos, pos), e.pos.q, e.pos.r))
                 .map(|e| e.pos)
                 .unwrap_or_else(|| self.terrain.hq(f.enemy()));

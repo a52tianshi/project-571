@@ -281,35 +281,38 @@ struct Label {
 const SANDBAG: Color32 = Color32::from_rgb(214, 186, 120);
 const DITCH: Color32 = Color32::from_rgb(52, 40, 28);
 
-/// 战壕工事：格子边上一圈沙袋墙（外侧）+ 壕沟（内侧深色），朝向敌方的边先修。
-/// 1 级修朝敌的 2 条边，2 级 4 条边，3 级整圈 6 条边。
-fn trench(m: &mut Mesh, pr: &Proj, center: V3, level: i32, faction: Faction, fog: f32) {
-    if level <= 0 {
+/// 战壕工事：朝哪一面挖的就在那条边上画沙袋墙（外侧）+ 壕沟（内侧深色），挖得越深墙越高。
+/// `code` 是这一格 6 个方向的工事（`trench_code`），和 2D 用的是同一份数据。
+fn trench(m: &mut Mesh, pr: &Proj, center: V3, code: u64, fog: f32) {
+    if code == 0 {
         return;
     }
-    // 尖顶六边形：第 k 条边在角 k 与角 k+1 之间，法线方向角 60k°
-    let facing: f32 = if faction == Faction::Blue { 0.0 } else { 180.0 };
-    let mut sides: Vec<usize> = (0..6).collect();
-    sides.sort_by(|&a, &b| {
-        let d = |k: usize| { let x = (60.0 * k as f32 - facing).rem_euclid(360.0); x.min(360.0 - x) };
-        d(a).total_cmp(&d(b))
-    });
-    let n = (level.clamp(1, 3) * 2) as usize;
     let at = |k: usize, r: f32, z: f32| {
         let c = super::corner(k % 6);
         center + v3(c.x * r, c.y * r, z)
     };
     let (r_out, r_top, r_in) = (HEX * 0.95, HEX * 0.86, HEX * 0.66);
-    let berm_h = 1.3 + 0.5 * level as f32;
     let sand = mix(SANDBAG, HAZE, fog);
     let ditch = mix(DITCH, HAZE, fog);
-    for &k in sides.iter().take(n) {
+    for k in 0..6 {
+        let v = trench_on_edge(code, k);
+        if v == 0 {
+            continue;
+        }
+        let berm_h = 0.8 + 2.0 * v as f32 / ENTRENCH_MAX as f32;
         // 壕沟（深色，贴地）
         quad3(m, pr, [at(k, r_top, 0.25), at(k + 1, r_top, 0.25), at(k + 1, r_in, 0.25), at(k, r_in, 0.25)], ditch);
         // 沙袋墙：外坡 + 内侧立面
         quad3(m, pr, [at(k, r_out, 0.2), at(k + 1, r_out, 0.2), at(k + 1, r_top, berm_h), at(k, r_top, berm_h)], shade(sand, v3(0.0, 0.0, 1.0)));
         quad3(m, pr, [at(k, r_top, berm_h), at(k + 1, r_top, berm_h), at(k + 1, r_top - 0.6, 0.25), at(k, r_top - 0.6, 0.25)], scale(sand, 0.72));
     }
+}
+
+/// 第 k 条边（`EDGE_DIRS` 顺序）朝外那一面的工事深度。
+fn trench_on_edge(code: u64, k: usize) -> i32 {
+    let (q, r) = super::EDGE_DIRS[k];
+    let d = hex_dir_toward(Axial { q: 0, r: 0 }, Axial { q, r }).unwrap();
+    trench_code_value(code, d)
 }
 
 fn counter(m: &mut Mesh, pr: &Proj, ax: &CounterAxes, base: V3, u: &WatchUnit, fog: f32, selected: bool, top: bool, labels: &mut Vec<Label>) {
@@ -1036,6 +1039,10 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
 
     let ax = CounterAxes::new(&pr);
     let blink = (ui.input(|i| i.time) * 4.0).sin() as f32 * 0.5 + 0.5;
+    let trench_at = |a: Axial| {
+        let (c, r) = axial_to_offset(a);
+        w.tile_trench.get((r * w.cols + c) as usize).copied().unwrap_or(0)
+    };
     for (depth, obj) in &objs {
         match obj {
             Obj::Stack(base, hex, v) => {
@@ -1063,10 +1070,10 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
                     continue;
                 }
                 if hpx < 10.0 {
-                    let dug = (v.iter().map(|d| d.u.entrench).max().unwrap_or(0) + 79) / 80; // 0～240 折成 0～3 档画沙袋
+                    let dug = if v.iter().any(|d| d.u.entrench > 0) { trench_at(*hex) } else { 0 };
                     if dug > 0 {
                         let mut tm = Mesh::default();
-                        trench(&mut tm, &pr, ground(*hex), dug, v[0].u.faction, 0.0);
+                        trench(&mut tm, &pr, ground(*hex), dug, 0.0);
                         painter.add(Shape::mesh(tm));
                     }
                     // 平面小牌：色块 + 白边 + 兵力条
@@ -1112,8 +1119,7 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
                 let ax = if small { &small_ax } else { &ax };
                 let mut m = Mesh::default();
                 let mut labels = Vec::new();
-                let dug = (v.iter().map(|d| d.u.entrench).max().unwrap_or(0) + 79) / 80; // 0～240 折成 0～3 档画沙袋
-                trench(&mut m, &pr, ground(*hex), dug, v[0].u.faction, fog);
+                trench(&mut m, &pr, ground(*hex), if v.iter().any(|d| d.u.entrench > 0) { trench_at(*hex) } else { 0 }, fog);
                 // 像筹码一样往上叠：兵力最强的连在最上面，每层略微错开露出下面的边
                 let shown = v.len().min(3);
                 for level in 0..shown {
@@ -1269,4 +1275,25 @@ pub(super) fn board(app: &mut App, ui: &mut egui::Ui) {
         FontId::proportional(12.0),
         Color32::from_gray(150),
     );
+}
+
+#[cfg(test)]
+mod trench_tests {
+    use super::*;
+
+    /// 朝哪个方向挖的，沙袋就画在朝那个方向的边上，和阵营无关
+    #[test]
+    fn sandbags_are_drawn_on_the_side_that_was_dug() {
+        let me = offset_to_axial(5, 5);
+        for d in 0..6 {
+            let mut dug = [0; 6];
+            dug[d] = 100;
+            let code = trench_code(&dug);
+            let edges: Vec<usize> = (0..6).filter(|&k| trench_on_edge(code, k) > 0).collect();
+            assert_eq!(edges.len(), 1);
+            let mid = (corner(edges[0]) + corner((edges[0] + 1) % 6)) * 0.5;
+            let to = hex_center(me.neighbors()[d]) - hex_center(me);
+            assert!(mid.normalized().dot(to.normalized()) > 0.99, "方向 {d} 画到了第 {} 条边", edges[0]);
+        }
+    }
 }

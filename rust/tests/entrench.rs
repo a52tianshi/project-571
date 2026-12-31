@@ -179,3 +179,33 @@ fn no_digging_under_bombardment() {
     w.advance();
     assert_eq!(w.units.iter().find(|u| u.id == "b1").unwrap().entrench, 1, "不挨炮了就开始挖");
 }
+
+/// 远处的敌人夹在两个方向之间时，朝夹角小的那面挖，最多偏 30 度
+#[test]
+fn far_enemies_pick_the_nearest_of_the_six_faces() {
+    let me = offset_to_axial(20, 20);
+    let xy = |a: Axial| (a.q as f64 + a.r as f64 / 2.0, a.r as f64 * 3f64.sqrt() / 2.0);
+    let (x0, y0) = xy(me);
+    for q in -10..=10 {
+        for r in -10..=10 {
+            let t = Axial { q: me.q + q, r: me.r + r };
+            let Some(d) = hex_dir_toward(me, t) else { continue };
+            let n = me.neighbors()[d];
+            let ((ax, ay), (bx, by)) = (xy(n), xy(t));
+            let (ax, ay, bx, by) = (ax - x0, ay - y0, bx - x0, by - y0);
+            let off = ((ax * bx + ay * by) / (ax.hypot(ay) * bx.hypot(by))).clamp(-1.0, 1.0).acos().to_degrees();
+            assert!(off <= 30.01, "({q},{r}) 偏了 {off:.0} 度");
+        }
+    }
+}
+
+/// 运输队从背后靠近不会让守军掉头挖
+#[test]
+fn trenches_ignore_enemy_transports() {
+    let me = offset_to_axial(20, 20);
+    let (east, west) = (Axial { q: me.q + 5, r: me.r }, Axial { q: me.q - 3, r: me.r });
+    let mut w = world(vec![unit("a", Faction::Blue, UnitKind::Infantry, me), unit("e", Faction::Red, UnitKind::Infantry, east), unit("t", Faction::Red, UnitKind::Transport, west)]);
+    w.advance();
+    let t = w.tiles.iter().find(|t| t.pos == me).unwrap();
+    assert!(t.dug[hex_dir_toward(me, east).unwrap()] > 0 && t.dug[hex_dir_toward(me, west).unwrap()] == 0, "{:?}", t.dug);
+}
