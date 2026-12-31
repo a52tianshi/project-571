@@ -529,8 +529,7 @@ impl<'a> Front<'a> {
                 }
             })
             .collect();
-        let dug: [i32; 6] = self.w.tiles[target]
-            .dug
+        let dug: [i32; 6] = self.w.tiles.dug(target)
             .map(|v| (v - BOMBARD_DIG_LOSS * i32::from(self.shot_count[target])).max(0));
         let mut directions = [false; 6];
         let mut count = 0;
@@ -893,7 +892,7 @@ impl Ai {
                         let u = &f.w.units[i];
                         if u.entrench > 0 {
                             hex_dir_toward(b.positions[target], b.positions[n])
-                                .map_or(0, |d| trench_from(&f.w.tiles[target].dug, d))
+                                .map_or(0, |d| trench_from(&f.w.tiles.dug(target), d))
                         } else {
                             0
                         }

@@ -7,8 +7,8 @@ fn mirror(w: &mut World) {
         let (c, r) = axial_to_offset(u.pos);
         u.pos = offset_to_axial(cols - 1 - c, r);
     }
-    for t in w.tiles.iter_mut() {
-        t.controller = if t.col < cols / 2 { Faction::Red } else { Faction::Blue };
+    for k in 0..w.tiles.len() {
+        w.tiles.set_controller(k, if (k as i32 % cols) < cols / 2 { Faction::Red } else { Faction::Blue });
     }
     w.rebuild_occupancy();
 }

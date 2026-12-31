@@ -18,7 +18,7 @@ fn main() {
             for u in w.units.iter().filter(|u| u.strength > 0.0 && u.kind == UnitKind::Infantry && u.path.is_empty() && u.entrench >= 16) {
                 let (c, r) = axial_to_offset(u.pos);
                 let k = (r * w.cols + c) as usize;
-                let dug = w.tiles[k].dug;
+                let dug = w.tiles.dug(k);
                 let s = &mut sum[if !target.is_empty() && u.id.starts_with(target) { 2 } else { (u.faction == Faction::Red) as usize }];
                 for e in w.units.iter().filter(|e| e.faction != u.faction && e.strength > 0.0 && e.kind == UnitKind::Infantry && (1..=2).contains(&hex_distance(e.pos, u.pos))) {
                     let d = hex_dir_toward(u.pos, e.pos).unwrap();

@@ -1083,7 +1083,7 @@ impl Ai {
             }
             for c in 0..n {
                 if seen_now[c] {
-                    self.known_dug[c] = w.tiles[c].dug;
+                    self.known_dug[c] = w.tiles.dug(c);
                 }
             }
         }
@@ -2514,7 +2514,7 @@ impl Ai {
                             .chain(b.neighbors[c].iter().flatten().copied())
                         {
                             if f.known_dug[nb] != [0; 6] {
-                                sim.tiles[nb].dug = f.known_dug[nb];
+                                sim.tiles.set_dug(nb, f.known_dug[nb]);
                             }
                         }
                     }

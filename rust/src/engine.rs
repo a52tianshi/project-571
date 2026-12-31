@@ -336,17 +336,7 @@ pub fn stack_attack_efficiency(friendly: i32) -> f64 {
     (raw * 100.0).round() / 100.0
 }
 
-#[derive(Clone, Serialize)]
-pub struct Tile {
-    pub pos: Axial,
-    pub col: i32,
-    pub row: i32,
-    pub controller: Faction,
-    /// 这一格的工事：是地图属性，有朝向，跟谁占着无关。`dug[d]` = 朝第 d 个方向（AXIAL_DIRS 顺序）
-    /// 累计挖了多少回合。朝 d 的工事护住从 d 及左右相邻两个方向（正面 120°）来的攻击，背后不护。
-    /// 谁停在这格谁就能用；格子易手工事照样在——缴获的阵地正面朝着原主人的敌人，原主人反攻多半从背面来。
-    pub dug: [i32; 6],
-}
+pub use crate::grid::{Occupancy, Paged, Tile, Tiles};
 
 #[derive(Clone, Serialize)]
 pub struct Unit {
@@ -603,7 +593,7 @@ pub struct GameState<'a> {
     pub started_at: String,
     /// 完整格子数据；轻量快照（推进回合的响应）里省略，只给 `tile_ctrl`。
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub tiles: Option<&'a [Tile]>,
+    pub tiles: Option<&'a Tiles>,
     /// 每格控制方，一格一个字母（b 蓝 / r 红），顺序同 tiles。只在轻量快照里给出。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tile_ctrl: Option<String>,
@@ -617,19 +607,15 @@ pub struct GameState<'a> {
 
 #[derive(Default)]
 pub struct PathScratch {
-    stamp: Vec<u32>,
-    best_g: Vec<i32>,
+    /// 每格：(第几次搜索写的, 目前最小代价)
+    best: Paged<(u32, i32)>,
     epoch: u32,
     nodes: Vec<GridNode>,
-    // find_path_cells 用的静态网格表（按 cols×rows 懒建）
-    grid_cols: i32,
-    grid_rows: i32,
-    cq: Vec<i32>,
-    cr: Vec<i32>,
-    cs: Vec<i32>,
-    nbr: Vec<i32>,
     open: Vec<(i32, i32)>, // (f, 节点下标)：f 缓存在堆项里，免去间接访问
 }
+
+/// 大地图上一次寻路最多展开多少格：目标走不到时不至于搜遍全国。
+const WIDE_SEARCH: usize = 200_000;
 
 #[derive(Clone, Copy)]
 struct GridNode {
@@ -692,44 +678,36 @@ impl PathScratch {
     }
 
     fn reset(&mut self, cells: usize) {
-        if self.stamp.len() != cells {
-            self.stamp = vec![0; cells];
-            self.best_g = vec![0; cells];
+        // 换了地图，或者大地图上搜过的地方攒得太多：整个重来
+        if self.best.len() != cells || self.best.used() > 32_768 && cells > 64 * 65_536 {
+            self.best = Paged::new(cells);
             self.epoch = 0;
         }
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
-            self.stamp.iter_mut().for_each(|s| *s = 0);
+            self.best.wipe();
             self.epoch = 1;
         }
         self.nodes.clear();
         self.open.clear();
     }
 
-    /// 预计算每格轴向坐标与 6 个邻格（顺序同 `Axial::neighbors`，越界为 -1），A* 全程在格下标上运算。
-    fn ensure_grid(&mut self, cols: i32, rows: i32) {
-        if self.grid_cols == cols && self.grid_rows == rows && self.cq.len() == (cols * rows) as usize {
-            return;
+    /// 从某处走到第 `c` 格的代价 `g` 比以前搜到的都小：记下来。
+    #[inline]
+    fn improve(&mut self, c: usize, g: i32) -> bool {
+        let b = self.best.get_mut(c);
+        let better = b.0 != self.epoch || g < b.1;
+        if better {
+            *b = (self.epoch, g);
         }
-        let n = (cols * rows) as usize;
-        self.cq = vec![0; n];
-        self.cr = vec![0; n];
-        self.cs = vec![0; n];
-        self.nbr = vec![-1; n * 6];
-        for row in 0..rows {
-            for col in 0..cols {
-                let idx = (row * cols + col) as usize;
-                let a = offset_to_axial(col, row);
-                self.cq[idx] = a.q;
-                self.cr[idx] = a.r;
-                self.cs[idx] = -a.q - a.r;
-                for (k, nb) in a.neighbors().iter().enumerate() {
-                    self.nbr[idx * 6 + k] = grid_cell(*nb, cols, rows);
-                }
-            }
-        }
-        self.grid_cols = cols;
-        self.grid_rows = rows;
+        better
+    }
+
+    /// 第 `c` 格有没有比 `g` 更便宜的走法（有的话这个节点已经过时）。
+    #[inline]
+    fn stale(&self, c: usize, g: i32) -> bool {
+        let b = self.best.get(c);
+        b.0 == self.epoch && g > b.1
     }
 
     /// 与 `find_path` 给出完全相同的路径，但步进代价直接由两张占位计数表算出：
@@ -740,8 +718,8 @@ impl PathScratch {
         rows: i32,
         start: Axial,
         goal: Axial,
-        enemy_cnt: &[i32],
-        own_cnt: &[i32],
+        occ: &Occupancy,
+        side: usize, // 自己是哪一方：0 蓝 1 红
         crowd: i32,
         rot: usize, // 邻格遍历起始偏移：红方用 3（方向顺序旋转 180°）
         terrain: &Terrain,
@@ -751,48 +729,35 @@ impl PathScratch {
         if start == goal || start_cell < 0 || goal_cell < 0 {
             return Vec::new();
         }
-        self.ensure_grid(cols, rows);
-        self.reset((cols * rows) as usize);
-
+        self.reset(cols as usize * rows as usize);
         let (h_at, ground) = (terrain.walk_heights(), terrain.ground_map());
-        let (gq, gr, gs) = (self.cq[goal_cell as usize], self.cr[goal_cell as usize], self.cs[goal_cell as usize]);
-        let h = |cq: &[i32], cr: &[i32], cs: &[i32], cell: i32| -> i32 {
-            let c = cell as usize;
-            ((cq[c] - gq).abs() + (cr[c] - gr).abs() + (cs[c] - gs).abs()) / 2
-        };
+        let limit = if terrain.is_wide() { WIDE_SEARCH } else { usize::MAX };
 
-        let f0 = h(&self.cq, &self.cr, &self.cs, start_cell);
-        self.nodes.push(GridNode { pos: start, cell: start_cell, g: 0, f: f0, came_from: -1 });
+        self.nodes.push(GridNode { pos: start, cell: start_cell, g: 0, f: hex_distance(start, goal), came_from: -1 });
         self.push(0);
-        self.stamp[start_cell as usize] = self.epoch;
-        self.best_g[start_cell as usize] = 0;
+        self.improve(start_cell as usize, 0);
 
-        while !self.open.is_empty() {
+        while !self.open.is_empty() && self.nodes.len() < limit {
             let ci = self.pop();
             let curr = self.nodes[ci as usize];
             if curr.cell == goal_cell {
-                let mut length = 0usize;
+                let mut path = Vec::new();
                 let mut p = ci;
-                while p >= 0 && self.nodes[p as usize].came_from >= 0 {
-                    length += 1;
+                while self.nodes[p as usize].came_from >= 0 {
+                    path.push(self.nodes[p as usize].pos);
                     p = self.nodes[p as usize].came_from;
                 }
-                let mut path = vec![Axial::default(); length];
-                let mut p = ci;
-                for k in (0..length).rev() {
-                    let c = self.nodes[p as usize].cell as usize;
-                    path[k] = Axial { q: self.cq[c], r: self.cr[c] };
-                    p = self.nodes[p as usize].came_from;
-                }
+                path.reverse();
                 return path;
             }
             let cc = curr.cell as usize;
-            if self.stamp[cc] == self.epoch && curr.g > self.best_g[cc] {
+            if self.stale(cc, curr.g) {
                 continue;
             }
-            let base = cc * 6;
             for kk in 0..6 {
-                let nc = self.nbr[base + (kk + rot) % 6];
+                let d = AXIAL_DIRS[(kk + rot) % 6];
+                let pos = Axial { q: curr.pos.q + d.q, r: curr.pos.r + d.r };
+                let nc = grid_cell(pos, cols, rows);
                 if nc < 0 {
                     continue;
                 }
@@ -809,19 +774,17 @@ impl PathScratch {
                     }
                 }
                 if nc != goal_cell {
-                    if enemy_cnt[ncu] > 0 {
+                    let there = occ.cells().get(ncu).count;
+                    if there[1 - side] > 0 {
                         cost += 24;
                     }
                     if crowd > 0 {
-                        cost += own_cnt[ncu] * crowd;
+                        cost += there[side] as i32 * crowd;
                     }
                 }
                 let ng = curr.g + cost;
-                if self.stamp[ncu] != self.epoch || ng < self.best_g[ncu] {
-                    self.stamp[ncu] = self.epoch;
-                    self.best_g[ncu] = ng;
-                    let f = ng + h(&self.cq, &self.cr, &self.cs, nc) * 2;
-                    self.nodes.push(GridNode { pos: Axial::default(), cell: nc, g: ng, f, came_from: ci });
+                if self.improve(ncu, ng) {
+                    self.nodes.push(GridNode { pos, cell: nc, g: ng, f: ng + hex_distance(pos, goal) * 2, came_from: ci });
                     let idx = (self.nodes.len() - 1) as i32;
                     self.push(idx);
                 }
@@ -846,8 +809,7 @@ impl PathScratch {
         self.reset((cols * rows) as usize);
         self.nodes.push(GridNode { pos: start, cell: 0, g: 0, f: hex_distance(start, goal), came_from: -1 });
         self.push(0);
-        self.stamp[start_cell as usize] = self.epoch;
-        self.best_g[start_cell as usize] = 0;
+        self.improve(start_cell as usize, 0);
 
         while !self.open.is_empty() {
             let ci = self.pop();
@@ -868,7 +830,7 @@ impl PathScratch {
                 return path;
             }
             let cc = grid_cell(curr.pos, cols, rows) as usize;
-            if self.stamp[cc] == self.epoch && curr.g > self.best_g[cc] {
+            if self.stale(cc, curr.g) {
                 continue;
             }
             for next in curr.pos.neighbors() {
@@ -881,10 +843,7 @@ impl PathScratch {
                     continue;
                 }
                 let ng = curr.g + cost;
-                let ncu = nc as usize;
-                if self.stamp[ncu] != self.epoch || ng < self.best_g[ncu] {
-                    self.stamp[ncu] = self.epoch;
-                    self.best_g[ncu] = ng;
+                if self.improve(nc as usize, ng) {
                     self.nodes.push(GridNode {
                         pos: next,
                         cell: 0,
@@ -902,6 +861,61 @@ impl PathScratch {
 }
 
 // ---------------------------------------------------------------- 世界
+
+/// 把一批互不相干的计算分到几个线程上，结果按原来的次序排好（和一个个算完全一样）。活少就不开线程。
+fn spread<T: Sync, R: Send>(work: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    const ENOUGH: usize = 2000;
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    if work.len() < ENOUGH || cores == 1 {
+        return work.iter().map(f).collect();
+    }
+    // 每个线程多分几小块轮着拿，免得打得凶的地方全落在一个线程上
+    let size = work.len().div_ceil(cores * 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let (f, next) = (&f, &next);
+    std::thread::scope(|sc| {
+        let hands: Vec<_> = (0..cores)
+            .map(|_| {
+                sc.spawn(move || {
+                    let mut out = Vec::new();
+                    loop {
+                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(part) = work.chunks(size).nth(k) else { return out };
+                        out.push((k, part.iter().map(f).collect::<Vec<R>>()));
+                    }
+                })
+            })
+            .collect();
+        let mut parts: Vec<(usize, Vec<R>)> = hands.into_iter().flat_map(|h| h.join().expect("计算线程")).collect();
+        parts.sort_by_key(|p| p.0);
+        parts.into_iter().flat_map(|p| p.1).collect()
+    })
+}
+
+/// 敌军战斗单位的位置快照。
+struct FoeDistance {
+    at: Paged<bool>,
+    cols: i32,
+    rows: i32,
+    rings: Vec<Vec<Axial>>,
+}
+
+impl FoeDistance {
+    /// 第 `c` 格离最近的敌军几格；超出关心的范围就返回范围 + 1。
+    fn get(&self, c: i32) -> i32 {
+        if *self.at.get(c as usize) {
+            return 0;
+        }
+        let p = offset_to_axial(c % self.cols, c / self.cols);
+        let near = self.rings.iter().position(|ring| {
+            ring.iter().any(|o| {
+                let k = grid_cell(Axial { q: p.q + o.q, r: p.r + o.r }, self.cols, self.rows);
+                k >= 0 && *self.at.get(k as usize)
+            })
+        });
+        near.unwrap_or(self.rings.len()) as i32 + 1
+    }
+}
 
 /// 外部指挥官的一条命令。hold / bombard / path / move 只取其一（按这个优先级）；dig 可以单独下，也可以和它们一起下。
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -963,7 +977,7 @@ pub struct World {
     /// 哪些补给点丢了（第 k 位 = 战役的第 k 个补给点）。
     pub depots_lost: u32,
     pub started_at: String,
-    pub tiles: Vec<Tile>,
+    pub tiles: Tiles,
     pub units: Vec<Unit>,
     pub events: Vec<CombatEvent>,
     pub logs: Vec<String>,
@@ -994,10 +1008,8 @@ pub struct World {
     /// 还没到场的部队和到场回合（战役的登陆时间表）。
     pub pending: Vec<(i32, Unit)>,
 
-    blue_count: Vec<i32>,
-    red_count: Vec<i32>,
-    blue_units: Vec<Vec<usize>>,
-    red_units: Vec<Vec<usize>>,
+    /// 谁站在哪一格（`rebuild_occupancy` 时重排）。
+    occ: Occupancy,
     scratch: PathScratch,
     /// 多线程寻路时每个线程一份草稿。
     scratch_pool: Vec<PathScratch>,
@@ -1216,18 +1228,6 @@ impl World {
     ) -> World {
         let lay = scenario_layout(per_side);
         let (cols, rows) = (lay.cols, lay.rows);
-        let mut tiles = Vec::with_capacity((cols * rows) as usize);
-        for r in 0..rows {
-            for c in 0..cols {
-                tiles.push(Tile {
-                    pos: offset_to_axial(c, r),
-                    col: c,
-                    row: r,
-                    controller: if c < cols / 2 { Faction::Blue } else { Faction::Red },
-                    dug: [0; 6],
-                });
-            }
-        }
         let mut w = World {
             match_id: format!("m-{:016x}", random_u64()),
             mode,
@@ -1253,7 +1253,7 @@ impl World {
             trapped: Default::default(),
             depots_lost: 0,
             started_at: now_rfc3339(),
-            tiles,
+            tiles: Tiles::new(cols, rows),
             units: Vec::with_capacity((lay.per_side * 2) as usize),
             events: Vec::new(),
             logs: Vec::new(),
@@ -1272,14 +1272,10 @@ impl World {
             terrain: Terrain::flat(cols, rows),
             attack_mul: [1.0; 2],
             pending: Vec::new(),
-            blue_count: Vec::new(),
-            red_count: Vec::new(),
-            blue_units: Vec::new(),
-            red_units: Vec::new(),
+            occ: Occupancy::default(),
             scratch: PathScratch::default(),
             scratch_pool: Vec::new(),
         };
-        w.rebuild_index();
 
         let front_col = lay.rear_cols + lay.art_cols + lay.inf_cols - 1;
         let id_width = (lay.inf.to_string().len()).max(3);
@@ -1388,42 +1384,9 @@ impl World {
         grid_cell(pos, self.cols, self.rows)
     }
 
-    fn rebuild_index(&mut self) {
-        let n = (self.cols * self.rows) as usize;
-        self.blue_count = vec![0; n];
-        self.red_count = vec![0; n];
-        self.blue_units = vec![Vec::new(); n];
-        self.red_units = vec![Vec::new(); n];
-    }
-
     pub fn rebuild_occupancy(&mut self) {
-        let n = (self.cols * self.rows) as usize;
-        if self.blue_count.len() != n {
-            self.rebuild_index();
-        }
-        for i in 0..n {
-            self.blue_count[i] = 0;
-            self.red_count[i] = 0;
-            self.blue_units[i].clear();
-            self.red_units[i].clear();
-        }
-        for i in 0..self.units.len() {
-            if self.units[i].strength <= 0.0 {
-                continue;
-            }
-            let idx = grid_cell(self.units[i].pos, self.cols, self.rows);
-            if idx < 0 {
-                continue;
-            }
-            let idx = idx as usize;
-            if self.units[i].faction == Faction::Blue {
-                self.blue_count[idx] += 1;
-                self.blue_units[idx].push(i);
-            } else {
-                self.red_count[idx] += 1;
-                self.red_units[idx].push(i);
-            }
-        }
+        let (cols, rows) = (self.cols, self.rows);
+        self.occ.rebuild(cols, rows, self.units.iter().map(|u| (if u.strength > 0.0 { grid_cell(u.pos, cols, rows) } else { -1 }, u.faction == Faction::Red)));
         for i in 0..self.units.len() {
             if self.units[i].strength <= 0.0 {
                 self.units[i].attack_penalty = 1.0;
@@ -1436,8 +1399,7 @@ impl World {
             }
             let idx = idx as usize;
             // 堆叠效率只按同格的战斗单位算（运输队不挤占）
-            let list = if self.units[i].faction == Faction::Blue { &self.blue_units[idx] } else { &self.red_units[idx] };
-            let n = list.iter().filter(|&&k| is_combat(self.units[k].kind)).count() as i32;
+            let n = self.occ.at(idx, side_no(self.units[i].faction)).filter(|&k| is_combat(self.units[k].kind)).count() as i32;
             self.units[i].attack_penalty = stack_attack_efficiency(n);
         }
     }
@@ -1456,10 +1418,7 @@ impl World {
         if idx < 0 {
             return 0;
         }
-        match faction {
-            Faction::Blue => self.blue_count[idx as usize],
-            Faction::Red => self.red_count[idx as usize],
-        }
+        self.occ.count(idx as usize, side_no(faction))
     }
 
     fn units_at(&self, pos: Axial, faction: Faction) -> Vec<usize> {
@@ -1467,10 +1426,7 @@ impl World {
         if idx < 0 {
             return Vec::new();
         }
-        match faction {
-            Faction::Blue => self.blue_units[idx as usize].clone(),
-            Faction::Red => self.red_units[idx as usize].clone(),
-        }
+        self.occ.at(idx as usize, side_no(faction)).collect()
     }
 
     // ------------------------------------------------------------ 随机
@@ -1613,11 +1569,8 @@ impl World {
     }
 
     fn path_with(&self, scratch: &mut PathScratch, pos: Axial, faction: Faction, goal: Axial, crowd_weight: i32) -> Vec<Axial> {
-        let (enemy_cnt, own_cnt, rot) = match faction {
-            Faction::Blue => (&self.red_count, &self.blue_count, 0),
-            Faction::Red => (&self.blue_count, &self.red_count, 3),
-        };
-        scratch.find_path_cells(self.cols, self.rows, pos, goal, enemy_cnt, own_cnt, crowd_weight, rot, &self.terrain)
+        let side = side_no(faction);
+        scratch.find_path_cells(self.cols, self.rows, pos, goal, &self.occ, side, crowd_weight, 3 * side, &self.terrain)
     }
 
     /// 供外部指挥官使用的寻路（与引擎内部同一套 A*：绕开敌占格、避开己方拥挤处）。
@@ -1809,18 +1762,6 @@ impl World {
 
     /// 由一组部队直接构造世界（外部指挥官用它在自己进程里还原局面、运行 AI）。
     pub fn from_units(mode: GameMode, cols: i32, rows: i32, tick: i32, per_side: i32, units: Vec<Unit>, s1: u64, s2: u64) -> World {
-        let mut tiles = Vec::with_capacity((cols * rows) as usize);
-        for r in 0..rows {
-            for c in 0..cols {
-                tiles.push(Tile {
-                    pos: offset_to_axial(c, r),
-                    col: c,
-                    row: r,
-                    controller: if c < cols / 2 { Faction::Blue } else { Faction::Red },
-                    dug: [0; 6],
-                });
-            }
-        }
         let mut w = World {
             match_id: String::new(),
             mode,
@@ -1843,7 +1784,7 @@ impl World {
             trapped: Default::default(),
             depots_lost: 0,
             started_at: String::new(),
-            tiles,
+            tiles: Tiles::new(cols, rows),
             units,
             events: Vec::new(),
             logs: Vec::new(),
@@ -1862,14 +1803,10 @@ impl World {
             terrain: Terrain::flat(cols, rows),
             attack_mul: [1.0; 2],
             pending: Vec::new(),
-            blue_count: Vec::new(),
-            red_count: Vec::new(),
-            blue_units: Vec::new(),
-            red_units: Vec::new(),
+            occ: Occupancy::default(),
             scratch: PathScratch::default(),
             scratch_pool: Vec::new(),
         };
-        w.rebuild_index();
         w.rebuild_occupancy();
         w
     }
@@ -1934,22 +1871,20 @@ impl World {
         w.pending = pending;
         w.terrain = terrain;
         // 开战前全境都在守方手里，进攻方只有登陆点
-        for t in &mut w.tiles {
-            t.controller = Faction::Red;
-        }
+        w.tiles.give_all(Faction::Red);
         for d in c.depots {
             let k = grid_cell(offset_to_axial(d.at.0, d.at.1), c.cols, c.rows) as usize;
-            w.tiles[k].controller = d.faction;
+            w.tiles.set_controller(k, d.faction);
         }
         let city = c.goal == crate::campaign::Goal::City;
         for i in 0..w.units.len() {
             if w.units[i].faction == Faction::Blue {
                 let k = grid_cell(w.units[i].pos, c.cols, c.rows) as usize;
-                w.tiles[k].controller = Faction::Blue;
+                w.tiles.set_controller(k, Faction::Blue);
             } else if city && is_combat(w.units[i].kind) {
                 // 开战时已经在位的守军早就挖好了环形阵地；后来赶到的没有
                 let k = grid_cell(w.units[i].pos, c.cols, c.rows) as usize;
-                w.tiles[k].dug = [ENTRENCH_MAX; 6];
+                w.tiles.set_dug(k, [ENTRENCH_MAX; 6]);
             }
         }
         w.refresh_unit_entrench();
@@ -2057,9 +1992,8 @@ impl World {
         if k < 0 {
             return false;
         }
-        let there = if u.faction == Faction::Blue { &self.red_units } else { &self.blue_units };
-        let any = !there[k as usize].is_empty();
-        any && (!self.routing.contains(&u.id) || there[k as usize].iter().any(|&e| is_combat(self.units[e].kind)))
+        let foe = side_no(u.faction.enemy());
+        self.occ.count(k as usize, foe) > 0 && (!self.routing.contains(&u.id) || self.occ.at(k as usize, foe).any(|e| is_combat(self.units[e].kind)))
     }
 
     /// 换路线，在第一个敌占格之前停下。
@@ -2272,8 +2206,8 @@ impl World {
         let mut surrendered_now = self.update_routing();
         self.dispatch_transports();
         self.check_ranged_standoff();
-        let dig = self.plan_entrenchment();
         self.rebuild_occupancy();
+        let dig = self.plan_entrenchment();
 
         let mut engaged = vec![false; self.units.len()];
         let mut suppressed = vec![false; self.units.len()];
@@ -2307,41 +2241,25 @@ impl World {
         self.routing.contains(id)
     }
 
-    /// 每格到 `f` 的最近敌军的距离（格数），封顶在溃退、运输队躲避两个距离里大的那个 + 1。用引擎全知信息，不看迷雾。
-    fn enemy_distance_map(&self, f: Faction) -> Vec<i32> {
-        let cap = ROUT_SAFE.max(TRANSPORT_FLEE_RANGE) + 1;
-        let mut dist = vec![cap; (self.cols * self.rows) as usize];
-        let mut queue: std::collections::VecDeque<Axial> = std::collections::VecDeque::new();
+    /// 现在 `f` 的敌军战斗单位都站在哪些格，用来问「离最近的敌军几格」。用引擎全知信息，不看迷雾。
+    fn enemy_distance_map(&self, f: Faction) -> FoeDistance {
+        let mut at = Paged::new(self.tiles.len());
         for u in self.units.iter().filter(|u| u.strength > 0.0 && u.faction == f.enemy() && is_combat(u.kind)) {
             let c = grid_cell(u.pos, self.cols, self.rows);
-            if c >= 0 && dist[c as usize] != 0 {
-                dist[c as usize] = 0;
-                queue.push_back(u.pos);
+            if c >= 0 {
+                *at.get_mut(c as usize) = true;
             }
         }
-        while let Some(p) = queue.pop_front() {
-            let d = dist[grid_cell(p, self.cols, self.rows) as usize];
-            if d + 1 >= cap {
-                continue;
-            }
-            for nb in p.neighbors() {
-                let c = grid_cell(nb, self.cols, self.rows);
-                if c >= 0 && dist[c as usize] > d + 1 {
-                    dist[c as usize] = d + 1;
-                    queue.push_back(nb);
-                }
-            }
-        }
-        dist
+        FoeDistance { at, cols: self.cols, rows: self.rows, rings: hex_rings(ROUT_SAFE.max(TRANSPORT_FLEE_RANGE)) }
     }
 
     /// 溃退的撤退路线（不含起点）：广度优先，不进敌占格、不进挨着敌军的格（第一步除外），
     /// 最多 ROUT_SEARCH 步，找第一个 ROUT_SAFE 格内没有敌军的格；同层取离己方大本营近的。
     /// 已经安全返回空路线；搜不到（被围）返回 None。
-    fn rout_path(&self, i: usize, dist: &[i32]) -> Option<Vec<Axial>> {
+    fn rout_path(&self, i: usize, dist: &FoeDistance) -> Option<Vec<Axial>> {
         let start = self.units[i].pos;
         let cell = |a: Axial| grid_cell(a, self.cols, self.rows);
-        let safe = |c: i32| dist[c as usize] > ROUT_SAFE;
+        let safe = |c: i32| dist.get(c) > ROUT_SAFE;
         let sc = cell(start);
         if sc >= 0 && safe(sc) {
             return Some(Vec::new());
@@ -2355,7 +2273,7 @@ impl World {
             for &p in &layer {
                 for nb in p.neighbors() {
                     let c = cell(nb);
-                    if c < 0 || self.terrain.cliff(p, nb) || prev.contains_key(&c) || dist[c as usize] == 0 || (depth > 1 && dist[c as usize] <= 1) {
+                    if c < 0 || self.terrain.cliff(p, nb) || prev.contains_key(&c) || dist.get(c) == 0 || (depth > 1 && dist.get(c) <= 1) {
                         continue;
                     }
                     prev.insert(c, p);
@@ -2392,12 +2310,15 @@ impl World {
     }
 
     /// 给溃退的连设撤退路线；被围就投降（返回投降的连）。要长途寻路回家的记进 `far`，攒一批一起算。
-    fn set_rout_path(&mut self, i: usize, dist: &[i32], far: &mut Vec<(usize, Axial)>) -> Option<String> {
+    fn set_rout_path(&mut self, i: usize, dist: &FoeDistance, far: &mut Vec<(usize, Axial)>) -> Option<String> {
         let Some(escape) = self.rout_path(i, dist) else { return Some(self.give_up(i)) };
         self.units[i].bombard_target = None;
         // 有退路就一直往己方大本营跑（撤到安全处也不停）：先按退路脱离接触，脱离后直奔大本营
         if !escape.is_empty() {
             self.set_path(i, escape);
+        } else if self.terrain.is_wide() {
+            // 全国地图：大本营在几百公里外，脱离接触后就地收拢
+            self.set_path(i, Vec::new());
         } else {
             let home = self.home(&self.units[i]);
             if self.wants_route(i, home) {
@@ -2412,7 +2333,7 @@ impl World {
     /// 伤害结算后：组织度归零的连进入溃退。返回当场被围投降的连。
     fn start_routs(&mut self) -> Vec<String> {
         let mut out = Vec::new();
-        let mut dists: [Option<Vec<i32>>; 2] = [None, None];
+        let mut dists: [Option<FoeDistance>; 2] = [None, None];
         let mut far = Vec::new();
         for i in 0..self.units.len() {
             let u = &self.units[i];
@@ -2448,7 +2369,7 @@ impl World {
             }
             let d = &dists[if self.units[i].faction == Faction::Blue { 0 } else { 1 }];
             let c = grid_cell(self.units[i].pos, self.cols, self.rows);
-            if self.units[i].morale >= org_max(self.units[i].kind) * ORG_RALLY_FRAC && c >= 0 && d[c as usize] > ROUT_SAFE {
+            if self.units[i].morale >= org_max(self.units[i].kind) * ORG_RALLY_FRAC && c >= 0 && d.get(c) > ROUT_SAFE {
                 let id = self.units[i].id.clone();
                 self.routing.remove(&id);
                 let u = &mut self.units[i];
@@ -2466,7 +2387,7 @@ impl World {
     /// 补给点还在自己手里。
     pub fn depot_open(&self, d: &crate::campaign::Depot) -> bool {
         let c = grid_cell(offset_to_axial(d.at.0, d.at.1), self.cols, self.rows);
-        c >= 0 && self.tiles[c as usize].controller == d.faction
+        c >= 0 && self.tiles.controller(c as usize) == d.faction
     }
 
     /// 离 `u` 最近、还开着的己方仓库；没有专门补给点的对局就是大本营，全丢了返回 None。
@@ -2556,7 +2477,7 @@ impl World {
                 self.units[i].supply = supply_cap(UnitKind::Transport, self.units[i].strength);
             }
             let c = grid_cell(pos, self.cols, self.rows);
-            let threat = c >= 0 && dists[side][c as usize] <= TRANSPORT_FLEE_RANGE;
+            let threat = c >= 0 && dists[side].get(c) <= TRANSPORT_FLEE_RANGE;
             if self.hauls.get(&id) == Some(&Haul::Park) {
                 if !threat {
                     self.trim_path(i);
@@ -2712,6 +2633,10 @@ impl World {
     /// 运输队不消耗，但掉了兵力载重就变小，装不下的货当场丢掉。
     fn apply_supply(&mut self, before: &[f64], fired: &[bool], melee: &[bool]) {
         let hours = SECONDS_PER_TICK as f64 / 3600.0;
+        // 全国地图还没做补给线：不扣
+        if self.terrain.is_wide() {
+            return;
+        }
         for (i, u) in self.units.iter_mut().enumerate() {
             if u.strength <= 0.0 {
                 continue;
@@ -2775,57 +2700,89 @@ impl World {
         for u in self.units.iter_mut() {
             u.still = if u.path.is_empty() { (u.still + 1).min(1_000_000) } else { 0 };
         }
-        let mut digging: Vec<Option<Faction>> = vec![None; self.tiles.len()];
-        let mut ordered: Vec<Option<usize>> = vec![None; self.tiles.len()];
+        // 有部队停着的格子 → (哪一方, 下令挖的那面)；按格子序号排，结果和部队次序无关
+        let mut digging: BTreeMap<usize, (Faction, Option<usize>)> = BTreeMap::new();
         let mut orders = std::mem::take(&mut self.dig_face);
         orders.retain(|id, _| !self.routing.contains(id));
         let mut keep = std::collections::HashMap::with_capacity(orders.len());
-        // [蓝, 红] 的战斗单位站在哪些格
-        let mut fighters = [vec![false; self.tiles.len()], vec![false; self.tiles.len()]];
         for u in self.units.iter().filter(|u| u.strength > 0.0) {
             let Some(ti) = self.tile_idx(u.pos) else { continue };
-            if is_combat(u.kind) {
-                fighters[(u.faction == Faction::Red) as usize][ti] = true;
-            }
             let face = orders.remove_entry(&u.id).filter(|(_, (at, _))| *at == u.pos);
             if u.path.is_empty() {
-                digging[ti] = Some(u.faction);
+                let e = digging.entry(ti).or_insert((u.faction, None));
+                e.0 = u.faction;
                 if let Some((_, (_, d))) = face {
-                    let dug = &self.tiles[ti].dug;
-                    ordered[ti] = Some(ordered[ti].map_or(d, |o: usize| if (dug[d], d) < (dug[o], o) { d } else { o }));
+                    let dug = self.tiles.dug(ti);
+                    e.1 = Some(e.1.map_or(d, |o: usize| if (dug[d], d) < (dug[o], o) { d } else { o }));
                 }
             }
             keep.extend(face);
         }
         self.dig_face = keep;
-        let range = self.vision();
-        let mut foes: [Option<Vec<bool>>; 2] = [None, None];
-        let rings = hex_rings(range);
-        let mut plan = Vec::new();
-        for ti in 0..self.tiles.len() {
-            let Some(f) = digging[ti] else { continue };
-            if let Some(d) = ordered[ti] {
-                plan.push((ti, d, f));
-                continue;
-            }
-            let pos = self.tiles[ti].pos;
-            let dug = &self.tiles[ti].dug;
-            // 己方看得见的敌军战斗单位在哪些格：每方每回合只算一次
-            let seen = foes[(f == Faction::Red) as usize].get_or_insert_with(|| {
-                let mask = self.seen_by(f);
-                fighters[(f == Faction::Blue) as usize].iter().zip(mask).map(|(&e, m)| e && m).collect()
-            });
-            let foe = rings.iter().find_map(|ring| {
-                ring.iter()
-                    .map(|o| Axial { q: pos.q + o.q, r: pos.r + o.r })
-                    .filter(|&p| self.tile_idx(p).is_some_and(|k| seen[k]))
-                    .min_by_key(|&p| (hex_dir_toward(pos, p).map_or(0, |d| dug[d]), p.q, p.r))
-            });
-            if let Some(d) = hex_dir_toward(pos, foe.unwrap_or_else(|| self.terrain.hq(f.enemy()))) {
-                plan.push((ti, d, f));
+        let rings = hex_rings(self.vision());
+        // 己方看得见的敌军战斗单位在哪些格：每方每回合只算一次，没人要自动选朝向就不算
+        let mut foes: [Option<Paged<bool>>; 2] = [None, None];
+        for f in [Faction::Blue, Faction::Red] {
+            if digging.values().any(|&(g, ordered)| g == f && ordered.is_none()) {
+                foes[side_no(f)] = Some(self.spotted(f, &rings));
             }
         }
-        plan
+        // 每格只看本回合的局面，互不影响，可以分给几个线程算
+        let work: Vec<(usize, (Faction, Option<usize>))> = digging.into_iter().collect();
+        spread(&work, |&(ti, (f, ordered))| {
+            if let Some(d) = ordered {
+                return Some((ti, d, f));
+            }
+            let pos = self.tiles.pos(ti);
+            let dug = self.tiles.dug(ti);
+            let (col, row) = axial_to_offset(pos);
+            let seen = foes[side_no(f)].as_ref().filter(|_| self.occ.near(col, row, side_no(f.enemy())));
+            let foe = seen.and_then(|seen| {
+                rings.iter().find_map(|ring| {
+                    ring.iter()
+                        .map(|o| Axial { q: pos.q + o.q, r: pos.r + o.r })
+                        .filter(|&p| self.tile_idx(p).is_some_and(|k| *seen.get(k)))
+                        .min_by_key(|&p| (hex_dir_toward(pos, p).map_or(0, |d| dug[d]), p.q, p.r))
+                })
+            });
+            hex_dir_toward(pos, foe.unwrap_or_else(|| self.terrain.hq(f.enemy()))).map(|d| (ti, d, f))
+        })
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    /// `f` 一方看得见的敌军战斗单位都在哪些格（`rings` = 视野内的各圈）。用占位表。
+    fn spotted(&self, f: Faction, rings: &[Vec<Axial>]) -> Paged<bool> {
+        let mut out = Paged::new(self.tiles.len());
+        let mut at: Vec<usize> = self.units.iter().filter(|u| u.strength > 0.0 && u.faction != f && is_combat(u.kind)).filter_map(|u| self.tile_idx(u.pos)).collect();
+        at.sort_unstable();
+        at.dedup();
+        for (&k, seen) in at.iter().zip(spread(&at, |&k| self.seen_from_rings(f, self.tiles.pos(k), rings))) {
+            if seen {
+                *out.get_mut(k) = true;
+            }
+        }
+        out
+    }
+
+    /// `f` 一方有没有单位看得见 `at`：从近到远一圈圈找。
+    fn seen_from_rings(&self, f: Faction, at: Axial, rings: &[Vec<Axial>]) -> bool {
+        let (side, (col, row)) = (side_no(f), axial_to_offset(at));
+        if !self.occ.near(col, row, side) {
+            return false;
+        }
+        let stands = |p: Axial| {
+            let c = self.grid_index(p);
+            c >= 0 && self.occ.at(c as usize, side).any(|k| self.units[k].strength > 0.0)
+        };
+        stands(at)
+            || rings.iter().enumerate().any(|(k, ring)| {
+                ring.iter().any(|o| {
+                    let p = Axial { q: at.q + o.q, r: at.r + o.r };
+                    stands(p) && self.terrain.sees(p, at, k as i32 + 1)
+                })
+            })
     }
 
     /// 近战、直射、炮击都结算完以后再挖：本回合这一格有己方连掉了兵力（交战中）就不挖。
@@ -2834,9 +2791,10 @@ impl World {
             if fought.contains(&(ti, f == Faction::Blue)) {
                 continue;
             }
-            let t = &mut self.tiles[ti];
-            let most = if self.terrain.ground(t.pos) == crate::campaign::ROCK { ENTRENCH_MAX / 2 } else { ENTRENCH_MAX };
-            t.dug[d] = (t.dug[d] + 1).min(most.max(t.dug[d]));
+            let mut dug = self.tiles.dug(ti);
+            let most = if self.terrain.ground(self.tiles.pos(ti)) == crate::campaign::ROCK { ENTRENCH_MAX / 2 } else { ENTRENCH_MAX };
+            dug[d] = (dug[d] + 1).min(most.max(dug[d]));
+            self.tiles.set_dug(ti, dug);
         }
         self.refresh_unit_entrench();
     }
@@ -2850,11 +2808,9 @@ impl World {
             if u.strength <= 0.0 {
                 continue;
             }
-            let (c, r) = axial_to_offset(u.pos);
-            let t = (c >= 0 && r >= 0 && c < cols && r < rows).then(|| &self.tiles[(r * cols + c) as usize]);
-            match t {
-                Some(t) if u.path.is_empty() => {
-                    u.entrench = trench_max(&t.dug);
+            match grid_cell(u.pos, cols, rows) {
+                c if c >= 0 && u.path.is_empty() => {
+                    u.entrench = trench_max(&self.tiles.dug(c as usize));
                     u.dug_ticks = u.entrench;
                 }
                 _ => {
@@ -2872,7 +2828,7 @@ impl World {
             return 0;
         }
         match (self.tile_idx(u.pos), hex_dir_toward(u.pos, from)) {
-            (Some(ti), Some(d)) => trench_from(&self.tiles[ti].dug, d),
+            (Some(ti), Some(d)) => trench_from(&self.tiles.dug(ti), d),
             _ => 0,
         }
     }
@@ -2880,7 +2836,7 @@ impl World {
     /// 直接设定某一格的工事，四面都挖（测试与工具用）。
     pub fn fortify(&mut self, pos: Axial, ticks: i32) {
         if let Some(ti) = self.tile_idx(pos) {
-            self.tiles[ti].dug = [ticks; 6];
+            self.tiles.set_dug(ti, [ticks; 6]);
         }
         self.refresh_unit_entrench();
     }
@@ -2888,8 +2844,9 @@ impl World {
     /// 直接设定某一格朝某个方向的工事（测试与工具用）。
     pub fn fortify_dir(&mut self, pos: Axial, dir: usize, ticks: i32) {
         if let Some(ti) = self.tile_idx(pos) {
-            self.tiles[ti].dug = [0; 6];
-            self.tiles[ti].dug[dir % 6] = ticks;
+            let mut dug = [0; 6];
+            dug[dir % 6] = ticks;
+            self.tiles.set_dug(ti, dug);
         }
         self.refresh_unit_entrench();
     }
@@ -2957,6 +2914,7 @@ impl World {
             fire: bool, // 步兵火力（2 格压制射击，不使射手停步、威力打折）
         }
         let mut groups: BTreeMap<String, Group> = BTreeMap::new();
+        let (rings, gun_rings) = (hex_rings(self.vision()), hex_rings(ARTILLERY.range));
 
         for i in 0..self.units.len() {
             // 溃退中的连不开火
@@ -2981,16 +2939,17 @@ impl World {
                 }
             }
             if !is_inf && target_pos.is_none() && self.units[i].path.is_empty() {
-                let mut best_dist = 999;
-                for e in &self.units {
-                    if e.strength <= 0.0 || e.faction == ufaction {
-                        continue;
-                    }
-                    let d = hex_distance(upos, e.pos);
-                    if d >= 2 && d <= t.range && d < best_dist && self.can_spot(i, e.pos) {
-                        best_dist = d;
-                        target_pos = Some(e.pos);
-                    }
+                let (foe, (col, row)) = (side_no(ufaction.enemy()), axial_to_offset(upos));
+                if self.occ.near(col, row, foe) {
+                    // 最近的一圈里，看得见的敌军中下标最小的
+                    target_pos = gun_rings[1..t.range as usize].iter().find_map(|ring| {
+                        ring.iter()
+                            .map(|o| Axial { q: upos.q + o.q, r: upos.r + o.r })
+                            .filter_map(|p| Some((self.occ.at(self.tile_idx(p)?, foe).next()?, p)))
+                            .filter(|&(_, p)| self.terrain.sees(upos, p, self.vision()) || self.seen_from_rings(ufaction, p, &rings))
+                            .min_by_key(|x| x.0)
+                            .map(|x| x.1)
+                    });
                 }
             }
             let Some(tp) = target_pos else { continue };
@@ -3035,7 +2994,7 @@ impl World {
             for &k in &g.shooters {
                 fired[k] = true;
             }
-            let def_tile = self.tile_idx(g.target).map(|ti| (self.tiles[ti].col, self.tiles[ti].row));
+            let def_tile = self.tile_idx(g.target).map(|_| axial_to_offset(g.target));
             let lead = self.pick_lead(&alive_defs);
             let lead_tpl = tpl(self.units[lead].kind);
 
@@ -3112,9 +3071,8 @@ impl World {
             // 炮击破坏工事：每轮炮击使这一格的挖掘进度倒退 BOMBARD_DIG_LOSS 回合
             if !v.fire {
                 if let Some(ti) = self.tile_idx(v.target) {
-                    for x in self.tiles[ti].dug.iter_mut() {
-                        *x = (*x - BOMBARD_DIG_LOSS).max(0);
-                    }
+                    let dug = self.tiles.dug(ti).map(|x| (x - BOMBARD_DIG_LOSS).max(0));
+                    self.tiles.set_dug(ti, dug);
                 }
             }
             for &(idx, d) in &v.hits {
@@ -3343,7 +3301,7 @@ impl World {
         for r in results {
             let def_tile = self
                 .tile_idx(r.target_pos)
-                .map(|ti| (ti, self.tiles[ti].col, self.tiles[ti].row));
+                .map(|ti| (ti, axial_to_offset(r.target_pos).0, axial_to_offset(r.target_pos).1));
             let any_def_left = r.def_indices.iter().any(|&d| self.units[d].strength > 0.0);
             let (dcol, drow) = def_tile.map(|(_, c, r)| (c, r)).unwrap_or((0, 0));
             if !any_def_left {
@@ -3363,7 +3321,7 @@ impl World {
                 }
                 if advanced > 0 {
                     if let Some((ti, _, _)) = def_tile {
-                        self.tiles[ti].controller = r.attacker_faction;
+                        self.tiles.set_controller(ti, r.attacker_faction);
                     }
                 }
                 let msg = format!("【突破夺格】{} 路步兵清空 ({},{}) 守军并推进！", r.from_positions.len(), dcol, drow);
@@ -3409,7 +3367,7 @@ impl World {
                 continue;
             }
             let (col, row) = match self.tile_idx(u.pos) {
-                Some(ti) => (self.tiles[ti].col, self.tiles[ti].row),
+                Some(_) => axial_to_offset(u.pos),
                 None => (0, 0),
             };
             self.routing.remove(&u.id);
@@ -3465,24 +3423,14 @@ impl World {
     /// 相邻 6 格里有没有敌方战斗单位。
     fn next_to_enemy(&self, i: usize) -> bool {
         let u = &self.units[i];
-        self.units.iter().any(|e| e.faction != u.faction && e.strength > 0.0 && is_combat(e.kind) && hex_distance(e.pos, u.pos) == 1 && !self.terrain.cliff(e.pos, u.pos))
+        u.pos.neighbors().iter().any(|&p| self.units_at(p, u.faction.enemy()).iter().any(|&e| is_combat(self.units[e].kind)) && !self.terrain.cliff(p, u.pos))
     }
 
     /// 同时移动一步，每个单位最多进 1 格，返回进了格的单位下标。敌方占用判断与重新寻路都基于本步开始时的占位；
     /// 同一步敌我双方都要进入的同一空格，双方都不进。`second` = 第二步：只动这些单位，不再加进度。
     fn movement_step(&mut self, engaged: &[bool], suppressed: &[bool], slowed: &[bool], second: Option<&[usize]>) -> Vec<usize> {
-        // 控制区：展开的步兵连相邻 6 格（本格不算，本格有它就是敌占格），按阵营记
-        let n = (self.cols * self.rows) as usize;
-        let mut zoc = [vec![false; n], vec![false; n]];
-        for u in self.units.iter().filter(|u| u.strength > 0.0 && matches!(u.kind, UnitKind::Infantry | UnitKind::Cavalry) && u.deployed()) {
-            let side = if u.faction == Faction::Blue { 0 } else { 1 };
-            for nb in u.pos.neighbors() {
-                let c = grid_cell(nb, self.cols, self.rows);
-                if c >= 0 && !self.terrain.cliff(u.pos, nb) {
-                    zoc[side][c as usize] = true;
-                }
-            }
-        }
+        // 控制区：展开的步兵连相邻 6 格（本格不算，本格有它就是敌占格）。谁展开着按这一步开始时算
+        let holds: Vec<bool> = self.units.iter().map(|u| u.strength > 0.0 && matches!(u.kind, UnitKind::Infantry | UnitKind::Cavalry) && u.deployed()).collect();
         let mut moves: Vec<(usize, Axial, i32)> = Vec::new();
         let who: Vec<usize> = second.map_or_else(|| (0..self.units.len()).collect(), |s| s.to_vec());
         for i in who {
@@ -3509,10 +3457,12 @@ impl World {
                 continue;
             }
             // 在敌方控制区里挪到另一个敌方控制区格：要挤过去，行军进度翻倍
-            let foe = if faction == Faction::Blue { 1 } else { 0 };
+            let foe = side_no(faction.enemy());
             let in_zoc = |a: Axial| {
-                let c = grid_cell(a, self.cols, self.rows);
-                c >= 0 && zoc[foe][c as usize]
+                a.neighbors().iter().any(|&p| {
+                    let c = grid_cell(p, self.cols, self.rows);
+                    c >= 0 && self.occ.count(c as usize, foe) > 0 && self.occ.at(c as usize, foe).any(|k| holds[k]) && !self.terrain.cliff(p, a)
+                })
             };
             let cost = if in_zoc(pos) && in_zoc(next) { HEX_MOVE_COST * ZOC_MOVE_MULT } else { HEX_MOVE_COST } + self.terrain.extra_cost(pos, next);
             let speed = self.current_speed(i);
@@ -3556,13 +3506,14 @@ impl World {
             }
             if let Some(ti) = self.tile_idx(next) {
                 // 运输队走过不算占领
-                if self.tiles[ti].controller != faction && is_combat(self.units[i].kind) {
-                    self.tiles[ti].controller = faction;
+                if is_combat(self.units[i].kind) {
+                    self.tiles.set_controller(ti, faction);
                 }
             }
             moved.push(i);
         }
-        for &i in &moved {
+        let carts = self.units.iter().any(|u| !is_combat(u.kind));
+        for &i in moved.iter().filter(|_| carts) {
             if self.routing.contains(&self.units[i].id) {
                 self.make_way(self.units[i].pos, self.units[i].faction.enemy());
             }

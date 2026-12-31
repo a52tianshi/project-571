@@ -543,11 +543,9 @@ pub fn world_from_observation(obs: &Observation, terrain: &Arc<Terrain>, per_sid
     w.terrain = terrain.clone();
     w.routing = obs.units.iter().filter(|v| v.routing).map(|v| v.id.clone()).collect();
     if obs.trench.len() == w.tiles.len() {
-        for (t, &code) in w.tiles.iter_mut().zip(&obs.trench) {
+        for (i, &code) in obs.trench.iter().enumerate() {
             if code != TRENCH_UNKNOWN {
-                for d in 0..6 {
-                    t.dug[d] = trench_code_value(code, d);
-                }
+                w.tiles.set_dug(i, std::array::from_fn(|d| trench_code_value(code, d)));
             }
         }
     }

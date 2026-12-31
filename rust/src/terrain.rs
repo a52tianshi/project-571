@@ -2,7 +2,7 @@
 //! 规则见 docs/rules.md「高度」。
 
 use crate::engine::{axial_to_offset, hex_distance, offset_to_axial, Axial, Pcg, VISION_RANGE};
-use crate::campaign::{Campaign, CITY, LAND, PADDY, SCRUB, TOWN, WATER, WOOD};
+use crate::campaign::{Campaign, CITY, LAND, OUTSIDE, PADDY, SCRUB, TOWN, WATER, WOOD};
 use crate::engine::Faction;
 use std::sync::{Arc, OnceLock};
 
@@ -115,6 +115,8 @@ pub struct Terrain {
     /// 每格属于哪一片走得通的陆地（同片互相走得到）；平地图为空。
     land: Vec<u16>,
     pub campaign: Option<&'static Campaign>,
+    /// 全国级的大地图：视线现算不存，双方大本营单独给。
+    wide: Option<[Axial; 2]>,
 }
 
 impl PartialEq for Terrain {
@@ -131,7 +133,7 @@ impl std::fmt::Debug for Terrain {
 
 impl Terrain {
     pub fn flat(cols: i32, rows: i32) -> Arc<Terrain> {
-        Arc::new(Terrain { cols, rows, h: Vec::new(), vis: Vec::new(), ground: Vec::new(), walk: Vec::new(), land: Vec::new(), campaign: None })
+        Arc::new(Terrain { cols, rows, h: Vec::new(), vis: Vec::new(), ground: Vec::new(), walk: Vec::new(), land: Vec::new(), campaign: None, wide: None })
     }
 
     /// 按给定海拔建地形（全平或长度不对时当平地图）。
@@ -151,25 +153,14 @@ impl Terrain {
             }
             h = vec![0; n];
         }
-        let mut walk = h.clone();
-        for (w, &g) in walk.iter_mut().zip(&ground) {
-            if g == WATER {
-                *w = WALL;
-            }
-        }
-        let mut tops = h.clone();
-        for (z, &g) in tops.iter_mut().zip(&ground) {
-            if g == WOOD {
-                *z = z.saturating_add(WOOD_TALL);
-            }
-        }
-        let mut t = Terrain { cols, rows, h, vis: Vec::new(), ground, walk, land: Vec::new(), campaign };
+        let walk = walls(&h, &ground);
+        let mut t = Terrain { cols, rows, h, vis: Vec::new(), ground, walk, land: Vec::new(), campaign, wide: None };
         t.land = t.lands();
         let mut vis = vec![[0u64; WORDS]; t.h.len()];
         for (i, v) in vis.iter_mut().enumerate() {
             let from = offset_to_axial(i as i32 % cols, i as i32 / cols);
             for (k, (d, steps)) in rays().list.iter().enumerate() {
-                if t.clear_line(i, from, *d, steps, &tops) {
+                if t.clear_line(i, from, *d, steps) {
                     v[k / 64] |= 1 << (k % 64);
                 }
             }
@@ -178,7 +169,24 @@ impl Terrain {
         Arc::new(t)
     }
 
-    fn clear_line(&self, i: usize, from: Axial, d: Axial, steps: &[[Axial; 2]], tops: &[u8]) -> bool {
+    /// 全国级的大地图：视线不预先算（算出来要几 GB），用到才算。`hq` = 双方大本营。
+    pub fn wide(cols: i32, rows: i32, h: Vec<u8>, ground: Vec<u8>, hq: [Axial; 2]) -> Arc<Terrain> {
+        assert!(h.len() == cols as usize * rows as usize && ground.len() == h.len(), "地形长度不对");
+        let walk = walls(&h, &ground);
+        Arc::new(Terrain { cols, rows, h, vis: Vec::new(), ground, walk, land: Vec::new(), campaign: None, wide: Some(hq) })
+    }
+
+    pub fn is_wide(&self) -> bool {
+        self.wide.is_some()
+    }
+
+    /// 挡视线的高度：密林比地面高出一截。
+    fn top(&self, c: usize) -> i32 {
+        let z = self.h[c];
+        (if self.ground.get(c) == Some(&WOOD) { z.saturating_add(WOOD_TALL) } else { z }) as i32
+    }
+
+    fn clear_line(&self, i: usize, from: Axial, d: Axial, steps: &[[Axial; 2]]) -> bool {
         let Some(j) = self.cell(Axial { q: from.q + d.q, r: from.r + d.r }) else { return false };
         let n = steps.len() as i32 + 1;
         let hide = match self.ground.get(j) {
@@ -193,7 +201,7 @@ impl Terrain {
         !steps.iter().enumerate().any(|(k, pair)| {
             let line = ha * (n - 1 - k as i32) + hb * (k as i32 + 1) + SIGHT_MARGIN * n;
             // 图外的格子不挡
-            pair.iter().all(|p| self.cell(Axial { q: from.q + p.q, r: from.r + p.r }).is_some_and(|c| tops[c] as i32 * n > line))
+            pair.iter().all(|p| self.cell(Axial { q: from.q + p.q, r: from.r + p.r }).is_some_and(|c| self.top(c) * n > line))
         })
     }
 
@@ -231,7 +239,7 @@ impl Terrain {
                 let (x, y) = c.hq[if f == Faction::Blue { 0 } else { 1 }];
                 offset_to_axial(x, y)
             }
-            None => crate::engine::headquarters(self.cols, self.rows, f),
+            None => self.wide.map_or_else(|| crate::engine::headquarters(self.cols, self.rows, f), |hq| hq[(f == Faction::Red) as usize]),
         }
     }
 
@@ -317,10 +325,14 @@ impl Terrain {
         if d > range {
             return false;
         }
-        if d <= 1 || self.vis.is_empty() || d > R {
+        if d <= 1 || self.h.is_empty() || d > R {
             return true;
         }
         let k = rays().index[(b.q - a.q + R) as usize][(b.r - a.r + R) as usize] as usize;
+        if self.vis.is_empty() {
+            let (step, line) = &rays().list[k];
+            return self.cell(a).is_none_or(|c| self.clear_line(c, a, *step, line));
+        }
         self.cell(a).is_none_or(|c| self.vis[c][k / 64] >> (k % 64) & 1 == 1)
     }
 
@@ -364,6 +376,17 @@ impl Terrain {
         }
         Terrain::new(cols, rows, h)
     }
+}
+
+/// 走路用的高度表：水面、国界外是一堵墙。
+fn walls(h: &[u8], ground: &[u8]) -> Vec<u8> {
+    let mut walk = h.to_vec();
+    for (w, &g) in walk.iter_mut().zip(ground) {
+        if g == WATER || g == OUTSIDE {
+            *w = WALL;
+        }
+    }
+    walk
 }
 
 fn raw_hills(cols: i32, rows: i32, front: i32, seed: u64) -> Vec<u8> {

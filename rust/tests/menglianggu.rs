@@ -171,11 +171,11 @@ fn losing_duozhuang_cuts_supply_and_retaking_it_restores() {
     w.pending.clear();
     let k = w.tiles.iter().position(|t| t.pos == dz).unwrap();
     assert!(w.depot_open(c().depots.iter().find(|d| d.prefix == "b74-").unwrap()));
-    w.tiles[k].controller = Faction::Red;
+    w.tiles.set_controller(k, Faction::Red);
     for _ in 0..3 { w.advance(); }
     assert!(w.winner.is_none() && w.units[..2].iter().all(|u| u.supply < 10.0), "垛庄丢了还能补给");
     assert!(w.logs.iter().any(|l| l.contains("【补给点失守】") && l.contains("垛庄")), "没写进战报");
-    w.tiles[k].controller = Faction::Blue;
+    w.tiles.set_controller(k, Faction::Blue);
     w.advance();
     assert_eq!(w.units[0].supply, 100.0);
     assert!(w.logs.iter().any(|l| l.contains("【补给点夺回】")));

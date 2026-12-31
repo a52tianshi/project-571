@@ -16,6 +16,8 @@ pub const SCRUB: u8 = 5;
 pub const WOOD: u8 = 6;
 /// 裸岩：挖不深，工事最多一半。
 pub const ROCK: u8 = 7;
+/// 国界以外：不在战场里，走不进去（全国地图用）。
+pub const OUTSIDE: u8 = 8;
 
 /// 地面叫什么（界面用）。
 pub fn ground_name(g: u8) -> &'static str {

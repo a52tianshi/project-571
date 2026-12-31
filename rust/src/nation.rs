@@ -1,0 +1,200 @@
+//! 全国地图（500 米一格，约 9000 万格）和假部队：先把规模跑起来，编制、补给线、历史都还没有。
+//! 地图文件用 scripts/nation/pack.py 生成，不进 git。
+use crate::campaign::{LAND, OUTSIDE, WATER};
+use crate::engine::*;
+use crate::terrain::Terrain;
+use std::collections::HashSet;
+use std::io::Read;
+use std::sync::Arc;
+
+#[derive(serde::Deserialize, Default)]
+pub struct Extra {
+    /// 城市：名字、列、行。
+    pub cities: Vec<(String, i32, i32)>,
+    /// 大河、铁路（今天的）：格子坐标的折线。只画出来，还不影响走路。
+    pub rivers: Vec<Vec<(f32, f32)>>,
+    pub rails: Vec<Vec<(f32, f32)>>,
+}
+
+pub struct Nation {
+    pub terrain: Arc<Terrain>,
+    pub extra: Extra,
+}
+
+pub const MAP_FILE: &str = "data/china.map";
+
+impl Nation {
+    pub fn load(path: &str) -> std::io::Result<Nation> {
+        let bad = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, m.to_string());
+        let mut z = flate2::read::GzDecoder::new(std::io::BufReader::new(std::fs::File::open(path)?));
+        let mut head = [0u8; 8];
+        z.read_exact(&mut head)?;
+        let int = |k: usize| u32::from_le_bytes(head[k..k + 4].try_into().unwrap()) as i32;
+        let (cols, rows) = (int(0), int(4));
+        if !(1..=20_000).contains(&cols) || !(1..=20_000).contains(&rows) {
+            return Err(bad("地图大小不对"));
+        }
+        let n = cols as usize * rows as usize;
+        let (mut h, mut ground) = (vec![0u8; n], vec![0u8; n]);
+        z.read_exact(&mut h)?;
+        z.read_exact(&mut ground)?;
+        let mut rest = Vec::new();
+        z.read_to_end(&mut rest)?;
+        let extra: Extra = serde_json::from_slice(&rest).map_err(|e| bad(&e.to_string()))?;
+        let at = |name: &str| extra.cities.iter().find(|c| c.0 == name).map(|c| offset_to_axial(c.1, c.2)).ok_or_else(|| bad("缺少城市"));
+        let hq = [at("南京")?, at("北平")?];
+        Ok(Nation { terrain: Terrain::wide(cols, rows, h, ground, hq), extra })
+    }
+
+    fn city(&self, name: &str) -> (f64, f64) {
+        self.extra.cities.iter().find(|c| c.0 == name).map(|c| (c.1 as f64, c.2 as f64)).expect("地图上没有这个城市")
+    }
+}
+
+/// 一个团多少个连，其中多少个炮兵连。
+pub const REGIMENT: usize = 50;
+const GUNS: usize = 5;
+/// 三条战线，从西往东；红方在北，蓝方在南。只是为了把部队摆开，不是史实。
+const FRONTS: [&[&str]; 3] = [&["承德", "锦州", "沈阳"], &["延安", "太原", "石家庄", "济南", "青岛"], &["兰州", "宝鸡", "西安", "洛阳", "郑州", "徐州", "蚌埠", "南京"]];
+
+/// 双方各 `per_side` 个连，沿三条战线面对面摆开。
+pub fn mock_world(map: &Nation, per_side: usize, seed: u64) -> World {
+    let t = &map.terrain;
+    let regiments = per_side.div_ceil(REGIMENT);
+    // 战线上均匀取点
+    let lines: Vec<Vec<(f64, f64)>> = FRONTS.iter().map(|f| f.iter().map(|c| map.city(c)).collect()).collect();
+    let seg = |a: (f64, f64), b: (f64, f64)| ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
+    let total: f64 = lines.iter().flat_map(|l| l.windows(2)).map(|w| seg(w[0], w[1])).sum();
+    let mut spots = Vec::new();
+    let (mut walked, step) = (0.0, total / regiments as f64);
+    for w in lines.iter().flat_map(|l| l.windows(2)) {
+        let len = seg(w[0], w[1]);
+        while (spots.len() as f64 + 0.5) * step < walked + len && spots.len() < regiments {
+            let k = ((spots.len() as f64 + 0.5) * step - walked) / len;
+            let (dx, dy) = ((w[1].0 - w[0].0) / len, (w[1].1 - w[0].1) / len);
+            spots.push((w[0].0 + (w[1].0 - w[0].0) * k, w[0].1 + (w[1].1 - w[0].1) * k, -dy, dx));
+        }
+        walked += len;
+    }
+    let mut taken: HashSet<Axial> = HashSet::new();
+    let mut units = Vec::with_capacity(per_side * 2);
+    for (faction, tag, side, sign) in [(Faction::Blue, "蓝", "b", 1.0), (Faction::Red, "红", "r", -1.0)] {
+        let mut left = per_side;
+        for (g, &(x, y, nx, ny)) in spots.iter().enumerate() {
+            let cells = muster(t, (x + nx * 12.0 * sign, y + ny * 12.0 * sign), REGIMENT.min(left), &taken);
+            left -= cells.len();
+            for (k, &pos) in cells.iter().enumerate() {
+                taken.insert(pos);
+                let kind = if k < GUNS { UnitKind::Artillery } else { UnitKind::Infantry };
+                let s = tpl(kind);
+                units.push(Unit {
+                    id: format!("{side}{g:04}-{k:02}"),
+                    name: format!("{tag}{}团{}连", g + 1, k + 1),
+                    faction,
+                    kind,
+                    pos,
+                    strength: s.max_strength,
+                    morale: s.max_morale,
+                    supply: s.max_supply,
+                    path: Vec::new(),
+                    bombard_target: None,
+                    move_progress: 0,
+                    move_required: 0,
+                    attack_penalty: 1.0,
+                    entrench: 0,
+                    dug_ticks: 0,
+                    still: 0,
+                });
+            }
+        }
+    }
+    let mut w = World::from_units(GameMode::Ext, t.cols, t.rows, 128, per_side as i32, units, seed, seed ^ 0x571);
+    w.terrain = t.clone();
+    w.ai_external = true;
+    w
+}
+
+/// 从 `at` 附近找 `n` 个连成一片、还没人的格子，近的在前。
+fn muster(t: &Terrain, at: (f64, f64), n: usize, taken: &HashSet<Axial>) -> Vec<Axial> {
+    let start = offset_to_axial(at.0 as i32, at.1 as i32);
+    let ok = |p: Axial| t.cell(p).is_some() && !matches!(t.ground(p), WATER | OUTSIDE);
+    let mut out = Vec::new();
+    let mut seen = HashSet::from([start]);
+    let mut queue = vec![start];
+    let mut k = 0;
+    while k < queue.len() && out.len() < n && k < 20_000 {
+        let p = queue[k];
+        k += 1;
+        if ok(p) && !taken.contains(&p) {
+            out.push(p);
+        }
+        for q in p.neighbors() {
+            // 落在海里、国界外的先摸到岸上，上岸以后就只走得通的路
+            if (ok(q) && ok(p) && !t.cliff(p, q) || out.is_empty() && !ok(p)) && seen.insert(q) {
+                queue.push(q);
+            }
+        }
+    }
+    out
+}
+
+/// 假指挥官：每个团盯住对面最近的团，一部分团进攻，其余固守。
+/// 只为了制造「处处在打仗」的负载：它知道敌方每个团的大致位置，不受迷雾限制，也不讲战术。
+pub struct MockBrain {
+    me: Faction,
+}
+
+/// 每个团隔多少回合想一次。
+const THINK: i32 = 16;
+
+impl MockBrain {
+    pub fn new(me: Faction) -> Self {
+        MockBrain { me }
+    }
+
+    pub fn plan(&mut self, w: &World) -> Vec<Order> {
+        let group = |u: &Unit| u.id[1..5].parse::<usize>().unwrap_or(0);
+        // 双方各团的重心
+        let mut sum: [Vec<(i64, i64, i64)>; 2] = [Vec::new(), Vec::new()];
+        for u in &w.units {
+            let (g, v) = (group(u), &mut sum[(u.faction != self.me) as usize]);
+            if v.len() <= g {
+                v.resize(g + 1, (0, 0, 0));
+            }
+            v[g].0 += u.pos.q as i64;
+            v[g].1 += u.pos.r as i64;
+            v[g].2 += 1;
+        }
+        let mid = |&(q, r, n): &(i64, i64, i64)| (n > 0).then(|| Axial { q: (q / n) as i32, r: (r / n) as i32 });
+        let foes: Vec<Axial> = sum[1].iter().filter_map(mid).collect();
+        let due = |g: usize| (g as i32 + w.tick) % THINK == 0;
+        // 轮到的团：进攻方向（最近的敌团）；每天换一批团进攻
+        let aim: Vec<Option<Axial>> = sum[0]
+            .iter()
+            .enumerate()
+            .map(|(g, s)| {
+                let attack = (g / 10 + (w.tick / 384) as usize + (self.me == Faction::Red) as usize) % 3 == 0;
+                let at = mid(s).filter(|_| due(g) && attack)?;
+                foes.iter().copied().min_by_key(|&f| (hex_distance(f, at), f.q, f.r))
+            })
+            .collect();
+        let mut out = Vec::new();
+        for u in w.units.iter().filter(|u| u.faction == self.me && u.kind == UnitKind::Infantry && u.path.is_empty()) {
+            let Some(to) = aim.get(group(u)).copied().flatten() else { continue };
+            // 一次只走一段：往敌团重心方向 8 格以内
+            let d = hex_distance(u.pos, to);
+            let k = (d.min(8)) as f64 / d.max(1) as f64;
+            let (dq, dr) = (((to.q - u.pos.q) as f64 * k).round() as i32, ((to.r - u.pos.r) as f64 * k).round() as i32);
+            let goal = Axial { q: u.pos.q + dq, r: u.pos.r + dr };
+            if goal != u.pos && matches!(w.terrain.ground(goal), g if g != WATER && g != OUTSIDE) {
+                out.push(Order { unit: u.id.clone(), move_to: Some(goal), ..Default::default() });
+            }
+        }
+        out
+    }
+}
+
+/// 地图上有多少陆地格（报告用）。
+pub fn land_cells(t: &Terrain) -> usize {
+    t.ground_map().iter().filter(|&&g| g == LAND || g > WATER && g != OUTSIDE).count()
+}

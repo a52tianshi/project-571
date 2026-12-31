@@ -418,14 +418,14 @@ fn transports_do_not_capture_ground() {
     let a = offset_to_axial(50, 20);
     w.units.push(unit_of("t", Faction::Blue, UnitKind::Transport, a));
     let k = |c: i32| (20 * 68 + c) as usize;
-    let before = w.tiles[k(52)].controller;
+    let before = w.tiles.controller(k(52));
     assert_eq!(before, Faction::Red);
     w.apply_orders(Faction::Blue, &[Order { move_to: Some(offset_to_axial(54, 20)), ..order("t") }]);
     for _ in 0..6 {
         w.advance();
     }
     assert_eq!(get(&w, "t").unwrap().pos, offset_to_axial(54, 20));
-    assert_eq!(w.tiles[k(52)].controller, Faction::Red);
+    assert_eq!(w.tiles.controller(k(52)), Faction::Red);
 }
 
 #[test]

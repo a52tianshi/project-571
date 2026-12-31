@@ -63,8 +63,8 @@ fn attacker_pays_one_and_a_half() {
     while st(&w, "b") > 50.0 {
         let (b0, r0) = (st(&w, "b"), st(&w, "r"));
         // 测“没有工事”：每回合推进前清掉工事，并让守方这回合挖不了（挖工事在近战前结算）
-        for t in w.tiles.iter_mut() {
-            t.dug = [0; 6];
+        for k in 0..w.tiles.len() {
+            w.tiles.set_dug(k, [0; 6]);
         }
         let ri = w.units.iter().position(|u| u.id == "r").unwrap();
         // 测的是伤害公式：补给每回合补满，不让长时间近战耗光补给、攻击打折

@@ -39,7 +39,7 @@ impl Digger {
 
 fn face(w: &World, u: &Unit, center: Axial, foes: &[Axial], held: &std::collections::HashSet<Axial>) -> Option<usize> {
     let (c, r) = axial_to_offset(u.pos);
-    let dug = &w.tiles.get((r * w.cols + c) as usize)?.dug;
+    let dug = &(c >= 0 && r >= 0 && c < w.cols && r < w.rows).then(|| w.tiles.dug((r * w.cols + c) as usize))?;
     let near = foes.iter().filter(|&&p| hex_distance(p, u.pos) <= REACH).filter_map(|&p| hex_dir_toward(u.pos, p));
     let out = hex_dir_toward(center, u.pos);
     near.min_by_key(|&d| (trench_from(dug, d), d)).or_else(|| {

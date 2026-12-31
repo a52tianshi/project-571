@@ -244,10 +244,10 @@ fn commander_picks_the_face() {
     for _ in 0..5 {
         w.advance();
     }
-    assert_eq!((w.tiles[k].dug[back], w.tiles[k].dug[auto]), (5, 0));
+    assert_eq!((w.tiles.dug(k)[back], w.tiles.dug(k)[auto]), (5, 0));
     assert!(w.apply_orders(Faction::Blue, &[dig("b1", -1)]).is_empty());
     w.advance();
-    assert_eq!((w.tiles[k].dug[back], w.tiles[k].dug[auto]), (5, 1), "交回自动就朝看得见的敌人");
+    assert_eq!((w.tiles.dug(k)[back], w.tiles.dug(k)[auto]), (5, 1), "交回自动就朝看得见的敌人");
     assert_eq!(w.apply_orders(Faction::Blue, &[dig("b1", 6)]).len(), 1, "方向越界要拒绝");
     assert_eq!(w.apply_orders(Faction::Blue, &[dig("r1", 0)]).len(), 1, "不能指挥敌军");
     // 离开那一格，命令作废
@@ -266,7 +266,7 @@ fn automatic_digging_ignores_unseen_enemies() {
         unit("r1", Faction::Red, UnitKind::Infantry, offset_to_axial(5, 20)),
     ]);
     w.advance();
-    let t = &w.tiles[(20 * 60 + 20) as usize];
+    let t = w.tiles.iter().nth(20 * 60 + 20).unwrap();
     let hq = hex_dir_toward(a, w.terrain.hq(Faction::Red)).unwrap();
     assert_eq!(t.dug[hq], 1);
     assert_eq!(t.dug.iter().sum::<i32>(), 1);

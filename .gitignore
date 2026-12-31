@@ -17,3 +17,6 @@ frontend/node_modules/
 .idea/
 .vscode/
 *.log
+
+# 全国地图（39 MB，用 scripts/nation/pack.py 生成）
+rust/data/

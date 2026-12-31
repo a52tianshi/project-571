@@ -522,8 +522,7 @@ impl<'a> Front<'a> {
             1.0
         };
         let counter_factor = stack_attack_efficiency(alive as i32) * suppression;
-        let dug = self.w.tiles[target]
-            .dug
+        let dug = self.w.tiles.dug(target)
             .map(|depth| (depth - BOMBARD_DIG_LOSS * i32::from(self.shot_count[target])).max(0));
         let mut dealt = 0.0;
         let mut received = 0.0;
@@ -823,7 +822,7 @@ impl Ai {
                 let cover = e
                     .foes
                     .iter()
-                    .map(|&i| trench(&f.w.units[i], &f.w.tiles[target].dug, b.positions[n]))
+                    .map(|&i| trench(&f.w.units[i], &f.w.tiles.dug(target), b.positions[n]))
                     .max()
                     .unwrap_or(0);
                 let base = if transports_only { 9.0 } else { 22.0 } + importance
