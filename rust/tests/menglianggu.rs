@@ -231,3 +231,18 @@ fn both_campaign_ais_play_their_part() {
     assert!(own.len() * 10 > all * 8 && home * 10 > own.len() * 9, "74 师没收拢：{all} 连剩 {}，收拢 {home}", own.len());
     assert!(w.units.iter().filter(|u| u.faction == Faction::Red && hex_distance(u.pos, hill) <= 16).count() > 100, "解放军没围上来");
 }
+
+/// 合围时就在 74 师身边的友军自己也被圈住了，出路重新打开不算它们解围
+#[test]
+fn friends_already_inside_are_not_a_relief() {
+    let mut w = ringed();
+    let hill = w.terrain.hq(Faction::Blue);
+    for u in w.units.iter_mut().filter(|u| u.faction == Faction::Blue && !u.id.starts_with("b74-")) { u.pos = hill }
+    w.cut = CUT_TICKS - 1;
+    w.advance();
+    assert!(w.cut == CUT_TICKS && w.trapped.len() == LINK_UNITS);
+    w.units.retain(|u| u.faction == Faction::Blue);
+    w.rebuild_occupancy();
+    for _ in 0..5 { w.advance(); }
+    assert_eq!((w.linked, w.winner), (0, None));
+}

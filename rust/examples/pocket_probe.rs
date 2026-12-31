@@ -9,7 +9,7 @@ fn main() {
     let c = project571_rs::campaign::by_id("menglianggu").unwrap();
     let mut w = World::new_campaign(c, 1000 + seed, 7 * seed + 3);
     w.ai_external = true;
-    w.attack_mul[0] = g(3, "1.0").parse().unwrap();
+    if a.len() > 3 { w.attack_mul[0] = g(3, "1.0").parse().unwrap(); }
     w.attack_mul[1] = g(4, "1.0").parse().unwrap();
     // 试验：主攻纵队的第 2、3 师晚到几小时（1 纵 3 师要挡 65 师，不推迟）
     let late: Vec<i32> = g(5, "0,0").split(',').map(|x| x.parse().unwrap()).collect();

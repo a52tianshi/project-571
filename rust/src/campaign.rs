@@ -392,7 +392,7 @@ pub static DRAFT: &[Campaign] = &[Campaign {
     day1: 13,
     hq: menglianggu::HQ,
     march: 0,
-    attack: [1.0, 1.0],
+    attack: [1.4, 1.0],
     side_names: ["国军", "解放军"],
     groups: menglianggu::GROUPS,
     places: menglianggu::PLACES,

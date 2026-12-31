@@ -927,6 +927,8 @@ pub struct World {
     /// 围歼对解围的战役：援军断了联系多少回合、会师后保持了多少回合。
     pub cut: i32,
     pub linked: i32,
+    /// 合围那一刻已经在被围部队身边的友军：自己也被圈住了，不算援军。
+    pub trapped: std::collections::HashSet<String>,
     /// 哪些补给点丢了（第 k 位 = 战役的第 k 个补给点）。
     pub depots_lost: u32,
     pub started_at: String,
@@ -1208,6 +1210,7 @@ impl World {
             hq_hold: [0, 0],
             cut: 0,
             linked: 0,
+            trapped: Default::default(),
             depots_lost: 0,
             started_at: now_rfc3339(),
             tiles,
@@ -1789,6 +1792,7 @@ impl World {
             hq_hold: [0, 0],
             cut: 0,
             linked: 0,
+            trapped: Default::default(),
             depots_lost: 0,
             started_at: String::new(),
             tiles,
@@ -3335,10 +3339,15 @@ impl World {
 
     /// 有几个援军的连已经和被围部队挨上：`LINK` 格内有至少 `LINK_UNITS` 个被围的连。
     pub fn relief_near(&self, target: &str) -> usize {
+        self.beside(target).filter(|u| !self.trapped.contains(&u.id)).count()
+    }
+
+    /// 被围部队身边的友军战斗单位：`LINK` 格内有至少 `LINK_UNITS` 个被围的连。
+    fn beside<'a>(&'a self, target: &'a str) -> impl Iterator<Item = &'a Unit> + 'a {
         use crate::campaign::{LINK, LINK_UNITS};
-        let blue = |inside: bool| self.units.iter().filter(move |u| u.faction == Faction::Blue && u.strength > 0.0 && is_combat(u.kind) && u.id.starts_with(target) == inside);
+        let blue = move |inside: bool| self.units.iter().filter(move |u| u.faction == Faction::Blue && u.strength > 0.0 && is_combat(u.kind) && u.id.starts_with(target) == inside);
         let ring: Vec<Axial> = blue(true).map(|u| u.pos).collect();
-        blue(false).filter(|u| ring.iter().filter(|&&p| hex_distance(p, u.pos) <= LINK).count() >= LINK_UNITS).count()
+        blue(false).filter(move |u| ring.iter().filter(|&&p| hex_distance(p, u.pos) <= LINK).count() >= LINK_UNITS)
     }
 
     /// 被围部队有没有出路：从师部出发、不进挨着敌军战斗部队的格子，能不能走到任何一个还开着的援军补给点。
@@ -3416,6 +3425,7 @@ impl World {
             self.cut += 1;
             self.linked = 0;
             if self.cut == crate::campaign::CUT_TICKS {
+                self.trapped = self.beside(target).map(|u| u.id.clone()).collect();
                 self.add_log("【合围】所有出路被切断已满 6 小时，被围部队陷入包围".to_string());
             }
         }
