@@ -209,3 +209,18 @@ fn trenches_ignore_enemy_transports() {
     let t = w.tiles.iter().find(|t| t.pos == me).unwrap();
     assert!(t.dug[hex_dir_toward(me, east).unwrap()] > 0 && t.dug[hex_dir_toward(me, west).unwrap()] == 0, "{:?}", t.dug);
 }
+
+/// 两面都有同样近的敌人：轮流挖，总速度不变；一面更近就只挖那面
+#[test]
+fn equally_near_enemies_share_the_digging() {
+    let me = offset_to_axial(20, 20);
+    let run = |west: i32| {
+        let (e, o) = (Axial { q: me.q + 6, r: me.r }, Axial { q: me.q - west, r: me.r });
+        let mut w = world(vec![unit("a", Faction::Blue, UnitKind::Infantry, me), unit("e", Faction::Red, UnitKind::Infantry, e), unit("o", Faction::Red, UnitKind::Infantry, o)]);
+        for _ in 0..10 { w.advance(); }
+        let t = w.tiles.iter().find(|t| t.pos == me).unwrap();
+        (t.dug[hex_dir_toward(me, e).unwrap()], t.dug[hex_dir_toward(me, o).unwrap()])
+    };
+    assert_eq!(run(6), (5, 5));
+    assert_eq!(run(7), (10, 0));
+}

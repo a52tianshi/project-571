@@ -2555,7 +2555,7 @@ impl World {
         }
     }
 
-    /// 战壕（地图属性、有朝向）：格子里有部队停着不动（没有行军路线），就朝最近的敌军战斗单位
+    /// 战壕（地图属性、有朝向）：格子里有部队停着不动（没有行军路线），就朝最近的敌军战斗单位（几面一样近先挖最浅的那面）
     /// （看不到敌军就朝敌方大本营）往深里挖，每回合每格 +1。跟谁占着无关，易手不清零。
     /// 本回合交战的格不挖（见 `dig_entrenchment`）：这里只记下停着的连、要挖哪格朝哪面。
     fn plan_entrenchment(&mut self) -> Vec<(usize, usize, Faction)> {
@@ -2572,12 +2572,15 @@ impl World {
         for ti in 0..self.tiles.len() {
             let Some(f) = digging[ti] else { continue };
             let pos = self.tiles[ti].pos;
+            // 几面都有同样近的敌人：先挖最浅的那面，被围的阵地会慢慢挖成一圈
+            let dug = &self.tiles[ti].dug;
             let foe = self
                 .units
                 .iter()
                 .filter(|e| e.faction != f && e.strength > 0.0 && is_combat(e.kind))
-                .min_by_key(|e| (hex_distance(e.pos, pos), e.pos.q, e.pos.r))
-                .map(|e| e.pos)
+                .map(|e| (hex_distance(e.pos, pos), e.pos))
+                .min_by_key(|&(n, p)| (n, hex_dir_toward(pos, p).map_or(0, |d| dug[d]), p.q, p.r))
+                .map(|x| x.1)
                 .unwrap_or_else(|| self.terrain.hq(f.enemy()));
             if let Some(d) = hex_dir_toward(pos, foe) {
                 plan.push((ti, d, f));
