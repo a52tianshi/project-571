@@ -1,12 +1,13 @@
-//! 全国地图观战：500 米一格，双方各几万个假连。远看是底图加部队色块，拉近才画格子和兵牌。
-//! 用法：cargo run --release --bin p571-nation -- [--map 地图文件] [--units 每方连数] [--speed 每秒几回合] [--at 城市] [--zoom 每格几像素] [--shot 文件.ppm 第几秒]
-//! 地图文件 data/china.map 用 scripts/nation/pack.py 生成。
+//! 大地图战争（500 米一格）：占县城攒人力、占工业点攒工业，攒够了手动部署新的营。半实时，可暂停、可调速。
+//! 用法：cargo run --release --bin p571-nation -- [--map 地图文件] [--side blue|red|watch] [--speed 每秒几回合] [--seed 种子] [--at 城市] [--zoom 每格几像素] [--shot 文件.ppm 第几秒]
+//! 地图：data/zhejiang.map（浙江，默认）、data/china.map（全国，用 scripts/nation/pack.py 生成）。
 use eframe::egui::{self, epaint::Mesh, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2};
 use project571_rs::campaign::{CITY, OUTSIDE, WATER};
 use project571_rs::engine::*;
-use project571_rs::nation::{mock_world, MockBrain, Nation, MAP_FILE};
+use project571_rs::grand::{unit_battalion, Grand, Kind, Staff, BATTALION, CAP_DAYS, COST_IND, COST_MEN, LEVY, WIN_SHARE};
+use project571_rs::nation::Nation;
 use project571_rs::terrain::Terrain;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -20,6 +21,8 @@ const BLOCK: usize = 256;
 /// 拉近到每格多少像素开始画格子、画兵牌。
 const HEX_ZOOM: f32 = 10.0;
 const CARD_ZOOM: f32 = 5.0;
+/// 拉近到这么多才画各县，再远只画工业点。
+const COUNTY_ZOOM: f32 = 0.5;
 
 #[derive(Clone, Copy)]
 struct Dot {
@@ -48,24 +51,50 @@ struct Shot {
     routing: usize,
     engine_ms: f32,
     over: String,
+    /// 每个资源点归谁（true = 红）、攒了多少人力。先是各县，再是各工业点，顺序同地图文件。
+    owner: Vec<(bool, f32)>,
+    /// 我方各军团的名字；每个营归哪个军团。
+    corps: Vec<String>,
+    corps_of: HashMap<u16, u8>,
+    share: [f64; 2],
+    income: [[f64; 2]; 2],
+    industry: [f64; 2],
+    raised: [u32; 2],
+    news: Vec<(i32, bool, String, i32, i32)>,
+    /// 我方各营的目标。
+    goals: Vec<(u16, i32, i32)>,
+    note: String,
+}
+
+/// 玩家在窗口里下的命令，交给模拟线程执行。
+enum Cmd {
+    Send(Vec<u16>, i32, i32),
+    Halt(Vec<u16>),
+    Release(Vec<u16>),
+    Auto(bool),
+    /// 在第几个县部署、编进第几军团（None = 新建一个）。
+    Deploy(usize, Option<u8>),
 }
 
 struct Shared {
     shot: Mutex<Arc<Shot>>,
+    cmds: Mutex<Vec<Cmd>>,
     playing: AtomicBool,
     /// 每秒几回合。
     speed: AtomicU32,
 }
 
-fn photograph(w: &World, engine_ms: f32) -> Shot {
-    let mut s = Shot { tick: w.tick, lost: [w.blue_lost, w.red_destroyed], routing: w.routing.len(), engine_ms, over: w.win_reason.clone(), ..Default::default() };
-    s.dots = w
-        .units
-        .iter()
-        .map(|u| {
-            let ((c, r), t, red) = (axial_to_offset(u.pos), tpl(u.kind), u.faction == Faction::Red);
-            s.count[red as usize] += 1;
-            Dot {
+fn photograph(g: &mut Grand, me: Option<Faction>, staff: Option<&Staff>, note: &str, engine_ms: f32) -> Shot {
+    // 亲手指挥时只画看得见的敌军
+    let seen: Option<HashSet<usize>> = me.map(|f| g.world.visible_foes(f).into_iter().collect());
+    let w = &g.world;
+    let mut s = Shot { tick: w.tick, lost: [w.blue_lost, w.red_destroyed], routing: w.routing.len(), engine_ms, over: w.win_reason.clone(), note: note.into(), ..Default::default() };
+    let show = |i: usize, u: &Unit| me.is_none_or(|f| f == u.faction) || seen.as_ref().is_some_and(|v| v.contains(&i));
+    for (i, u) in w.units.iter().enumerate() {
+        let ((c, r), t, red) = (axial_to_offset(u.pos), tpl(u.kind), u.faction == Faction::Red);
+        s.count[red as usize] += 1;
+        if show(i, u) {
+            s.dots.push(Dot {
                 col: c as u16,
                 row: r as u16,
                 red,
@@ -75,31 +104,83 @@ fn photograph(w: &World, engine_ms: f32) -> Shot {
                 dug: (u.entrench * 100 / ENTRENCH_MAX) as u8,
                 strength: (u.strength / t.max_strength * 100.0).ceil() as u8,
                 org: (u.morale / t.max_morale * 100.0).ceil() as u8,
-                group: u.id[1..5].parse().unwrap_or(0),
+                group: unit_battalion(&u.id),
                 no: u.id[6..].parse().unwrap_or(0),
-            }
-        })
-        .collect();
-    s.fights = w.events.iter().map(|e| axial_to_offset(e.at)).map(|(c, r)| (c as u16, r as u16)).collect();
+            });
+        }
+    }
+    let known: Option<HashSet<(u16, u16)>> = me.map(|_| s.dots.iter().map(|d| (d.col, d.row)).collect());
+    s.fights = w.events.iter().map(|e| axial_to_offset(e.at)).map(|(c, r)| (c as u16, r as u16)).filter(|k| known.as_ref().is_none_or(|v| v.contains(k))).collect();
+    s.owner = g.sites.iter().map(|x| (x.owner == Faction::Red, x.pool as f32)).collect();
+    if let Some(f) = me {
+        (s.corps, s.corps_of) = (g.corps[side_no(f)].clone(), g.corps_of[side_no(f)].clone());
+    }
+    let both = [Faction::Blue, Faction::Red];
+    (s.share, s.income) = (both.map(|f| g.share(f)), both.map(|f| g.income(f)));
+    (s.industry, s.raised) = (g.industry, g.raised);
+    // 占领是公开消息；部署只告诉自己人
+    let open = |f: Faction, t: &str| me.is_none_or(|m| m == f) || t.starts_with("占领");
+    s.news = g.news.iter().rev().filter(|n| open(n.1, &n.2)).take(6).map(|n| (n.0, n.1 == Faction::Red, n.2.clone(), axial_to_offset(n.3).0, axial_to_offset(n.3).1)).collect();
+    if let Some(st) = staff {
+        let mine: HashSet<u16> = s.dots.iter().filter(|d| (d.red as usize) == side_no(st.me)).map(|d| d.group).collect();
+        s.goals = mine.into_iter().filter_map(|b| st.goal_of(b).map(axial_to_offset).map(|(c, r)| (b, c, r))).collect();
+    }
     s
 }
 
-fn simulate(mut w: World, shared: Arc<Shared>, ctx: egui::Context) {
-    let (mut b, mut r) = (MockBrain::new(Faction::Blue), MockBrain::new(Faction::Red));
+fn simulate(mut g: Grand, me: Option<Faction>, auto: bool, shared: Arc<Shared>, ctx: egui::Context) {
+    let mut staff = [Faction::Blue, Faction::Red].map(|f| {
+        let mut s = Staff::new(f, me != Some(f) || auto);
+        s.deploys = me != Some(f);
+        s
+    });
+    let mut note = String::new();
     loop {
-        if !shared.playing.load(Relaxed) || w.winner.is_some() {
-            std::thread::sleep(Duration::from_millis(30));
-            continue;
-        }
         let t = Instant::now();
-        let (ob, or) = (b.plan(&w), r.plan(&w));
-        w.apply_orders(Faction::Blue, &ob);
-        w.apply_orders(Faction::Red, &or);
-        w.advance();
-        let shot = photograph(&w, t.elapsed().as_secs_f32() * 1e3);
-        *shared.shot.lock().unwrap() = Arc::new(shot);
-        ctx.request_repaint();
-        let beat = Duration::from_secs_f32(1.0 / shared.speed.load(Relaxed).max(1) as f32);
+        // 暂停时也能下令
+        let cmds = std::mem::take(&mut *shared.cmds.lock().unwrap());
+        let ordered = !cmds.is_empty();
+        if let Some(f) = me {
+            let st = &mut staff[side_no(f)];
+            for c in cmds {
+                match c {
+                    Cmd::Send(b, c, r) => {
+                        let ok = st.send(&mut g, &b, offset_to_axial(c, r));
+                        note = if ok == b.len() { format!("{ok} 个营出发") } else { format!("{ok} 个营出发，{} 个营走不到那里", b.len() - ok) };
+                    }
+                    Cmd::Halt(b) => {
+                        st.halt(&mut g, &b);
+                        note = format!("{} 个营原地固守", b.len());
+                    }
+                    Cmd::Release(b) => {
+                        st.release(&b);
+                        note = format!("{} 个营交回参谋", b.len());
+                    }
+                    Cmd::Auto(v) => st.auto = v,
+                    Cmd::Deploy(i, c) => {
+                        let c = c.unwrap_or_else(|| g.new_corps(f));
+                        note = match g.deploy(f, i, c) {
+                            Ok(b) => format!("{}部署了{b}营，编入{}", g.sites[i].name, g.corps[side_no(f)][c as usize]),
+                            Err(e) => e,
+                        };
+                    }
+                }
+            }
+        }
+        let run = shared.playing.load(Relaxed) && g.world.winner.is_none();
+        if run {
+            for s in &mut staff {
+                s.command(&mut g);
+            }
+            g.advance();
+        }
+        if run || ordered {
+            let ms = t.elapsed().as_secs_f32() * 1e3;
+            let shot = photograph(&mut g, me, me.map(|f| &staff[side_no(f)]), &note, ms);
+            *shared.shot.lock().unwrap() = Arc::new(shot);
+            ctx.request_repaint();
+        }
+        let beat = if run { Duration::from_secs_f32(1.0 / shared.speed.load(Relaxed).max(1) as f32) } else { Duration::from_millis(30) };
         std::thread::sleep(beat.saturating_sub(t.elapsed()));
     }
 }
@@ -114,6 +195,17 @@ struct App {
     blocks: HashMap<(u32, i32, i32), (TextureHandle, u64)>,
     frame: u64,
     picked: Option<(bool, u16, u8)>,
+    me: Option<Faction>,
+    auto: bool,
+    /// 选中的我方各营；正在拉的选框起点。
+    chosen: HashSet<u16>,
+    boxing: Option<Pos2>,
+    /// 点中的资源点；部署到哪个军团（None = 新建）。
+    site: Option<usize>,
+    corps: Option<u8>,
+    /// 势力图：每 LAND_STEP 格一个像素，存离得最近的城市；归属变了就重新上色。
+    near: Vec<u16>,
+    land: Option<(Vec<bool>, TextureHandle)>,
     shot: Option<(String, f32)>,
     began: Instant,
     ms: f32,
@@ -147,12 +239,33 @@ impl App {
             eprintln!("读不了 {}：{e}\n先运行 scripts/nation/pack.py 生成地图，并在 rust 目录下启动。", o.map);
             std::process::exit(1)
         }));
-        let w = mock_world(&map, o.units, 1);
-        let shared = Arc::new(Shared { shot: Mutex::new(Arc::new(photograph(&w, 0.0))), playing: AtomicBool::new(true), speed: AtomicU32::new(o.speed) });
+        let mut g = Grand::new(&map, o.seed);
+        let first = photograph(&mut g, o.me, None, "", 0.0);
+        // 亲手指挥：先停着，看清形势、下完令再开打
+        let shared = Arc::new(Shared { shot: Mutex::new(Arc::new(first)), cmds: Mutex::default(), playing: AtomicBool::new(o.me.is_none()), speed: AtomicU32::new(o.speed) });
         let (s, ctx) = (shared.clone(), cc.egui_ctx.clone());
-        std::thread::spawn(move || simulate(w, s, ctx));
+        std::thread::spawn(move || simulate(g, o.me, false, s, ctx));
         let at = map.extra.cities.iter().find(|c| c.0 == o.at).map_or(Vec2::new(map.terrain.cols as f32 / 2.0, map.terrain.rows as f32 * ROW / 2.0), |c| Vec2::new(c.1 as f32, c.2 as f32 * ROW));
-        App { zoom: if o.zoom > 0.0 { o.zoom } else { fit(&map.terrain) }, map, shared, at, blocks: HashMap::new(), frame: 0, picked: None, shot: o.shot, began: Instant::now(), ms: 16.0 }
+        let near = nearest(&map);
+        App { zoom: if o.zoom > 0.0 { o.zoom } else { fit(&map.terrain) }, map, shared, at, blocks: HashMap::new(), frame: 0, picked: None, me: o.me, auto: false, chosen: HashSet::new(), boxing: None, site: None, corps: Some(0), near, land: None, shot: o.shot, began: Instant::now(), ms: 16.0 }
+    }
+
+    fn send(&self, c: Cmd) {
+        self.shared.cmds.lock().unwrap().push(c);
+    }
+
+    /// 势力范围：每块陆地跟着离得最近的县走。
+    fn territory(&mut self, ui: &egui::Ui, rect: Rect, s: &Shot) {
+        let own: Vec<bool> = s.owner[..self.map.extra.counties.len()].iter().map(|o| o.0).collect();
+        let (w, h) = land_size(&self.map.terrain);
+        if self.land.as_ref().is_none_or(|l| l.0 != own) {
+            let px = self.near.iter().map(|&k| own.get(k as usize).map_or(Color32::TRANSPARENT, |&red| (if red { RED } else { BLUE }).gamma_multiply(0.26))).collect();
+            let tex = ui.ctx().load_texture("land", egui::ColorImage::new([w, h], px), egui::TextureOptions::NEAREST);
+            self.land = Some((own, tex));
+        }
+        let k = land_step(&self.map.terrain) as f32;
+        let to = Rect::from_min_max(self.screen(rect, 0.0, 0.0), self.screen(rect, w as f32 * k, h as f32 * k));
+        ui.painter().image(self.land.as_ref().unwrap().1.id(), to, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
     }
 
     fn base(&mut self, ui: &egui::Ui, rect: Rect) {
@@ -258,7 +371,7 @@ impl App {
             }
             if self.zoom < CARD_ZOOM {
                 // 远看：一个连一个小点，叠在一起自然成片
-                let size = (self.zoom * 0.9).max(1.6);
+                let size = (self.zoom * 0.9).max(2.2);
                 let c = if d.routing { color(d.red).gamma_multiply(0.45) } else { color(d.red) };
                 mesh.add_colored_rect(Rect::from_center_size(at, Vec2::splat(size)), c);
                 continue;
@@ -307,16 +420,154 @@ impl App {
         p.add(sparks);
     }
 
-    fn cities(&self, ui: &egui::Ui, rect: Rect) {
+    /// 第几个资源点：名字、列、行、数值、是不是工业点。
+    fn point(&self, i: usize) -> (&str, i32, i32, f64, bool) {
+        let e = &self.map.extra;
+        match e.counties.get(i) {
+            Some(p) => (&p.0, p.1, p.2, p.3, false),
+            None => {
+                let p = &e.works[i - e.counties.len()];
+                (&p.0, p.1, p.2, p.3, true)
+            }
+        }
+    }
+
+    /// 离鼠标最近的资源点（12 像素以内，只算画出来的）。
+    fn point_at(&self, rect: Rect, m: Pos2) -> Option<usize> {
+        let n = self.map.extra.counties.len();
+        let from = if self.zoom >= COUNTY_ZOOM { 0 } else { n };
+        (from..n + self.map.extra.works.len())
+            .map(|i| {
+                let p = self.point(i);
+                (self.center(rect, p.1, p.2).distance(m), i)
+            })
+            .filter(|d| d.0 < 12.0)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|d| d.1)
+    }
+
+    /// 圆 = 县（人力），方 = 工业点；大小看数值，颜色看归谁。县下面的小条是攒了多少人力。
+    /// 名字太挤就先写大的；远看只画工业点。
+    fn cities(&self, ui: &egui::Ui, rect: Rect, s: &Shot) {
         let p = ui.painter();
-        for (name, c, r) in &self.map.extra.cities {
-            let at = self.center(rect, *c, *r);
-            if rect.contains(at) {
-                p.circle(at, 3.5, Color32::WHITE, Stroke::new(1.2, Color32::BLACK));
-                for (d, col) in [(Vec2::new(1.0, 1.0), Color32::from_black_alpha(200)), (Vec2::ZERO, Color32::WHITE)] {
-                    p.text(at + Vec2::new(7.0, 0.0) + d, Align2::LEFT_CENTER, name, FontId::proportional(14.0), col);
+        let n = self.map.extra.counties.len();
+        let all = self.zoom >= COUNTY_ZOOM;
+        let mut order: Vec<(f64, usize)> = (if all { 0 } else { n }..n + self.map.extra.works.len())
+            .filter(|&i| rect.expand(40.0).contains(self.center(rect, self.point(i).1, self.point(i).2)))
+            .map(|i| (if i < n { self.point(i).3 } else { self.point(i).3 / 12.0 }, i))
+            .collect();
+        order.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut used: Vec<Rect> = Vec::new();
+        let grow = (self.zoom * 1.5).clamp(0.7, 1.6);
+        for (w, i) in order {
+            let (name, c, r, v, works) = self.point(i);
+            let at = self.center(rect, c, r);
+            let color = if s.owner[i].0 { RED } else { BLUE };
+            let size = ((w as f32).sqrt() * 0.34 * grow).clamp(2.4, 10.0);
+            let edge = if self.site == Some(i) { Stroke::new(3.0, Color32::YELLOW) } else { Stroke::new(1.2, Color32::WHITE) };
+            if works {
+                p.rect(Rect::from_center_size(at, Vec2::splat(size * 1.7)), 0.0, color, edge, egui::StrokeKind::Outside);
+            } else {
+                p.circle(at, size, color, edge);
+                // 人力进度条：只看得见自己的
+                if self.me.is_none_or(|f| (f == Faction::Red) == s.owner[i].0) {
+                    let bar = Rect::from_min_size(at + Vec2::new(-11.0, size + 3.0), Vec2::new(22.0, 4.0));
+                    let full = (s.owner[i].1 / (v * CAP_DAYS) as f32).clamp(0.0, 1.0);
+                    p.rect_filled(bar, 0.0, Color32::from_black_alpha(170));
+                    p.rect_filled(Rect::from_min_size(bar.min, Vec2::new(22.0 * full, 4.0)), 0.0, if full > 0.99 { Color32::from_rgb(255, 190, 60) } else { Color32::from_rgb(120, 230, 120) });
                 }
             }
+            let label = match (works, self.zoom >= 1.6) {
+                (true, true) => format!("{name}工业 {v:.0}"),
+                (false, true) => format!("{name} {v:.0}万"),
+                (true, false) if all => continue,
+                _ => name.to_string(),
+            };
+            let g = p.layout_no_wrap(label, FontId::proportional(13.0), Color32::WHITE);
+            let spot = Rect::from_min_size(at + Vec2::new(size + 4.0, -g.size().y / 2.0), g.size());
+            if used.iter().all(|u| !u.intersects(spot)) {
+                p.galley_with_override_text_color(spot.min + Vec2::splat(1.0), g.clone(), Color32::from_black_alpha(210));
+                p.galley(spot.min, g, Color32::WHITE);
+                used.push(spot.expand(2.0));
+            }
+        }
+        // 部署范围：点中自己的县时，画出能抽人力的一圈
+        if let Some(i) = self.site.filter(|&i| i < n && self.me.is_some_and(|f| (f == Faction::Red) == s.owner[i].0)) {
+            let (_, c, r, ..) = self.point(i);
+            p.circle_stroke(self.center(rect, c, r), LEVY as f32 * self.zoom, Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 225, 80, 150)));
+        }
+    }
+
+    /// 在第 `i` 个县部署能用上的人力。
+    fn men_near(&self, s: &Shot, i: usize) -> f32 {
+        let at = |i: usize| offset_to_axial(self.point(i).1, self.point(i).2);
+        (0..self.map.extra.counties.len()).filter(|&k| s.owner[k].0 == s.owner[i].0 && hex_distance(at(k), at(i)) <= LEVY).map(|k| s.owner[k].1).sum()
+    }
+
+    /// 中等远近：每个营一块小兵牌，挤在一起就往下错开。返回 (营, 红方, 位置, 连数, 有没有溃退的)。
+    fn flags(&self, rect: Rect, s: &Shot) -> Vec<(u16, bool, Rect, usize, bool)> {
+        if !(COUNTY_ZOOM..CARD_ZOOM).contains(&self.zoom) {
+            return Vec::new();
+        }
+        let mut sum: std::collections::BTreeMap<(bool, u16), (Vec2, usize, usize)> = Default::default();
+        for d in &s.dots {
+            let e = sum.entry((d.red, d.group)).or_default();
+            *e = (e.0 + self.center(rect, d.col as i32, d.row as i32).to_vec2(), e.1 + 1, e.2 + d.routing as usize);
+        }
+        let mut used: HashMap<(i32, i32), Vec<Rect>> = HashMap::new();
+        let mut out = Vec::new();
+        for ((red, b), (at, n, rout)) in sum {
+            let mut r = Rect::from_center_size((at / n as f32).to_pos2() + Vec2::new(-15.0, -12.0), Vec2::new(18.0, 12.0));
+            if !rect.expand(30.0).contains(r.center()) {
+                continue;
+            }
+            let cell = |r: &Rect| ((r.center().x / 40.0) as i32, (r.center().y / 40.0) as i32);
+            for _ in 0..6 {
+                let (x, y) = cell(&r);
+                if (-1..=1).flat_map(|a| (-1..=1).map(move |b| (x + a, y + b))).filter_map(|k| used.get(&k)).flatten().any(|u| u.shrink(3.0).intersects(r)) {
+                    r = r.translate(Vec2::new(4.0, -9.0));
+                }
+            }
+            used.entry(cell(&r)).or_default().push(r);
+            out.push((b, red, r, n, rout * 2 > n));
+        }
+        out
+    }
+
+    fn draw_flags(&self, ui: &egui::Ui, flags: &[(u16, bool, Rect, usize, bool)]) {
+        let p = ui.painter();
+        for &(b, red, r, n, rout) in flags {
+            let mine = self.me.is_some_and(|f| (f == Faction::Red) == red);
+            let side = if red { RED } else { BLUE };
+            let (fill, ink) = if rout { (Color32::from_gray(235), side) } else { (side, Color32::WHITE) };
+            let edge = if mine && self.chosen.contains(&b) { Stroke::new(2.0, Color32::from_rgb(255, 225, 80)) } else { Stroke::new(1.0, Color32::BLACK) };
+            p.rect(r, 0.0, fill, edge, egui::StrokeKind::Outside);
+            p.text(r.center(), Align2::CENTER_CENTER, n, FontId::proportional(10.0), ink);
+        }
+    }
+
+    /// 选中的营：描边、目标线。
+    fn selection(&self, ui: &egui::Ui, rect: Rect, s: &Shot) {
+        let Some(me) = self.me.map(|f| f == Faction::Red) else { return };
+        let (p, gold) = (ui.painter(), Color32::from_rgb(255, 225, 80));
+        let mut mid: HashMap<u16, (Vec2, f32)> = HashMap::new();
+        for d in s.dots.iter().filter(|d| d.red == me && self.chosen.contains(&d.group)) {
+            let at = self.center(rect, d.col as i32, d.row as i32);
+            if self.zoom >= CARD_ZOOM {
+            p.rect_stroke(Rect::from_center_size(at, Vec2::new(0.9, 0.66) * self.zoom.max(4.0)), 0.0, Stroke::new(1.4, gold), egui::StrokeKind::Outside);
+            }
+            let e = mid.entry(d.group).or_default();
+            *e = (e.0 + at.to_vec2(), e.1 + 1.0);
+        }
+        for (b, c, r) in &s.goals {
+            if let Some((sum, n)) = mid.get(b) {
+                let to = self.center(rect, *c, *r);
+                p.line_segment([(*sum / *n).to_pos2(), to], Stroke::new(1.4, gold.gamma_multiply(0.7)));
+                p.circle_stroke(to, 6.0, Stroke::new(1.6, gold));
+            }
+        }
+        if let (Some(a), Some(b)) = (self.boxing, ui.input(|i| i.pointer.hover_pos())) {
+            p.rect(Rect::from_two_pos(a, b), 0.0, gold.gamma_multiply(0.15), Stroke::new(1.0, gold), egui::StrokeKind::Inside);
         }
     }
 
@@ -336,29 +587,112 @@ impl App {
                     }
                     let min = s.tick as i64 * SECONDS_PER_TICK as i64 / 60;
                     ui.strong(format!("第 {} 天 {:02}:{:02}", min / 1440 + 1, min / 60 % 24, min % 60));
-                    ui.colored_label(BLUE, format!("蓝 {} 连（损失 {}）", s.count[0], s.lost[0]));
-                    ui.colored_label(RED, format!("红 {} 连（损失 {}）", s.count[1], s.lost[1]));
-                    ui.label(format!("交火 {} 处 · 溃退 {} 连", s.fights.len(), s.routing));
+                    ui.label(if is_night(s.tick) { "夜" } else { "昼" });
                     ui.weak(format!("一回合 {:.0} 毫秒 · 画面 {:.0} 帧", s.engine_ms, 1000.0 / self.ms.max(0.1)));
-                });
-                ui.weak(if s.over.is_empty() { "拖动平移，滚轮缩放，点城市名跳过去，点兵牌看属性。假部队，不是史实编制。" } else { &s.over });
-                ui.horizontal_wrapped(|ui| {
-                    ui.set_max_width(900.0);
-                    let names: Vec<(String, i32, i32)> = self.map.extra.cities.iter().filter(|c| c.0 == "孟良崮" || self.map.extra.fronts.iter().flatten().any(|f| *f == c.0)).cloned().collect();
                     if ui.small_button("全图").clicked() {
                         self.at = Vec2::new(self.map.terrain.cols as f32 / 2.0, self.map.terrain.rows as f32 * ROW / 2.0);
                         self.zoom = fit(&self.map.terrain);
                     }
-                    for (n, c, r) in names {
-                        if ui.small_button(&n).clicked() {
-                            self.at = Vec2::new(c as f32, r as f32 * ROW);
-                            self.zoom = self.zoom.max(4.0);
+                });
+                // 资源对比条：两头各有一条胜利线
+                let (bar, _) = ui.allocate_exact_size(Vec2::new(760.0, 16.0), Sense::hover());
+                let cut = bar.left() + bar.width() * s.share[0] as f32;
+                ui.painter().rect_filled(bar, 0.0, RED);
+                ui.painter().rect_filled(Rect::from_min_max(bar.min, Pos2::new(cut, bar.bottom())), 0.0, BLUE);
+                for v in [WIN_SHARE, 1.0 - WIN_SHARE] {
+                    let x = bar.left() + bar.width() * v as f32;
+                    ui.painter().vline(x, bar.y_range(), Stroke::new(2.0, Color32::WHITE));
+                }
+                ui.painter().text(bar.center(), Align2::CENTER_CENTER, format!("控制资源 蓝 {:.0}% : 红 {:.0}%（到 {:.0}% 获胜）", s.share[0] * 100.0, s.share[1] * 100.0, WIN_SHARE * 100.0), FontId::proportional(12.0), Color32::WHITE);
+                for k in 0..2 {
+                    let mine = self.me.is_none_or(|f| side_no(f) == k);
+                    let (c, n) = [(BLUE, "蓝"), (RED, "红")][k];
+                    let army = if mine { format!("{} 连 · 工业库存 {:.0}（够 {:.0} 个营）· 已部署 {} 营 · ", s.count[k], s.industry[k], (s.industry[k] / COST_IND).floor(), s.raised[k]) } else { String::new() };
+                    ui.colored_label(c, format!("{n}{}：{army}每天产人力 {:.0}、工业 {:.0} · 损失 {} 连", if self.me.is_some() && mine { "（你）" } else { "" }, s.income[k][0], s.income[k][1], s.lost[k]));
+                }
+                if !s.over.is_empty() {
+                    ui.strong(&s.over);
+                }
+                if self.me.is_some() {
+                    ui.horizontal(|ui| {
+                        if ui.checkbox(&mut self.auto, "闲着的营交给参谋自动指挥").changed() {
+                            self.send(Cmd::Auto(self.auto));
+                        }
+                        let b: Vec<u16> = self.chosen.iter().copied().collect();
+                        if !b.is_empty() {
+                            ui.strong(format!("选中 {} 个营", b.len()));
+                            if ui.button("固守 (H)").clicked() {
+                                self.send(Cmd::Halt(b.clone()));
+                            }
+                            if ui.button("交回参谋 (Y)").clicked() {
+                                self.send(Cmd::Release(b));
+                            }
+                        }
+                        ui.weak(&s.note);
+                    });
+                    ui.weak("左键点选一个营的兵牌（牌上是剩几个连；⌘/Ctrl 加选），Shift+左键拖动框选，右键派去目标，点自己的县可以部署；左键拖动平移，滚轮缩放，空格暂停。");
+                } else {
+                    ui.weak("观战。左键拖动平移，滚轮缩放，空格暂停，点城市或兵牌看详情。");
+                }
+                for (t, red, what, c, r) in &s.news {
+                    let min = *t as i64 * SECONDS_PER_TICK as i64 / 60;
+                    let line = egui::RichText::new(format!("第{}天{:02}:{:02} {}{what}", min / 1440 + 1, min / 60 % 24, min % 60, if *red { "红方" } else { "蓝方" })).color(if *red { RED } else { BLUE }).small();
+                    if ui.add(egui::Label::new(line).sense(Sense::click())).clicked() {
+                        self.at = Vec2::new(*c as f32, *r as f32 * ROW);
+                        self.zoom = self.zoom.max(4.0);
+                    }
+                }
+                if self.me.is_some() && !s.corps.is_empty() {
+                    // 军团：点一下选中整个军团
+                    ui.horizontal_wrapped(|ui| {
+                        ui.set_max_width(760.0);
+                        for (c, name) in s.corps.iter().enumerate() {
+                            let b: HashSet<u16> = s.dots.iter().filter(|d| Some(d.red) == self.me.map(|f| f == Faction::Red) && s.corps_of.get(&d.group) == Some(&(c as u8))).map(|d| d.group).collect();
+                            if ui.selectable_label(!b.is_empty() && b.is_subset(&self.chosen), format!("{name} {}营", b.len())).clicked() {
+                                self.chosen = b;
+                                self.corps = Some(c as u8);
+                            }
+                        }
+                    });
+                }
+                if let Some(i) = self.site {
+                    let (n, _, _, v, works) = self.point(i);
+                    let (n, who) = (n.to_string(), if s.owner[i].0 { "红方" } else { "蓝方" });
+                    let mine = self.me.is_none_or(|f| (f == Faction::Red) == s.owner[i].0);
+                    ui.separator();
+                    if works {
+                        ui.strong(format!("{n}工业点（{who}）"));
+                        ui.label(format!("GDP {v:.0} 亿元，每天产 {v:.0} 工业，直接进全国总库"));
+                    } else {
+                        ui.strong(format!("{n}（{}，{who}）", self.map.extra.counties[i].4));
+                        let (have, cap) = (s.owner[i].1, (v * CAP_DAYS) as f32);
+                        ui.label(format!("人口 {v:.0} 万，每天攒 {v:.0} 人力"));
+                        if mine {
+                            ui.add(egui::ProgressBar::new(have / cap).desired_width(300.0).text(format!("本县人力 {have:.0} / {cap:.0}")));
                         }
                     }
-                });
+                    if self.me.is_some() && mine && !works {
+                        let (near, side) = (self.men_near(s, i), side_no(self.me.unwrap()));
+                        ui.add(egui::ProgressBar::new((near / COST_MEN as f32).min(1.0)).desired_width(300.0).text(format!("附近 {} 公里人力 {near:.0} / {COST_MEN:.0}", LEVY / 2)));
+                        ui.add(egui::ProgressBar::new((s.industry[side] / COST_IND).min(1.0) as f32).desired_width(300.0).text(format!("全国工业 {:.0} / {COST_IND:.0}", s.industry[side])));
+                        ui.horizontal(|ui| {
+                            let name = self.corps.and_then(|c| s.corps.get(c as usize)).cloned().unwrap_or_else(|| "新建军团".into());
+                            egui::ComboBox::from_id_salt("corps").selected_text(name).show_ui(ui, |ui| {
+                                for (c, name) in s.corps.iter().enumerate() {
+                                    ui.selectable_value(&mut self.corps, Some(c as u8), name);
+                                }
+                                ui.selectable_value(&mut self.corps, None, "新建军团");
+                            });
+                            let ready = near as f64 >= COST_MEN && s.industry[side] >= COST_IND;
+                            if ui.add_enabled(ready, egui::Button::new(format!("部署一个营（{BATTALION} 个连）"))).clicked() {
+                                self.send(Cmd::Deploy(i, self.corps));
+                            }
+                        });
+                    }
+                }
                 if let Some(d) = self.picked.and_then(|(red, g, k)| s.dots.iter().find(|d| d.red == red && d.group == g && d.no == k)) {
                     ui.separator();
-                    ui.colored_label(if d.red { RED } else { BLUE }, format!("{}{}团{}连（{}）", if d.red { "红" } else { "蓝" }, d.group + 1, d.no + 1, if d.gun { "炮兵" } else { "步兵" }));
+                    ui.colored_label(if d.red { RED } else { BLUE }, format!("{}{}营{}连（{}）", if d.red { "红" } else { "蓝" }, d.group, d.no + 1, if d.gun { "炮兵" } else { "步兵" }));
                     ui.label(format!("兵力 {}% · 组织度 {}% · 战壕 {}% · {}", d.strength, d.org, d.dug, if d.routing { "溃退中" } else if d.marching { "行军中" } else { "停着" }));
                 }
             });
@@ -374,8 +708,41 @@ impl eframe::App for App {
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         // 等着截图的时候不听鼠标
         let free = self.shot.is_none();
-        self.at -= if free { resp.drag_delta() / self.zoom } else { Vec2::ZERO };
-        let (wheel, pinch, mouse) = ui.input(|i| (i.smooth_scroll_delta().y, i.zoom_delta(), i.pointer.hover_pos()));
+        let (wheel, pinch, mouse, shift, cmd) = ui.input(|i| (i.smooth_scroll_delta().y, i.zoom_delta(), i.pointer.hover_pos(), i.modifiers.shift, i.modifiers.command));
+        let red = self.me.map(|f| f == Faction::Red);
+        if free && red.is_some() && shift && resp.drag_started_by(egui::PointerButton::Primary) {
+            self.boxing = ui.input(|i| i.pointer.press_origin());
+        }
+        if self.boxing.is_none() && free {
+            self.at -= resp.drag_delta() / self.zoom;
+        }
+        if let Some(a) = self.boxing.filter(|_| ui.input(|i| i.pointer.any_released())) {
+            let zone = Rect::from_two_pos(a, mouse.unwrap_or(a));
+            self.chosen = s.dots.iter().filter(|d| Some(d.red) == red && zone.contains(self.center(rect, d.col as i32, d.row as i32))).map(|d| d.group).collect();
+            self.boxing = None;
+        }
+        let (space, hold, back) = ui.input(|i| (i.key_pressed(egui::Key::Space), i.key_pressed(egui::Key::H), i.key_pressed(egui::Key::Y)));
+        if space {
+            self.shared.playing.fetch_xor(true, Relaxed);
+        }
+        let live: HashSet<u16> = s.dots.iter().filter(|d| Some(d.red) == red).map(|d| d.group).collect();
+        self.chosen.retain(|b| live.contains(b));
+        let chosen: Vec<u16> = self.chosen.iter().copied().collect();
+        if !chosen.is_empty() {
+            if hold {
+                self.send(Cmd::Halt(chosen.clone()));
+            } else if back {
+                self.send(Cmd::Release(chosen.clone()));
+            }
+            if let Some(m) = resp.interact_pointer_pos().filter(|_| resp.secondary_clicked()) {
+                // 点在资源点附近就直接去那个点
+                let near = self.point_at(rect, m).map(|i| (self.point(i).1, self.point(i).2));
+                let v = (m - rect.center()) / self.zoom + self.at;
+                let row = (v.y / ROW) as i32;
+                let (c, r) = near.map_or(((v.x - 0.5 * (row & 1) as f32) as i32, row), |n| n);
+                self.send(Cmd::Send(chosen, c, r));
+            }
+        }
         if free && resp.hovered() && (wheel != 0.0 || pinch != 1.0) {
             let m = mouse.unwrap_or(rect.center()) - rect.center();
             let before = self.at + m / self.zoom;
@@ -383,9 +750,26 @@ impl eframe::App for App {
             self.at = before - m / self.zoom;
         }
         self.at = self.at.clamp(Vec2::ZERO, Vec2::new(self.map.terrain.cols as f32, self.map.terrain.rows as f32 * ROW));
+        let flags = self.flags(rect, &s);
         if let Some(m) = resp.interact_pointer_pos().filter(|_| resp.clicked()) {
             let near = |d: &&Dot| self.center(rect, d.col as i32, d.row as i32).distance(m);
             self.picked = s.dots.iter().min_by(|a, b| near(a).total_cmp(&near(b))).filter(|d| near(d) < self.zoom.max(6.0)).map(|d| (d.red, d.group, d.no));
+            if let Some(f) = flags.iter().rev().find(|f| f.2.contains(m)) {
+                self.picked = s.dots.iter().find(|d| d.red == f.1 && d.group == f.0).map(|d| (d.red, d.group, d.no));
+            }
+            match self.picked.filter(|p| Some(p.0) == red) {
+                Some((_, b, _)) => {
+                    if !cmd {
+                        self.chosen.clear();
+                    }
+                    if !self.chosen.insert(b) {
+                        self.chosen.remove(&b);
+                    }
+                }
+                None if !cmd => self.chosen.clear(),
+                None => {}
+            }
+            self.site = self.point_at(rect, m);
         }
         ui.painter().rect_filled(rect, 0.0, Color32::from_rgb(40, 43, 41));
         let clip = ui.painter().clip_rect();
@@ -395,9 +779,18 @@ impl eframe::App for App {
         } else {
             self.base(ui, rect);
         }
+        self.territory(ui, rect, &s);
         self.lines(ui, rect);
+        let close = self.zoom >= CARD_ZOOM;
+        if close {
+            self.cities(ui, rect, &s);
+        }
         self.units(ui, rect, &s);
-        self.cities(ui, rect);
+        if !close {
+            self.cities(ui, rect, &s);
+        }
+        self.draw_flags(ui, &flags);
+        self.selection(ui, rect, &s);
         ui.set_clip_rect(clip);
         self.panel(ui, &s);
         if let Some((path, after)) = self.shot.clone() {
@@ -417,6 +810,38 @@ impl eframe::App for App {
     }
 }
 
+/// 势力图一个像素盖几格。
+fn land_step(t: &Terrain) -> usize {
+    (t.cols.max(t.rows) as usize / 1000).max(1)
+}
+
+fn land_size(t: &Terrain) -> (usize, usize) {
+    let k = land_step(t);
+    (t.cols as usize / k, t.rows as usize / k)
+}
+
+/// 每个像素离哪个县最近；水面、界外不算。
+fn nearest(map: &Nation) -> Vec<u16> {
+    let (t, k) = (&map.terrain, land_step(&map.terrain));
+    let (w, h) = land_size(t);
+    let mut out = vec![u16::MAX; w * h];
+    let rows = h.div_ceil(8);
+    std::thread::scope(|s| {
+        for (n, part) in out.chunks_mut(rows * w).enumerate() {
+            s.spawn(move || {
+                for (i, px) in part.iter_mut().enumerate() {
+                    let (c, r) = ((i % w * k + k / 2) as i32, ((n * rows + i / w) * k + k / 2) as i32);
+                    if !matches!(t.ground_map()[r as usize * t.cols as usize + c as usize], WATER | OUTSIDE) {
+                        let d = |p: &(String, i32, i32, f64, String)| ((p.1 - c) as f32).hypot((p.2 - r) as f32 * ROW);
+                        *px = map.extra.counties.iter().enumerate().min_by(|a, b| d(a.1).total_cmp(&d(b.1))).map_or(u16::MAX, |x| x.0 as u16);
+                    }
+                }
+            });
+        }
+    });
+    out
+}
+
 /// 整张图刚好放进窗口的缩放。
 fn fit(t: &Terrain) -> f32 {
     (1450.0 / t.cols as f32).min(860.0 / (t.rows as f32 * ROW))
@@ -424,7 +849,8 @@ fn fit(t: &Terrain) -> f32 {
 
 struct Opts {
     map: String,
-    units: usize,
+    me: Option<Faction>,
+    seed: u64,
     speed: u32,
     at: String,
     zoom: f32,
@@ -443,14 +869,21 @@ fn fonts(ctx: &egui::Context) {
 }
 
 fn main() -> eframe::Result {
-    let mut o = Opts { units: 50_000, speed: 5, at: String::new(), zoom: 0.0, shot: None, map: MAP_FILE.into() };
+    let mut o = Opts { me: None, seed: project571_rs::engine::random_u64() % 1_000_000, speed: 5, at: String::new(), zoom: 0.0, shot: None, map: "data/zhejiang.map".into() };
     let a: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < a.len() {
         let v = a.get(i + 1).cloned().unwrap_or_default();
         match a[i].as_str() {
             "--map" => o.map = v,
-            "--units" => o.units = v.parse().expect("--units"),
+            "--seed" => o.seed = v.parse().expect("--seed"),
+            "--side" => {
+                o.me = match v.as_str() {
+                    "blue" => Some(Faction::Blue),
+                    "red" => Some(Faction::Red),
+                    _ => None,
+                }
+            }
             "--speed" => o.speed = v.parse().expect("--speed"),
             "--at" => o.at = v,
             "--zoom" => o.zoom = v.parse().expect("--zoom"),
@@ -465,6 +898,6 @@ fn main() -> eframe::Result {
         }
         i += 2;
     }
-    let options = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_title("Project 571 · 大地图").with_inner_size([1500.0, 950.0]), ..Default::default() };
+    let options = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_title("Project 571 · 大地图战争").with_inner_size([1500.0, 950.0]), ..Default::default() };
     eframe::run_native("Project 571 Nation", options, Box::new(move |cc| Ok(Box::new(App::new(cc, o)))))
 }

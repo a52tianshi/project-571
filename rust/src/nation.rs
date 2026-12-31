@@ -11,6 +11,12 @@ use std::sync::Arc;
 pub struct Extra {
     /// 城市：名字、列、行。
     pub cities: Vec<(String, i32, i32)>,
+    /// 人力点：县名、列、行、人口（万）、所属地级市。
+    #[serde(default)]
+    pub counties: Vec<(String, i32, i32, f64, String)>,
+    /// 工业点：地级市、列、行、GDP（亿元）。
+    #[serde(default)]
+    pub works: Vec<(String, i32, i32, f64)>,
     /// 大河、铁路（今天的）：格子坐标的折线。只画出来，还不影响走路。
     pub rivers: Vec<Vec<(f32, f32)>>,
     pub rails: Vec<Vec<(f32, f32)>>,
@@ -29,7 +35,16 @@ pub struct Nation {
 pub const MAP_FILE: &str = "data/china.map";
 
 impl Nation {
+    /// 读地图。相对路径先在当前目录找，再到程序旁边找（target/release 往上两层就是 rust 目录）。
     pub fn load(path: &str) -> std::io::Result<Nation> {
+        Self::load_as(path, false)
+    }
+
+    /// `swap`：双方对调南北（查有没有偏向某一方）。
+    pub fn load_as(path: &str, swap: bool) -> std::io::Result<Nation> {
+        let exe = std::env::current_exe().unwrap_or_default();
+        let near = exe.ancestors().skip(1).take(3).map(|d| d.join(path));
+        let path = std::iter::once(std::path::PathBuf::from(path)).chain(near).find(|p| p.exists()).unwrap_or_else(|| path.into());
         let bad = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, m.to_string());
         let mut z = flate2::read::GzDecoder::new(std::io::BufReader::new(std::fs::File::open(path)?));
         let mut head = [0u8; 8];
@@ -47,10 +62,13 @@ impl Nation {
         z.read_to_end(&mut rest)?;
         let mut extra: Extra = serde_json::from_slice(&rest).map_err(|e| bad(&e.to_string()))?;
         if extra.hq.len() != 2 {
-            extra.hq = ["南京", "北平"].map(String::from).to_vec();
+            extra.hq = ["南京", "北京"].map(String::from).to_vec();
         }
         if extra.fronts.is_empty() {
             extra.fronts = FRONTS.iter().map(|f| f.iter().map(|c| c.to_string()).collect()).collect();
+        }
+        if swap {
+            extra.hq.reverse();
         }
         let at = |name: &str| extra.cities.iter().find(|c| c.0 == name).map(|c| offset_to_axial(c.1, c.2)).ok_or_else(|| bad("缺少城市"));
         let hq = [at(&extra.hq[0])?, at(&extra.hq[1])?];
@@ -126,7 +144,7 @@ pub fn mock_world(map: &Nation, per_side: usize, seed: u64) -> World {
 }
 
 /// 从 `at` 附近找 `n` 个连成一片、还没人的格子，近的在前。
-fn muster(t: &Terrain, at: (f64, f64), n: usize, taken: &HashSet<Axial>) -> Vec<Axial> {
+pub(crate) fn muster(t: &Terrain, at: (f64, f64), n: usize, taken: &HashSet<Axial>) -> Vec<Axial> {
     let start = offset_to_axial(at.0 as i32, at.1 as i32);
     let ok = |p: Axial| t.cell(p).is_some() && !matches!(t.ground(p), WATER | OUTSIDE);
     let mut out = Vec::new();

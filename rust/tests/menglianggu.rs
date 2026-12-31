@@ -1,5 +1,5 @@
 //! 孟良崮：围歼对解围。
-use project571_rs::campaign::{by_id, echelons, playable, Campaign, CUT_TICKS, Goal, LINK_UNITS, ROCK};
+use project571_rs::campaign::{by_id, echelons, archived, Campaign, CUT_TICKS, Goal, LINK_UNITS, ROCK};
 use project571_rs::engine::*;
 
 fn c() -> &'static Campaign {
@@ -44,7 +44,7 @@ fn names_split_into_echelons() {
 
 #[test]
 fn it_is_in_the_lobby_with_all_the_relief_divisions() {
-    assert!(playable().any(|x| x.id == "menglianggu"));
+    assert!(archived().any(|x| x.id == "menglianggu"));
     let n: usize = c().groups.iter().map(|g| g.n).sum();
     assert!((2300..2700).contains(&n), "{n}");
     for d in ["b25-", "b83-", "b65-", "b11-", "b07-", "b48-", "b20-", "b05-"] {

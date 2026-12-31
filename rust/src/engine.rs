@@ -2752,6 +2752,13 @@ impl World {
         .collect()
     }
 
+    /// `f` 一方现在看得见的敌军战斗单位（下标）。大地图的 AI 和玩家画面用。
+    pub fn visible_foes(&mut self, f: Faction) -> Vec<usize> {
+        self.rebuild_occupancy();
+        let seen = self.spotted(f, &hex_rings(self.vision()));
+        self.units.iter().enumerate().filter(|(_, u)| u.faction != f && u.strength > 0.0 && is_combat(u.kind) && self.tile_idx(u.pos).is_some_and(|k| *seen.get(k))).map(|(i, _)| i).collect()
+    }
+
     /// `f` 一方看得见的敌军战斗单位都在哪些格（`rings` = 视野内的各圈）。用占位表。
     fn spotted(&self, f: Faction, rings: &[Vec<Axial>]) -> Paged<bool> {
         let mut out = Paged::new(self.tiles.len());

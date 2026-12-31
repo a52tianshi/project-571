@@ -331,6 +331,8 @@ impl App {
                 ui.colored_label(ERROR, e);
             }
             ui.separator();
+            self.grand_box(ui);
+            ui.separator();
             self.solo_box(ui, &ctx);
             ui.separator();
 
@@ -575,20 +577,33 @@ impl App {
 }
 
 impl App {
+    /// 大厅里的大地图战争入口：在另一个窗口里打。
+    fn grand_box(&mut self, ui: &mut egui::Ui) {
+        ui.heading("大地图战争");
+        ui.weak("半实时，可暂停、可调速。占住县城攒人力，占住工业点攒工业，攒够了手动部署新的营；控制全图四分之三的资源就赢。");
+        ui.horizontal(|ui| {
+            for (l, side) in [("▶ 指挥蓝方（南）", "blue"), ("▶ 指挥红方（北）", "red"), ("观战 AI 对打", "watch")] {
+                for (m, map) in [("浙江", "data/zhejiang.map"), ("全国", "data/china.map")] {
+                    if ui.button(format!("{l} · {m}")).clicked() {
+                        let go = super::sibling("p571-nation").and_then(|p| std::process::Command::new(p).args(["--map", map, "--side", side]).spawn());
+                        if let Err(e) = go {
+                            self.error = Some(format!("大地图启动失败：{e}"));
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     /// 大厅里的单机模式面板。
     fn solo_box(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.heading("单机模式（你 vs AI）");
+        ui.heading("平地对杀（你 vs AI）");
         ui.weak("不联网：游戏和对手 AI 都在本程序里跑，你亲手指挥一方，对手从自带 AI 里选。画面只有你这一方的视野。左键点选 / 框选部队；选中后右键单击移动（点敌军就是进攻），按住右键拖动拉出阵线布阵，左下角选阵型；⌘/Ctrl+数字编队、数字选队，H 原地固守，T 朝鼠标指的那面挖战壕。运输队自动送货，也可以单独选中它右键部队点名送货、Y 交回自动。镜头：WASD 平移、QE 旋转、滚轮缩放，没选中部队时按住右键拖动也能转镜头。");
         let before = (self.lobby.solo_map.map(|c| c.id), self.lobby.solo_side);
         ui.horizontal_wrapped(|ui| {
             ui.label("地图");
             if ui.selectable_label(before.0.is_none(), "平地对杀").clicked() {
                 self.lobby.solo_map = None;
-            }
-            for c in project571_rs::campaign::playable() {
-                if ui.selectable_label(before.0 == Some(c.id), c.title).on_hover_text(c.desc).clicked() {
-                    self.lobby.solo_map = Some(c);
-                }
             }
         });
         let map = self.lobby.solo_map;

@@ -220,7 +220,7 @@ fn attackers_do_not_stall_at_the_river() {
 
 /// 三个战役都要满足：部队落在陆地上、每路日军走得到城区、公路不下水也没有陡崖、地名在图内
 #[test]
-fn every_campaign_is_playable() {
+fn every_archived_campaign_still_runs() {
     for c in project571_rs::campaign::ALL {
         let t = c.terrain();
         let city = t.hq(Faction::Red);

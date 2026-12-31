@@ -128,7 +128,7 @@ impl Campaign {
     /// 本战役的地形（整个进程共用一份，视线表只算一次）。
     pub fn terrain(&'static self) -> Arc<Terrain> {
         static T: [OnceLock<Arc<Terrain>>; 8] = [const { OnceLock::new() }; 8];
-        let k = playable().position(|c| c.id == self.id).unwrap();
+        let k = archived().position(|c| c.id == self.id).unwrap();
         T[k].get_or_init(|| Terrain::build(self.cols, self.rows, self.heights().to_vec(), self.ground().to_vec(), Some(self))).clone()
     }
 
@@ -172,13 +172,14 @@ impl Campaign {
     }
 }
 
-/// 大厅里能选的全部战役。
-pub fn playable() -> impl Iterator<Item = &'static Campaign> {
+/// 归档的战役（温州三场、孟良崮）：2026-12-31 起大厅不再放入口，代码、地图、复盘都保留，
+/// 命令行 `--campaign <id>` 还能开。
+pub fn archived() -> impl Iterator<Item = &'static Campaign> {
     ALL.iter().chain(LARGE)
 }
 
 pub fn by_id(id: &str) -> Option<&'static Campaign> {
-    playable().find(|c| c.id == id)
+    archived().find(|c| c.id == id)
 }
 
 /// 从部队名字拆出各级番号（从大到小，不含连）："4纵10师1团 3连" → ["4纵", "10师", "1团"]。
