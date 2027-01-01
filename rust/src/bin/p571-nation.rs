@@ -631,7 +631,7 @@ impl App {
                     let guards = s.dots.iter().filter(|d| d.group == MILITIA + i as u16).count();
                     self.taxes(ui, s, i);
                     if ours || self.me.is_none() {
-                        ui.label(format!("保安团 {guards} / {} 个连，只守本县；本县人力过半时自己慢慢补", MILITIA_SIZE));
+                        ui.label(format!("保安团 {guards} / {} 个连，只守本县；不满编时先分走本县一半人力来补", MILITIA_SIZE));
                     } else {
                         ui.label(format!("保安团满编 {} 个连，看得见 {guards} 个", MILITIA_SIZE));
                     }

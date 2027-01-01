@@ -50,7 +50,8 @@ fn every_county_starts_as_its_own_power() {
         assert!(s.men > 0.0 && s.ind > 0.0, "{}没有资源", s.name);
     }
     assert!((g.shares().iter().sum::<f64>() - 1.0).abs() < 1e-9);
-    assert!(g.lords[town(&g, "温州市区")].name.starts_with("温州"));
+    assert!(g.lords[town(&g, "温州市区")].name.starts_with("温州市守备长"));
+    assert!(g.lords.iter().any(|l| l.name.starts_with("景宁县守备长")), "{:?}", g.lords.iter().map(|l| &l.name).collect::<Vec<_>>());
 }
 
 /// 插旗：占满 6 小时才易手，攒的人力清空；走了以后仍归他
@@ -77,12 +78,28 @@ fn a_town_changes_hands_only_after_the_flag_is_up() {
     pass(&mut g, 3);
     assert_eq!(g.sites[i].owner, foe);
     // 新主人的保安团从零慢慢重建
-    let guards = |g: &Grand| g.world.units.iter().filter(|u| is_militia(u) && u.faction == foe).count();
+    let guards = |g: &Grand| g.world.units.iter().filter(|u| unit_battalion(&u.id) == MILITIA + i as u16).count();
     pass(&mut g, 100);
-    assert_eq!(guards(&g), 0, "人力攒过一半才补");
-    g.sites[i].pool = g.sites[i].cap();
-    pass(&mut g, 200);
-    assert!((2..4).contains(&guards(&g)), "{}", guards(&g));
+    assert_eq!(guards(&g), 0, "人还没攒够一个连");
+    // 一半人力先给保安团，征兵把另一半用光也不耽误
+    for _ in 0..DAY as i32 * 5 {
+        g.sites[i].pool = 0.0;
+        pass(&mut g, 1);
+    }
+    let want = (g.sites[i].men * GUARD_SHARE * (5.0 + 100.0 / DAY) / 150.0) as usize;
+    assert!(want >= 2 && (want - 1..=want).contains(&guards(&g)), "{} / {want}", guards(&g));
+    // 满编以后不再分，留的人力还回去
+    for k in 0..MILITIA_SIZE {
+        let id = format!("f{i:03}-{}-{k:02}", MILITIA as usize + i);
+        if g.world.units.iter().all(|u| u.id != id) {
+            let mut u = company(&g, foe, 1, g.sites[i].zone[k]);
+            u.id = id;
+            g.world.units.push(u);
+        }
+    }
+    (g.sites[i].pool, g.sites[i].guard_pool) = (0.0, 100.0);
+    pass(&mut g, 40);
+    assert!(!g.sites[i].short && g.sites[i].guard_pool == 0.0 && g.sites[i].pool > 100.0);
 }
 
 /// 大城市要整片清干净：一个连躲在郊区，就插不了旗；兵力悬殊时他藏不住
@@ -548,4 +565,35 @@ fn supply_costs_industry() {
     let had = food(&g);
     pass(&mut g, 32);
     assert!(food(&g) < had && g.lords[i].industry == 1e5);
+}
+
+/// 官职跟着手下的营数升（下属的也算），打输了不降，下野清零
+#[test]
+fn titles_follow_the_battalions_he_has_led() {
+    let mut g = game();
+    let (i, j) = (town(&g, "瑞安市"), town(&g, "平阳县"));
+    let me = i as u8;
+    let who = g.lords[i].person.clone();
+    assert_eq!(g.lords[i].name, format!("瑞安市守备长{who}"));
+    (g.lords[i].corps, g.lords[i].industry) = (vec!["第1团".into(), "第2团".into()], 1e6);
+    let mut raise = |g: &mut Grand, n: usize| {
+        for k in 0..n {
+            g.sites[i].pool = 1e6;
+            let c = (g.battalions(me) / CORPS_SIZE) as u8;
+            g.deploy(me, i, Some(c)).unwrap_or_else(|e| panic!("{k} {e}"));
+        }
+        g.advance();
+    };
+    raise(&mut g, 1);
+    assert_eq!(g.lords[i].name, format!("瑞安团长{who}"));
+    raise(&mut g, 4);
+    assert_eq!(g.lords[i].name, format!("瑞安旅长{who}"));
+    // 平阳归了他：拨一个营过去，上级的官职仍算上下属的营
+    (g.sites[j].owner, g.sites[j].lord) = (Faction(me), me);
+    let b = *g.bats.keys().next().unwrap();
+    let sub = g.appoint(me, j, b, None).unwrap() as usize;
+    assert!(g.lords[sub].name.starts_with("平阳团长") && g.lords[i].name.contains("旅长"));
+    g.world.units.retain(is_militia);
+    g.advance();
+    assert_eq!(g.lords[i].name, format!("瑞安旅长{who}"), "打输了不降");
 }

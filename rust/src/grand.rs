@@ -38,6 +38,8 @@ pub const CENTER: i32 = 5;
 pub const MILITIA_SIZE: usize = 12;
 /// 每隔多少小时补一次：补满一个残连，或者新建一个连。人力从本县出，和征兵同价；本县人力攒过一半才动用，留一半给部署。
 pub const MILITIA_HOURS: i32 = 6;
+/// 保安团不满编时，先分走本县每天人力的这么多。
+pub const GUARD_SHARE: f64 = 0.5;
 /// 营号从这里起是保安团：9000 + 第几个县。
 pub const MILITIA: u16 = 9000;
 /// 占住市中心、兵力是残敌这么多倍时，残敌的位置藏不住。
@@ -84,6 +86,10 @@ pub struct Site {
     pub tax: f64,
     /// 攒下的人力，到 `cap` 为止。
     pub pool: f64,
+    /// 留给保安团的人力：不满编时，本县每天产出的 `GUARD_SHARE` 先进这里，征兵动不了。
+    pub guard_pool: f64,
+    /// 保安团不满编。
+    pub short: bool,
     /// 谁在插旗、插了几回合。
     pub flag: Option<(Faction, i32)>,
     /// 控制区里有外来部队，而且不止一家在里面。
@@ -106,7 +112,7 @@ impl Site {
     /// 外人估计这里的保安团有几个连：没换过主人的是满编，换过的按人口推算补了多少。
     fn guess(&self, tick: i32) -> f64 {
         let all = MILITIA_SIZE as f64;
-        if self.taken == 0 { all } else { ((tick - self.taken) as f64 / DAY * self.men / 2.0 / cost(UnitKind::Infantry)[0]).min(all) }
+        if self.taken == 0 { all } else { ((tick - self.taken) as f64 / DAY * self.men * GUARD_SHARE / cost(UnitKind::Infantry)[0]).min(all) }
     }
 
     pub fn cap(&self) -> f64 {
@@ -117,7 +123,13 @@ impl Site {
 /// 一个军阀。开局的 80 个编号和起家的县一样。
 #[derive(Default)]
 pub struct Lord {
+    /// 显示的全名：地名 + 官职 + 姓名，见 `titles`。
     pub name: String,
+    pub person: String,
+    /// 在哪个县起家。
+    pub home: usize,
+    /// 官职第几级（`RANKS`）：照带过的最多的营算，只升不降，下野清零。
+    pub rank: usize,
     /// 直属上级；None = 自己就是首领。
     pub up: Option<u8>,
     /// 在野：没兵也没县。
@@ -190,12 +202,15 @@ fn nearest_free(at: Axial, ok: impl Fn(Axial) -> bool) -> Axial {
     at
 }
 
-/// 第 `k` 个军阀叫什么：起家的县 + 姓名。
-fn lord_name(home: &str, k: usize, seed: u64) -> String {
+/// 官职：本人加上手下各级军阀一共带到几个嫡系营，就是什么长。没带过兵的叫守备长。
+pub const RANKS: [(usize, &str); 5] = [(0, "守备长"), (1, "团长"), (5, "旅长"), (9, "师长"), (17, "军长")];
+
+/// 第 `k` 个军阀姓甚名谁。
+fn lord_name(k: usize, seed: u64) -> String {
     const FAMILY: [&str; 41] = ["陈", "林", "周", "叶", "王", "徐", "潘", "黄", "吴", "郑", "金", "胡", "朱", "夏", "方", "沈", "杨", "章", "蔡", "俞", "钱", "许", "施", "杜", "卢", "曹", "孙", "邵", "倪", "余", "戴", "童", "姚", "洪", "董", "项", "谢", "傅", "范", "汪", "严"];
     const GIVEN: [&str; 37] = ["定邦", "鸿声", "伯年", "仲衡", "季良", "振武", "景明", "子安", "汉卿", "维城", "占魁", "国梁", "耀庭", "慕唐", "启元", "怀远", "敬之", "守成", "克俭", "承泽", "少川", "松年", "德润", "玉堂", "世昌", "云亭", "锡九", "绍文", "培基", "鼎臣", "翰章", "兆麟", "树人", "宗岳", "延龄", "秉钧", "履安"];
     let k = k as u64 + seed % 997;
-    format!("{home}{}{}", FAMILY[(k * 7 % 41) as usize], GIVEN[(k * 11 % 37) as usize])
+    format!("{}{}", FAMILY[(k * 7 % 41) as usize], GIVEN[(k * 11 % 37) as usize])
 }
 
 /// 部队编号 `f012-0003-07` = 第 12 个军阀建的、全局第 3 营、第 8 连。
@@ -264,6 +279,8 @@ impl Grand {
                 law_at: None,
                 tax: 0.0,
                 pool: men_cap(c.3) / 2.0,
+                guard_pool: 0.0,
+                short: false,
                 flag: None,
                 contested: false,
                 invaded: false,
@@ -272,13 +289,14 @@ impl Grand {
             .collect();
         let total = [sites.iter().map(|s| s.men).sum(), sites.iter().map(|s| s.ind).sum()];
         let homes: Vec<String> = (0..sites.len()).map(|i| map.power_name(i)).collect();
-        let lords = homes.iter().enumerate().map(|(i, h)| Lord { name: lord_name(h, i, seed), corps: vec!["第1团".into()], ..Default::default() }).collect();
+        let lords = (0..homes.len()).map(|i| Lord { person: lord_name(i, seed), home: i, corps: vec!["第1团".into()], ..Default::default() }).collect();
         let mut world = World::from_units(GameMode::Ext, t.cols, t.rows, 128, 0, Vec::new(), seed, seed ^ 0x571);
         world.terrain = t.clone();
         world.ai_external = true;
         world.many = true;
         let zones = sites.iter().enumerate().flat_map(|(i, s)| s.zone.iter().map(move |&c| (c, i))).collect();
         let mut g = Grand { world, sites, lords, bats: BTreeMap::new(), next: 1, seed, homes, news: Vec::new(), total, zones, revealed: Vec::new() };
+        g.titles();
         // 开局只有保安团；军阀的嫡系部队要自己攒人力、工业去造
         for i in 0..g.sites.len() {
             for k in 0..MILITIA_SIZE {
@@ -463,8 +481,8 @@ impl Grand {
         let id = match who {
             None if self.lords.len() >= MAX_LORDS => return Err(format!("全省已经有 {MAX_LORDS} 个军阀了，只能起用在野的")),
             None => {
-                let name = lord_name(&self.homes[i], self.lords.len(), self.seed);
-                self.lords.push(Lord { name, ..Default::default() });
+                let person = lord_name(self.lords.len(), self.seed);
+                self.lords.push(Lord { person, ..Default::default() });
                 (self.lords.len() - 1) as u8
             }
             Some(k) => {
@@ -480,13 +498,15 @@ impl Grand {
         };
         let l = &mut self.lords[id as usize];
         (l.up, l.out, l.beaten, l.corps) = (Some(me), false, None, vec!["第1团".into()]);
-        let what = format!("{}{}，把{}和一个营交给他", if who.is_some() { "起用" } else { "提拔" }, l.name, self.sites[i].name);
+        (l.home, l.rank) = (i, 0);
+        let what = format!("{}{}，把{}和一个营交给他", if who.is_some() { "起用" } else { "提拔" }, l.person, self.sites[i].name);
         self.sites[i].lord = id;
         let nth = self.numbered(id);
         let x = self.bats.get_mut(&b).unwrap();
         (x.lord, x.corps, x.nth) = (id, 0, nth);
         let at = self.sites[i].at;
         self.told(me, what, at);
+        self.titles();
         Ok(id)
     }
 
@@ -532,6 +552,33 @@ impl Grand {
         }
         if split {
             self.regroup();
+        }
+        self.titles();
+    }
+
+    /// 照手下的营数定官职：瑞安市守备长许仲衡 → 瑞安团长许仲衡 → 瑞安旅长许仲衡……
+    fn titles(&mut self) {
+        let mut men = vec![0usize; self.lords.len()];
+        for b in self.bats.values() {
+            let mut k = Some(b.lord);
+            while let Some(x) = k {
+                men[x as usize] += 1;
+                k = self.lords[x as usize].up;
+            }
+        }
+        for (k, n) in men.into_iter().enumerate() {
+            let l = &mut self.lords[k];
+            let now = RANKS.iter().rposition(|r| n >= r.0).unwrap();
+            l.rank = if l.out { 0 } else { l.rank.max(now) };
+            let (short, town) = (&self.homes[l.home], &self.sites[l.home].name);
+            l.name = if l.out {
+                format!("{short}{}", l.person)
+            } else if l.rank == 0 {
+                let town = if town.ends_with("自治县") { format!("{short}县") } else { town.replace("市区", "市") };
+                format!("{town}{}{}", RANKS[0].1, l.person)
+            } else {
+                format!("{short}{}{}", RANKS[l.rank].1, l.person)
+            };
         }
     }
 
@@ -634,6 +681,13 @@ impl Grand {
                 }
             }
             self.world.apply_orders(f, &back);
+            // 满编了，留的人力用不着，还给征兵
+            let lack = MILITIA_SIZE as f64 - mine.iter().map(|m| self.world.units[m.1].strength / full).sum::<f64>();
+            let s = &mut self.sites[i];
+            s.short = lack > 1e-6;
+            let spare = (s.guard_pool - lack.max(0.0) * full * per).max(0.0);
+            s.guard_pool -= spare;
+            s.pool = (s.pool + spare).min(s.cap());
             if (tick + i as i32) % every != 0 || self.sites[i].invaded || self.sites[i].flag.is_some() {
                 continue;
             }
@@ -641,10 +695,10 @@ impl Grand {
             let hurt = mine.iter().map(|m| m.1).filter(|&x| self.world.units[x].strength < full).min_by(|&a, &b| self.world.units[a].strength.total_cmp(&self.world.units[b].strength));
             let free = (0..MILITIA_SIZE).find(|k| mine.iter().all(|m| m.0 != *k));
             let want = hurt.map_or(if free.is_some() { full } else { 0.0 }, |x| full - self.world.units[x].strength);
-            if want <= 0.0 || self.sites[i].pool < self.sites[i].cap() / 2.0 + want * per {
+            if want <= 0.0 || self.sites[i].guard_pool < want * per {
                 continue;
             }
-            self.sites[i].pool -= want * per;
+            self.sites[i].guard_pool -= want * per;
             let k = self.recruiter(i);
             self.lords[k as usize].guard_men += want * per;
             match (hurt, free) {
@@ -859,7 +913,9 @@ impl Grand {
         self.plant_flags();
         self.census();
         for s in &mut self.sites {
-            s.pool = (s.pool + s.men / DAY).min(s.cap());
+            let kept = if s.short { s.men / DAY * GUARD_SHARE } else { 0.0 };
+            s.guard_pool += kept;
+            s.pool = (s.pool + s.men / DAY - kept).min(s.cap());
             s.tax += s.ind / DAY;
         }
         if (self.world.tick + MIDNIGHT) % DAY as i32 == 0 {
@@ -916,6 +972,7 @@ impl Grand {
                     self.lords[s.lord as usize].beaten = Some(f.0);
                     // 换了主人，攒下的人力就散了；税籍、法律、存着的税都不变
                     (s.flag, s.pool, s.taken) = (None, 0.0, self.world.tick);
+                    (s.guard_pool, s.short) = (0.0, true);
                     fallen.push(MILITIA + i as u16);
                     self.news.push((self.world.tick, f.0, format!("从{}手里占领{}", self.lords[old.0 as usize].name, s.name), s.at));
                 }
