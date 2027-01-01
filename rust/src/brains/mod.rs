@@ -4,6 +4,7 @@
 //! 怎么沿路线行军、接敌、分头清城，由参谋部（`grand::Staff`）统一代劳，AI 只管把哪个营派去哪个县、在哪征兵、派谁收税。
 //! 加一派：新建一个文件，实现 [`Brain`]，登记到 [`ALL`]。
 mod claude;
+mod gpt;
 
 use crate::engine::*;
 use crate::grand::*;
@@ -33,6 +34,7 @@ pub const OLD: &str = "old";
 
 pub const ALL: &[School] = &[
     School { id: "claude", name: "集中决战", make: || Box::new(claude::Claude::default()) },
+    School { id: "gpt", name: "经略派", make: || Box::new(gpt::Steward::default()) },
 ];
 
 pub fn school(id: &str) -> Option<&'static School> {

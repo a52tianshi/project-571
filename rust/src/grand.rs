@@ -369,6 +369,10 @@ impl Grand {
         self.bats.values().filter(|b| b.lord == k).count()
     }
 
+    pub fn seed(&self) -> u64 {
+        self.seed
+    }
+
     fn today(&self) -> i32 {
         (self.world.tick + MIDNIGHT) / DAY as i32
     }

@@ -1,14 +1,14 @@
 //! 浙江战争（500 米一格）：每个县城开局有一个独立军阀。占城插旗、攒人力和工业，攒够了手动部署新的营。半实时，可暂停、可调速。
-//! 用法：cargo run --release --bin p571-nation -- [--as 县名 | --watch] [--report 一开始就打开战报] [--tree 一开始就打开军阀表] [--speed 每秒几回合] [--seed 种子] [--join 服务器地址 --room 暗号] [--at 县名] [--zoom 每格几像素] [--shot 文件.ppm 第几秒] [--map 地图文件]
+//! 用法：cargo run --release --bin p571-nation -- [--as 县名 | --watch | --replay 复盘文件夹] [--ranks 势力/军阀/流派] [--dye 按流派上色] [--report 一开始就打开战报] [--tree 一开始就打开军阀表] [--speed 每秒几回合] [--seed 种子] [--join 服务器地址 --room 暗号] [--at 县名] [--zoom 每格几像素] [--shot 文件.ppm 第几秒] [--map 地图文件]
 //! 不写 --as 就先在地图上挑一个县。
 use eframe::egui::{self, epaint::Mesh, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2};
 use project571_rs::campaign::{CITY, OUTSIDE, WATER};
 use project571_rs::engine::*;
-use project571_rs::grand::{men_cap, BATTALION, CENTER, CORPS_SIZE, COST_IND, COST_MEN, FLAG_HOURS, HOLD_DAYS, LAWS, LAW_DAYS, LEVY, MAX_CORPS, MAX_LORDS, MAX_SITES, MAX_SUBS, MILITIA, MILITIA_SIZE, SUPPLY_RANGE, WIN_SHARE};
+use project571_rs::grand::{men_cap, BATTALION, CENTER, CORPS_SIZE, COST_IND, COST_MEN, DAY, FLAG_HOURS, HOLD_DAYS, LAWS, LAW_DAYS, LEVY, MAX_CORPS, MAX_LORDS, MAX_SITES, MAX_SUBS, MILITIA, MILITIA_SIZE, SUPPLY_RANGE, WIN_SHARE};
 use project571_rs::room::{self, Cmd, Dot, Mail, Shot, Tally};
 use project571_rs::nation::Nation;
 use project571_rs::terrain::Terrain;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,20 @@ fn shield(p: &egui::Painter, c: Pos2, r: f32, fill: Color32, edge: Stroke) {
     p.add(egui::Shape::convex_polygon(pts.iter().map(|&(x, y)| c + Vec2::new(x, y) * r).collect(), fill, edge));
 }
 
+/// 第几派 AI 的颜色：彼此分得开，也和地图底色分得开。
+fn school_color(n: u8) -> Color32 {
+    const C: [(u8, u8, u8); 8] = [(230, 90, 80), (70, 150, 235), (245, 185, 60), (95, 200, 110), (185, 110, 225), (60, 200, 200), (240, 130, 190), (170, 170, 170)];
+    let c = C[n as usize % C.len()];
+    Color32::from_rgb(c.0, c.1, c.2)
+}
+
+/// 记下这一天各军阀的资源份额。
+fn keep_past(past: &mut BTreeMap<i32, Vec<f32>>, s: &Shot) {
+    if !s.lords.is_empty() {
+        past.entry(s.tick / DAY as i32).or_insert_with(|| s.lords.iter().map(|l| l.share).collect());
+    }
+}
+
 /// 第几天几点。
 fn clock(tick: i32) -> String {
     let min = tick as i64 * SECONDS_PER_TICK as i64 / 60 + BATTLE_START_HOUR as i64 * 60;
@@ -41,6 +55,24 @@ const HEX_ZOOM: f32 = 10.0;
 const CARD_ZOOM: f32 = 9.0;
 /// 拉近到这么多才画各营的兵牌。
 const COUNTY_ZOOM: f32 = 0.5;
+
+/// 排名按什么看。
+#[derive(Clone, Copy, PartialEq)]
+enum By {
+    Power,
+    Lord,
+    School,
+}
+
+/// 复盘和战报都放在“文稿/p571复盘”。
+fn shelf() -> std::path::PathBuf {
+    std::path::PathBuf::from(std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| ".".into())).join("Documents/p571复盘")
+}
+
+fn new_record(seed: u64) -> std::path::PathBuf {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    shelf().join(format!("浙江_种子{seed}_{now}"))
+}
 
 struct App {
     map: Arc<Nation>,
@@ -61,6 +93,19 @@ struct App {
     report: bool,
     /// 军阀表开着没有。
     tree: bool,
+    /// 排名开着没有、按什么看、看前几名。
+    ranks: bool,
+    by: By,
+    most: usize,
+    /// 每天各军阀的资源份额，画走势、算涨跌用。
+    past: BTreeMap<i32, Vec<f32>>,
+    /// 势力图按 AI 流派上色。
+    dye: bool,
+    /// 各县每天产多少工业。
+    works: Vec<f64>,
+    /// 在放复盘；这一局的复盘存在哪。
+    film: bool,
+    record: Option<std::path::PathBuf>,
     /// 战报存到哪了。
     saved: Option<String>,
     /// 战报只看征兵。
@@ -126,12 +171,30 @@ impl App {
         let near = nearest(&map);
         let look = find(&o.at).or(who).map(|i| &map.extra.counties[i]);
         let at = look.map_or(Vec2::new(map.terrain.cols as f32 / 2.0, map.terrain.rows as f32 * ROW / 2.0), |c| Vec2::new(c.1 as f32, c.2 as f32 * ROW));
-        let mail = room::solo(&map, None, o.seed, o.speed, o.watch);
+        let mut past = BTreeMap::new();
+        let record = (o.watch && o.replay.is_none()).then(|| new_record(o.seed));
+        let mail = match &o.replay {
+            Some(p) => {
+                // 给文件夹也行
+                let p = std::path::Path::new(p);
+                let file = if p.is_dir() { p.join("回放.p571w") } else { p.to_path_buf() };
+                let shots = project571_rs::chronicle::load(&file).unwrap_or_else(|e| {
+                    eprintln!("读不了 {}：{e}", file.display());
+                    std::process::exit(1)
+                });
+                for s in &shots {
+                    keep_past(&mut past, s);
+                }
+                room::replay(shots, o.speed.max(200), true)
+            }
+            None => room::solo(&map, None, o.seed, o.speed, o.watch, record.clone()),
+        };
         let zoom = if o.zoom > 0.0 { o.zoom } else { fit(&map.terrain) };
-        let mut app = App { zoom, map, mail, error: None, online: false, room: o.room, at, blocks: HashMap::new(), frame: 0, picked: None, me: None, names: Vec::new(), diary: Vec::new(), seen: HashSet::new(), report: o.report, tree: o.tree, saved: None, only_raise: false, choosing: !o.watch && who.is_none(), server: o.join.unwrap_or_default(), seed: o.seed, speed: o.speed, auto: false, chosen: HashSet::new(), boxing: None, site: None, corps: Some(0), near, land: None, shot: o.shot, began: Instant::now(), ms: 16.0 };
+        let mut app = App { zoom, map, mail, error: None, online: false, room: o.room, at, blocks: HashMap::new(), frame: 0, picked: None, me: None, names: Vec::new(), diary: Vec::new(), seen: HashSet::new(), report: o.report, tree: o.tree, ranks: o.ranks, by: match o.by.as_str() { "军阀" => By::Lord, "流派" => By::School, _ => By::Power }, most: 10, past, dye: o.dye, film: o.replay.is_some(), record, works: Vec::new(), saved: None, only_raise: false, choosing: o.replay.is_none() && !o.watch && who.is_none(), server: o.join.unwrap_or_default(), seed: o.seed, speed: o.speed, auto: false, chosen: HashSet::new(), boxing: None, site: None, corps: Some(0), near, land: None, shot: o.shot, began: Instant::now(), ms: 16.0 };
         if let Some(k) = who {
             app.start(k);
         }
+        app.works = (0..app.map.extra.counties.len()).map(|i| app.industry(i)).collect();
         app
     }
 
@@ -139,7 +202,9 @@ impl App {
     fn start(&mut self, k: usize) {
         let (me, addr) = (k as u8, self.server.trim().to_string());
         self.online = !addr.is_empty();
-        let mail = if self.online { room::join(&self.map, &addr, self.room.trim(), me) } else { Ok(room::solo(&self.map, Some(me), self.seed, self.speed, false)) };
+        self.record = (!self.online).then(|| new_record(self.seed));
+        self.past.clear();
+        let mail = if self.online { room::join(&self.map, &addr, self.room.trim(), me) } else { Ok(room::solo(&self.map, Some(me), self.seed, self.speed, false, self.record.clone())) };
         match mail {
             Ok(m) => {
                 let c = &self.map.extra.counties[k];
@@ -173,10 +238,12 @@ impl App {
 
     /// 势力范围：每块陆地跟着离得最近的县走。
     fn territory(&mut self, ui: &egui::Ui, rect: Rect, s: &Shot) {
-        let (own, side): (Vec<u8>, _) = (s.towns.iter().map(|t| t.owner).collect(), self.side());
+        let (dye, side) = (self.dye, self.side());
+        // 按流派上色时，颜色号换成流派号（从 200 起，不和军阀撞）
+        let own: Vec<u8> = s.towns.iter().map(|t| if dye { 200 + self.school_no(s, t.owner) } else { t.owner }).collect();
         let (w, h) = land_size(&self.map.terrain);
         if self.land.as_ref().is_none_or(|l| l.0 != own) {
-            let px = self.near.iter().map(|&k| own.get(k as usize).map_or(Color32::TRANSPARENT, |&k| power_color(k).gamma_multiply(if side == Some(k) { 0.52 } else { 0.36 }))).collect();
+            let px = self.near.iter().map(|&k| own.get(k as usize).map_or(Color32::TRANSPARENT, |&k| if k >= 200 { school_color(k - 200).gamma_multiply(0.5) } else { power_color(k).gamma_multiply(if side == Some(k) { 0.52 } else { 0.36 }) })).collect();
             let tex = ui.ctx().load_texture("land", egui::ColorImage::new([w, h], px), egui::TextureOptions::NEAREST);
             self.land = Some((own, tex));
         }
@@ -509,8 +576,8 @@ impl App {
                     if ui.button(if on { "暂停" } else { "播放" }).clicked() {
                         self.send(Cmd::Play(!on));
                     }
-                    for v in [2, 5, 10, 60] {
-                        if ui.selectable_label(s.speed == v, if v == 60 { "最快".into() } else { format!("{v} 回合/秒") }).clicked() {
+                    for v in if self.film { [100, 200, 800, 3200] } else { [2, 5, 10, 60] } {
+                        if ui.selectable_label(s.speed == v, if v == 60 { "最快".into() } else if self.film { format!("{:.1} 天/秒", v as f64 / DAY) } else { format!("{v} 回合/秒") }).clicked() {
                             self.send(Cmd::Speed(v));
                         }
                     }
@@ -523,6 +590,9 @@ impl App {
                     if !self.choosing && ui.selectable_label(self.tree, "军阀").clicked() {
                         self.tree = !self.tree;
                     }
+                    if !self.choosing && ui.selectable_label(self.ranks, "排名").clicked() {
+                        self.ranks = !self.ranks;
+                    }
                     if ui.small_button("全图").clicked() {
                         self.at = Vec2::new(self.map.terrain.cols as f32 / 2.0, self.map.terrain.rows as f32 * ROW / 2.0);
                         self.zoom = fit(&self.map.terrain);
@@ -530,6 +600,17 @@ impl App {
                 });
                 if self.choosing {
                     return self.choose(ui, s);
+                }
+                if let Some((a, b)) = s.span {
+                    let mut t = s.tick;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().slider_width = 640.0;
+                        ui.label("复盘");
+                        if ui.add(egui::Slider::new(&mut t, a..=b).show_value(false)).changed() {
+                            self.send(Cmd::Seek(t));
+                        }
+                        ui.weak(format!("第 {:.1} / {:.1} 天", s.tick as f64 / DAY + 1.0, b as f64 / DAY + 1.0));
+                    });
                 }
                 // 前几名各占多少资源，竖线是胜利线
                 let mut top: Vec<usize> = (0..s.lords.len()).filter(|&k| s.lords[k].share > 0.0).collect();
@@ -600,6 +681,9 @@ impl App {
                     });
                     ui.weak("只能指挥自己的嫡系（白框的兵牌），下属军阀自己打。左键点选一个营（牌上是剩几个连；⌘/Ctrl 加选），Shift+左键拖动框选，右键派去目标，点自己的县可以部署；派到县城的营会自己清城；去海岛会自己装船；左键拖动平移，滚轮缩放，空格暂停。");
                 } else {
+                    if let Some(p) = self.record.as_ref().and_then(|p| p.file_name()) {
+                        ui.weak(format!("复盘自动存在 文稿/p571复盘/{}", p.to_string_lossy()));
+                    }
                     ui.weak("观战。左键拖动平移，滚轮缩放，空格暂停，点县城或兵牌看详情。");
                 }
                 for (t, who, what, c, r) in s.news.iter().take(6) {
@@ -811,8 +895,197 @@ impl App {
         }
     }
 
+    /// 各派 AI 的名字，按名字排好，位置就是流派号。
+    fn schools(s: &Shot) -> Vec<&str> {
+        let v: std::collections::BTreeSet<&str> = s.lords.iter().map(|l| l.ai.as_str()).collect();
+        v.into_iter().collect()
+    }
+
+    fn school_no(&self, s: &Shot, k: u8) -> u8 {
+        Self::schools(s).iter().position(|a| *a == s.lords[k as usize].ai).unwrap_or(0) as u8
+    }
+
+    /// 实力排名：势力、军阀、AI 流派三种看法，带涨跌和走势图。别的势力的兵力看不见。
+    fn ranking(&mut self, ctx: &egui::Context, s: &Shot) {
+        let (mut open, mut go) = (self.ranks, None);
+        egui::Window::new("实力排名").open(&mut open).default_pos(Pos2::new(840.0, 300.0)).default_size(Vec2::new(640.0, 600.0)).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                for (b, t) in [(By::Power, "势力"), (By::Lord, "军阀"), (By::School, "AI 流派")] {
+                    ui.selectable_value(&mut self.by, b, t);
+                }
+                ui.separator();
+                if self.by != By::School {
+                    for (n, t) in [(10, "前 10"), (20, "前 20"), (200, "全部")] {
+                        ui.selectable_value(&mut self.most, n, t);
+                    }
+                    ui.separator();
+                }
+                ui.checkbox(&mut self.dye, "地图按流派上色");
+            });
+            let men = |t: &Tally| t.force.iter().map(|x| x.1).sum::<f32>();
+            let head = |k: usize| !s.lords[k].out && s.lords[k].up.is_none();
+            // 各军阀自己收税的县占多少资源，只好按县城公开的产出算：势力排名用现成的份额
+            let (mut all, mut ind) = ([0.0; 2], vec![0.0f32; s.towns.len()]);
+            for (i, x) in ind.iter_mut().enumerate() {
+                *x = self.works[i] as f32;
+                all = [all[0] + self.map.extra.counties[i].3 as f32, all[1] + *x];
+            }
+            let worth = |i: usize| (self.map.extra.counties[i].3 as f32 / all[0] + ind[i] / all[1]) / 2.0;
+            let day = s.tick / DAY as i32;
+            let old = |n: i32| self.past.range(..=day - n).next_back().map(|x| x.1);
+            let change = |now: f32, was: Option<f32>| match was {
+                Some(w) if (now - w).abs() >= 0.0005 => egui::RichText::new(format!("{:+.1}", (now - w) * 100.0)).color(if now > w { Color32::from_rgb(120, 220, 120) } else { Color32::from_rgb(255, 130, 110) }),
+                _ => egui::RichText::new("—").weak(),
+            };
+            let table = |ui: &mut egui::Ui, id: &str, titles: &[&str], f: &mut dyn FnMut(&mut egui::Ui)| {
+                egui::ScrollArea::vertical().id_salt(id).max_height(330.0).show(ui, |ui| {
+                    egui::Grid::new(id).striped(true).spacing(Vec2::new(14.0, 5.0)).show(ui, |ui| {
+                        for t in titles {
+                            ui.strong(*t);
+                        }
+                        ui.end_row();
+                        f(ui);
+                    });
+                });
+            };
+            match self.by {
+                By::Power => {
+                    let mut v: Vec<usize> = (0..s.lords.len()).filter(|&k| head(k)).collect();
+                    v.sort_by(|&a, &b| s.lords[b].share.total_cmp(&s.lords[a].share).then(a.cmp(&b)));
+                    table(ui, "powers", &["名次", "势力", "AI", "县", "资源 %", "比昨天", "比十天前", "营", "总兵力", "日收入"], &mut |ui| {
+                        for (n, &k) in v.iter().take(self.most).enumerate() {
+                            let l = &s.lords[k];
+                            ui.label(format!("{}", n + 1));
+                            if ui.add(egui::Label::new(egui::RichText::new(format!("{}{}", l.name, if self.me == Some(k as u8) { "（你）" } else { "" })).color(power_color(k as u8))).sense(Sense::click())).clicked() {
+                                go = s.towns.iter().position(|t| t.owner as usize == k);
+                            }
+                            ui.label(if l.player.is_some() { "玩家" } else { &l.ai });
+                            ui.label(l.towns.to_string());
+                            ui.label(format!("{:.1}", l.share * 100.0));
+                            for d in [1, 10] {
+                                ui.label(change(l.share, old(d).map(|p| p.get(k).copied().unwrap_or(0.0))));
+                            }
+                            let fam: Vec<&Tally> = s.lords.iter().filter(|x| x.head as usize == k && !x.out).filter_map(|x| x.tally.as_ref()).collect();
+                            match &l.tally {
+                                Some(t) => {
+                                    ui.label(fam.iter().map(|x| x.bats as u32).sum::<u32>().to_string());
+                                    ui.label(format!("{:.0} 人", men(t)));
+                                    ui.label(format!("{:.0}", fam.iter().map(|x| x.income).sum::<f32>()));
+                                }
+                                None => (0..3).for_each(|_| { ui.weak("不明"); }),
+                            }
+                            ui.end_row();
+                        }
+                    });
+                }
+                By::Lord => {
+                    let own = |k: usize| (0..s.towns.len()).filter(|&i| s.towns[i].taxed && s.towns[i].lord as usize == k).map(worth).sum::<f32>();
+                    let mut v: Vec<(f32, usize)> = (0..s.lords.len()).filter(|&k| !s.lords[k].out).map(|k| (own(k), k)).collect();
+                    v.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                    table(ui, "lords", &["名次", "军阀", "上级", "AI", "收税县", "资源 %", "嫡系营", "直辖人数", "金库"], &mut |ui| {
+                        for (n, &(w, k)) in v.iter().take(self.most).enumerate() {
+                            let l = &s.lords[k];
+                            ui.label(format!("{}", n + 1));
+                            if ui.add(egui::Label::new(egui::RichText::new(&l.name).color(self.color(k as u8))).sense(Sense::click())).clicked() {
+                                go = s.towns.iter().position(|t| t.taxed && t.lord as usize == k);
+                            }
+                            ui.label(l.up.map_or("独立".into(), |u| self.name(u)));
+                            ui.label(if l.player.is_some() { "玩家" } else { &l.ai });
+                            ui.label(l.holds.to_string());
+                            ui.label(format!("{:.1}", w * 100.0));
+                            match &l.tally {
+                                Some(t) => {
+                                    ui.label(t.bats.to_string());
+                                    ui.label(format!("{:.0}", t.force[0].1));
+                                    ui.label(format!("{:.0}", t.chest));
+                                }
+                                None => (0..3).for_each(|_| { ui.weak("不明"); }),
+                            }
+                            ui.end_row();
+                        }
+                    });
+                }
+                By::School => {
+                    let names = Self::schools(s);
+                    let sum = |a: &str, p: &[f32]| (0..p.len().min(s.lords.len())).filter(|&k| s.lords[k].ai == a).map(|k| p[k]).sum::<f32>();
+                    let now: Vec<f32> = s.lords.iter().map(|l| l.share).collect();
+                    let mut v: Vec<(f32, usize)> = names.iter().enumerate().map(|(n, a)| (sum(a, &now), n)).collect();
+                    v.sort_by(|a, b| b.0.total_cmp(&a.0));
+                    table(ui, "schools", &["名次", "AI 流派", "势力数", "县", "资源 %", "比昨天", "比十天前", "最强的一家"], &mut |ui| {
+                        for (n, &(share, a)) in v.iter().enumerate() {
+                            let mine: Vec<usize> = (0..s.lords.len()).filter(|&k| head(k) && s.lords[k].ai == names[a]).collect();
+                            ui.label(format!("{}", n + 1));
+                            ui.colored_label(school_color(a as u8), names[a]);
+                            ui.label(mine.len().to_string());
+                            ui.label(mine.iter().map(|&k| s.lords[k].towns as u32).sum::<u32>().to_string());
+                            ui.label(format!("{:.1}", share * 100.0));
+                            for d in [1, 10] {
+                                ui.label(change(share, old(d).map(|p| sum(names[a], p))));
+                            }
+                            match mine.iter().max_by(|&&a, &&b| s.lords[a].share.total_cmp(&s.lords[b].share)) {
+                                Some(&k) => ui.colored_label(power_color(k as u8), format!("{} {:.1}%", s.lords[k].name, s.lords[k].share * 100.0)),
+                                None => ui.weak("全灭"),
+                            };
+                            ui.end_row();
+                        }
+                    });
+                }
+            }
+            ui.separator();
+            self.chart(ui, s);
+        });
+        self.ranks = open;
+        if let Some(i) = go {
+            let c = &self.map.extra.counties[i];
+            (self.site, self.at) = (Some(i), Vec2::new(c.1 as f32, c.2 as f32 * ROW));
+        }
+    }
+
+    /// 资源份额走势：看流派时画各派，否则画现在的前 5 名。
+    fn chart(&self, ui: &mut egui::Ui, s: &Shot) {
+        let day = s.tick / DAY as i32;
+        let lines: Vec<(String, Color32, Vec<(i32, f32)>)> = if self.by == By::School {
+            Self::schools(s).iter().enumerate().map(|(n, a)| (a.to_string(), school_color(n as u8), self.past.range(..=day).map(|(&d, p)| (d, (0..p.len().min(s.lords.len())).filter(|&k| s.lords[k].ai == *a).map(|k| p[k]).sum())).collect())).collect()
+        } else {
+            let mut v: Vec<usize> = (0..s.lords.len()).filter(|&k| s.lords[k].share > 0.0).collect();
+            v.sort_by(|&a, &b| s.lords[b].share.total_cmp(&s.lords[a].share).then(a.cmp(&b)));
+            v.into_iter().take(5).map(|k| (s.lords[k].name.clone(), power_color(k as u8), self.past.range(..=day).map(|(&d, p)| (d, p.get(k).copied().unwrap_or(0.0))).collect())).collect()
+        };
+        ui.strong(if self.by == By::School { "各派资源走势" } else { "前 5 名资源走势" });
+        let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(420.0), 150.0), Sense::hover());
+        let r = Rect::from_min_max(r.min + Vec2::new(34.0, 6.0), r.max - Vec2::new(130.0, 18.0));
+        let most = lines.iter().flat_map(|l| &l.2).fold(0.05f32, |m, x| m.max(x.1)) * 1.1;
+        let first = self.past.keys().next().copied().unwrap_or(0);
+        let p = ui.painter();
+        let small = FontId::proportional(11.0);
+        let grey = ui.visuals().weak_text_color();
+        for k in 0..=3 {
+            let y = r.bottom() - r.height() * k as f32 / 3.0;
+            p.hline(r.x_range(), y, Stroke::new(0.5, grey.gamma_multiply(0.5)));
+            p.text(Pos2::new(r.left() - 4.0, y), Align2::RIGHT_CENTER, format!("{:.0}%", most * k as f32 / 3.0 * 100.0), small.clone(), grey);
+        }
+        p.text(r.left_bottom() + Vec2::new(0.0, 4.0), Align2::LEFT_TOP, format!("第 {} 天", first + 1), small.clone(), grey);
+        p.text(r.right_bottom() + Vec2::new(0.0, 4.0), Align2::RIGHT_TOP, format!("第 {} 天", day + 1), small.clone(), grey);
+        let mut ends: Vec<(f32, String, Color32)> = Vec::new();
+        for (name, c, v) in lines {
+            let pts: Vec<Pos2> = v.iter().map(|&(d, x)| Pos2::new(r.left() + r.width() * (d - first) as f32 / (day - first).max(1) as f32, r.bottom() - r.height() * x / most)).collect();
+            if let Some(e) = pts.last() {
+                ends.push((e.y, name, c));
+            }
+            p.add(egui::Shape::line(pts, Stroke::new(2.0, c)));
+        }
+        // 名字标在线尾，挤在一起就往下让
+        ends.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut y = r.top() - 14.0;
+        for (at, name, c) in ends {
+            y = at.max(y + 14.0);
+            p.text(Pos2::new(r.right() + 6.0, y), Align2::LEFT_CENTER, name, small.clone(), c);
+        }
+    }
+
     /// 每张照片里的新消息攒进全程战报。
     fn note_down(&mut self, s: &Shot) {
+        keep_past(&mut self.past, s);
         for n in s.news.iter().rev() {
             if self.seen.insert((n.0, n.1, n.2.clone())) {
                 self.diary.push(n.clone());
@@ -873,7 +1146,7 @@ impl App {
 
     /// 战报写成 md，放在“文稿/p571复盘”。
     fn save_report(&self, s: &Shot) -> std::io::Result<String> {
-        let dir = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join("Documents/p571复盘");
+        let dir = shelf();
         std::fs::create_dir_all(&dir)?;
         let who = self.me.map_or("观战".into(), |k| self.name(k));
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
@@ -1034,6 +1307,9 @@ impl eframe::App for App {
         if self.report && !self.choosing {
             self.report(ui.ctx(), &s);
         }
+        if self.ranks && !self.choosing {
+            self.ranking(ui.ctx(), &s);
+        }
         if self.tree && !self.choosing {
             self.family(ui.ctx(), &s);
         }
@@ -1097,6 +1373,10 @@ struct Opts {
     watch: bool,
     report: bool,
     tree: bool,
+    ranks: bool,
+    by: String,
+    dye: bool,
+    replay: Option<String>,
     join: Option<String>,
     room: String,
     seed: u64,
@@ -1118,7 +1398,7 @@ fn fonts(ctx: &egui::Context) {
 }
 
 fn main() -> eframe::Result {
-    let mut o = Opts { who: None, watch: false, report: false, tree: false, join: None, room: String::new(), seed: project571_rs::engine::random_u64() % 1_000_000, speed: 5, at: String::new(), zoom: 0.0, shot: None, map: "data/zhejiang.map".into() };
+    let mut o = Opts { who: None, watch: false, report: false, tree: false, ranks: false, by: String::new(), dye: false, replay: None, join: None, room: String::new(), seed: project571_rs::engine::random_u64() % 1_000_000, speed: 5, at: String::new(), zoom: 0.0, shot: None, map: "data/zhejiang.map".into() };
     let a: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < a.len() {
@@ -1139,6 +1419,14 @@ fn main() -> eframe::Result {
                 i += 1;
                 continue;
             }
+            "--dye" => {
+                o.dye = true;
+                i += 1;
+                continue;
+            }
+            // --ranks 势力 / 军阀 / 流派
+            "--ranks" => (o.ranks, o.by) = (true, v),
+            "--replay" => o.replay = Some(v),
             "--watch" => {
                 o.watch = true;
                 i += 1;

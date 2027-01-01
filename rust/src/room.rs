@@ -2,19 +2,21 @@
 //! 两种情况窗口拿到的都是一个 [`Mail`]：往里放 [`Cmd`]，从里取 [`Shot`]。看不见的敌军不会放进画面，联机时也就不会发出去。
 use crate::engine::*;
 use crate::grand::{enlist, unit_battalion, unit_company, Grand, Staff, FLAG_TICKS, MILITIA};
+use crate::chronicle::Chronicle;
 use crate::nation::Nation;
 use crate::terrain::Terrain;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const PORT: u16 = 5712;
 /// 对不上就不让进：两边程序版本不同，画面会解不开。
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 /// 每张照片带最近多少条战报；窗口自己把它们攒成全程记录。
 const NEWS: usize = 60;
 const MAX_ROOMS: usize = 8;
@@ -81,6 +83,9 @@ pub struct Tally {
     pub refilled: [f32; 2],
     /// 补给花掉的工业。
     pub fed: f32,
+    /// 金库里的工业、每天留下的税。
+    pub chest: f32,
+    pub income: f32,
     /// [直辖, 下属, 保安团] 的（连数，人数）。
     pub force: [(u32, f32); 3],
 }
@@ -102,6 +107,8 @@ pub struct LordView {
     pub tally: Option<Tally>,
     /// 被谁打垮的（在野时有用）。
     pub beaten: Option<u8>,
+    /// 用的是哪一派 AI。
+    pub ai: String,
     /// None = AI 管着；Some = 有玩家，在不在线。
     pub player: Option<bool>,
 }
@@ -144,6 +151,9 @@ pub struct Shot {
     pub playing: bool,
     /// 每秒几回合。
     pub speed: u32,
+    /// 放复盘时：从第几回合到第几回合。
+    #[serde(default)]
+    pub span: Option<(i32, i32)>,
 }
 
 /// 玩家在窗口里下的命令，交给房间执行。
@@ -236,7 +246,7 @@ pub(crate) fn photograph(g: &mut Grand, lord: Option<u8>, staff: Option<&Staff>,
             contested: x.contested,
         }
     }).collect();
-    let (share, force) = (g.shares(), g.forces());
+    let (share, force, income) = (g.shares(), g.forces(), g.daily());
     s.lords = g.lords.iter().enumerate().map(|(k, l)| {
         let (id, head) = (k as u8, g.head(k as u8));
         LordView {
@@ -247,8 +257,9 @@ pub(crate) fn photograph(g: &mut Grand, lord: Option<u8>, staff: Option<&Staff>,
             towns: g.sites.iter().filter(|x| x.owner.0 == id).count() as u16,
             share: share[k] as f32,
             holds: g.holds(id) as u8,
-            tally: mine(head).then(|| Tally { bats: g.battalions(id) as u16, raised: l.raised, lost: l.lost, spent: l.spent.map(|v| v as f32), refilled: l.refilled.map(|v| v as f32), fed: l.fed as f32, force: force[k].map(|x| (x.0, x.1 as f32)) }),
+            tally: mine(head).then(|| Tally { bats: g.battalions(id) as u16, raised: l.raised, lost: l.lost, spent: l.spent.map(|v| v as f32), refilled: l.refilled.map(|v| v as f32), fed: l.fed as f32, chest: l.industry as f32, income: income[k][0] as f32, force: force[k].map(|x| (x.0, x.1 as f32)) }),
             beaten: l.beaten,
+            ai: g.ai.get(k).map_or(String::new(), |a| crate::brains::title(a).into()),
             player: None,
         }
     }).collect();
@@ -287,6 +298,9 @@ struct Room {
     /// 只看不下令的观众。
     watcher: Option<Arc<Mail>>,
     notes: HashMap<u8, String>,
+    /// 复盘存到哪（None = 不存）；开始走了才建文件夹。
+    save: Option<PathBuf>,
+    record: Option<Chronicle>,
     playing: bool,
     speed: u32,
 }
@@ -296,7 +310,7 @@ impl Room {
         let mut g = Grand::new(map, seed);
         let mut staff = Vec::new();
         enlist(&mut staff, &mut g);
-        let mut r = Room { g, staff, seats, here: BTreeMap::new(), handed: HashMap::new(), watcher, notes: HashMap::new(), playing, speed };
+        let mut r = Room { g, staff, seats, here: BTreeMap::new(), handed: HashMap::new(), watcher, notes: HashMap::new(), save: None, record: None, playing, speed };
         r.roll_call();
         r.publish(0.0);
         r
@@ -359,6 +373,7 @@ impl Room {
                 self.playing = v;
                 return self.say(format!("{name}{}", if v { "继续" } else { "暂停了" }));
             }
+            Cmd::Seek(_) => return,
             Cmd::Speed(v) => {
                 self.speed = v.clamp(1, 60);
                 return self.say(format!("{name}把速度调到每秒 {} 回合", self.speed));
@@ -395,11 +410,36 @@ impl Room {
                 s.command(&mut self.g);
             }
             self.g.advance();
+            self.write_down();
         }
         if run || changed {
             self.publish(t.elapsed().as_secs_f32() * 1e3);
         }
         run
+    }
+
+    /// 记复盘。存不了就说一声，不耽误打仗。
+    fn write_down(&mut self) {
+        if let Some(dir) = self.save.take() {
+            let seed = self.g.seed();
+            match Chronicle::new(&dir, &mut self.g, seed) {
+                Ok(c) => self.record = Some(c),
+                Err(e) => self.say(format!("复盘存不了：{e}")),
+            }
+        }
+        let Some(c) = &mut self.record else {
+            self.staff.iter_mut().for_each(|s| s.log.clear());
+            return;
+        };
+        let over = self.g.world.winner.is_some();
+        let mut r = c.step(&mut self.g, &mut self.staff);
+        if r.is_ok() && (over || self.g.world.tick % crate::grand::DAY as i32 == 0) {
+            r = c.report(&self.g);
+        }
+        if let Err(e) = r {
+            self.record = None;
+            self.say(format!("复盘存到一半出错，后面的不存了：{e}"));
+        }
     }
 
     /// 一直跑到没人要：单机是窗口关了，联机是所有人离开超过 `EMPTY_FOR`。
@@ -412,6 +452,9 @@ impl Room {
                 // 只剩房间自己的引用 = 窗口不看了
                 let gone = self.watcher.as_ref().is_none_or(|m| Arc::strong_count(m) == 1) && self.seats.lock().unwrap().values().all(|m| Arc::strong_count(m) == 1);
                 if gone {
+                    if let Some(c) = &mut self.record {
+                        let _ = c.report(&self.g);
+                    }
                     return;
                 }
             } else if self.here.values().any(|&on| on) {
@@ -426,14 +469,70 @@ impl Room {
 }
 
 /// 单机：房间开在本程序里，`me` 由人指挥（None = 全是 AI，只看）。`playing` = 一开始就走。
-pub fn solo(map: &Nation, me: Option<u8>, seed: u64, speed: u32, playing: bool) -> Arc<Mail> {
+pub fn solo(map: &Nation, me: Option<u8>, seed: u64, speed: u32, playing: bool, save: Option<PathBuf>) -> Arc<Mail> {
     let mail = Arc::new(Mail { online: AtomicBool::new(true), ..Default::default() });
     let seats = Seats::default();
     if let Some(k) = me {
         seats.lock().unwrap().insert(k, mail.clone());
     }
-    let room = Room::new(map, seed, seats, me.is_none().then(|| mail.clone()), speed, playing);
+    let mut room = Room::new(map, seed, seats, me.is_none().then(|| mail.clone()), speed, playing);
+    room.save = save;
     std::thread::spawn(move || room.run(true));
+    mail
+}
+
+/// 放复盘：只认播放、暂停、调速、跳转。`shots` 按回合排好，至少一张。
+pub fn replay(mut shots: Vec<Shot>, speed: u32, playing: bool) -> Arc<Mail> {
+    let mail = Arc::new(Mail { online: AtomicBool::new(true), ..Default::default() });
+    let span = (shots[0].tick, shots[shots.len() - 1].tick);
+    shots.iter_mut().for_each(|s| s.span = Some(span));
+    let m = mail.clone();
+    let show = move |shots: &[Shot], from: usize, i: usize, playing: bool, speed: u32| {
+        let mut s = shots[i].clone();
+        (s.playing, s.speed) = (playing, speed);
+        // 跳过去的几张里的消息也补上
+        for x in shots[from.min(i)..i].iter().rev().take(200) {
+            for n in &x.news {
+                if !s.news.contains(n) {
+                    s.news.push(n.clone());
+                }
+            }
+        }
+        m.put(s);
+    };
+    show(&shots, 0, 0, playing, speed);
+    let m = mail.clone();
+    std::thread::spawn(move || {
+        let (mut at, mut now, mut playing, mut speed, mut last) = (span.0 as f64, 0, playing, speed, Instant::now());
+        while Arc::strong_count(&m) > 2 {
+            let cmds = std::mem::take(&mut *m.cmds.lock().unwrap());
+            let changed = !cmds.is_empty();
+            for c in cmds {
+                match c {
+                    Cmd::Play(v) => {
+                        playing = v;
+                        if v && at >= span.1 as f64 {
+                            at = span.0 as f64;
+                        }
+                    }
+                    Cmd::Speed(v) => speed = v.clamp(1, 20_000),
+                    Cmd::Seek(t) => at = t.clamp(span.0, span.1) as f64,
+                    _ => {}
+                }
+            }
+            if playing {
+                at = (at + last.elapsed().as_secs_f64() * speed as f64).min(span.1 as f64);
+                playing = at < span.1 as f64;
+            }
+            last = Instant::now();
+            let i = shots.partition_point(|s| s.tick as f64 <= at).saturating_sub(1);
+            if changed || i != now || !playing && m.shot.lock().unwrap().playing {
+                show(&shots, now, i, playing, speed);
+                now = i;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    });
     mail
 }
 

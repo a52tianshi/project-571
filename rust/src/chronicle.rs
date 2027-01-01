@@ -58,7 +58,7 @@ fn day(tick: i32) -> f64 {
 }
 
 impl Chronicle {
-    pub fn new(dir: &Path, g: &Grand, seed: u64) -> io::Result<Chronicle> {
+    pub fn new(dir: &Path, g: &mut Grand, seed: u64) -> io::Result<Chronicle> {
         std::fs::create_dir_all(dir)?;
         let mut frames = BufWriter::new(File::create(dir.join("回放.p571w"))?);
         frames.write_all(MAGIC)?;
@@ -70,7 +70,7 @@ impl Chronicle {
             dir: dir.into(),
             seed,
             frames,
-            held: Vec::new(),
+            held: vec![photograph(g, None, None, "", 0.0)],
             decisions: BufWriter::new(File::create(dir.join("决策.jsonl"))?),
             days: "天,编号,势力,AI,县,资源占比,军阀数,嫡系营,嫡系人数,保安团人数,首领金库,首领日收入,累计征兵营,累计损失连\n".into(),
             sieges: Vec::new(),
@@ -175,20 +175,28 @@ impl Chronicle {
         std::fs::write(self.dir.join("每日.csv"), &self.days)
     }
 
-    /// 收尾：写攻城表和总结。返回文件夹。
-    pub fn finish(&mut self, g: &Grand) -> io::Result<PathBuf> {
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// 打过的和正在打的攻城，按开始的先后。
+    fn all_sieges(&self) -> Vec<&Siege> {
+        let mut v: Vec<&Siege> = self.sieges.iter().chain(self.open.values()).collect();
+        v.sort_by_key(|s| (s.from, s.town));
+        v
+    }
+
+    /// 写攻城表和总结；打到一半也能写。
+    pub fn report(&mut self, g: &Grand) -> io::Result<()> {
         self.flush()?;
-        self.sieges.extend(std::mem::take(&mut self.open).into_values());
-        self.sieges.sort_by_key(|s| (s.from, s.town));
         let (who, ai) = (|k: u8| g.lords[k as usize].name.as_str(), |k: u8| g.ai[k as usize]);
         let mut t = String::from("开始天,历时小时,县,守方,守方AI,守方最多连,攻方,攻方AI,攻方最多连,结果,得手的,得手的AI\n");
-        for s in &self.sieges {
+        for s in self.all_sieges() {
             let end = match s.fell { Some(k) if k == s.foe => "攻下", Some(_) => "被第三家拿下", None => "没打下" };
             let _ = writeln!(t, "{:.2},{:.0},{},{},{},{},{},{},{},{end},{},{}", day(s.from), (s.last - s.from) as f64 / 16.0, g.sites[s.town].name, who(s.owner), ai(s.owner), s.guard, who(s.foe), ai(s.foe), s.most, s.fell.map_or("", who), s.fell.map_or("", ai));
         }
         std::fs::write(self.dir.join("攻城.csv"), t)?;
-        std::fs::write(self.dir.join("总结.md"), self.summary(g))?;
-        Ok(self.dir.clone())
+        std::fs::write(self.dir.join("总结.md"), self.summary(g))
     }
 
     /// 各派 AI 现在占多少资源。
@@ -204,7 +212,7 @@ impl Chronicle {
     }
 
     fn summary(&self, g: &Grand) -> String {
-        let (share, force) = (g.shares(), g.forces());
+        let (share, force, sieges) = (g.shares(), g.forces(), self.all_sieges());
         let mut top: Vec<usize> = (0..share.len()).filter(|&k| share[k] > 0.0).collect();
         top.sort_by(|&a, &b| share[b].total_cmp(&share[a]).then(a.cmp(&b)));
         let mut t = format!("# 浙江战争复盘（种子 {}）\n\n打了 {:.1} 天。{}\n\n控制全图 75% 的资源才算赢。编号、命令的含义见 `rust/src/brains/mod.rs`。\n\n## 各派 AI\n\n", self.seed, g.world.tick as f64 / DAY, if g.world.win_reason.is_empty() { "到时间了，没有分出胜负。" } else { &g.world.win_reason });
@@ -214,7 +222,7 @@ impl Chronicle {
         rank.sort_by(|a, b| b.1.total_cmp(a.1));
         for (a, v) in rank {
             let mine = |k: usize| g.ai[k] == *a;
-            let tries: Vec<&Siege> = self.sieges.iter().filter(|s| mine(s.foe as usize)).collect();
+            let tries: Vec<&Siege> = sieges.iter().copied().filter(|s| mine(s.foe as usize)).collect();
             let [w, l] = self.won.get(a).copied().unwrap_or_default();
             let (raised, lost) = (0..g.lords.len()).filter(|&k| mine(k)).fold((0, 0), |x, k| (x.0 + g.lords[k].raised, x.1 + g.lords[k].lost));
             let _ = writeln!(t, "| {} | {a} | {} | {} | {:.1}% | {w} | {l} | {} | {} | {raised} | {lost} | {} | {} |", brains::title(a), self.began.get(a).unwrap_or(&0), top.iter().filter(|&&k| mine(k)).count(), v * 100.0, tries.len(), tries.iter().filter(|s| s.fell == Some(s.foe)).count(), self.orders.get(a).unwrap_or(&0), self.refused.get(a).map_or(0, |m| m.values().sum::<usize>()));
@@ -239,7 +247,7 @@ impl Chronicle {
         for a in all.keys() {
             let _ = write!(t, "| {} |", brains::title(a));
             for (lo, hi) in [(0.0, 1.0), (1.0, 2.0), (2.0, f64::MAX)] {
-                let v: Vec<&Siege> = self.sieges.iter().filter(|s| g.ai[s.foe as usize] == *a && (lo..hi).contains(&(s.most as f64 / s.guard.max(1) as f64))).collect();
+                let v: Vec<&Siege> = sieges.iter().copied().filter(|s| g.ai[s.foe as usize] == *a && (lo..hi).contains(&(s.most as f64 / s.guard.max(1) as f64))).collect();
                 let _ = write!(t, " {} 次攻下 {} |", v.len(), v.iter().filter(|s| s.fell == Some(s.foe)).count());
             }
             t += "\n";
@@ -251,7 +259,7 @@ impl Chronicle {
             let _ = writeln!(t, "- {}：{}", brains::title(a), v.iter().take(5).map(|(e, n)| format!("{e} {n} 次")).collect::<Vec<_>>().join("；"));
         }
         t += "\n## 大事记（易手的县）\n\n";
-        let mut fell: Vec<&Siege> = self.sieges.iter().filter(|s| s.fell.is_some()).collect();
+        let mut fell: Vec<&Siege> = sieges.iter().copied().filter(|s| s.fell.is_some()).collect();
         fell.sort_by_key(|s| s.last);
         for s in fell {
             let k = s.fell.unwrap();
@@ -355,7 +363,7 @@ pub fn play(map: &crate::nation::Nation, seed: u64, days: f64, lineup: &[&'stati
     g.lineup = lineup.to_vec();
     let mut staff = Vec::new();
     enlist(&mut staff, &mut g);
-    let mut c = dir.map(|d| Chronicle::new(d, &g, seed)).transpose()?;
+    let mut c = dir.map(|d| Chronicle::new(d, &mut g, seed)).transpose()?;
     while g.world.winner.is_none() && (g.world.tick as f64) < days * DAY {
         enlist(&mut staff, &mut g);
         for s in &mut staff {
@@ -371,7 +379,7 @@ pub fn play(map: &crate::nation::Nation, seed: u64, days: f64, lineup: &[&'stati
         }
     }
     if let Some(c) = &mut c {
-        c.finish(&g)?;
+        c.report(&g)?;
     }
     Ok(g)
 }
