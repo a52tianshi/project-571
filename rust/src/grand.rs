@@ -66,7 +66,7 @@ pub const FLAG_TICKS: i32 = FLAG_HOURS * 3600 / SECONDS_PER_TICK;
 pub const MAX_SITES: usize = 4;
 pub const MAX_SUBS: usize = 4;
 pub const CORPS_SIZE: usize = 4;
-/// 一个军阀起码能有几个嫡系营；首领每有一个下属 100% 上缴的县多一个，最多几个。见 [`Grand::quota`]。
+/// 一个军阀起码能有几个嫡系营；手下每有一个 100% 上缴的县多一个，最多几个。见 [`Grand::quota`]。
 pub const BASE_BATS: usize = 16;
 pub const MOST_BATS: usize = 128;
 /// 全局最多多少个军阀（引擎的编号上限）。
@@ -857,10 +857,10 @@ impl Grand {
         out
     }
 
-    /// `k` 最多能有几个嫡系营。县税全归首领，所以 100% 上缴的县只算给首领。
+    /// `k` 最多能有几个嫡系营：看他手下（隔几层都算，不算他自己收的）有几个 100% 上缴的县。
     /// 后来县丢了、减税了，多出来的营留着，只是不能再征。
     pub fn quota(&self, k: u16) -> usize {
-        let paid = |i: &usize| { let s = &self.sites[*i]; s.owner.0 == k && s.law == FULL && self.taxed(*i).is_some_and(|x| x != k) };
+        let paid = |i: &usize| self.sites[*i].law == FULL && self.taxed(*i).is_some_and(|x| self.under(x, k));
         (BASE_BATS + (0..self.sites.len()).filter(paid).count()).min(MOST_BATS)
     }
 

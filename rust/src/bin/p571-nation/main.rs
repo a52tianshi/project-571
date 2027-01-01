@@ -1216,7 +1216,7 @@ impl App {
         egui::Window::new("军阀").open(&mut open).default_pos(Pos2::new(12.0, 480.0)).default_size(Vec2::new(580.0, 380.0)).show(ctx, |ui| {
             let n = s.lords.iter().filter(|l| l.head == head && !l.out).count();
             ui.strong(format!("{}一家：{n} 个军阀，控制 {} 县，占 {:.0}% 资源，其中直辖 {:.0}%", self.name(head), s.lords[head as usize].towns, s.lords[head as usize].share * 100.0, s.lords[head as usize].direct * 100.0));
-            ui.weak(format!("每人最多直接收 {MAX_SITES} 个县的税、带 {MAX_SUBS} 个下属军阀、{BASE_BATS} 个嫡系营；首领每有一个下属 100% 上缴的县多一个营，最多 {MOST_BATS} 个。点县名跳过去。"));
+            ui.weak(format!("每人最多直接收 {MAX_SITES} 个县的税、带 {MAX_SUBS} 个下属军阀、{BASE_BATS} 个嫡系营；手下每有一个 100% 上缴的县多一个营，最多 {MOST_BATS} 个。点县名跳过去。"));
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 let mut todo = vec![(head, 0)];
                 while let Some((k, deep)) = todo.pop() {

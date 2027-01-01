@@ -683,7 +683,7 @@ fn ids_go_past_three_digits() {
     }
 }
 
-/// 首领每有一个下属 100% 上缴的县，嫡系上限多一个营；自己收的、没交满的、下属自己都不算
+/// 手下每有一个 100% 上缴的县，嫡系上限多一个营，中间层也一样；自己收的、没交满的不算
 #[test]
 fn paid_up_counties_raise_the_battalion_cap() {
     let mut g = game();
@@ -698,6 +698,10 @@ fn paid_up_counties_raise_the_battalion_cap() {
     }
     g.sites[j].law = FULL;
     assert_eq!((g.quota(top), g.quota(more[0] as u16)), (BASE_BATS + 3, BASE_BATS));
+    // 中间层：手下的手下也算，上级的上限不变
+    g.lords[more[2]].up = Some(more[1] as u16);
+    g.lords[more[1]].up = Some(more[0] as u16);
+    assert_eq!([top, more[0] as u16, more[1] as u16, more[2] as u16].map(|k| g.quota(k)), [3, 2, 1, 0].map(|n| BASE_BATS + n));
     (g.lords[j].industry, g.sites[j].pool) = (1e9, 1e9);
     for n in 0..BASE_BATS + 3 {
         let c = (0..g.lords[j].corps.len() as u16).find(|&c| g.corps_load(top, c) < CORPS_SIZE);
