@@ -166,7 +166,7 @@ impl Grand {
         let mut towns = 0;
         for i in 0..self.sites.len() {
             if self.taxed(i).is_some() && self.sites[i].owner == old {
-                (self.sites[i].law, self.sites[i].law_at) = (TOKEN, Some(tick));
+                (self.sites[i].law, self.sites[i].deal, self.sites[i].law_at) = (TOKEN, TOKEN, Some(tick));
             }
             let s = &mut self.sites[i];
             if s.owner == old {

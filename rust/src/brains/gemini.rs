@@ -215,7 +215,7 @@ impl Gemini {
                 Cmd::Deploy(i, _) if why.contains("有敌军") && *i < n => {
                     self.intel[*i].hidden_threat_until = v.day + 0.25;
                 }
-                Cmd::Appoint(_, _, Some(who)) => {
+                Cmd::Appoint(_, _, Some(who), _) => {
                     self.rejected_lords.insert(*who);
                 }
                 _ => {}
@@ -482,13 +482,14 @@ impl Gemini {
         };
 
         let pick_appoint_who = || -> Option<Option<u8>> {
-            if v.lords.len() < MAX_LORDS {
+            if v.can_promote {
                 Some(None)
             } else {
                 (0..v.lords.len() as u8)
                     .find(|&k| {
                         v.lords[k as usize].out
                             && !v.lords[k as usize].human
+                            && !v.lords[k as usize].sulky
                             && !self.rejected_lords.contains(&k)
                     })
                     .map(Some)
@@ -497,7 +498,7 @@ impl Gemini {
 
         if v.is_head() && v.can_reassign {
             if me_info.holds < MAX_SITES {
-                out.push(Cmd::Reassign(best_idle, v.me));
+                out.push(Cmd::Reassign(best_idle, v.me, FULL));
                 return (out, given_bat);
             }
             if me_info.subs < MAX_SUBS && v.bats.len() >= 4 && !my_towns.is_empty() {
@@ -507,7 +508,7 @@ impl Gemini {
                     .unwrap();
                 if v.towns[best_idle].ind > v.towns[poorest].ind * 1.60 {
                     if let (Some(bat_id), Some(who)) = (pick_appoint_bat(poorest), pick_appoint_who()) {
-                        out.push(Cmd::Appoint(poorest, bat_id, who));
+                        out.push(Cmd::Appoint(poorest, bat_id, who, FULL));
                         given_bat = Some(bat_id);
                         return (out, given_bat);
                     }
@@ -528,7 +529,7 @@ impl Gemini {
                 .filter(|&k| v.lords[k as usize].holds < MAX_SITES)
                 .min_by_key(|&k| (far(k), v.lords[k as usize].holds, k))
             {
-                out.push(Cmd::Reassign(best_idle, k));
+                out.push(Cmd::Reassign(best_idle, k, FULL));
                 return (out, given_bat);
             }
         }
@@ -548,7 +549,7 @@ impl Gemini {
                 .min_by(|&&a, &&b| v.towns[a].ind.total_cmp(&v.towns[b].ind).then(a.cmp(&b)))
                 .unwrap();
             if let (Some(bat_id), Some(who)) = (pick_appoint_bat(poorest), pick_appoint_who()) {
-                out.push(Cmd::Appoint(poorest, bat_id, who));
+                out.push(Cmd::Appoint(poorest, bat_id, who, FULL));
                 given_bat = Some(bat_id);
             }
         }

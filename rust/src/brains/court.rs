@@ -114,6 +114,10 @@ impl View<'_> {
             if n > 0.0 && need > 0.5 * n * LARDER && left >= need {
                 left -= need;
                 out.push(Cmd::Give(k as u8, need));
+            } else if self.rate(k as u8) >= 50.0 && l.chest.unwrap_or(0.0) < COST_IND + n * LARDER && left >= 3.0 * COST_IND {
+                // 税都交上来了，他要添兵也得中央出钱
+                left -= COST_IND;
+                out.push(Cmd::Give(k as u8, COST_IND));
             }
         }
         out

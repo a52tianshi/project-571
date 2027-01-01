@@ -334,8 +334,8 @@ fn tax_waits_in_the_county_until_someone_can_collect_it() {
     assert!(g.sites[i].tax > ind && g.lords[i].industry == 0.0, "税存在县里：{}", g.sites[i].tax);
     assert!((g.lords[j].got - g.sites[j].ind).abs() < 1e-6);
     // 只有首领能改派，一天一个
-    assert!(g.reassign(old, i, me).is_err());
-    g.reassign(me, i, me).unwrap();
+    assert!(g.reassign(old, i, me, FULL).is_err());
+    g.reassign(me, i, me, FULL).unwrap();
     assert!(!g.can_reassign(me));
     let (held, had) = (g.sites[i].tax, g.lords[j].industry);
     midnight(&mut g);
@@ -360,15 +360,18 @@ fn taxes_climb_the_ladder_by_county_law() {
     }
     (g.lords[j].industry, g.sites[j].pool) = (1e6, 1e6);
     let (a, b) = (g.deploy(top, j, Some(0)).unwrap(), g.deploy(top, j, Some(0)).unwrap());
-    assert!(g.appoint(top, i, 777, None).is_err(), "要有自己的营");
-    let mid = g.appoint(top, i, a, None).unwrap();
+    assert!(g.appoint(top, i, 777, None, LAW).is_err(), "要有自己的营");
+    let mid = g.appoint(top, i, a, None, LAW).unwrap();
     assert!(mid >= 80 && g.lords[mid as usize].up == Some(top) && g.taxed(i) == Some(mid) && g.bats[&a].lord == mid);
     // 再下一层：把苍南和一个营给中间层，由他提拔
     (g.sites[k].lord, g.bats.get_mut(&b).unwrap().lord) = (mid, mid);
-    let low = g.appoint(mid, k, b, None).unwrap();
+    let low = g.appoint(mid, k, b, None, LAW).unwrap();
     assert_eq!((g.head(low), g.holds(mid), g.subs(top)), (Faction(top), 1, 1));
     // 越级不行，自己也不行
     assert!(g.set_law(top, k, 50).is_err() && g.set_law(low, k, 10).is_err() && g.set_law(top, j, 50).is_err() && g.set_law(mid, k, 0).is_err() && g.set_law(mid, k, 101).is_err());
+    // 派人时刚定过税率，10 天后才能加
+    assert!(g.set_law(mid, k, 31).unwrap_err().contains("10 天"));
+    g.sites[k].law_at = None;
     // 10 天只能加 1 个点；减税随时可以
     assert!(g.set_law(mid, k, 32).unwrap_err().contains("1 个点"));
     g.set_law(mid, k, 31).unwrap();
@@ -406,7 +409,7 @@ fn every_level_has_a_cap() {
     for &x in &more[1..] {
         g.sites[x].lord = top;
     }
-    assert!(g.reassign(top, more[0], top).unwrap_err().contains("4 个县"));
+    assert!(g.reassign(top, more[0], top, FULL).unwrap_err().contains("4 个县"));
     (g.lords[j].industry, g.sites[j].pool) = (1e9, 1e9);
     for n in 0..MAX_CORPS * CORPS_SIZE {
         let c = (n / CORPS_SIZE) as u8;
@@ -422,10 +425,10 @@ fn every_level_has_a_cap() {
     let bats: Vec<u16> = g.bats.keys().copied().collect();
     for n in 0..MAX_SUBS {
         let x = (0..80).find(|&x| g.taxed(x) == Some(top)).unwrap();
-        g.appoint(top, x, bats[n], None).unwrap();
+        g.appoint(top, x, bats[n], None, LAW).unwrap();
     }
     g.sites[more[0]].lord = top;
-    assert!(g.appoint(top, more[0], bats[9], None).unwrap_err().contains("4 个"));
+    assert!(g.appoint(top, more[0], bats[9], None, LAW).unwrap_err().contains("4 个"));
 }
 
 /// 没兵没县就下野；打垮他的那家请不动他，别家可以；首领垮了，下属各自独立，同格的分开
@@ -444,10 +447,10 @@ fn beaten_lords_leave_office_and_their_men_split_up() {
         (g.lords[k as usize].industry, g.sites[k as usize].pool) = (1e6, 1e6);
     }
     let b = g.deploy(foe, j, Some(0)).unwrap();
-    assert!(g.appoint(foe, j, b, Some(old)).unwrap_err().contains("不肯"));
-    assert!(g.appoint(foe, j, b, Some(other)).unwrap_err().contains("没有在野"));
+    assert!(g.appoint(foe, j, b, Some(old), LAW).unwrap_err().contains("不肯"));
+    assert!(g.appoint(foe, j, b, Some(other), LAW).unwrap_err().contains("没有在野"));
     let b = g.deploy(other, far, Some(0)).unwrap();
-    assert_eq!(g.appoint(other, far, b, Some(old)).unwrap(), old);
+    assert_eq!(g.appoint(other, far, b, Some(old), LAW).unwrap(), old);
     assert!(!g.lords[i].out && g.head(old) == Faction(other));
 
     // 首领丢光了地和兵，两个下属的兵叠在一格：各自独立、分到两格
@@ -595,7 +598,7 @@ fn titles_follow_the_battalions_he_has_led() {
     // 平阳归了他：拨一个营过去，上级的官职仍算上下属的营
     (g.sites[j].owner, g.sites[j].lord) = (Faction(me), me);
     let b = *g.bats.keys().next().unwrap();
-    let sub = g.appoint(me, j, b, None).unwrap() as usize;
+    let sub = g.appoint(me, j, b, None, LAW).unwrap() as usize;
     assert!(g.lords[sub].name.starts_with("平阳团长") && g.lords[i].name.contains("旅长"));
     // 兵力分三笔：直辖 4 营、下属 1 营、两个县的保安团；下属那边只算他自己的
     let f = g.forces();

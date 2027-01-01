@@ -17,6 +17,9 @@ pub const OATH_DAYS: i32 = 2;
 pub const STAY: f64 = 50.0;
 /// 兵强马壮就不服管：手下（连同他的手下）的兵和上级一样多，每天添这么多怨气，按比例，最多也就这么多。
 pub const PRIDE: f64 = 2.0;
+/// 一个营一天大约要花多少工业的补给；零点结税后金库不够这个数就是欠饷，每天添这么多怨气。
+pub const UPKEEP: f64 = 300.0;
+pub const UNPAID: f64 = 4.0;
 /// 谈成归顺时的怨气。
 pub const JOIN_GRUDGE: f64 = 10.0;
 /// 拨一个营的工业消多少怨气，一天最多消多少。
@@ -107,8 +110,13 @@ impl Grand {
             let plea = l.plea;
             let own: Vec<usize> = (0..self.sites.len()).filter(|&i| self.taxed(i) == Some(k)).collect();
             if !own.is_empty() {
-                let rate = own.iter().map(|&i| self.sites[i].law as f64).sum::<f64>() / own.len() as f64;
-                self.sour(k, tax_grudge(rate), "税重");
+                // 派他来时就讲好的税率不算重
+                let x = own.iter().map(|&i| (tax_grudge(self.sites[i].law as f64) - tax_grudge(self.sites[i].deal as f64)).max(0.0)).sum::<f64>() / own.len() as f64;
+                self.sour(k, x, "税重");
+            }
+            // 结完税金库里还不够养一天兵
+            if self.lords[k as usize].industry < UPKEEP * self.battalions(k) as f64 {
+                self.sour(k, UNPAID, "欠饷");
             }
             let might = |k: u8| troops.iter().filter(|t| self.serves(t.0, k)).count() as f64;
             let boss = troops.iter().filter(|t| t.0 == up).count() as f64;
@@ -211,8 +219,11 @@ impl Grand {
         if l.plea.is_some() {
             return Err("已经请求过了，等他回音".into());
         }
+        if l.pleaded.is_some_and(|t| self.world.tick - t < LAW_DAYS * DAY as i32) {
+            return Err(format!("{LAW_DAYS} 天里只能请求一次"));
+        }
         let (what, at) = (format!("请{}减税", self.lords[up as usize].name), self.sites[l.home].at);
-        self.lords[k as usize].plea = Some(self.world.tick);
+        (self.lords[k as usize].plea, self.lords[k as usize].pleaded) = (Some(self.world.tick), Some(self.world.tick));
         self.told(k, what, at);
         Ok(())
     }
@@ -294,7 +305,7 @@ impl Grand {
             // 换了上级的，税率从头谈起
             if self.lords[k as usize].up.is_some() {
                 for i in (0..self.sites.len()).filter(|&i| self.taxed(i) == Some(k)).collect::<Vec<_>>() {
-                    (self.sites[i].law, self.sites[i].law_at) = (TOKEN, Some(tick));
+                    (self.sites[i].law, self.sites[i].deal, self.sites[i].law_at) = (TOKEN, TOKEN, Some(tick));
                 }
             }
             let up = self.lords[k as usize].up;

@@ -155,6 +155,11 @@ pub struct Power {
     /// 对上级的怨气：自己、自己的直属下属、同一个上级的同僚才看得见。在请求减税。
     pub grudge: Option<f64>,
     pub plea: bool,
+    /// 今天已经被拨款消了多少怨气（一天最多 10）；是被我这边打垮的，不肯来。
+    pub eased: f64,
+    pub sulky: bool,
+    /// 还能不能请求减税。
+    pub may_plead: bool,
     /// 信用（0～100）；刚换过旗，还不能再换。
     pub trust: f64,
     pub settled: bool,
@@ -188,6 +193,8 @@ pub struct View<'a> {
     /// 谁在劝我归顺、送多少工业；我现在不能去劝的人（等答复，或刚回绝过）。
     pub offers: Vec<(u8, f64)>,
     pub closed: Vec<u8>,
+    /// 还有没有位子提拔新人；没有就只能起用在野的，见 [`View::recruit`]。
+    pub can_promote: bool,
     /// 我这边最近：3 天里吃了亏；10 天里资源少了一半；1～3 天前有人反了。
     pub shaken: bool,
     pub falling: bool,
@@ -272,6 +279,11 @@ impl View<'_> {
         Some(room.first().copied())
     }
 
+    /// 在野的人里谁肯来。
+    pub fn recruit(&self) -> Option<u8> {
+        (0..self.lords.len() as u8).find(|&k| self.lords[k as usize].out && !self.lords[k as usize].human && !self.lords[k as usize].sulky)
+    }
+
     /// 首领的例行公事：给收不到税的县派收税人，一家子管不过来就提拔新人。多数 AI 直接用它就行。
     pub fn govern(&self) -> Vec<Cmd> {
         let mut out = Vec::new();
@@ -287,7 +299,7 @@ impl View<'_> {
             let far = |k: u8| holds(k).iter().map(|&j| hex_distance(self.towns[j].at, self.towns[i].at)).min().unwrap_or(999);
             let to = if self.lords[self.me as usize].holds < MAX_SITES { Some(self.me) } else { family.iter().copied().filter(|&k| self.lords[k as usize].holds < MAX_SITES).min_by_key(|&k| (far(k), k)) };
             if let Some(k) = to {
-                out.push(Cmd::Reassign(i, k));
+                out.push(Cmd::Reassign(i, k, FULL));
                 return out;
             }
         }
@@ -297,8 +309,8 @@ impl View<'_> {
             // 拨出最穷的县，和离它最近的营
             let i = holds(self.me).into_iter().min_by(|&a, &b| self.towns[a].ind.total_cmp(&self.towns[b].ind).then(a.cmp(&b))).unwrap();
             let b = self.bats.iter().min_by_key(|b| (hex_distance(b.at, self.towns[i].at), b.id)).unwrap();
-            let who = if self.lords.len() < MAX_LORDS { None } else { (0..self.lords.len() as u8).find(|&k| self.lords[k as usize].out && !self.lords[k as usize].human) };
-            out.push(Cmd::Appoint(i, b.id, who));
+            let who = if self.can_promote { None } else { self.recruit() };
+            out.push(Cmd::Appoint(i, b.id, who, FULL));
         }
         out
     }
@@ -351,7 +363,7 @@ pub(crate) fn look<'a>(g: &mut Grand, me: u8, goals: &HashMap<u16, Axial>, duty:
         }).collect(),
         lords: (0..g.lords.len()).map(|k| {
             let (l, head) = (&g.lords[k], g.head(k as u8));
-            Power { head: head.0, up: l.up, out: l.out, towns: g.sites.iter().filter(|s| s.owner.0 as usize == k).count(), share: share[k], direct: direct[k], holds: 0, subs: 0, bats: (head == f).then(|| g.battalions(k as u8)), chest: (head == f).then_some(l.industry), job: l.task.as_ref().filter(|_| head == f).map(|t| t.job), grudge: (k as u8 == me || l.up == Some(me) || l.up.is_some() && l.up == g.lords[me as usize].up).then_some(l.grudge), plea: l.plea.is_some() && l.up == Some(me) || k as u8 == me && l.plea.is_some(), trust: l.trust, settled: g.loyal(k as u8) > 0, human: l.human }
+            Power { head: head.0, up: l.up, out: l.out, towns: g.sites.iter().filter(|s| s.owner.0 as usize == k).count(), share: share[k], direct: direct[k], holds: 0, subs: 0, bats: (head == f).then(|| g.battalions(k as u8)), chest: (head == f).then_some(l.industry), job: l.task.as_ref().filter(|_| head == f).map(|t| t.job), grudge: (k as u8 == me || l.up == Some(me) || l.up.is_some() && l.up == g.lords[me as usize].up).then_some(l.grudge), plea: l.plea.is_some() && l.up == Some(me) || k as u8 == me && l.plea.is_some(), eased: if l.up == Some(me) { l.eased } else { 0.0 }, sulky: l.beaten.is_some_and(|x| g.head(x) == f), may_plead: l.plea.is_none() && l.pleaded.is_none_or(|t| tick - t >= LAW_DAYS * DAY as i32), trust: l.trust, settled: g.loyal(k as u8) > 0, human: l.human }
         }).collect(),
         bats: Vec::new(),
         away: 0,
@@ -365,6 +377,7 @@ pub(crate) fn look<'a>(g: &mut Grand, me: u8, goals: &HashMap<u16, Axial>, duty:
         can_reassign: f.0 == me && g.can_reassign(me),
         offers: g.offers.iter().filter(|o| o.to == me).map(|o| (o.from, o.gift)).collect(),
         closed: (0..g.lords.len() as u8).filter(|&k| g.snubbed(me, k) > 0 || g.offers.iter().any(|o| o.from == me && o.to == k)).collect(),
+        can_promote: g.can_promote(),
         shaken: g.shaken(f.0),
         falling: g.falling(f.0),
         uprising: g.uprising(f.0),

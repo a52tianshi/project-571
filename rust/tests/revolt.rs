@@ -178,9 +178,52 @@ fn grudges_add_up() {
     assert_eq!(now(&g), was - 5.0);
     g.give(top, a, 10.0 * COST_IND).unwrap();
     assert_eq!(now(&g), was - 10.0, "一天最多消 10");
-    // 减税马上见效，加税一点点来
-    g.plead(a).unwrap();
+    // 10 天里只能求一次；减税马上见效，加税一点点来
+    assert!(g.plead(a).unwrap_err().contains("只能请求一次"));
     g.set_law(top, i, 30).unwrap();
     assert!((now(&g) - (was - 24.0)).abs() < 1e-9 && g.lords[i].plea.is_none());
     assert!(g.set_law(top, i, 31).is_err());
+}
+
+/// 128 个位子满了：新人顶替后来提拔、又早已下野的；有税籍的不动
+#[test]
+fn newcomers_take_over_empty_seats() {
+    let mut g = game();
+    let me = town(&g, "瑞安市") as u8;
+    while g.lords.len() < MAX_LORDS {
+        let mut l = Lord::default();
+        (l.person, l.out, l.beaten) = ("旧人".into(), true, Some(me));
+        g.lords.push(l);
+    }
+    g.sites[3].lord = 80;
+    assert_eq!(g.vacant(), Some(81));
+    let b = troop(&mut g, me, me as usize);
+    let k = g.appoint(me, me as usize, b, None, LAW).unwrap();
+    assert!(k == 81 && g.lords.len() == MAX_LORDS);
+    let l = &g.lords[81];
+    assert!(l.person != "旧人" && l.up == Some(me) && !l.out && l.beaten.is_none());
+}
+
+/// 派人时当场定税率：讲好 100% 的县算首领直辖，他不为税记仇，但中央不发军饷就记
+#[test]
+fn terms_are_set_when_a_county_is_handed_out() {
+    let mut g = game();
+    let (me, i, j) = (town(&g, "瑞安市") as u8, town(&g, "瑞安市"), town(&g, "平阳县"));
+    let b = troop(&mut g, me, i);
+    assert!(g.appoint(me, i, b, None, 0).is_err() && g.appoint(me, i, b, None, 101).is_err());
+    let k = g.appoint(me, i, b, None, FULL).unwrap();
+    assert!(g.sites[i].law == FULL && g.is_direct(i));
+    g.sites[j].owner = Faction(me);
+    g.regroup_now();
+    g.reassign(me, j, k, 40).unwrap();
+    assert!(g.sites[j].law == 40 && !g.is_direct(j));
+    g.lords[k as usize].industry = 1e5;
+    midnight(&mut g);
+    assert!(!g.lords[k as usize].why.contains_key("税重") && !g.lords[k as usize].why.contains_key("欠饷"));
+    g.lords[k as usize].industry = 0.0;
+    g.sites[j].tax = 0.0;
+    (g.sites[j].law, g.sites[j].deal) = (FULL, 40);
+    midnight(&mut g);
+    let why = &g.lords[k as usize].why;
+    assert!((why["税重"] - (8.0 - tax_grudge(40.0)) / 2.0).abs() < 1e-9 && why["欠饷"] == UNPAID);
 }

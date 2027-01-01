@@ -415,7 +415,7 @@ impl Brain for Steward {
             Self::deploy(v, &local, &mut out);
         }
         let appointed = out.iter().find_map(|cmd| match cmd {
-            Cmd::Appoint(_, b, _) => Some(*b),
+            Cmd::Appoint(_, b, _, _) => Some(*b),
             _ => None,
         });
         let mut free: Vec<_> = v.bats.iter().map(|b| Some(b.id) != appointed).collect();

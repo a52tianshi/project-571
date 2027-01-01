@@ -17,6 +17,16 @@ use std::time::{Duration, Instant};
 const GOLD: Color32 = Color32::from_rgb(255, 225, 80);
 
 /// 每个势力一个颜色：色相按黄金分割跳，编号挨着的也分得开。
+/// 派人时讲好的税率，各县共用一个；默认全归中央。
+fn terms(ui: &mut egui::Ui) -> u8 {
+    let id = ui.id().with("terms");
+    let mut r = ui.data(|d| d.get_temp::<u8>(id)).unwrap_or(FULL);
+    ui.label("讲好上缴");
+    ui.add(egui::DragValue::new(&mut r).range(1..=FULL).suffix("%")).on_hover_text("派人时定下的税率，他不会因此记仇。100% = 税全归你，算直辖，但他的军饷要你拨");
+    ui.data_mut(|d| d.insert_temp(id, r));
+    r
+}
+
 /// 怨气的颜色：平静、不满、要反。
 fn anger(x: f32) -> Color32 {
     if x >= 60.0 { Color32::from_rgb(255, 90, 80) } else if x >= 40.0 { Color32::from_rgb(255, 170, 80) } else { Color32::GRAY }
@@ -134,6 +144,9 @@ struct App {
     corps: Option<u8>,
     /// 势力图：每 LAND_STEP 格一个像素，存离得最近的县；归属变了就重新上色。
     near: Vec<u16>,
+    edges: HashMap<(i32, i32), Vec<Edge>>,
+    /// 正停在“全图”：窗口变大变小时跟着放满；一拖动、一缩放就作罢。
+    home: Option<(Vec2, f32)>,
     land: Option<(Vec<u8>, TextureHandle)>,
     shot: Option<(String, f32)>,
     began: Instant,
@@ -175,7 +188,7 @@ impl App {
                 std::process::exit(2)
             })
         });
-        let near = nearest(&map);
+        let (near, edges) = (counties(&map), edges(&map));
         let look = find(&o.at).or(who).map(|i| &map.extra.counties[i]);
         let at = look.map_or(Vec2::new(map.terrain.cols as f32 / 2.0, map.terrain.rows as f32 * ROW / 2.0), |c| Vec2::new(c.1 as f32, c.2 as f32 * ROW));
         let mut past = BTreeMap::new();
@@ -196,8 +209,9 @@ impl App {
             }
             None => room::solo(&map, None, o.seed, o.speed, o.watch, record.clone()),
         };
-        let zoom = if o.zoom > 0.0 { o.zoom } else { fit(&map.terrain) };
-        let mut app = App { zoom, map, mail, error: None, online: false, room: o.room, at, blocks: HashMap::new(), frame: 0, picked: None, me: None, names: Vec::new(), diary: Vec::new(), seen: HashSet::new(), report: o.report, tree: o.tree, ranks: o.ranks, by: match o.by.as_str() { "军阀" => By::Lord, "流派" => By::School, _ => By::Power }, most: 10, past, dye: o.dye, film: o.replay.is_some(), record, works: Vec::new(), saved: None, only_raise: false, choosing: o.replay.is_none() && !o.watch && who.is_none(), server: o.join.unwrap_or_default(), seed: o.seed, speed: o.speed, auto: false, chosen: HashSet::new(), boxing: None, site: None, corps: Some(0), near, land: None, shot: o.shot, began: Instant::now(), ms: 16.0 };
+        let zoom = if o.zoom > 0.0 { o.zoom } else { 1.0 };
+        let home = (o.zoom <= 0.0 && look.is_none()).then_some((at, zoom));
+        let mut app = App { home, edges, zoom, map, mail, error: None, online: false, room: o.room, at, blocks: HashMap::new(), frame: 0, picked: None, me: None, names: Vec::new(), diary: Vec::new(), seen: HashSet::new(), report: o.report, tree: o.tree, ranks: o.ranks, by: match o.by.as_str() { "军阀" => By::Lord, "流派" => By::School, _ => By::Power }, most: 10, past, dye: o.dye, film: o.replay.is_some(), record, works: Vec::new(), saved: None, only_raise: false, choosing: o.replay.is_none() && !o.watch && who.is_none(), server: o.join.unwrap_or_default(), seed: o.seed, speed: o.speed, auto: false, chosen: HashSet::new(), boxing: None, site: None, corps: Some(0), near, land: None, shot: o.shot, began: Instant::now(), ms: 16.0 };
         if let Some(k) = who {
             app.start(k);
         }
@@ -243,7 +257,7 @@ impl App {
         self.mail.send(c);
     }
 
-    /// 势力范围：每块陆地跟着离得最近的县走。
+    /// 势力范围：县城归谁，整个县（按行政区划）就是谁的颜色。
     fn territory(&mut self, ui: &egui::Ui, rect: Rect, s: &Shot) {
         let (dye, side) = (self.dye, self.side());
         // 按流派上色时，颜色号换成流派号（从 200 起，不和军阀撞）
@@ -263,6 +277,37 @@ impl App {
         let k = land_step(&self.map.terrain) as f32;
         let to = Rect::from_min_max(self.screen(rect, 0.0, 0.0), self.screen(rect, w as f32 * k, h as f32 * k));
         ui.painter().image(self.land.as_ref().unwrap().1.id(), to, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+    }
+
+    /// 边界三档：势力之间最粗，同一势力里各军阀之间细一些，同一个军阀的县界最淡。
+    fn borders(&self, ui: &egui::Ui, rect: Rect, s: &Shot) {
+        let half = rect.size() / 2.0 / self.zoom;
+        let (x0, x1) = ((self.at.x - half.x) as i32 / 64 - 1, (self.at.x + half.x) as i32 / 64 + 1);
+        let (y0, y1) = (((self.at.y - half.y) / ROW) as i32 / 64 - 1, ((self.at.y + half.y) / ROW) as i32 / 64 + 1);
+        let grow = self.zoom.sqrt().clamp(0.9, 2.2);
+        let kinds = [(0.7 * grow, Color32::from_black_alpha(70)), (1.5 * grow, Color32::from_rgba_unmultiplied(255, 250, 235, 190)), (3.0 * grow, Color32::from_rgb(28, 24, 22))];
+        let lord = |i: u16| s.towns.get(i as usize).map(|t| (t.owner, t.taxed.then_some(t.lord)));
+        let mut mesh = [Mesh::default(), Mesh::default(), Mesh::default()];
+        for (_, v) in (y0..=y1).flat_map(|y| (x0..=x1).map(move |x| (x, y))).filter_map(|k| self.edges.get_key_value(&k)) {
+            for &(c, r, k, a, b) in v {
+                let (Some(a), Some(b)) = (lord(a), lord(b)) else { continue };
+                let n = if a.0 != b.0 { 2 } else if a.1 != b.1 { 1 } else { 0 };
+                let (p, m, w) = (self.center(rect, c as i32, r as i32), &mut mesh[n], kinds[n].0 / 2.0);
+                let corner = |k: f32| p + Vec2::angled((k * 60.0 + 30.0).to_radians()) * 0.5774 * self.zoom;
+                let (u, v) = (corner(k as f32 - 1.0), corner(k as f32));
+                let along = (v - u).normalized() * w * 0.6;
+                let side = along.rot90().normalized() * w;
+                let i = m.vertices.len() as u32;
+                for q in [u - along - side, u - along + side, v + along + side, v + along - side] {
+                    m.colored_vertex(q, kinds[n].1);
+                }
+                m.add_triangle(i, i + 1, i + 2);
+                m.add_triangle(i, i + 2, i + 3);
+            }
+        }
+        for m in mesh {
+            ui.painter().add(m);
+        }
     }
 
     fn base(&mut self, ui: &egui::Ui, rect: Rect) {
@@ -607,8 +652,7 @@ impl App {
                         self.ranks = !self.ranks;
                     }
                     if ui.small_button("全图").clicked() {
-                        self.at = Vec2::new(self.map.terrain.cols as f32 / 2.0, self.map.terrain.rows as f32 * ROW / 2.0);
-                        self.zoom = fit(&self.map.terrain);
+                        self.home = Some((self.at, self.zoom));
                     }
                 });
                 if self.choosing {
@@ -945,11 +989,12 @@ impl App {
         let Some(me) = self.me else { return };
         if t.owner == me {
             ui.horizontal(|ui| {
+                let rate = terms(ui);
                 ui.label("改派给");
                 let can = |k: usize| s.lords[k].head == me && !s.lords[k].out && (s.lords[k].holds as usize) < MAX_SITES && !(t.taxed && t.lord as usize == k);
                 for k in (0..s.lords.len()).filter(|&k| can(k)).take(8) {
                     if ui.add_enabled(s.books.can_reassign, egui::Button::new(if k as u8 == me { "自己".into() } else { s.lords[k].name.clone() })).clicked() {
-                        self.send(Cmd::Reassign(i, k as u8));
+                        self.send(Cmd::Reassign(i, k as u8, rate));
                     }
                 }
                 if !s.books.can_reassign {
@@ -962,7 +1007,7 @@ impl App {
         if t.taxed && who.up == Some(me) {
             ui.horizontal(|ui| {
                 // 拖到想要的税率再点“改”
-                let id = egui::Id::new(("rate", i));
+                let id = ui.id().with(("rate", i));
                 let mut r = ui.data(|d| d.get_temp::<u8>(id)).unwrap_or(t.rate);
                 ui.label("税率");
                 ui.add_enabled_ui(true, |ui| {
@@ -985,15 +1030,17 @@ impl App {
                 let one = (self.chosen.len() == 1).then(|| *self.chosen.iter().next().unwrap());
                 let free = s.lords.iter().filter(|l| l.up == Some(me)).count() < MAX_SUBS;
                 let ok = one.is_some() && free;
-                if ui.add_enabled(ok && s.lords.len() < MAX_LORDS, egui::Button::new("提拔新军阀，把本县和选中的营交给他")).clicked() {
-                    self.send(Cmd::Appoint(i, one.unwrap(), None));
+                let rate = terms(ui);
+                let seat = s.lords.len() < MAX_LORDS || s.lords[s.towns.len()..].iter().any(|l| l.out);
+                if ui.add_enabled(ok && seat, egui::Button::new("提拔新军阀，把本县和选中的营交给他")).clicked() {
+                    self.send(Cmd::Appoint(i, one.unwrap(), None, rate));
                 }
                 ui.add_enabled_ui(ok, |ui| {
                     ui.menu_button("起用在野的", |ui| {
                         let side = self.side();
                         for (k, l) in s.lords.iter().enumerate().filter(|(_, l)| l.out && !l.beaten.is_some_and(|x| Some(s.lords[x as usize].head) == side)).take(20) {
                             if ui.button(&l.name).clicked() {
-                                self.send(Cmd::Appoint(i, one.unwrap(), Some(k as u8)));
+                                self.send(Cmd::Appoint(i, one.unwrap(), Some(k as u8), rate));
                                 ui.close();
                             }
                         }
@@ -1090,7 +1137,7 @@ impl App {
     /// 实力排名：势力、军阀、AI 流派三种看法，带涨跌和走势图。别的势力的兵力看不见。
     fn ranking(&mut self, ctx: &egui::Context, s: &Shot) {
         let (mut open, mut go) = (self.ranks, None);
-        egui::Window::new("实力排名").open(&mut open).default_pos(Pos2::new(840.0, 300.0)).default_size(Vec2::new(640.0, 600.0)).show(ctx, |ui| {
+        egui::Window::new("实力排名").open(&mut open).default_pos(Pos2::new(12.0, 240.0)).default_size(Vec2::new(640.0, 600.0)).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 for (b, t) in [(By::Power, "势力"), (By::Lord, "军阀"), (By::School, "AI 流派")] {
                     ui.selectable_value(&mut self.by, b, t);
@@ -1393,6 +1440,10 @@ impl eframe::App for App {
         // 画面在别的线程里更新，每秒至少看 30 次
         ui.ctx().request_repaint_after(Duration::from_millis(33));
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        if self.home.take() == Some((self.at, self.zoom)) {
+            (self.at, self.zoom) = fit(&self.map.terrain, rect.size());
+            self.home = Some((self.at, self.zoom));
+        }
         // 等着截图的时候不听鼠标
         let free = self.shot.is_none();
         let (wheel, pinch, mouse, shift, cmd) = ui.input(|i| (i.smooth_scroll_delta().y, i.zoom_delta(), i.pointer.hover_pos(), i.modifiers.shift, i.modifiers.command));
@@ -1473,6 +1524,7 @@ impl eframe::App for App {
             self.base(ui, rect);
         }
         self.territory(ui, rect, &s);
+        self.borders(ui, rect, &s);
         self.lines(ui, rect);
         let close = self.zoom >= CARD_ZOOM;
         if close {
@@ -1523,31 +1575,38 @@ fn land_size(t: &Terrain) -> (usize, usize) {
     (t.cols as usize / k, t.rows as usize / k)
 }
 
-/// 每个像素离哪个县最近；水面、界外不算。
-fn nearest(map: &Nation) -> Vec<u16> {
-    let (t, k) = (&map.terrain, land_step(&map.terrain));
+/// 每个像素归哪个县（行政区划）；水面、界外不算。
+fn counties(map: &Nation) -> Vec<u16> {
+    let (t, k, all) = (&map.terrain, land_step(&map.terrain), map.lands());
     let (w, h) = land_size(t);
-    let mut out = vec![u16::MAX; w * h];
-    let rows = h.div_ceil(8);
-    std::thread::scope(|s| {
-        for (n, part) in out.chunks_mut(rows * w).enumerate() {
-            s.spawn(move || {
-                for (i, px) in part.iter_mut().enumerate() {
-                    let (c, r) = ((i % w * k + k / 2) as i32, ((n * rows + i / w) * k + k / 2) as i32);
-                    if !matches!(t.ground_map()[r as usize * t.cols as usize + c as usize], WATER | OUTSIDE) {
-                        let d = |p: &(String, i32, i32, f64, String)| ((p.1 - c) as f32).hypot((p.2 - r) as f32 * ROW);
-                        *px = map.extra.counties.iter().enumerate().min_by(|a, b| d(a.1).total_cmp(&d(b.1))).map_or(u16::MAX, |x| x.0 as u16);
-                    }
+    (0..w * h).map(|i| all[(i / w * k + k / 2) * t.cols as usize + i % w * k + k / 2]).collect()
+}
+
+/// 县界：两个县之间的每条格边，（列、行、朝哪边、这边的县、那边的县），按 64 格一块分好，看不见的整块跳过。
+type Edge = (u16, u16, u8, u16, u16);
+fn edges(map: &Nation) -> HashMap<(i32, i32), Vec<Edge>> {
+    let (t, all) = (&map.terrain, map.lands());
+    let at = |c: i32, r: i32| if c < 0 || c >= t.cols || r >= t.rows { u16::MAX } else { all[(r * t.cols + c) as usize] };
+    let mut out: HashMap<(i32, i32), Vec<Edge>> = HashMap::new();
+    for r in 0..t.rows {
+        for c in 0..t.cols {
+            let a = at(c, r);
+            // 右下、左下、右：角的编号和 `hexes` 一样，第 k 条边在第 k 角和前一角之间
+            for (k, b) in [(1u8, at(c + (r & 1), r + 1)), (2, at(c - 1 + (r & 1), r + 1)), (0, at(c + 1, r))] {
+                if a != b && a != u16::MAX && b != u16::MAX {
+                    out.entry((c / 64, r / 64)).or_default().push((c as u16, r as u16, k, a, b));
                 }
-            });
+            }
         }
-    });
+    }
     out
 }
 
-/// 整张图刚好放进窗口的缩放。
-fn fit(t: &Terrain) -> f32 {
-    (1450.0 / t.cols as f32).min(860.0 / (t.rows as f32 * ROW))
+/// 整张图刚好放进窗口：看哪里、放多大。窗口够宽就靠右放，左边留给面板。
+fn fit(t: &Terrain, size: Vec2) -> (Vec2, f32) {
+    let (w, h) = (t.cols as f32, t.rows as f32 * ROW);
+    let zoom = (size.x / w).min(size.y / h).max(0.01);
+    (Vec2::new(w - size.x / zoom / 2.0, h / 2.0), zoom)
 }
 
 struct Opts {
@@ -1629,6 +1688,6 @@ fn main() -> eframe::Result {
         }
         i += 2;
     }
-    let options = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_title("Project 571 · 浙江战争").with_inner_size([1500.0, 950.0]), ..Default::default() };
+    let options = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_title("Project 571 · 浙江战争").with_inner_size([1500.0, 950.0]).with_maximized(true), ..Default::default() };
     eframe::run_native("Project 571 Nation", options, Box::new(move |cc| Ok(Box::new(App::new(cc, o)))))
 }

@@ -41,7 +41,7 @@ fn players_share_one_game_over_tcp() {
     assert!(s.books.units == 0 && s.dots.iter().filter(|d| d.who == wz).count() >= 12, "开局只有保安团");
     assert!(s.lords[wz as usize].tally.is_some() && s.lords[hz as usize].tally.is_none());
     assert_eq!(s.lords[wz as usize].tally.unwrap().force.map(|x| x.0), [0, 0, 12]);
-    a.send(Cmd::Reassign(wz as usize, hz));
+    a.send(Cmd::Reassign(wz as usize, hz, 100));
     until("命令有回话", || shot(&a).books.can_reassign && shot(&a).note.contains("不在你这边"));
     assert_eq!(s.dots.iter().filter(|d| d.who == hz).count(), 0);
     assert!(s.towns.iter().all(|t| (t.pool >= 0.0) == (t.owner == wz)));
@@ -51,4 +51,17 @@ fn players_share_one_game_over_tcp() {
     let tick = shot(&a).tick;
     a.send(Cmd::Play(true));
     until("接着打，由 AI 代管", || shot(&a).tick > tick + 20);
+}
+
+/// 行政区划：每个县城在自己界内，县界连成整块，水面不算
+#[test]
+fn every_county_town_lies_in_its_own_district() {
+    let m = Nation::load_war("data/zhejiang.map").unwrap();
+    let (all, cols) = (m.lands(), m.terrain.cols as usize);
+    assert_eq!(all.len(), cols * m.terrain.rows as usize);
+    for (i, c) in m.extra.counties.iter().enumerate() {
+        assert_eq!(all[c.2 as usize * cols + c.1 as usize], i as u16, "{}", c.0);
+        assert!(all.iter().filter(|&&k| k == i as u16).count() > 100, "{}", c.0);
+    }
+    assert!(all.iter().zip(m.terrain.ground_map()).all(|(k, g)| (*k == u16::MAX) == matches!(*g, 1 | 8)));
 }

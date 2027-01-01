@@ -17,6 +17,9 @@ pub struct Extra {
     /// 每个县的真实建成区占哪些格，第一格是县城中心（2021 年卫星数据，见 scripts/nation/town.py）。
     #[serde(default)]
     pub towns: Vec<Vec<(i32, i32)>>,
+    /// 各县的行政区划：（县号 + 1，连着几格）一对一对排，0 = 水面、界外（见 scripts/nation/border.py）。
+    #[serde(default)]
+    pub lands: Vec<u32>,
     /// 工业点：地级市、列、行、GDP（亿元）。
     #[serde(default)]
     pub works: Vec<(String, i32, i32, f64)>,
@@ -71,6 +74,26 @@ impl Nation {
         let full = &self.extra.counties[i].0;
         let short = ["市区", "畲族自治县", "自治县", "市", "县", "区"].iter().find_map(|x| full.strip_suffix(x)).unwrap_or(full);
         if short.chars().count() < 2 { full.clone() } else { short.into() }
+    }
+
+    /// 每格归哪个县，`u16::MAX` = 水面、界外。图里没有县界就按离哪个县城最近分。
+    pub fn lands(&self) -> Vec<u16> {
+        let t = &self.terrain;
+        let n = t.cols as usize * t.rows as usize;
+        let mut out = Vec::with_capacity(n);
+        for x in self.extra.lands.chunks_exact(2) {
+            let k = (x[0] as usize).checked_sub(1).filter(|&k| k < self.extra.counties.len()).map_or(u16::MAX, |k| k as u16);
+            out.resize((out.len() + x[1] as usize).min(n), k);
+        }
+        if out.len() == n {
+            return out;
+        }
+        let d = |p: &(String, i32, i32, f64, String), i: usize| {
+            let (c, r) = ((i % t.cols as usize) as f32, (i / t.cols as usize) as f32);
+            (p.1 as f32 - c).hypot((p.2 as f32 - r) * 0.866)
+        };
+        let near = |i: usize| self.extra.counties.iter().enumerate().min_by(|a, b| d(a.1, i).total_cmp(&d(b.1, i))).map_or(u16::MAX, |x| x.0 as u16);
+        t.ground_map().iter().enumerate().map(|(i, g)| if matches!(*g, WATER | OUTSIDE) { u16::MAX } else { near(i) }).collect()
     }
 
     /// 读地图。相对路径先在当前目录找，再到程序旁边找（target/release 往上两层就是 rust 目录）。

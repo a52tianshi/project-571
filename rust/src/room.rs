@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 pub const PORT: u16 = 5712;
 /// 对不上就不让进：两边程序版本不同，画面会解不开。
-pub const VERSION: u32 = 10;
+pub const VERSION: u32 = 11;
 /// 每张照片带最近多少条战报；窗口自己把它们攒成全程记录。
 const NEWS: usize = 60;
 const MAX_ROOMS: usize = 8;
@@ -199,12 +199,12 @@ pub enum Cmd {
     Battery(usize, Option<u8>),
     /// 嫡系要不要自动补充。
     Refill(bool),
-    /// 第几个县的税改派给哪个军阀。
-    Reassign(usize, u8),
+    /// 第几个县的税改派给哪个军阀、定多少税率。
+    Reassign(usize, u8, u8),
     /// 第几个县的税率改成百分之几。
     Law(usize, u8),
-    /// 拨出一个县和一个营，提拔新军阀（None）或者起用在野的。
-    Appoint(usize, u16, Option<u8>),
+    /// 拨出一个县和一个营，提拔新军阀（None）或者起用在野的；定多少税率。
+    Appoint(usize, u16, Option<u8>, u8),
     /// 首领劝独立军阀归顺，答应送多少工业；答复某个首领的劝说。
     Woo(u8, f64),
     Answer(u8, bool),

@@ -100,6 +100,8 @@ pub struct Site {
     pub lord: u8,
     /// 税率（百分之几），哪一回合改的。
     pub law: u8,
+    /// 派人时讲好的税率：不超过它，收税人没有怨言。
+    pub deal: u8,
     pub law_at: Option<i32>,
     /// 还没收走的税（工业）：平时攒到零点结一次。
     pub tax: f64,
@@ -187,6 +189,8 @@ pub struct Lord {
     /// 哪一回合换的旗、请求减税、立誓要反。
     pub moved: Option<i32>,
     pub plea: Option<i32>,
+    /// 上次请求减税是哪一回合：隔 `LAW_DAYS` 天才能再求。
+    pub(crate) pleaded: Option<i32>,
     pub oath: Option<i32>,
     /// 各团的名字。
     pub corps: Vec<String>,
@@ -210,6 +214,8 @@ pub struct Grand {
     /// 现有的嫡系营。营号全局不重复，换了主人也不变。
     pub bats: BTreeMap<u16, Bat>,
     next: u16,
+    /// 顶替过几个在野的位子，给新人起名用。
+    reborn: usize,
     seed: u64,
     /// 各县的简称，给新军阀起名用。
     homes: Vec<String>,
@@ -319,6 +325,7 @@ impl Grand {
                 owner: Faction(i as u8),
                 lord: i as u8,
                 law: LAW,
+                deal: LAW,
                 law_at: None,
                 tax: 0.0,
                 pool: men_cap(c.3) / 2.0,
@@ -338,7 +345,7 @@ impl Grand {
         world.ai_external = true;
         world.many = true;
         let zones = sites.iter().enumerate().flat_map(|(i, s)| s.zone.iter().map(move |&c| (c, i))).collect();
-        let mut g = Grand { world, sites, lords, bats: BTreeMap::new(), next: 1, seed, homes, news: Vec::new(), total, zones, revealed: Vec::new(), offers: Vec::new(), snubs: HashMap::new(), joined: Vec::new(), past: Default::default(), lineup: Vec::new(), ai: Vec::new() };
+        let mut g = Grand { world, sites, lords, bats: BTreeMap::new(), next: 1, reborn: 0, seed, homes, news: Vec::new(), total, zones, revealed: Vec::new(), offers: Vec::new(), snubs: HashMap::new(), joined: Vec::new(), past: Default::default(), lineup: Vec::new(), ai: Vec::new() };
         g.titles();
         // 开局只有保安团；军阀的嫡系部队要自己攒人力、工业去造
         for i in 0..g.sites.len() {
@@ -477,10 +484,13 @@ impl Grand {
         self.lords[me as usize].acted != Some(self.today())
     }
 
-    /// 首领 `me` 把自己控制的第 `i` 个县改派给 `to` 收税。
-    pub fn reassign(&mut self, me: u8, i: usize, to: u8) -> Result<(), String> {
+    /// 首领 `me` 把自己控制的第 `i` 个县改派给 `to` 收税，当场定下税率。
+    pub fn reassign(&mut self, me: u8, i: usize, to: u8, rate: u8) -> Result<(), String> {
         let s = self.sites.get(i).ok_or("没有这个地方")?;
         let l = self.lords.get(to as usize).ok_or("没有这个军阀")?;
+        if !(1..=FULL).contains(&rate) {
+            return Err("税率只能是 1%～100%".into());
+        }
         if s.owner != Faction(me) {
             return Err("只有控制这个县的首领能改派收税人".into());
         }
@@ -496,14 +506,21 @@ impl Grand {
         if !self.can_reassign(me) {
             return Err("今天已经改派过一个县了，零点以后再来".into());
         }
-        let (what, at) = (if to == me { format!("自己收{}的税", s.name) } else { format!("派{}收{}的税", l.name, s.name) }, s.at);
+        let (what, at) = (if to == me { format!("自己收{}的税", s.name) } else { format!("派{}收{}的税，上缴 {rate}%", l.name, s.name) }, s.at);
         if let Some(k) = self.taxed(i) {
             self.sour(k, 15.0, "收走县");
         }
         self.sites[i].lord = to;
+        self.terms(i, rate);
         self.lords[me as usize].acted = Some(self.today());
         self.told(me, what, at);
         Ok(())
+    }
+
+    /// 派人时讲好的税率。
+    fn terms(&mut self, i: usize, rate: u8) {
+        let s = &mut self.sites[i];
+        (s.law, s.deal, s.law_at) = (rate, rate, Some(self.world.tick));
     }
 
     /// 第 `i` 个县的法律还要几天才能改。
@@ -539,8 +556,21 @@ impl Grand {
         Ok(())
     }
 
-    /// `me` 拨出自己收税的第 `i` 个县和自己的第 `b` 营，新建一个直属军阀（`who` = None），或者起用一个在野的。
-    pub fn appoint(&mut self, me: u8, i: usize, b: u16, who: Option<u8>) -> Result<u8, String> {
+    /// 哪个在野的位子可以腾给新人。
+    pub fn vacant(&self) -> Option<u8> {
+        (self.sites.len() as u8..self.lords.len() as u8).find(|&k| self.lords[k as usize].out && !self.lords[k as usize].human && self.sites.iter().all(|s| s.lord != k && s.flag.is_none_or(|f| f.0.0 != k)))
+    }
+
+    /// 还能不能提拔新人。
+    pub fn can_promote(&self) -> bool {
+        self.lords.len() < MAX_LORDS || self.vacant().is_some()
+    }
+
+    /// `me` 拨出自己收税的第 `i` 个县和自己的第 `b` 营，新建一个直属军阀（`who` = None），或者起用一个在野的；当场定下税率。
+    pub fn appoint(&mut self, me: u8, i: usize, b: u16, who: Option<u8>, rate: u8) -> Result<u8, String> {
+        if !(1..=FULL).contains(&rate) {
+            return Err("税率只能是 1%～100%".into());
+        }
         if i >= self.sites.len() || self.taxed(i) != Some(me) {
             return Err("只能拨出自己收税的县".into());
         }
@@ -552,7 +582,18 @@ impl Grand {
         }
         let f = self.head(me);
         let id = match who {
-            None if self.lords.len() >= MAX_LORDS => return Err(format!("全省已经有 {MAX_LORDS} 个军阀了，只能起用在野的")),
+            // 位子满了：新人顶替一个早已下野、名下没有税籍的（只动后来提拔的，开局的 80 人留着）
+            None if self.lords.len() >= MAX_LORDS => {
+                let k = self.vacant().ok_or(format!("全省已经有 {MAX_LORDS} 个军阀了，只能起用在野的"))?;
+                self.reborn += 1;
+                let person = lord_name(MAX_LORDS + self.reborn, self.seed);
+                self.lords[k as usize] = Lord { person, ..Default::default() };
+                self.snubs.retain(|x, _| x.0 != k && x.1 != k);
+                for l in self.lords.iter_mut().filter(|l| l.beaten == Some(k)) {
+                    l.beaten = None;
+                }
+                k
+            }
             None => {
                 let person = lord_name(self.lords.len(), self.seed);
                 self.lords.push(Lord { person, ..Default::default() });
@@ -574,8 +615,9 @@ impl Grand {
         (l.home, l.rank) = (i, 0);
         (l.grudge, l.trust, l.moved, l.plea, l.oath) = (0.0, 100.0, None, None, None);
         l.why.clear();
-        let what = format!("{}{}，把{}和一个营交给他", if who.is_some() { "起用" } else { "提拔" }, l.person, self.sites[i].name);
+        let what = format!("{}{}，把{}和一个营交给他，上缴 {rate}%", if who.is_some() { "起用" } else { "提拔" }, l.person, self.sites[i].name);
         self.sites[i].lord = id;
+        self.terms(i, rate);
         let nth = self.numbered(id);
         let x = self.bats.get_mut(&b).unwrap();
         (x.lord, x.corps, x.nth) = (id, 0, nth);
@@ -1539,9 +1581,9 @@ impl Staff {
                 g.lords[k as usize].no_refill = !v;
                 Ok(if v { "嫡系回到后方会自动补充" } else { "嫡系不再补充，省下人力和工业造新营" }.into())
             }
-            Cmd::Reassign(i, to) => g.reassign(k, i, to).map(|_| format!("{}的税改由{}收", g.sites[i].name, g.lords[to as usize].name)),
+            Cmd::Reassign(i, to, rate) => g.reassign(k, i, to, rate).map(|_| format!("{}的税改由{}收", g.sites[i].name, g.lords[to as usize].name)),
             Cmd::Law(i, law) => g.set_law(k, i, law).map(|_| format!("{}的税率改成 {law}%", g.sites[i].name)),
-            Cmd::Appoint(i, b, who) => g.appoint(k, i, b, who).map(|n| format!("{}成了你的直属军阀，掌管{}", g.lords[n as usize].name, g.sites[i].name)),
+            Cmd::Appoint(i, b, who, rate) => g.appoint(k, i, b, who, rate).map(|n| format!("{}成了你的直属军阀，掌管{}", g.lords[n as usize].name, g.sites[i].name)),
             Cmd::Woo(to, gift) => g.woo(k, to, gift).map(|_| format!("派人去劝{}了，两天内会有答复", g.lords[to as usize].name)),
             Cmd::Answer(from, yes) => g.answer(k, from, yes, "").map(|_| if yes { format!("归顺了{}", g.lords[from as usize].name) } else { "回绝了".into() }),
             Cmd::Task(to, job) => g.order(k, to, job).map(|_| format!("命令送到{}了", g.lords[to as usize].name)),
@@ -1576,7 +1618,7 @@ impl Staff {
             let far = |k: u8| held.get(&k).into_iter().flatten().map(|&j| hex_distance(g.sites[j].at, g.sites[i].at)).min().unwrap_or(999);
             let to = if count(me) < MAX_SITES { Some(me) } else { family.iter().copied().filter(|&k| count(k) < MAX_SITES).min_by_key(|&k| (far(k), k)) };
             if let Some(k) = to {
-                let _ = g.reassign(me, i, k);
+                let _ = g.reassign(me, i, k, FULL);
                 return;
             }
         }
@@ -1591,8 +1633,8 @@ impl Staff {
         // 拨出去的是最穷的县，和离它最近的营
         let i = *held[&me].iter().min_by(|&&a, &&b| g.sites[a].ind.total_cmp(&g.sites[b].ind).then(a.cmp(&b))).unwrap();
         let b = *groups.iter().min_by_key(|(b, x)| (hex_distance(x.mid(), g.sites[i].at), **b)).unwrap().0;
-        let who = if g.lords.len() < MAX_LORDS { None } else { (0..g.lords.len() as u8).find(|&k| g.lords[k as usize].out && !g.lords[k as usize].human && g.lords[k as usize].beaten.is_none_or(|x| g.head(x) != f)) };
-        let _ = g.appoint(me, i, b, who);
+        let who = if g.can_promote() { None } else { (0..g.lords.len() as u8).find(|&k| g.lords[k as usize].out && !g.lords[k as usize].human && g.lords[k as usize].beaten.is_none_or(|x| g.head(x) != f)) };
+        let _ = g.appoint(me, i, b, who, FULL);
     }
 
     /// AI 部署：工业够就在人力攒够的县里，挑离别人最近的部署，编进最近的、有空位的团。

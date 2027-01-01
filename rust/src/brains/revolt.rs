@@ -135,32 +135,34 @@ impl View<'_> {
     /// 怨气够了就请求减税。
     pub(crate) fn beg(&self) -> bool {
         let me = &self.lords[self.me as usize];
-        me.up.is_some() && !me.plea && me.grudge.unwrap_or(0.0) >= SORE && self.rate(self.me) > 10.0
+        me.up.is_some() && me.may_plead && me.grudge.unwrap_or(0.0) >= SORE && self.rate(self.me) > 10.0
     }
 
     /// 削藩：只要下属还算服气，或者他周围全是我这边的兵、反不了，就一点点加税。
-    /// 有怨气又压不住的：减税，再拨工业。
+    /// 有怨气又压不住的：先拨工业安抚，最恨的先拨；没钱拨了，又在求减税，才减 1 个点。
     pub(crate) fn squeeze(&self) -> Vec<Cmd> {
         let mut out = Vec::new();
         let mut spare = self.industry - LARDER * self.bats.len() as f64;
-        for k in 0..self.lords.len() as u8 {
+        let sore = |k: u8| self.lords[k as usize].grudge.unwrap_or(0.0);
+        let mut subs: Vec<u8> = (0..self.lords.len() as u8).filter(|&k| self.lords[k as usize].up == Some(self.me) && !self.lords[k as usize].out).collect();
+        subs.sort_by(|&a, &b| sore(b).total_cmp(&sore(a)).then(a.cmp(&b)));
+        for k in subs {
             let l = &self.lords[k as usize];
-            if l.up != Some(self.me) || l.out {
-                continue;
-            }
             let (ours, theirs) = self.sides(&[k]);
-            let (sore, safe) = (l.grudge.unwrap_or(0.0), ours < 0.7 * theirs);
+            let (sore, safe) = (sore(k), ours < 0.7 * theirs);
+            let angry = sore >= SORE * 0.75 && !safe;
+            let paid = angry && l.eased < 10.0 && spare >= COST_IND;
+            if paid {
+                spare -= COST_IND;
+                out.push(Cmd::Give(k, COST_IND));
+            }
             for i in self.held_by(k) {
                 let t = &self.towns[i];
                 if t.law < FULL && t.law_wait == 0 && (safe || sore < SORE * 0.75) {
                     out.push(Cmd::Law(i, t.law.saturating_add(LAW_STEP).min(FULL)));
-                } else if sore >= SORE && !safe && l.plea && t.law > 10 {
-                    out.push(Cmd::Law(i, t.law.saturating_sub(10).max(10)));
+                } else if angry && !paid && l.eased < 5.0 && l.plea && t.law > 10 {
+                    out.push(Cmd::Law(i, t.law - 1));
                 }
-            }
-            if sore >= SORE && !safe && spare >= 2.0 * COST_IND {
-                spare -= COST_IND;
-                out.push(Cmd::Give(k, COST_IND));
             }
         }
         out
