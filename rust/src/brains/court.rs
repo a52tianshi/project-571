@@ -274,7 +274,7 @@ mod tests {
             g.lords[top].industry = chest;
             g.world.rebuild_occupancy();
             let none = HashSet::new();
-            look(g, top as u16, &HashMap::new(), &HashSet::new(), &[], &none).pay()
+            look(g, &Common::of(g), top as u16, &HashMap::new(), &HashSet::new(), &[], &none).pay()
         };
         // 两个营的征兵钱，加上养这两个营的补给
         assert_eq!(given(&mut g, 1e6), vec![Cmd::Give(a as u16, 2.0 * (COST_IND + LARDER))]);

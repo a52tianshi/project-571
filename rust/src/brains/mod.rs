@@ -63,9 +63,8 @@ pub fn ids() -> Vec<&'static str> {
 }
 
 /// 一个县。归谁、谁在插旗、人口产出是公开的；别人的存粮存税看不见，是 -1。
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Town {
-    pub name: String,
     pub at: Axial,
     /// 每天产多少人力、多少工业。
     pub men: f64,
@@ -180,9 +179,9 @@ pub struct View<'a> {
     pub head: u16,
     pub towns: Vec<Town>,
     /// 各势力占着哪些县；每个县 `NIGH` 格以内的邻县。都从小到大。
-    pub seats: Vec<Vec<usize>>,
+    pub seats: &'a [Vec<usize>],
     /// （收税的军阀，县），排好序，见 `held_by`。
-    taxes: Vec<(u16, usize)>,
+    taxes: &'a [(u16, usize)],
     pub nigh: std::sync::Arc<Vec<Vec<u16>>>,
     pub lords: Vec<Power>,
     /// 归自己调动的嫡系营；正在给上级办差的不在里面，只记个数 `away`。
@@ -357,8 +356,74 @@ impl View<'_> {
     }
 }
 
+/// 局势里人人一样的部分：外人眼里的各县、各军阀。一回合抄一次，大家共用。
+pub(crate) struct Common {
+    army: std::sync::Arc<Army>,
+    towns: Vec<Town>,
+    lords: Vec<Power>,
+    /// 各势力的人；各势力控制的县；（收税的军阀，县）；没人收税的县；（军阀，打垮他的人）。
+    family: Vec<Vec<u16>>,
+    seats: Vec<Vec<usize>>,
+    taxes: Vec<(u16, usize)>,
+    idle: Vec<usize>,
+    beaten: Vec<(usize, u16)>,
+    daily: Vec<[f64; 2]>,
+    snubs: HashMap<u16, Vec<u16>>,
+    can_promote: bool,
+}
+
+impl Common {
+    pub(crate) fn of(g: &Grand) -> Common {
+        let (n, tick, all) = (g.lords.len(), g.world.tick, g.total[0]);
+        let (mut family, mut seats) = (vec![Vec::new(); n], vec![Vec::new(); n]);
+        g.sites.iter().enumerate().for_each(|(i, s)| seats[s.owner.0 as usize].push(i));
+        let (mut taxes, mut idle) = (Vec::new(), Vec::new());
+        for i in 0..g.sites.len() {
+            match g.taxed(i) {
+                Some(k) => taxes.push((k, i)),
+                None => idle.push(i),
+            }
+        }
+        let (share, direct) = (g.shares(), g.direct());
+        let mut lords: Vec<Power> = (0..n).map(|k| {
+            let (l, head) = (&g.lords[k], g.head(k as u16).0);
+            family[head as usize].push(k as u16);
+            Power { head, up: l.up, out: l.out, towns: seats[k].len(), share: share[k], direct: direct[k], holds: 0, subs: 0, bats: None, chest: None, job: None, grudge: None, plea: false, eased: 0.0, sulky: false, may_plead: l.plea.is_none() && l.pleaded.is_none_or(|t| tick - t >= LAW_DAYS * DAY as i32), trust: l.trust, settled: g.loyal(k as u16) > 0, human: l.human }
+        }).collect();
+        taxes.iter().for_each(|x: &(u16, usize)| lords[x.0 as usize].holds += 1);
+        g.lords.iter().filter_map(|l| l.up).for_each(|u| lords[u as usize].subs += 1);
+        let towns = g.sites.iter().enumerate().map(|(i, s)| Town {
+            at: s.at,
+            men: s.men,
+            ind: s.ind,
+            worth: (s.men / all + s.ind / g.total[1]) / 2.0,
+            size: s.zone.len(),
+            owner: s.owner.0,
+            lord: s.lord,
+            taxed: idle.binary_search(&i).is_err(),
+            prize: None,
+            recruiter: g.recruiter(i),
+            law: s.law,
+            law_wait: g.law_wait(i),
+            held: -1.0,
+            pool: -1.0,
+            cap: s.cap(),
+            flag: s.flag.map(|(f, n)| (f.0, n as f64 / FLAG_TICKS as f64)),
+            contested: s.contested,
+            guard: s.guess(tick),
+        }).collect();
+        taxes.sort_unstable();
+        let mut snubs: HashMap<u16, Vec<u16>> = HashMap::new();
+        for &(me, to) in g.snubs.keys().filter(|x| g.snubbed(x.0, x.1) > 0) {
+            snubs.entry(me).or_default().push(to);
+        }
+        let beaten = (0..n).filter_map(|k| Some((k, g.lords[k].beaten?))).collect();
+        Common { army: g.army(), towns, lords, family, seats, taxes, idle, beaten, daily: g.daily(), snubs, can_promote: g.can_promote() }
+    }
+}
+
 /// 给军阀 `me` 照一张局势。
-pub(crate) fn look<'a>(g: &Grand, me: u16, goals: &HashMap<u16, Axial>, duty: &HashSet<u16>, refused: &'a [(Cmd, String)], dead: &'a HashSet<(usize, usize)>) -> View<'a> {
+pub(crate) fn look<'a>(g: &Grand, c: &'a Common, me: u16, goals: &HashMap<u16, Axial>, duty: &HashSet<u16>, refused: &'a [(Cmd, String)], dead: &'a HashSet<(usize, usize)>) -> View<'a> {
     let f = g.head(me);
     let mut seen = g.world.foes_in_sight(f);
     seen.extend(g.revealed.iter().filter(|x| x.0 == f).map(|x| x.1));
@@ -368,17 +433,43 @@ pub(crate) fn look<'a>(g: &Grand, me: u16, goals: &HashMap<u16, Axial>, duty: &H
     let foes = seen.into_iter().map(|i| &g.world.units[i]).map(|u| Foe { who: u.faction.0, at: u.pos, gun: u.kind == UnitKind::Artillery, militia: is_militia(u), men: full(u) }).collect();
     // 自己这边的各营和保安团
     let mut groups: std::collections::BTreeMap<u16, Vec<usize>> = Default::default();
-    for i in g.team(f) {
+    for &i in &c.army.teams[f.0 as usize] {
         let u = &g.world.units[i];
         if u.strength <= 0.0 {
             continue;
         }
         groups.entry(unit_battalion(&u.id)).or_default().push(i);
     }
-    let all: f64 = g.total[0];
-    let mut seats = vec![Vec::new(); g.lords.len()];
-    g.sites.iter().enumerate().for_each(|(i, s)| seats[s.owner.0 as usize].push(i));
-    let (share, direct, tick) = (g.shares(), g.direct(), g.world.tick);
+    let tick = g.world.tick;
+    // 只有自己这边才知道的，补到共用的那份上
+    let mut towns = c.towns.clone();
+    for &i in &c.seats[f.0 as usize] {
+        let t = &mut towns[i];
+        (t.prize, t.pool) = (g.prize(i), g.sites[i].pool);
+        t.guard = groups.get(&(MILITIA + i as u16)).map_or(0.0, |m| m.iter().map(|&k| full(&g.world.units[k])).sum());
+    }
+    for &i in &c.idle {
+        let s = &g.sites[i];
+        if s.owner == f || c.lords[s.lord as usize].head == f.0 {
+            towns[i].held = s.tax;
+        }
+    }
+    let mut lords = c.lords.clone();
+    let boss = g.lords[me as usize].up;
+    for &k in &c.family[f.0 as usize] {
+        let (l, x) = (&g.lords[k as usize], &mut lords[k as usize]);
+        (x.bats, x.chest, x.job) = (Some(c.army.of[k as usize].len()), Some(l.industry), l.task.as_ref().map(|t| t.job));
+        x.grudge = (k == me || l.up == Some(me) || l.up.is_some() && l.up == boss).then_some(l.grudge);
+        x.plea = l.plea.is_some() && (l.up == Some(me) || k == me);
+        x.eased = if l.up == Some(me) { l.eased } else { 0.0 };
+    }
+    for &(k, x) in &c.beaten {
+        lords[k].sulky = c.lords[x as usize].head == f.0;
+    }
+    let mut closed: Vec<u16> = c.snubs.get(&me).cloned().unwrap_or_default();
+    closed.extend(g.offers.iter().filter(|o| o.from == me).map(|o| o.to));
+    closed.sort_unstable();
+    closed.dedup();
     let mut v = View {
         quota: if g.battalions(me) < BASE_BATS { BASE_BATS } else { g.quota(me) },
         tick,
@@ -386,54 +477,24 @@ pub(crate) fn look<'a>(g: &Grand, me: u16, goals: &HashMap<u16, Axial>, duty: &H
         night: is_night(tick),
         me,
         head: f.0,
-        towns: g.sites.iter().enumerate().map(|(i, s)| {
-            let (mine, taxed) = (s.owner == f, g.taxed(i).is_some());
-            Town {
-                name: s.name.clone(),
-                at: s.at,
-                men: s.men,
-                ind: s.ind,
-                worth: (s.men / all + s.ind / g.total[1]) / 2.0,
-                size: s.zone.len(),
-                owner: s.owner.0,
-                lord: s.lord,
-                taxed,
-                prize: g.prize(i).filter(|_| mine),
-                recruiter: g.recruiter(i),
-                law: s.law,
-                law_wait: g.law_wait(i),
-                held: if !taxed && (mine || g.head(s.lord) == f) { s.tax } else { -1.0 },
-                pool: if mine { s.pool } else { -1.0 },
-                cap: s.cap(),
-                flag: s.flag.map(|(f, n)| (f.0, n as f64 / FLAG_TICKS as f64)),
-                contested: s.contested,
-                guard: if mine { groups.get(&(MILITIA + i as u16)).map_or(0.0, |m| m.iter().map(|&k| full(&g.world.units[k])).sum()) } else { s.guess(tick) },
-            }
-        }).collect(),
-        lords: (0..g.lords.len()).map(|k| {
-            let (l, head) = (&g.lords[k], g.head(k as u16));
-            Power { head: head.0, up: l.up, out: l.out, towns: seats[k].len(), share: share[k], direct: direct[k], holds: 0, subs: 0, bats: (head == f).then(|| g.battalions(k as u16)), chest: (head == f).then_some(l.industry), job: l.task.as_ref().filter(|_| head == f).map(|t| t.job), grudge: (k as u16 == me || l.up == Some(me) || l.up.is_some() && l.up == g.lords[me as usize].up).then_some(l.grudge), plea: l.plea.is_some() && l.up == Some(me) || k as u16 == me && l.plea.is_some(), eased: if l.up == Some(me) { l.eased } else { 0.0 }, sulky: l.beaten.is_some_and(|x| g.head(x) == f), may_plead: l.plea.is_none() && l.pleaded.is_none_or(|t| tick - t >= LAW_DAYS * DAY as i32), trust: l.trust, settled: g.loyal(k as u16) > 0, human: l.human }
-        }).collect(),
-        seats,
-        taxes: {
-            let mut v: Vec<(u16, usize)> = (0..g.sites.len()).filter_map(|i| Some((g.taxed(i)?, i))).collect();
-            v.sort_unstable();
-            v
-        },
+        towns,
+        lords,
+        seats: &c.seats,
+        taxes: &c.taxes,
         nigh: g.nigh.clone(),
         bats: Vec::new(),
         away: 0,
         allies: Vec::new(),
         foes,
         industry: g.lords[me as usize].industry,
-        income: g.daily()[me as usize],
+        income: c.daily[me as usize],
         fed: g.lords[me as usize].fed_day,
         corps: (0..g.lords[me as usize].corps.len() as u16).map(|c| g.corps_load(me, c)).collect(),
         refill: !g.lords[me as usize].no_refill,
         can_reassign: f.0 == me && g.can_reassign(me),
         offers: g.offers.iter().filter(|o| o.to == me).map(|o| (o.from, o.gift)).collect(),
-        closed: (0..g.lords.len() as u16).filter(|&k| g.snubbed(me, k) > 0 || g.offers.iter().any(|o| o.from == me && o.to == k)).collect(),
-        can_promote: g.can_promote(),
+        closed,
+        can_promote: c.can_promote,
         shaken: g.shaken(f.0),
         falling: g.falling(f.0),
         uprising: g.uprising(f.0),
@@ -441,16 +502,6 @@ pub(crate) fn look<'a>(g: &Grand, me: u16, goals: &HashMap<u16, Axial>, duty: &H
         refused,
         dead,
     };
-    for i in 0..g.sites.len() {
-        if let Some(k) = g.taxed(i) {
-            v.lords[k as usize].holds += 1;
-        }
-    }
-    for k in 0..g.lords.len() {
-        if let Some(u) = g.lords[k].up {
-            v.lords[u as usize].subs += 1;
-        }
-    }
     for (b, m) in groups.range(..MILITIA) {
         let Some(x) = g.bats.get(b) else { continue };
         let u = |i: usize| &g.world.units[i];

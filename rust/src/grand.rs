@@ -451,7 +451,7 @@ impl Grand {
         self.army().teams[f.0 as usize].clone()
     }
 
-    fn army(&self) -> Arc<Army> {
+    pub(crate) fn army(&self) -> Arc<Army> {
         let key = (self.world.tick, self.world.units.len(), self.stirred);
         let mut r = self.roster.lock().unwrap();
         if r.key != Some(key) {
@@ -1384,10 +1384,13 @@ pub fn turn(staff: &mut [Staff], g: &mut Grand) {
     g.settle_down();
     // 打下过县的才可能有战利品要处置
     let won: HashSet<u16> = g.sites.iter().filter_map(|s| s.won).collect();
-    staff.iter_mut().for_each(|s| s.greet(g, &won));
+    // 有人改动了局面，共用的那份就重抄
+    let mut common = None;
+    staff.iter_mut().for_each(|s| s.greet(g, &won, &mut common));
     g.settle_down();
     let seen = &*g;
-    staff.par_iter_mut().for_each(|s| s.ponder(seen));
+    let common = brains::Common::of(seen);
+    staff.par_iter_mut().for_each(|s| s.ponder(seen, &common));
     // 下令只改自己各连的路线，不碍着别家挑目标、找路：攒到有人要改动大局，再一起算、按次序下
     let mut from = 0;
     for i in 0..staff.len() {
@@ -1420,10 +1423,10 @@ fn march_all(staff: &mut [Staff], g: &mut Grand) {
 
 /// 名册：各势力有哪些部队、各军阀有哪些营、各营有哪些连。都从小到大。
 #[derive(Default)]
-struct Army {
+pub(crate) struct Army {
     key: Option<(i32, usize, u32)>,
-    teams: Vec<Vec<usize>>,
-    of: Vec<Vec<u16>>,
+    pub(crate) teams: Vec<Vec<usize>>,
+    pub(crate) of: Vec<Vec<u16>>,
     members: HashMap<u16, Vec<usize>>,
 }
 
@@ -1542,25 +1545,25 @@ impl Staff {
     }
 
     /// 第一步，按次序来：人情往来、给新兵安排炮。
-    fn greet(&mut self, g: &mut Grand, won: &HashSet<u16>) {
+    fn greet(&mut self, g: &mut Grand, won: &HashSet<u16>, common: &mut Option<brains::Common>) {
         if !self.deploys || g.lords[self.me as usize].out {
             return;
         }
-        self.court(g, won);
-        if (g.world.tick + self.me as i32 * 3) % THINK == 0 {
-            self.arm(g);
+        self.court(g, won, common);
+        if (g.world.tick + self.me as i32 * 3) % THINK == 0 && self.arm(g) {
+            *common = None;
         }
     }
 
     /// 第二步，各家同时来：看一眼局势，想好命令先记着。只看不改，所以和用几个核、谁先谁后都无关。
-    fn ponder(&mut self, g: &Grand) {
+    fn ponder(&mut self, g: &Grand, c: &brains::Common) {
         if !self.deploys || g.lords[self.me as usize].out || (g.world.tick + self.me as i32 * 5) % brains::EVERY != 0 {
             return;
         }
         let Some(brain) = &mut self.brain else { return };
         let goals: HashMap<u16, Axial> = self.missions.iter().map(|(&b, m)| (b, m.goal)).collect();
         let refused = std::mem::take(&mut self.refused);
-        self.ready = brain.think(&brains::look(g, self.me, &goals, &self.duty, &refused, &self.dead));
+        self.ready = brain.think(&brains::look(g, c, self.me, &goals, &self.duty, &refused, &self.dead));
     }
 
     /// 这回合会不会改动大局（征兵、调县……）；只派营赶路的不算。
@@ -1630,7 +1633,7 @@ impl Staff {
     }
 
     /// 人情往来（各派共用）：答复劝说、劝人归顺、给下属派差事、办上级的差事。一小时看一次，平时没事就不看。
-    fn court(&mut self, g: &mut Grand, won: &HashSet<u16>) {
+    fn court(&mut self, g: &mut Grand, won: &HashSet<u16>, common: &mut Option<brains::Common>) {
         let (me, slot) = (self.me, g.world.tick + self.me as i32 * 5);
         if slot % brains::EVERY != 0 {
             return;
@@ -1653,7 +1656,7 @@ impl Staff {
         }
         let goals: HashMap<u16, Axial> = self.missions.iter().map(|(&b, m)| (b, m.goal)).collect();
         g.world.rebuild_occupancy();
-        let v = brains::look(g, me, &goals, &HashSet::new(), &[], &self.dead);
+        let v = brains::look(g, common.get_or_insert_with(|| brains::Common::of(g)), me, &goals, &HashSet::new(), &[], &self.dead);
         let mut said: Vec<(u16, Result<f64, &str>)> = v.offers.iter().map(|&(k, gift)| (k, v.weigh(k, gift))).collect();
         // 最好的价码先答
         said.sort_by(|a, b| b.1.unwrap_or(-1.0).total_cmp(&a.1.unwrap_or(-1.0)).then(a.0.cmp(&b.0)));
@@ -1703,6 +1706,9 @@ impl Staff {
             if let Some(w) = &mut work {
                 w.2.clear();
             }
+        }
+        if !said.is_empty() || !cmds.is_empty() {
+            *common = None;
         }
         for (from, x) in said {
             let yes = x.is_ok();
@@ -1936,13 +1942,13 @@ impl Staff {
     }
 
     /// 各派共用：工业有富余就造炮营，省人力。先有两个普通营，炮营不超过三分之一。
-    fn arm(&mut self, g: &mut Grand) {
+    fn arm(&mut self, g: &mut Grand) -> bool {
         let (me, f) = (self.me, g.head(self.me));
         let army = g.army();
         let (n, guns) = (g.battalions(me), army.of[me as usize].iter().filter(|b| g.bats[b].guns > 1).count());
         let [men, ind] = price(BATTERY);
         if (guns + 1) * 3 > n + 1 || g.at_quota(me) || g.lords[me as usize].industry < ind + LARDER * (n + 1) as f64 {
-            return;
+            return false;
         }
         // 离前线最近、人力够的县
         let front = |p: Axial| g.sites.iter().filter(|s| s.owner != f).map(|s| hex_distance(s.at, p)).min().unwrap_or(0);
@@ -1955,9 +1961,10 @@ impl Staff {
             let c = (0..g.lords[me as usize].corps.len() as u16).find(|&c| g.corps_load(me, c) < CORPS_SIZE);
             if g.deploy_with(me, i, c, BATTERY).is_ok() {
                 self.log.push((g.world.tick, Cmd::Battery(i, c), None));
-                return;
+                return true;
             }
         }
+        false
     }
 
     /// 给闲着的营派目标：几个营凑在一起抢最近、最值钱的城；自家的城告急就回防；总留一部分看家。
