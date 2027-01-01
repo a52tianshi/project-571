@@ -76,6 +76,8 @@ pub struct Town {
     pub owner: u8,
     pub lord: u8,
     pub taxed: bool,
+    /// 是哪个下属刚打下来、等他自己处置的；首领抢先派给别人，他记仇。
+    pub prize: Option<u8>,
     pub recruiter: u8,
     /// 税率，百分之几。
     pub law: u8,
@@ -284,10 +286,40 @@ impl View<'_> {
         (0..self.lords.len() as u8).find(|&k| self.lords[k as usize].out && !self.lords[k as usize].human && !self.lords[k as usize].sulky)
     }
 
+    /// `k` 是不是我手下的（隔几层都算）。
+    fn under_me(&self, k: u8) -> bool {
+        std::iter::successors(self.lords[k as usize].up, |&x| self.lords[x as usize].up).take(MAX_LORDS).any(|x| x == self.me)
+    }
+
+    /// 我当下属时打下来的县：自己有空位就自己收，满了派给最近的下属；下属也没空位，就拨一个县、一个营提拔新人，腾出位子。
+    pub(crate) fn spoils(&self) -> Vec<Cmd> {
+        let mut out = Vec::new();
+        let mut room: std::collections::BTreeMap<u8, usize> = (0..self.lords.len() as u8).filter(|&k| k == self.me || !self.lords[k as usize].out && self.under_me(k)).map(|k| (k, MAX_SITES.saturating_sub(self.lords[k as usize].holds))).collect();
+        let held = |k: u8| (0..self.towns.len()).filter(move |&i| self.towns[i].taxed && self.towns[i].lord == k);
+        for i in (0..self.towns.len()).filter(|&i| self.towns[i].prize == Some(self.me)) {
+            let far = |k: u8| held(k).map(|j| hex_distance(self.towns[j].at, self.towns[i].at)).min().unwrap_or(999);
+            let to = room.iter().filter(|x| *x.1 > 0).map(|x| *x.0).min_by_key(|&k| (k != self.me, far(k), k));
+            if let Some(k) = to {
+                *room.get_mut(&k).unwrap() -= 1;
+                out.push(Cmd::Reassign(i, k, LAW));
+                continue;
+            }
+            if self.lords[self.me as usize].subs < MAX_SUBS && self.bats.len() >= 2 {
+                let Some(j) = held(self.me).min_by(|&a, &b| self.towns[a].ind.total_cmp(&self.towns[b].ind).then(a.cmp(&b))) else { break };
+                let b = self.bats.iter().min_by_key(|b| (hex_distance(b.at, self.towns[j].at), b.id)).unwrap();
+                let who = if self.can_promote { None } else { self.recruit() };
+                out.push(Cmd::Appoint(j, b.id, who, self.towns[j].law));
+                out.push(Cmd::Reassign(i, self.me, LAW));
+            }
+            break;
+        }
+        out
+    }
+
     /// 首领的例行公事：给收不到税的县派收税人，一家子管不过来就提拔新人。多数 AI 直接用它就行。
     pub fn govern(&self) -> Vec<Cmd> {
         let mut out = Vec::new();
-        let idle: Vec<usize> = (0..self.towns.len()).filter(|&i| self.ours(i) && !self.towns[i].taxed).collect();
+        let idle: Vec<usize> = (0..self.towns.len()).filter(|&i| self.ours(i) && !self.towns[i].taxed && self.towns[i].prize.is_none()).collect();
         if idle.is_empty() {
             return out;
         }
@@ -310,7 +342,7 @@ impl View<'_> {
             let i = holds(self.me).into_iter().min_by(|&a, &b| self.towns[a].ind.total_cmp(&self.towns[b].ind).then(a.cmp(&b))).unwrap();
             let b = self.bats.iter().min_by_key(|b| (hex_distance(b.at, self.towns[i].at), b.id)).unwrap();
             let who = if self.can_promote { None } else { self.recruit() };
-            out.push(Cmd::Appoint(i, b.id, who, FULL));
+            out.push(Cmd::Appoint(i, b.id, who, if self.is_head() { FULL } else { self.towns[i].law }));
         }
         out
     }
@@ -350,6 +382,7 @@ pub(crate) fn look<'a>(g: &mut Grand, me: u8, goals: &HashMap<u16, Axial>, duty:
                 owner: s.owner.0,
                 lord: s.lord,
                 taxed,
+                prize: g.prize(i).filter(|_| mine),
                 recruiter: g.recruiter(i),
                 law: s.law,
                 law_wait: g.law_wait(i),

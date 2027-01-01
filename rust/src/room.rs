@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 pub const PORT: u16 = 5712;
 /// 对不上就不让进：两边程序版本不同，画面会解不开。
-pub const VERSION: u32 = 11;
+pub const VERSION: u32 = 12;
 /// 每张照片带最近多少条战报；窗口自己把它们攒成全程记录。
 const NEWS: usize = 60;
 const MAX_ROOMS: usize = 8;
@@ -59,6 +59,9 @@ pub struct Town {
     /// 税籍在谁手里；在不在收（不在就存在县里）；谁能在这里征兵。
     pub lord: u8,
     pub taxed: bool,
+    /// 是哪个下属刚打下来、等他自己处置的。
+    #[serde(default)]
+    pub prize: Option<u8>,
     pub recruiter: u8,
     /// 税率（百分之几），还要几天才能改。`law` 是老复盘里的档位，读进来就换算掉。
     #[serde(default)]
@@ -282,6 +285,7 @@ pub(crate) fn photograph(g: &mut Grand, lord: Option<u8>, staff: Option<&Staff>,
             owner: x.owner.0,
             lord: x.lord,
             taxed,
+            prize: g.prize(i).filter(|_| mine(x.owner)),
             recruiter: g.recruiter(i),
             rate: x.law,
             law: 0,

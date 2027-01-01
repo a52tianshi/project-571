@@ -5,7 +5,7 @@ use eframe::egui::{self, epaint::Mesh, Align2, Color32, FontId, Pos2, Rect, Sens
 use project571_rs::campaign::{CITY, OUTSIDE, WATER};
 use project571_rs::engine::*;
 use project571_rs::court::{Job, Task};
-use project571_rs::grand::{men_cap, price, BATTALION, BATTERY, INDUSTRY, TOKEN, CENTER, CORPS_SIZE, COST_IND, COST_MEN, DAY, FLAG_HOURS, HOLD_DAYS, FULL, LAW_DAYS, LEVY, MAX_CORPS, MAX_LORDS, MAX_SITES, MAX_SUBS, MILITIA, MILITIA_SIZE, SUPPLY_RANGE, WIN_DIRECT};
+use project571_rs::grand::{men_cap, price, BATTALION, BATTERY, INDUSTRY, LAW, PRIZE_DAYS, TOKEN, CENTER, CORPS_SIZE, COST_IND, COST_MEN, DAY, FLAG_HOURS, HOLD_DAYS, FULL, LAW_DAYS, LEVY, MAX_CORPS, MAX_LORDS, MAX_SITES, MAX_SUBS, MILITIA, MILITIA_SIZE, SUPPLY_RANGE, WIN_DIRECT};
 use project571_rs::revolt::LAW_STEP;
 use project571_rs::room::{self, Cmd, Dot, LordView, Mail, Shot, Tally};
 use project571_rs::nation::Nation;
@@ -986,18 +986,24 @@ impl App {
             let held = if t.held >= 0.0 { format!("，已经存了 {:.0}（最多 {HOLD_DAYS:.0} 天的）", t.held) } else { String::new() };
             ui.colored_label(Color32::from_rgb(255, 150, 90), format!("税籍还是{}的{}，税没人收，存在县里{held}", who.name, if who.out { "（已下野）" } else { "" }));
         }
+        if let Some(w) = t.prize {
+            ui.colored_label(Color32::from_rgb(255, 210, 120), format!("{}打下来的，{PRIZE_DAYS} 天里由他自己处置；首领抢先派给别人，他会记仇", s.lords[w as usize].name));
+        }
         let Some(me) = self.me else { return };
-        if t.owner == me {
+        let prize = t.prize == Some(me);
+        if t.owner == me || prize {
             ui.horizontal(|ui| {
                 let rate = terms(ui);
+                let rate = if prize { rate.max(LAW) } else { rate };
                 ui.label("改派给");
-                let can = |k: usize| s.lords[k].head == me && !s.lords[k].out && (s.lords[k].holds as usize) < MAX_SITES && !(t.taxed && t.lord as usize == k);
+                let chain = |k: usize| std::iter::successors(Some(k as u8), |&x| s.lords[x as usize].up).take(MAX_LORDS).any(|x| x == me);
+                let can = |k: usize| chain(k) && !s.lords[k].out && (s.lords[k].holds as usize) < MAX_SITES && !(t.taxed && t.lord as usize == k);
                 for k in (0..s.lords.len()).filter(|&k| can(k)).take(8) {
-                    if ui.add_enabled(s.books.can_reassign, egui::Button::new(if k as u8 == me { "自己".into() } else { s.lords[k].name.clone() })).clicked() {
+                    if ui.add_enabled(prize || s.books.can_reassign, egui::Button::new(if k as u8 == me { "自己".into() } else { s.lords[k].name.clone() })).clicked() {
                         self.send(Cmd::Reassign(i, k as u8, rate));
                     }
                 }
-                if !s.books.can_reassign {
+                if !prize && !s.books.can_reassign {
                     ui.weak("今天改派过了，零点以后再来");
                 } else if !(0..s.lords.len()).any(can) {
                     ui.weak("没人有空位：先提拔一个新军阀");

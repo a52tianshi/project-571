@@ -227,3 +227,43 @@ fn terms_are_set_when_a_county_is_handed_out() {
     let why = &g.lords[k as usize].why;
     assert!((why["税重"] - (8.0 - tax_grudge(40.0)) / 2.0).abs() < 1e-9 && why["欠饷"] == UNPAID);
 }
+
+/// 谁打下来归谁：下属有空位就当场归他，税率 30%；满了由他派给自己的下属；首领抢走，他记仇
+#[test]
+fn spoils_go_to_whoever_took_the_town() {
+    let mut g = game();
+    let (boss, mid) = (town(&g, "瑞安市") as u8, town(&g, "平阳县") as u8);
+    join(&mut g, boss, mid);
+    let (a, b, c) = (town(&g, "乐清市"), town(&g, "苍南县"), town(&g, "永嘉县"));
+    let fall = |g: &mut Grand, i: usize| {
+        g.world.units.retain(|u| u.faction == Faction(boss));
+        troop(g, mid, i);
+        g.sites[i].flag = Some((Faction(boss), FLAG_TICKS - 1));
+        g.advance();
+        assert!(g.sites[i].owner == Faction(boss) && g.sites[i].won == Some(mid));
+    };
+    fall(&mut g, a);
+    assert!(g.taxed(a) == Some(mid) && g.sites[a].law == LAW && g.can_reassign(boss));
+    // 名下满了：先空着，由他处置
+    for i in [town(&g, "龙港市"), town(&g, "文成县")] {
+        (g.sites[i].owner, g.sites[i].lord) = (Faction(boss), mid);
+    }
+    assert_eq!(g.holds(mid), MAX_SITES);
+    let x = troop(&mut g, mid, mid as usize);
+    fall(&mut g, b);
+    assert!(g.taxed(b).is_none() && g.prize(b) == Some(mid));
+    assert!(g.reassign(mid, b, boss, LAW).unwrap_err().contains("自己的下属") && g.reassign(mid, b, mid, LAW).unwrap_err().contains("4 个县"));
+    // 提拔一个自己的下属；上级定的税率不能往下压
+    assert!(g.appoint(mid, a, x, None, LAW - 1).unwrap_err().contains("往下压"));
+    let low = g.appoint(mid, a, x, None, LAW).unwrap();
+    assert!(g.reassign(mid, b, low, LAW - 1).is_err());
+    g.reassign(mid, b, low, LAW).unwrap();
+    assert!(g.taxed(b) == Some(low) && g.head(low) == Faction(boss));
+    // 首领抢先派给自己
+    (g.sites[a].owner, g.sites[a].lord) = (Faction(boss), mid);
+    fall(&mut g, c);
+    assert_eq!(g.prize(c), Some(mid));
+    let sore = g.lords[mid as usize].grudge;
+    g.reassign(boss, c, boss, FULL).unwrap();
+    assert!((g.lords[mid as usize].grudge - sore - 15.0).abs() < 1e-9 && g.lords[mid as usize].why.contains_key("战果被拿走"));
+}

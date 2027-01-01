@@ -69,6 +69,8 @@ pub const MAX_CORPS: usize = 4;
 pub const CORPS_SIZE: usize = 4;
 /// 全局最多多少个军阀（引擎的编号上限）。
 pub const MAX_LORDS: usize = 128;
+/// 下属打下来的县，几天里归他自己处置。
+pub const PRIZE_DAYS: i32 = 3;
 /// 税率 1～100：收税的军阀把税的百分之几交给直属上级，上级再按同样的税率往上交。开局的税率。
 pub const LAW: u8 = 30;
 /// 收编来的军阀默认只象征性上缴。
@@ -119,6 +121,8 @@ pub struct Site {
     pub invaded: bool,
     /// 哪一回合换的主人；0 = 开局到现在没换过。
     pub taken: i32,
+    /// 是哪个下属打下来的；首领亲自打下的是 None。见 [`Grand::prize`]。
+    pub won: Option<u8>,
 }
 
 pub fn is_militia(u: &Unit) -> bool {
@@ -335,6 +339,7 @@ impl Grand {
                 contested: false,
                 invaded: false,
                 taken: 0,
+                won: None,
             })
             .collect();
         let total = [sites.iter().map(|s| s.men).sum(), sites.iter().map(|s| s.ind).sum()];
@@ -375,6 +380,18 @@ impl Grand {
     pub fn taxed(&self, i: usize) -> Option<u8> {
         let s = &self.sites[i];
         (!self.lords[s.lord as usize].out && self.head(s.lord) == s.owner).then_some(s.lord)
+    }
+
+    /// 第 `i` 个县是谁的战利品：下属打下来、还没人收税的，`PRIZE_DAYS` 天里由他自己处置。
+    pub fn prize(&self, i: usize) -> Option<u8> {
+        let s = &self.sites[i];
+        let fresh = self.world.tick - s.taken < PRIZE_DAYS * DAY as i32;
+        s.won.filter(|&w| fresh && !self.lords[w as usize].out && w != s.owner.0 && self.head(w) == s.owner && self.taxed(i).is_none())
+    }
+
+    /// `k` 是不是 `me` 手下的（隔几层都算，自己不算）。
+    pub fn under(&self, k: u8, me: u8) -> bool {
+        std::iter::successors(self.lords[k as usize].up, |&x| self.lords[x as usize].up).take(MAX_LORDS).any(|x| x == me)
     }
 
     /// 谁能在第 `i` 个县征兵：收税的军阀；没人收税就是首领。
@@ -485,14 +502,23 @@ impl Grand {
     }
 
     /// 首领 `me` 把自己控制的第 `i` 个县改派给 `to` 收税，当场定下税率。
+    /// 下属刚打下来的县，由他自己收、或者派给他自己的下属，税率不低于 `LAW`；首领抢先派给别人，他记仇。
     pub fn reassign(&mut self, me: u8, i: usize, to: u8, rate: u8) -> Result<(), String> {
         let s = self.sites.get(i).ok_or("没有这个地方")?;
         let l = self.lords.get(to as usize).ok_or("没有这个军阀")?;
         if !(1..=FULL).contains(&rate) {
             return Err("税率只能是 1%～100%".into());
         }
-        if s.owner != Faction(me) {
+        let prize = self.prize(i);
+        let mine = prize == Some(me);
+        if s.owner != Faction(me) && !mine {
             return Err("只有控制这个县的首领能改派收税人".into());
+        }
+        if mine && to != me && !self.under(to, me) {
+            return Err("打下来的县只能自己收，或者派给自己的下属".into());
+        }
+        if mine && rate < LAW {
+            return Err(format!("税率不能低于 {LAW}%"));
         }
         if l.out || self.head(to) != s.owner {
             return Err(format!("{}不在你这边", l.name));
@@ -503,16 +529,20 @@ impl Grand {
         if self.holds(to) >= MAX_SITES {
             return Err(format!("{}已经直接管着 {MAX_SITES} 个县了", l.name));
         }
-        if !self.can_reassign(me) {
+        if !mine && !self.can_reassign(me) {
             return Err("今天已经改派过一个县了，零点以后再来".into());
         }
         let (what, at) = (if to == me { format!("自己收{}的税", s.name) } else { format!("派{}收{}的税，上缴 {rate}%", l.name, s.name) }, s.at);
         if let Some(k) = self.taxed(i) {
             self.sour(k, 15.0, "收走县");
+        } else if let Some(k) = prize.filter(|&k| k != me && k != to && !self.under(to, k)) {
+            self.sour(k, 15.0, "战果被拿走");
         }
         self.sites[i].lord = to;
         self.terms(i, rate);
-        self.lords[me as usize].acted = Some(self.today());
+        if !mine {
+            self.lords[me as usize].acted = Some(self.today());
+        }
         self.told(me, what, at);
         Ok(())
     }
@@ -573,6 +603,9 @@ impl Grand {
         }
         if i >= self.sites.len() || self.taxed(i) != Some(me) {
             return Err("只能拨出自己收税的县".into());
+        }
+        if self.lords[me as usize].up.is_some() && rate < self.sites[i].law {
+            return Err(format!("上级定的税率是 {}%，不能往下压", self.sites[i].law));
         }
         if self.bats.get(&b).is_none_or(|x| x.lord != me) {
             return Err("要拨给他一个自己的营".into());
@@ -1098,6 +1131,8 @@ impl Grand {
             count: BTreeMap<Faction, usize>,
             center: u128,
             units: Vec<usize>,
+            /// 各军阀的嫡系有多少兵力在里面。
+            whose: BTreeMap<u8, f64>,
         }
         let mut on: BTreeMap<usize, Here> = BTreeMap::new();
         for (x, u) in self.world.units.iter().enumerate().filter(|(_, u)| u.strength > 0.0 && is_combat(u.kind)) {
@@ -1108,9 +1143,12 @@ impl Grand {
                 h.center |= u.faction.bit();
             }
             h.units.push(x);
+            if let Some(b) = self.bats.get(&unit_battalion(&u.id)) {
+                *h.whose.entry(b.lord).or_default() += u.strength;
+            }
         }
         self.revealed.clear();
-        let mut fallen = Vec::new();
+        let (mut fallen, mut settled) = (Vec::new(), Vec::new());
         for (i, s) in self.sites.iter_mut().enumerate() {
             let h = on.remove(&i).unwrap_or_default();
             let strangers: Vec<Faction> = h.count.keys().copied().filter(|&f| f != s.owner).collect();
@@ -1132,10 +1170,19 @@ impl Grand {
                     self.lords[s.lord as usize].beaten = Some(f.0);
                     // 换了主人，攒下的人力就散了；税籍、法律、存着的税都不变
                     (s.flag, s.pool, s.taken) = (None, 0.0, self.world.tick);
+                    // 出兵最多的算打下来的人
+                    s.won = h.whose.iter().max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(a.0))).map(|x| *x.0).filter(|&k| k != f.0);
+                    settled.push(i);
                     (s.guard_pool, s.short) = (0.0, true);
                     fallen.push(MILITIA + i as u16);
                     self.news.push((self.world.tick, f.0, format!("从{}手里占领{}", self.lords[old.0 as usize].name, s.name), s.at));
                 }
+            }
+        }
+        // 谁打下来归谁：还有空位就当场归他收税，满了等他派给自己的下属
+        for i in settled {
+            if let Some(w) = self.prize(i).filter(|&w| self.holds(w) < MAX_SITES) {
+                let _ = self.reassign(w, i, w, LAW);
             }
         }
         if !fallen.is_empty() {
@@ -1379,7 +1426,7 @@ impl Staff {
         // 有怨气的下属四小时盘算一次
         let brew = !head && slot % (DAY as i32 / 6) == 0 && (self.plot.is_some() || g.lords[me as usize].grudge >= 40.0);
         self.duty.retain(|b| (job.is_some() || self.plot.is_some()) && g.bats.get(b).is_some_and(|x| x.lord == me));
-        if !woo && !boss && !brew && job.is_none() && !g.offers.iter().any(|o| o.to == me) {
+        if !woo && !boss && !brew && job.is_none() && !g.offers.iter().any(|o| o.to == me) && !(0..g.sites.len()).any(|i| g.prize(i) == Some(me)) {
             return;
         }
         let goals: HashMap<u16, Axial> = self.missions.iter().map(|(&b, m)| (b, m.goal)).collect();
@@ -1393,6 +1440,7 @@ impl Staff {
             cmds.extend(v.squeeze());
             cmds.extend(v.pay());
         }
+        cmds.extend(v.spoils());
         let plan = brew.then(|| v.brew(self.plot));
         if brew && v.beg() {
             cmds.push(Cmd::Plead);
@@ -1600,7 +1648,7 @@ impl Staff {
     /// AI 当家：首领给没人收税的县派收税人；一家子都管不过来了，就拨一个县、一个营提拔新人。
     fn govern(&mut self, g: &mut Grand) {
         let (me, f) = (self.me, g.head(self.me));
-        let idle: Vec<usize> = (0..g.sites.len()).filter(|&i| g.sites[i].owner == f && g.taxed(i).is_none()).collect();
+        let idle: Vec<usize> = (0..g.sites.len()).filter(|&i| g.sites[i].owner == f && g.taxed(i).is_none() && g.prize(i).is_none()).collect();
         if idle.is_empty() {
             return;
         }
@@ -1634,7 +1682,7 @@ impl Staff {
         let i = *held[&me].iter().min_by(|&&a, &&b| g.sites[a].ind.total_cmp(&g.sites[b].ind).then(a.cmp(&b))).unwrap();
         let b = *groups.iter().min_by_key(|(b, x)| (hex_distance(x.mid(), g.sites[i].at), **b)).unwrap().0;
         let who = if g.can_promote() { None } else { (0..g.lords.len() as u8).find(|&k| g.lords[k as usize].out && !g.lords[k as usize].human && g.lords[k as usize].beaten.is_none_or(|x| g.head(x) != f)) };
-        let _ = g.appoint(me, i, b, who, FULL);
+        let _ = g.appoint(me, i, b, who, if f.0 == me { FULL } else { g.sites[i].law });
     }
 
     /// AI 部署：工业够就在人力攒够的县里，挑离别人最近的部署，编进最近的、有空位的团。

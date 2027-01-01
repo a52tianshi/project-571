@@ -452,7 +452,7 @@ impl Gemini {
 
         // 税率由各派共用的“削藩”去定（`brains::revolt`）
         let idle: Vec<usize> = (0..v.towns.len())
-            .filter(|&i| v.ours(i) && !v.towns[i].taxed)
+            .filter(|&i| v.ours(i) && !v.towns[i].taxed && v.towns[i].prize.is_none())
             .collect();
         if idle.is_empty() {
             return (out, given_bat);
@@ -549,7 +549,7 @@ impl Gemini {
                 .min_by(|&&a, &&b| v.towns[a].ind.total_cmp(&v.towns[b].ind).then(a.cmp(&b)))
                 .unwrap();
             if let (Some(bat_id), Some(who)) = (pick_appoint_bat(poorest), pick_appoint_who()) {
-                out.push(Cmd::Appoint(poorest, bat_id, who, FULL));
+                out.push(Cmd::Appoint(poorest, bat_id, who, if v.is_head() { FULL } else { v.towns[poorest].law }));
                 given_bat = Some(bat_id);
             }
         }
