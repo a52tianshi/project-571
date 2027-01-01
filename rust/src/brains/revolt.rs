@@ -138,6 +138,12 @@ impl View<'_> {
         me.up.is_some() && me.may_plead && me.grudge.unwrap_or(0.0) >= SORE && self.rate(self.me) > 10.0
     }
 
+    /// 下属 `k` 靠得住：还算服气，或者周围全是我这边的兵、反不了。
+    pub(super) fn trusted(&self, k: u16) -> bool {
+        let (ours, theirs) = self.sides(&[k]);
+        self.lords[k as usize].grudge.unwrap_or(0.0) < SORE * 0.75 || ours < 0.7 * theirs
+    }
+
     /// 削藩：只要下属还算服气，或者他周围全是我这边的兵、反不了，就一点点加税。
     /// 有怨气又压不住的：先拨工业安抚，最恨的先拨；没钱拨了，又在求减税，才减 1 个点。
     pub(crate) fn squeeze(&self) -> Vec<Cmd> {

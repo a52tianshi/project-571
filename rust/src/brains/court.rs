@@ -15,6 +15,10 @@ const PROUD: f64 = 0.08;
 const BIGGER: f64 = 2.5;
 /// 手头至少给每个营留这么多工业当补给，多的才拿去送人。
 pub(super) const LARDER: f64 = 600.0;
+/// 下属的县离别家这么近（格）就算前线，闲钱先给他们扩军。
+const FRONT: i32 = 130;
+/// 一次最多替一个军阀备下几个营的工业。
+const RAISE: usize = 4;
 
 /// 一份礼顶几分：一个营的工业 5 分，最多 10 分。
 pub(super) fn gift_worth(gift: f64) -> f64 {
@@ -123,6 +127,53 @@ impl View<'_> {
                 out.push(Cmd::Give(k as u16, COST_IND));
             }
         }
+        out.extend(self.equip(left - 3.0 * COST_IND));
+        out
+    }
+
+    /// 军阀 `k`（我这边的）最多能有几个嫡系营，同 `Grand::quota`。
+    fn quota_of(&self, k: u16) -> usize {
+        let paid = self.seats[self.head as usize].iter().filter(|&&i| { let t = &self.towns[i]; t.law == FULL && t.taxed && t.lord != k && self.under(t.lord, k) }).count();
+        (BASE_BATS + paid).min(MOST_BATS)
+    }
+
+    /// 扩军：养完兵还有 `spare` 的闲钱，就拨给前线的直属下属去征兵，离敌人近的先拨。
+    /// 他家（连同他的手下）有多少人力、多少编制，就按能征几个营拨；怨气大、又压不住的不给。
+    fn equip(&self, mut spare: f64) -> Vec<Cmd> {
+        if spare < COST_IND || self.lords[self.me as usize].subs == 0 {
+            return Vec::new();
+        }
+        let ours = &self.seats[self.head as usize];
+        let foreign: Vec<Axial> = self.towns.iter().filter(|t| t.owner != self.head).map(|t| t.at).collect();
+        let mut subs: Vec<(i32, u16, f64)> = Vec::new();
+        for k in (0..self.lords.len() as u16).filter(|&k| self.lords[k as usize].up == Some(self.me) && !self.lords[k as usize].out) {
+            if !self.trusted(k) {
+                continue;
+            }
+            let kin: Vec<u16> = (0..self.lords.len() as u16).filter(|&x| self.lords[x as usize].head == self.head && !self.lords[x as usize].out && self.under(x, k)).collect();
+            let near = ours.iter().filter(|&&i| self.towns[i].taxed && kin.contains(&self.towns[i].lord)).flat_map(|&i| foreign.iter().map(move |&p| hex_distance(self.towns[i].at, p))).min().unwrap_or(i32::MAX);
+            if near > FRONT {
+                continue;
+            }
+            let want: f64 = kin.iter().map(|&x| {
+                let (l, men) = (&self.lords[x as usize], ours.iter().filter(|&&i| self.towns[i].recruiter == x).map(|&i| self.towns[i].pool).sum::<f64>());
+                let bats = l.bats.unwrap_or(0);
+                let more = ((men / COST_MEN) as usize).min(RAISE).min(if bats + RAISE <= BASE_BATS { RAISE } else { self.quota_of(x).saturating_sub(bats) });
+                // 他还有手下的话，自己也要留底才肯往下拨
+                let keep = if l.subs > 0 { 3.0 * COST_IND } else { 0.0 };
+                if more == 0 { 0.0 } else { more as f64 * COST_IND + LARDER * (bats + more) as f64 + keep - l.chest.unwrap_or(0.0) }
+            }).map(|x| x.max(0.0)).sum();
+            subs.push((near, k, want));
+        }
+        subs.sort_by_key(|x| (x.0, x.1));
+        let mut out = Vec::new();
+        for (_, k, want) in subs {
+            let x = want.min(spare);
+            if x >= COST_IND {
+                spare -= x;
+                out.push(Cmd::Give(k, x));
+            }
+        }
         out
     }
 
@@ -198,5 +249,37 @@ impl View<'_> {
             }
         }
         (Reply::Yes, "", team.iter().filter_map(|b| Some((b.id, self.hop(b, to)?))).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::grand::Grand;
+
+    /// 首领有闲钱就拨给前线、有人力、还服气的直属下属扩军；钱只够养兵、没人力、记仇的都不给
+    #[test]
+    fn idle_industry_arms_front_line_subordinates() {
+        let mut g = Grand::new(&crate::nation::Nation::load_war("data/zhejiang.map").unwrap(), 7);
+        let at = |g: &Grand, n: &str| g.sites.iter().position(|s| s.name == n).unwrap();
+        let (top, a, b) = (at(&g, "瑞安市"), at(&g, "平阳县"), at(&g, "苍南县"));
+        for x in [a, b] {
+            g.lords[x].up = Some(top as u16);
+            g.sites[x].owner = crate::engine::Faction(top as u16);
+            g.sites[x].law = 1;
+            g.lords[x].industry = 0.0;
+        }
+        (g.sites[a].pool, g.sites[b].pool) = (2.5 * COST_MEN, 0.0);
+        let given = |g: &mut Grand, chest: f64| {
+            g.lords[top].industry = chest;
+            g.world.rebuild_occupancy();
+            let none = HashSet::new();
+            look(g, top as u16, &HashMap::new(), &HashSet::new(), &[], &none).pay()
+        };
+        // 两个营的征兵钱，加上养这两个营的补给
+        assert_eq!(given(&mut g, 1e6), vec![Cmd::Give(a as u16, 2.0 * (COST_IND + LARDER))]);
+        assert!(given(&mut g, 3.5 * COST_IND).is_empty(), "没有闲钱不拨");
+        g.lords[a].grudge = 50.0;
+        assert!(given(&mut g, 1e6).is_empty(), "记仇又压不住的不给");
     }
 }
