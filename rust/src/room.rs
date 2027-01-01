@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 
 pub const PORT: u16 = 5712;
 /// 对不上就不让进：两边程序版本不同，画面会解不开。
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
+/// 每张照片带最近多少条战报；窗口自己把它们攒成全程记录。
+const NEWS: usize = 60;
 const MAX_ROOMS: usize = 8;
 const MAX_CLIENTS: usize = 64;
 /// 房间里没人这么久就关掉。
@@ -61,6 +63,8 @@ pub struct PowerView {
     pub towns: u16,
     pub share: f32,
     pub alive: bool,
+    /// 开战以来征了几个营、损失多少个连；别人的看不见，是 None。
+    pub tally: Option<(u32, i32)>,
     /// None = AI 管着；Some = 有玩家，在不在线。
     pub player: Option<bool>,
 }
@@ -71,6 +75,7 @@ pub struct Books {
     pub units: usize,
     pub lost: i32,
     pub raised: u32,
+    pub guard_men: f64,
     pub industry: f64,
     /// 每天产出 [人力, 工业]。
     pub income: [f64; 2],
@@ -163,10 +168,11 @@ fn photograph(g: &mut Grand, me: Option<Faction>, staff: Option<&Staff>, note: &
     let armed: HashSet<u8> = w.units.iter().map(|u| u.faction.0).collect();
     s.powers = g.shares().iter().enumerate().map(|(k, &v)| {
         let towns = g.sites.iter().filter(|x| x.owner.0 as usize == k).count() as u16;
-        PowerView { towns, share: v as f32, alive: towns > 0 || armed.contains(&(k as u8)), player: None }
+        let f = Faction(k as u8);
+        PowerView { towns, share: v as f32, alive: towns > 0 || armed.contains(&f.0), tally: mine(f).then(|| (g.power(f).raised, w.losses.get(&f).copied().unwrap_or(0))), player: None }
     }).collect();
     // 占领是公开消息；部署只告诉自己人
-    s.news = g.news.iter().rev().filter(|n| mine(n.1) || n.2.starts_with('从')).take(6).map(|n| (n.0, n.1 .0, n.2.clone(), axial_to_offset(n.3).0, axial_to_offset(n.3).1)).collect();
+    s.news = g.news.iter().rev().filter(|n| mine(n.1) || n.2.starts_with('从')).take(NEWS).map(|n| (n.0, n.1 .0, n.2.clone(), axial_to_offset(n.3).0, axial_to_offset(n.3).1)).collect();
     if let Some(f) = me {
         let p = g.power(f);
         let own: HashSet<u16> = s.dots.iter().filter(|d| d.who == f.0).map(|d| d.group).collect();
@@ -175,6 +181,7 @@ fn photograph(g: &mut Grand, me: Option<Faction>, staff: Option<&Staff>, note: &
             units: s.dots.iter().filter(|d| d.who == f.0).count(),
             lost: w.losses.get(&f).copied().unwrap_or(0),
             raised: p.raised,
+            guard_men: p.guard_men,
             industry: p.industry,
             income: g.income(f),
             corps: p.corps.clone(),

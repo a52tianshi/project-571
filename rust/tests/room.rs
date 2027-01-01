@@ -39,7 +39,7 @@ fn players_share_one_game_over_tcp() {
     until("两边都在往前走", || shot(&a).tick > 150 && shot(&b).tick > 150);
     // 各看各的：对方的兵、对方的人力都不发过来
     let s = shot(&a);
-    assert!(s.books.units >= 30 && s.dots.iter().filter(|d| d.who == wz.0).count() == s.books.units);
+    assert!(s.books.units >= 12 && s.dots.iter().filter(|d| d.who == wz.0).count() == s.books.units);
     assert_eq!(s.dots.iter().filter(|d| d.who == hz.0).count(), 0);
     assert!(s.towns.iter().all(|t| (t.pool >= 0.0) == (t.owner == wz.0)));
 

@@ -1,10 +1,10 @@
 //! 浙江战争（500 米一格）：每个县城是一个独立势力。占城插旗、攒人力和工业，攒够了手动部署新的营。半实时，可暂停、可调速。
-//! 用法：cargo run --release --bin p571-nation -- [--as 县名 | --watch] [--speed 每秒几回合] [--seed 种子] [--join 服务器地址 --room 暗号] [--at 县名] [--zoom 每格几像素] [--shot 文件.ppm 第几秒] [--map 地图文件]
+//! 用法：cargo run --release --bin p571-nation -- [--as 县名 | --watch] [--report 一开始就打开战报] [--speed 每秒几回合] [--seed 种子] [--join 服务器地址 --room 暗号] [--at 县名] [--zoom 每格几像素] [--shot 文件.ppm 第几秒] [--map 地图文件]
 //! 不写 --as 就先在地图上挑一个县。
 use eframe::egui::{self, epaint::Mesh, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2};
 use project571_rs::campaign::{CITY, OUTSIDE, WATER};
 use project571_rs::engine::*;
-use project571_rs::grand::{men_cap, militia_size, BATTALION, CENTER, COST_IND, COST_MEN, FLAG_HOURS, LEVY, MILITIA, WIN_SHARE};
+use project571_rs::grand::{men_cap, BATTALION, CENTER, COST_IND, COST_MEN, FLAG_HOURS, LEVY, MILITIA, MILITIA_SIZE, WIN_SHARE};
 use project571_rs::room::{self, Cmd, Dot, Mail, Shot};
 use project571_rs::nation::Nation;
 use project571_rs::terrain::Terrain;
@@ -20,13 +20,25 @@ fn power_color(k: u8) -> Color32 {
     egui::epaint::Hsva::new((k as f32 * 0.618_034) % 1.0, sat, val, 1.0).into()
 }
 
+/// 盾牌图标 = 保安团。`r` 是半高。
+fn shield(p: &egui::Painter, c: Pos2, r: f32, fill: Color32, edge: Stroke) {
+    let pts = [(-0.85, -0.9), (0.85, -0.9), (0.85, 0.1), (0.5, 0.65), (0.0, 1.0), (-0.5, 0.65), (-0.85, 0.1)];
+    p.add(egui::Shape::convex_polygon(pts.iter().map(|&(x, y)| c + Vec2::new(x, y) * r).collect(), fill, edge));
+}
+
+/// 第几天几点。
+fn clock(tick: i32) -> String {
+    let min = tick as i64 * SECONDS_PER_TICK as i64 / 60;
+    format!("第{}天{:02}:{:02}", min / 1440 + 1, min / 60 % 24, min % 60)
+}
+
 /// 行距 / 列距。
 const ROW: f32 = 0.866_025_4;
 /// 底图一块多少像素。
 const BLOCK: usize = 256;
 /// 拉近到每格多少像素开始画格子、画兵牌。
 const HEX_ZOOM: f32 = 10.0;
-const CARD_ZOOM: f32 = 5.0;
+const CARD_ZOOM: f32 = 9.0;
 /// 拉近到这么多才画各营的兵牌。
 const COUNTY_ZOOM: f32 = 0.5;
 
@@ -41,6 +53,14 @@ struct App {
     frame: u64,
     picked: Option<(u8, u16, u8)>,
     me: Option<Faction>,
+    /// 全程战报：回合、谁、什么事、在哪。`seen` 用来去重。
+    diary: Vec<(i32, u8, String, i32, i32)>,
+    seen: HashSet<(i32, u8, String)>,
+    report: bool,
+    /// 战报存到哪了。
+    saved: Option<String>,
+    /// 战报只看征兵。
+    only_raise: bool,
     /// 还在挑县；联机时填的服务器和暗号。
     choosing: bool,
     server: String,
@@ -104,7 +124,7 @@ impl App {
         let at = look.map_or(Vec2::new(map.terrain.cols as f32 / 2.0, map.terrain.rows as f32 * ROW / 2.0), |c| Vec2::new(c.1 as f32, c.2 as f32 * ROW));
         let mail = room::solo(&map, None, o.seed, o.speed, o.watch);
         let zoom = if o.zoom > 0.0 { o.zoom } else { fit(&map.terrain) };
-        let mut app = App { zoom, map, mail, error: None, online: false, room: o.room, at, blocks: HashMap::new(), frame: 0, picked: None, me: None, choosing: !o.watch && who.is_none(), server: o.join.unwrap_or_default(), seed: o.seed, speed: o.speed, auto: false, chosen: HashSet::new(), boxing: None, site: None, corps: Some(0), near, land: None, shot: o.shot, began: Instant::now(), ms: 16.0 };
+        let mut app = App { zoom, map, mail, error: None, online: false, room: o.room, at, blocks: HashMap::new(), frame: 0, picked: None, me: None, diary: Vec::new(), seen: HashSet::new(), report: o.report, saved: None, only_raise: false, choosing: !o.watch && who.is_none(), server: o.join.unwrap_or_default(), seed: o.seed, speed: o.speed, auto: false, chosen: HashSet::new(), boxing: None, site: None, corps: Some(0), near, land: None, shot: o.shot, began: Instant::now(), ms: 16.0 };
         if let Some(k) = who {
             app.start(k);
         }
@@ -121,6 +141,8 @@ impl App {
                 let c = &self.map.extra.counties[k];
                 (self.at, self.zoom) = (Vec2::new(c.1 as f32, c.2 as f32 * ROW), self.zoom.max(2.6));
                 (self.mail, self.me, self.choosing, self.error, self.site, self.land) = (m, Some(me), false, None, None, None);
+                self.diary.clear();
+                self.seen.clear();
             }
             Err(e) => self.error = Some(format!("进不了 {addr} 的房间“{}”：{e}", self.room)),
         }
@@ -274,8 +296,15 @@ impl App {
             }
         }
         p.add(mesh);
+        // 保安团：牌子上画一面盾
+        for d in s.dots.iter().filter(|d| d.group >= MILITIA) {
+            let at = self.center(rect, d.col as i32, d.row as i32);
+            if view.contains(at) {
+                shield(p, at - Vec2::new(0.0, self.zoom * 0.05), self.zoom * 0.17, Color32::WHITE, Stroke::new(1.0, power_color(d.who)));
+            }
+        }
         if self.zoom >= 16.0 {
-            for d in &s.dots {
+            for d in s.dots.iter().filter(|d| d.group < MILITIA) {
                 let at = self.center(rect, d.col as i32, d.row as i32);
                 if view.contains(at) {
                     let c = if d.routing { power_color(d.who) } else { Color32::WHITE };
@@ -381,7 +410,7 @@ impl App {
             return Vec::new();
         }
         let mut sum: std::collections::BTreeMap<(u8, u16), (Vec2, usize, usize)> = Default::default();
-        for d in s.dots.iter().filter(|d| d.group < MILITIA || self.zoom >= 4.0) {
+        for d in s.dots.iter().filter(|d| d.group < MILITIA || self.zoom >= 2.4) {
             let e = sum.entry((d.who, d.group)).or_default();
             *e = (e.0 + self.center(rect, d.col as i32, d.row as i32).to_vec2(), e.1 + 1, e.2 + d.routing as usize);
         }
@@ -412,8 +441,13 @@ impl App {
             let side = power_color(who);
             let (fill, ink) = if rout { (Color32::from_gray(235), side) } else { (side, Color32::WHITE) };
             let edge = if mine && self.chosen.contains(&b) { Stroke::new(2.0, GOLD) } else if mine { Stroke::new(1.4, Color32::WHITE) } else { Stroke::new(1.0, Color32::BLACK) };
+            if b >= MILITIA {
+                shield(p, r.center(), r.height() * 0.72, fill, edge);
+                p.text(r.center() - Vec2::new(0.0, 1.0), Align2::CENTER_CENTER, n, FontId::proportional(9.0), ink);
+                continue;
+            }
             p.rect(r, 0.0, fill, edge, egui::StrokeKind::Outside);
-            p.text(r.center(), Align2::CENTER_CENTER, if b >= MILITIA { format!("保{n}") } else { n.to_string() }, FontId::proportional(10.0), ink);
+            p.text(r.center(), Align2::CENTER_CENTER, n, FontId::proportional(10.0), ink);
         }
     }
 
@@ -460,6 +494,9 @@ impl App {
                     ui.strong(format!("第 {} 天 {:02}:{:02}", min / 1440 + 1, min / 60 % 24, min % 60));
                     ui.label(if is_night(s.tick) { "夜" } else { "昼" });
                     ui.weak(format!("一回合 {:.0} 毫秒 · 画面 {:.0} 帧", s.engine_ms, 1000.0 / self.ms.max(0.1)));
+                    if !self.choosing && ui.selectable_label(self.report, "战报").clicked() {
+                        self.report = !self.report;
+                    }
                     if ui.small_button("全图").clicked() {
                         self.at = Vec2::new(self.map.terrain.cols as f32 / 2.0, self.map.terrain.rows as f32 * ROW / 2.0);
                         self.zoom = fit(&self.map.terrain);
@@ -524,7 +561,7 @@ impl App {
                 } else {
                     ui.weak("观战。左键拖动平移，滚轮缩放，空格暂停，点县城或兵牌看详情。");
                 }
-                for (t, who, what, c, r) in &s.news {
+                for (t, who, what, c, r) in s.news.iter().take(6) {
                     let min = *t as i64 * SECONDS_PER_TICK as i64 / 60;
                     let line = egui::RichText::new(format!("第{}天{:02}:{:02} {}{what}", min / 1440 + 1, min / 60 % 24, min % 60, self.name(*who))).color(power_color(*who)).small();
                     if ui.add(egui::Label::new(line).sense(Sense::click())).clicked() {
@@ -556,9 +593,9 @@ impl App {
                     ui.label(format!("每天产人力 {:.0}、工业 {:.0}；城区 {} 格（金框是控制区）", c.3, self.industry(i), self.map.towns[i].len()));
                     let guards = s.dots.iter().filter(|d| d.group == MILITIA + i as u16).count();
                     if mine || self.me.is_none() {
-                        ui.label(format!("保安团 {guards} / {} 个连，只守本县，用本县人力自己慢慢补", militia_size(c.3)));
+                        ui.label(format!("保安团 {guards} / {} 个连，只守本县；本县人力过半时自己慢慢补", MILITIA_SIZE));
                     } else {
-                        ui.label(format!("保安团满编 {} 个连，看得见 {guards} 个", militia_size(c.3)));
+                        ui.label(format!("保安团满编 {} 个连，看得见 {guards} 个", MILITIA_SIZE));
                     }
                     if t.contested {
                         ui.colored_label(Color32::from_rgb(255, 150, 90), "控制区里不止一家，清干净才能插旗");
@@ -596,6 +633,90 @@ impl App {
         });
     }
 
+    /// 每张照片里的新消息攒进全程战报。
+    fn note_down(&mut self, s: &Shot) {
+        for n in s.news.iter().rev() {
+            if self.seen.insert((n.0, n.1, n.2.clone())) {
+                self.diary.push(n.clone());
+            }
+        }
+    }
+
+    /// 各家征兵、损失的总账：（势力, 征了几个营, 损失几个连, 资源份额），多的在前。
+    fn ledger(&self, s: &Shot) -> Vec<(u8, u32, i32, f32)> {
+        let mut v: Vec<_> = s.powers.iter().enumerate().filter_map(|(k, p)| p.tally.map(|t| (k as u8, t.0, t.1, p.share))).filter(|x| x.1 > 0 || x.2 > 0).collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        v
+    }
+
+    fn report(&mut self, ctx: &egui::Context, s: &Shot) {
+        let mut open = self.report;
+        egui::Window::new("战报").open(&mut open).default_pos(Pos2::new(930.0, 20.0)).default_size(Vec2::new(430.0, 520.0)).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.only_raise, "只看征兵");
+                if ui.button("存成文件").clicked() {
+                    self.mail_note(self.save_report(s));
+                }
+            });
+            if let Some(t) = &self.saved {
+                ui.weak(t);
+            }
+            ui.strong("征兵总账");
+            egui::ScrollArea::vertical().id_salt("ledger").max_height(130.0).show(ui, |ui| {
+                for (k, raised, lost, share) in self.ledger(s) {
+                    let n = raised as f64;
+                    ui.colored_label(power_color(k), format!("{}：征兵 {raised} 营 {} 连，用 {:.0} 人力、{:.0} 工业；损失 {lost} 连；资源 {:.0}%", self.name(k), raised as usize * BATTALION, n * COST_MEN, n * COST_IND, share * 100.0));
+                }
+            });
+            if self.me.is_some() {
+                ui.label(format!("保安团补员另用 {:.0} 人力", s.books.guard_men));
+            }
+            ui.separator();
+            let rows: Vec<usize> = (0..self.diary.len()).rev().filter(|&i| !self.only_raise || self.diary[i].2.contains("征兵")).collect();
+            let mut go = None;
+            egui::ScrollArea::vertical().id_salt("diary").auto_shrink(false).show_rows(ui, 16.0, rows.len(), |ui, range| {
+                for &i in &rows[range] {
+                    let (t, who, what, c, r) = &self.diary[i];
+                    let text = egui::RichText::new(format!("{} {}{what}", clock(*t), self.name(*who))).color(power_color(*who)).small();
+                    if ui.add(egui::Label::new(text).truncate().sense(Sense::click())).on_hover_text("点一下，地图跳过去").clicked() {
+                        go = Some(Vec2::new(*c as f32, *r as f32 * ROW));
+                    }
+                }
+            });
+            if let Some(at) = go {
+                self.at = at;
+            }
+        });
+        self.report = open;
+    }
+
+    fn mail_note(&mut self, r: std::io::Result<String>) {
+        self.saved = Some(r.map_or_else(|e| format!("没存成：{e}"), |p| format!("已存到 {p}")));
+    }
+
+    /// 战报写成 md，放在“文稿/p571复盘”。
+    fn save_report(&self, s: &Shot) -> std::io::Result<String> {
+        let dir = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join("Documents/p571复盘");
+        std::fs::create_dir_all(&dir)?;
+        let who = self.me.map_or("观战".into(), |f| self.name(f.0));
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let path = dir.join(format!("浙江战争_{who}_{now}.md"));
+        std::fs::write(&path, self.report_text(s))?;
+        Ok(path.display().to_string())
+    }
+
+    fn report_text(&self, s: &Shot) -> String {
+        let mut t = format!("# 浙江战争战报（到{}）\n\n{}\n\n## 征兵总账\n\n| 势力 | 征兵（营） | 连 | 人力 | 工业 | 损失（连） | 资源 |\n|---|---:|---:|---:|---:|---:|---:|\n", clock(s.tick), s.over);
+        for (k, n, lost, share) in self.ledger(s) {
+            t += &format!("| {} | {n} | {} | {:.0} | {:.0} | {lost} | {:.0}% |\n", self.name(k), n as usize * BATTALION, n as f64 * COST_MEN, n as f64 * COST_IND, share * 100.0);
+        }
+        t += "\n## 经过\n\n";
+        for (at, who, what, _, _) in &self.diary {
+            t += &format!("- {} {}{what}\n", clock(*at), self.name(*who));
+        }
+        t
+    }
+
     /// 这个县每天产多少工业：地级市的 GDP 按人口分。
     fn industry(&self, i: usize) -> f64 {
         let e = &self.map.extra;
@@ -619,8 +740,7 @@ impl App {
             }
             Some(i) => {
                 let c = &self.map.extra.counties[i];
-                let troops = s.dots.iter().filter(|d| d.who as usize == i && d.group < MILITIA).count();
-                ui.label(format!("{}（{}）：人口 {:.0} 万，每天产工业 {:.0}，开局 {} 个营，保安团 {} 个连", c.0, c.4, c.3, self.industry(i), troops / BATTALION, militia_size(c.3)));
+                ui.label(format!("{}（{}）：人口 {:.0} 万，每天产工业 {:.0}，开局只有保安团 {} 个连；嫡系要自己造，攒够第一个营的工业要 {:.0} 天", c.0, c.4, c.3, self.industry(i), MILITIA_SIZE, (COST_IND / self.industry(i)).ceil()));
                 if ui.button(egui::RichText::new(format!("▶ 就当{}", self.name(i as u8))).strong()).clicked() {
                     self.start(i);
                 }
@@ -729,7 +849,11 @@ impl eframe::App for App {
         self.draw_flags(ui, &flags);
         self.selection(ui, rect, &s);
         ui.set_clip_rect(clip);
+        self.note_down(&s);
         self.panel(ui, &s);
+        if self.report && !self.choosing {
+            self.report(ui.ctx(), &s);
+        }
         if let Some((path, after)) = self.shot.clone() {
             ui.ctx().request_repaint();
             if self.began.elapsed().as_secs_f32() >= after {
@@ -788,6 +912,7 @@ struct Opts {
     map: String,
     who: Option<String>,
     watch: bool,
+    report: bool,
     join: Option<String>,
     room: String,
     seed: u64,
@@ -809,7 +934,7 @@ fn fonts(ctx: &egui::Context) {
 }
 
 fn main() -> eframe::Result {
-    let mut o = Opts { who: None, watch: false, join: None, room: String::new(), seed: project571_rs::engine::random_u64() % 1_000_000, speed: 5, at: String::new(), zoom: 0.0, shot: None, map: "data/zhejiang.map".into() };
+    let mut o = Opts { who: None, watch: false, report: false, join: None, room: String::new(), seed: project571_rs::engine::random_u64() % 1_000_000, speed: 5, at: String::new(), zoom: 0.0, shot: None, map: "data/zhejiang.map".into() };
     let a: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < a.len() {
@@ -820,6 +945,11 @@ fn main() -> eframe::Result {
             "--room" => o.room = v,
             "--seed" => o.seed = v.parse().expect("--seed"),
             "--as" => o.who = Some(v),
+            "--report" => {
+                o.report = true;
+                i += 1;
+                continue;
+            }
             "--watch" => {
                 o.watch = true;
                 i += 1;
