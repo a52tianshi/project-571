@@ -723,8 +723,11 @@ impl Grand {
     /// 点兵：营打光了就除名；没兵也没县的军阀变成在野，他的下属归他的上级，没有上级就各自独立。
     fn census(&mut self) {
         let mut left: BTreeMap<u16, (u16, u32)> = BTreeMap::new();
-        for u in self.world.units.iter().filter(|u| u.strength > 0.0 && !is_militia(u)) {
-            left.entry(unit_battalion(&u.id)).or_insert((unit_founder(&u.id), 0)).1 += 1;
+        let nos = spread_if(2000, &self.world.units, |u| Some(unit_battalion(&u.id)).filter(|&b| b < MILITIA && u.strength > 0.0));
+        for (u, b) in self.world.units.iter().zip(nos) {
+            if let Some(b) = b {
+                left.entry(b).or_insert_with(|| (unit_founder(&u.id), 0)).1 += 1;
+            }
         }
         for (&b, &(k, n)) in &left {
             self.bats.entry(b).or_insert(Bat { lord: k, corps: 0, nth: 1, guns: 1, left: n });
@@ -918,8 +921,15 @@ impl Grand {
             return;
         }
         let mut team: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
-        for (x, u) in self.world.units.iter().enumerate().filter(|(_, u)| is_militia(u) && u.strength > 0.0) {
-            team.entry((unit_battalion(&u.id) - MILITIA) as usize).or_default().push((unit_company(&u.id) as usize, x));
+        // 只点这回合轮到的县
+        let roll = spread_if(2000, &self.world.units, |u| {
+            let i = unit_battalion(&u.id).checked_sub(MILITIA)? as usize;
+            (u.strength > 0.0 && (tick + i as i32) % 16 == 0).then(|| (i, unit_company(&u.id) as usize))
+        });
+        for (x, r) in roll.into_iter().enumerate() {
+            if let Some((i, k)) = r {
+                team.entry(i).or_default().push((k, x));
+            }
         }
         let full = tpl(UnitKind::Infantry).max_strength;
         let per = cost(UnitKind::Infantry)[0] / full;
@@ -1222,36 +1232,52 @@ impl Grand {
     /// 主人（包括保安团）还在、或者几家外来的都在、或者市中心没人：停住。外来的走光了：旗一点点落回去。溃退的不算。
     fn plant_flags(&mut self) {
         // 每个县：各家几个连、谁在市中心、都是第几个单位
-        #[derive(Default)]
+        #[derive(Clone, Default)]
         struct Here {
-            count: BTreeMap<Faction, usize>,
+            count: Vec<(Faction, usize)>,
             center: Vec<Faction>,
             units: Vec<usize>,
             /// 各军阀的嫡系有多少兵力在里面。
-            whose: BTreeMap<u16, f64>,
+            whose: Vec<(u16, f64)>,
         }
-        let mut on: BTreeMap<usize, Here> = BTreeMap::new();
-        let town = spread_if(2000, &self.world.units, |u| self.zones.get(&u.pos).filter(|_| u.strength > 0.0 && is_combat(u.kind) && !self.world.is_routing(&u.id)).copied());
-        for ((x, u), i) in self.world.units.iter().enumerate().zip(town) {
-            let Some(i) = i else { continue };
-            let h = on.entry(i).or_default();
-            *h.count.entry(u.faction).or_default() += 1;
-            if hex_distance(u.pos, self.sites[i].at) <= CENTER {
+        /// 一个县里只有一两家，挨个找就行。
+        fn tally<K: PartialEq, V: Default>(list: &mut Vec<(K, V)>, k: K) -> &mut V {
+            let at = list.iter().position(|x| x.0 == k).unwrap_or_else(|| {
+                list.push((k, V::default()));
+                list.len() - 1
+            });
+            &mut list[at].1
+        }
+        let mut on = vec![Here::default(); self.sites.len()];
+        // 每个连：(在哪个县, 是不是在市中心, 归哪个军阀)
+        let town = spread_if(2000, &self.world.units, |u| {
+            if u.strength <= 0.0 || !is_combat(u.kind) {
+                return None;
+            }
+            let i = *self.zones.get(&u.pos)?;
+            (!self.world.is_routing(&u.id)).then(|| (i, hex_distance(u.pos, self.sites[i].at) <= CENTER, self.bats.get(&unit_battalion(&u.id)).map(|b| b.lord)))
+        });
+        for ((x, u), t) in self.world.units.iter().enumerate().zip(town) {
+            let Some((i, center, lord)) = t else { continue };
+            let h = &mut on[i];
+            *tally(&mut h.count, u.faction) += 1;
+            if center {
                 h.center.push(u.faction);
             }
             h.units.push(x);
-            if let Some(b) = self.bats.get(&unit_battalion(&u.id)) {
-                *h.whose.entry(b.lord).or_default() += u.strength;
+            if let Some(k) = lord {
+                *tally(&mut h.whose, k) += u.strength;
             }
         }
         self.revealed.clear();
         let (mut fallen, mut settled) = (Vec::new(), Vec::new());
         for (i, s) in self.sites.iter_mut().enumerate() {
-            let h = on.remove(&i).unwrap_or_default();
-            let strangers: Vec<Faction> = h.count.keys().copied().filter(|&f| f != s.owner).collect();
+            let mut h = std::mem::take(&mut on[i]);
+            h.count.sort_unstable_by_key(|x| x.0);
+            let strangers: Vec<Faction> = h.count.iter().map(|x| x.0).filter(|&f| f != s.owner).collect();
             s.invaded = !strangers.is_empty();
             s.contested = s.invaded && h.count.len() > 1;
-            for (&f, &n) in h.count.iter().filter(|(f, _)| h.center.contains(f)) {
+            for &(f, n) in h.count.iter().filter(|x| h.center.contains(&x.0)) {
                 if n >= REVEAL * (h.units.len() - n) {
                     self.revealed.extend(h.units.iter().filter(|&&x| self.world.units[x].faction != f).map(|&x| (f, x)));
                 }
@@ -1268,7 +1294,7 @@ impl Grand {
                     // 换了主人，攒下的人力就散了；税籍、法律、存着的税都不变
                     (s.flag, s.pool, s.taken) = (None, 0.0, self.world.tick);
                     // 出兵最多的算打下来的人
-                    s.won = h.whose.iter().max_by(|a, b| a.1.total_cmp(b.1).then(b.0.cmp(a.0))).map(|x| *x.0).filter(|&k| k != f.0);
+                    s.won = h.whose.iter().max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0))).map(|x| x.0).filter(|&k| k != f.0);
                     settled.push(i);
                     (s.guard_pool, s.short) = (0.0, true);
                     fallen.push(MILITIA + i as u16);

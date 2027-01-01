@@ -908,6 +908,16 @@ pub(crate) fn spread_if<T: Sync, R: Send>(enough: usize, work: &[T], f: impl Fn(
     work.par_iter().with_min_len((enough / 16).max(1)).map(f).collect()
 }
 
+/// 各改各的、互不相干：连多就分给几个核。
+fn each_mut<T: Send>(work: &mut [T], f: impl Fn(&mut T) + Sync + Send) {
+    use rayon::prelude::*;
+    if work.len() < 2000 {
+        work.iter_mut().for_each(f);
+    } else {
+        work.par_iter_mut().with_min_len(125).for_each(f);
+    }
+}
+
 /// 敌军战斗单位的位置快照。
 struct FoeDistance {
     f: Faction,
@@ -1425,20 +1435,16 @@ impl World {
         if !self.occ.rebuild(cols, rows, self.units.iter().map(|u| (if u.strength > 0.0 { grid_cell(u.pos, cols, rows) } else { -1 }, u.faction, is_combat(u.kind)))) {
             return;
         }
-        for i in 0..self.units.len() {
-            if self.units[i].strength <= 0.0 {
-                self.units[i].attack_penalty = 1.0;
-                continue;
+        let crowd = spread(&self.units, |u| {
+            let idx = grid_cell(u.pos, cols, rows);
+            if u.strength <= 0.0 || idx < 0 {
+                return 1.0;
             }
-            let idx = grid_cell(self.units[i].pos, self.cols, self.rows);
-            if idx < 0 {
-                self.units[i].attack_penalty = 1.0;
-                continue;
-            }
-            let idx = idx as usize;
             // 堆叠效率只按同格的战斗单位算（运输队不挤占）
-            let n = self.occ.at(idx, self.units[i].faction).filter(|&k| is_combat(self.units[k].kind)).count() as i32;
-            self.units[i].attack_penalty = stack_attack_efficiency(n);
+            stack_attack_efficiency(self.occ.at(idx as usize, u.faction).filter(|&k| is_combat(self.units[k].kind)).count() as i32)
+        });
+        for (u, x) in self.units.iter_mut().zip(crowd) {
+            u.attack_penalty = x;
         }
     }
 
@@ -2456,12 +2462,14 @@ impl World {
         }
         let mut dists: HashMap<Faction, FoeDistance> = HashMap::new();
         let at = self.standing();
-        for u in self.units.iter().filter(|u| self.routing.contains(&u.id)) {
-            dists.entry(u.faction).or_insert_with(|| self.distance_from(u.faction, &at));
-        }
         let mut out = Vec::new();
         let mut far = Vec::new();
-        let who: Vec<usize> = (0..self.units.len()).filter(|&i| self.units[i].strength > 0.0 && self.routing.contains(&self.units[i].id)).collect();
+        let fled = spread(&self.units, |u| u.strength > 0.0 && self.routing.contains(&u.id));
+        let who: Vec<usize> = (0..fled.len()).filter(|&i| fled[i]).collect();
+        for &i in &who {
+            let f = self.units[i].faction;
+            dists.entry(f).or_insert_with(|| self.distance_from(f, &at));
+        }
         // 退路只看回合开头敌军站在哪，各连互不影响，分给几个核找
         let ways = spread_if(64, &who, |&i| self.rout_path(i, &dists[&self.units[i].faction]));
         for (i, way) in who.into_iter().zip(ways) {
@@ -2766,18 +2774,21 @@ impl World {
     /// 视野距离内、己方看得见的最近的敌军战斗单位（几面一样近先挖最浅的），看不到就朝敌方大本营。
     /// 本回合交战的格不挖（见 `dig_entrenchment`）：这里只记下停着的连、要挖哪格朝哪面。
     fn plan_entrenchment(&mut self) -> Vec<(usize, usize, Faction)> {
-        for u in self.units.iter_mut() {
-            u.still = if u.path.is_empty() { (u.still + 1).min(1_000_000) } else { 0 };
-        }
+        each_mut(&mut self.units, |u| u.still = if u.path.is_empty() { (u.still + 1).min(1_000_000) } else { 0 });
         // 有部队停着的格子 → (哪一方, 下令挖的那面)；按格子序号排，结果和部队次序无关
         let mut stopped: Vec<(usize, Faction, Option<usize>)> = Vec::new();
         let mut orders = std::mem::take(&mut self.dig_face);
         orders.retain(|id, _| !self.routing.contains(id));
         let mut keep = std::collections::HashMap::with_capacity(orders.len());
-        for u in self.units.iter().filter(|u| u.strength > 0.0) {
-            let Some(ti) = self.tile_idx(u.pos) else { continue };
-            let face = if orders.is_empty() { None } else { orders.remove_entry(&u.id).filter(|(_, (at, _))| *at == u.pos) };
-            if u.path.is_empty() && !self.afloat(u.pos) {
+        // 每个连：(在哪格, 是不是停着, 有没有下令挖哪面)，分给几个核看，再按次序记
+        let seats = spread(&self.units, |u| {
+            let ti = self.tile_idx(u.pos).filter(|_| u.strength > 0.0)?;
+            Some((ti, u.path.is_empty() && !self.afloat(u.pos), !orders.is_empty() && orders.contains_key(&u.id)))
+        });
+        for (u, seat) in self.units.iter().zip(seats) {
+            let Some((ti, stop, told)) = seat else { continue };
+            let face = if told { orders.remove_entry(&u.id).filter(|(_, (at, _))| *at == u.pos) } else { None };
+            if stop {
                 stopped.push((ti, u.faction, face.as_ref().map(|x| x.1.1)));
             }
             keep.extend(face);
@@ -2934,23 +2945,17 @@ impl World {
     /// 每个连的战壕等级（显示、AI 估算用）= 所在格工事最深的一级（停着才算）。
     /// 实际结算按来袭方向：近战、步兵直射看攻击方从哪面来，炮击不分方向。
     fn refresh_unit_entrench(&mut self) {
-        let cols = self.cols;
-        let rows = self.rows;
-        for u in self.units.iter_mut() {
+        let (cols, rows, tiles) = (self.cols, self.rows, &self.tiles);
+        each_mut(&mut self.units, |u| {
             if u.strength <= 0.0 {
-                continue;
+                return;
             }
-            match grid_cell(u.pos, cols, rows) {
-                c if c >= 0 && u.path.is_empty() => {
-                    u.entrench = trench_max(&self.tiles.dug(c as usize));
-                    u.dug_ticks = u.entrench;
-                }
-                _ => {
-                    u.dug_ticks = 0;
-                    u.entrench = 0;
-                }
-            }
-        }
+            u.entrench = match grid_cell(u.pos, cols, rows) {
+                c if c >= 0 && u.path.is_empty() => trench_max(&tiles.dug(c as usize)),
+                _ => 0,
+            };
+            u.dug_ticks = u.entrench;
+        });
     }
 
     /// 守在 `pos` 的连（停着）对从 `from` 来的攻击有几级工事。
@@ -3502,6 +3507,10 @@ impl World {
     }
 
     fn prune_destroyed_units(&mut self, engaged: &mut Vec<bool>, suppressed: &mut Vec<bool>, slowed: &mut Vec<bool>, surrendered: &[String]) {
+        // 多数回合一个连也没少，名册原样留着
+        if self.units.iter().all(|u| u.strength > 0.0) {
+            return;
+        }
         let old_units = std::mem::take(&mut self.units);
         let old_engaged = std::mem::take(engaged);
         let old_suppressed = std::mem::take(suppressed);
