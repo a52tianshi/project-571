@@ -291,6 +291,7 @@ impl Grand {
         let nth = self.numbered(k);
         let x = self.bats.get_mut(&b).unwrap();
         (x.lord, x.corps, x.nth) = (k, c, nth);
+        self.stirred += 1;
         let (what, at) = (format!("把一个营拨给{}", self.lords[k as usize].name), self.sites[self.lords[k as usize].home].at);
         self.told(me, what, at);
         self.titles();

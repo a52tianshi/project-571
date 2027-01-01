@@ -911,7 +911,7 @@ pub(crate) fn spread_if<T: Sync, R: Send>(enough: usize, work: &[T], f: impl Fn(
 /// 敌军战斗单位的位置快照。
 struct FoeDistance {
     f: Faction,
-    at: std::sync::Arc<Paged<Who>>,
+    at: std::sync::Arc<(Paged<Who>, Vec<u32>)>,
     cols: i32,
     rows: i32,
     rings: Vec<Vec<Axial>>,
@@ -922,7 +922,7 @@ type Who = (u16, bool);
 
 impl FoeDistance {
     fn foe(&self, c: i32) -> bool {
-        let (who, more) = *self.at.get(c as usize);
+        let (who, more) = *self.at.0.get(c as usize);
         more || who > 0 && who != self.f.0 + 1
     }
 
@@ -1041,7 +1041,8 @@ pub struct World {
     pub(crate) occ: Occupancy,
     scratch: PathScratch,
     /// 多线程寻路时每个线程一份草稿。
-    scratch_pool: Vec<PathScratch>,
+    /// 每格站着谁的战斗部队，见 `standing`；留着反复用，全国图每回合新开一张太贵。
+    board: std::sync::Arc<(Paged<Who>, Vec<u32>)>,
 }
 
 /// 全局杀伤系数：所有伤害统一乘以它。
@@ -1305,7 +1306,7 @@ impl World {
             pending: Vec::new(),
             occ: Occupancy::default(),
             scratch: PathScratch::default(),
-            scratch_pool: Vec::new(),
+            board: std::sync::Arc::new((Paged::new(0), Vec::new())),
         };
 
         let front_col = lay.rear_cols + lay.art_cols + lay.inf_cols - 1;
@@ -1860,7 +1861,7 @@ impl World {
             pending: Vec::new(),
             occ: Occupancy::default(),
             scratch: PathScratch::default(),
-            scratch_pool: Vec::new(),
+            board: std::sync::Arc::new((Paged::new(0), Vec::new())),
         };
         w.rebuild_occupancy();
         w
@@ -2099,6 +2100,18 @@ impl World {
         if orders.iter().any(|o| o.deliver.is_some() || !index.contains_key(&o.unit)) {
             index = self.units.iter().enumerate().map(|(i, u)| (u.id.clone(), i)).collect();
         }
+        self.carry_out(faction, orders, &index, &mut rejected);
+        rejected
+    }
+
+    /// 同上，已经知道每道命令给的是第几个单位：不用把本方部队翻一遍。不能有送货命令。
+    pub(crate) fn apply_known(&mut self, faction: Faction, who: &[usize], orders: &[Order]) {
+        self.rebuild_occupancy();
+        let index = who.iter().zip(orders).map(|(&i, o)| (o.unit.clone(), i)).collect();
+        self.carry_out(faction, orders, &index, &mut Vec::new());
+    }
+
+    fn carry_out(&mut self, faction: Faction, orders: &[Order], index: &HashMap<String, usize>, rejected: &mut Vec<String>) {
         for o in orders {
             let Some(&i) = index.get(&o.unit) else {
                 rejected.push(format!("{}：部队不存在或已覆没", o.unit));
@@ -2113,7 +2126,7 @@ impl World {
                 continue;
             }
             if !is_combat(self.units[i].kind) {
-                self.order_transport(i, o, &index, &mut rejected);
+                self.order_transport(i, o, index, rejected);
                 continue;
             }
             if let Some(d) = o.dig {
@@ -2156,7 +2169,7 @@ impl World {
                     u.move_required = 0;
                 }
             } else if let Some(p) = &o.path {
-                let ok = self.check_path(i, p, &mut rejected);
+                let ok = self.check_path(i, p, rejected);
                 let u = &mut self.units[i];
                 u.bombard_target = None;
                 if ok.is_empty() {
@@ -2186,7 +2199,6 @@ impl World {
                 rejected.push(format!("{}：空命令（hold / bombard / path / move / dig 至少给一个）", o.unit));
             }
         }
-        rejected
     }
 
     /// 在本世界里为 `faction` 运行内置 AI 流派，并把它对路线 / 炮击目标的改动翻译成外部命令。
@@ -2300,24 +2312,35 @@ impl World {
     }
 
     /// 现在 `f` 的敌军战斗单位都站在哪些格，用来问「离最近的敌军几格」。用引擎全知信息，不看迷雾。
-    fn enemy_distance_map(&self, f: Faction) -> FoeDistance {
-        self.distance_from(f, &std::sync::Arc::new(self.standing()))
+    fn enemy_distance_map(&mut self, f: Faction) -> FoeDistance {
+        let at = self.standing();
+        self.distance_from(f, &at)
     }
 
     /// 每格站着谁的战斗部队。几方都要问距离时只做一张，大家共用。
-    fn standing(&self) -> Paged<Who> {
-        let mut at: Paged<Who> = Paged::new(self.tiles.len());
+    fn standing(&mut self) -> std::sync::Arc<(Paged<Who>, Vec<u32>)> {
+        let (n, mut board) = (self.tiles.len(), std::mem::replace(&mut self.board, std::sync::Arc::new((Paged::new(0), Vec::new()))));
+        // 上回合问完的人都还回来了，就擦干净接着用
+        if board.0.len() != n || std::sync::Arc::get_mut(&mut board).is_none() {
+            board = std::sync::Arc::new((Paged::new(n), Vec::new()));
+        }
+        let (at, used) = std::sync::Arc::get_mut(&mut board).unwrap();
+        used.drain(..).for_each(|c| *at.get_mut(c as usize) = (0, false));
         for u in self.units.iter().filter(|u| u.strength > 0.0 && is_combat(u.kind)) {
             let c = grid_cell(u.pos, self.cols, self.rows);
             if c >= 0 {
                 let (w, me) = (at.get_mut(c as usize), u.faction.0 + 1);
+                if w.0 == 0 {
+                    used.push(c as u32);
+                }
                 *w = if w.0 == 0 { (me, false) } else { (w.0, w.1 || w.0 != me) };
             }
         }
-        at
+        self.board = board.clone();
+        board
     }
 
-    fn distance_from(&self, f: Faction, at: &std::sync::Arc<Paged<Who>>) -> FoeDistance {
+    fn distance_from(&self, f: Faction, at: &std::sync::Arc<(Paged<Who>, Vec<u32>)>) -> FoeDistance {
         FoeDistance { f, at: at.clone(), cols: self.cols, rows: self.rows, rings: hex_rings(ROUT_SAFE.max(TRANSPORT_FLEE_RANGE)) }
     }
 
@@ -2414,7 +2437,10 @@ impl World {
             self.routing.insert(u.id.clone());
             self.routs[side] += 1;
             self.rout_strength_sum[side] += u.strength;
-            let d = dists.remove(&f).unwrap_or_else(|| self.distance_from(f, at.get_or_insert_with(|| std::sync::Arc::new(self.standing()))));
+            if at.is_none() {
+                at = Some(self.standing());
+            }
+            let d = dists.remove(&f).unwrap_or_else(|| self.distance_from(f, at.as_ref().unwrap()));
             let escape = self.rout_path(i, &d);
             out.extend(self.set_rout_path(i, escape, &mut far));
             dists.insert(f, d);
@@ -2429,7 +2455,7 @@ impl World {
             return Vec::new();
         }
         let mut dists: HashMap<Faction, FoeDistance> = HashMap::new();
-        let at = std::sync::Arc::new(self.standing());
+        let at = self.standing();
         for u in self.units.iter().filter(|u| self.routing.contains(&u.id)) {
             dists.entry(u.faction).or_insert_with(|| self.distance_from(u.faction, &at));
         }
@@ -2644,41 +2670,9 @@ impl World {
     /// 给一批单位（运输队、溃退的连）寻路，在第一个敌占格之前停下（不穿过敌占格）。
     /// 每条路只看本回合的占位表，互不影响，所以分到几个线程上算，结果和一条条算完全一样。
     fn route_all(&mut self, jobs: &[(usize, Axial)]) {
-        const PER_THREAD: usize = 8;
-        let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
-        let threads = (jobs.len() / PER_THREAD).clamp(1, cores);
-        let mut paths: Vec<Vec<Axial>> = Vec::with_capacity(jobs.len());
-        if threads == 1 {
-            for &(i, goal) in jobs {
-                paths.push(self.find_route(self.units[i].pos, self.units[i].faction, goal));
-            }
-        } else {
-            let mut pool = std::mem::take(&mut self.scratch_pool);
-            pool.resize_with(threads.max(pool.len()), PathScratch::default);
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            let (w, next) = (&*self, &next);
-            let done: Vec<Vec<(usize, Vec<Axial>)>> = std::thread::scope(|sc| {
-                let hands: Vec<_> = pool[..threads]
-                    .iter_mut()
-                    .map(|scratch| {
-                        sc.spawn(move || {
-                            let mut out = Vec::new();
-                            loop {
-                                let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                let Some(&(i, goal)) = jobs.get(k) else { return out };
-                                out.push((k, w.path_with(scratch, w.units[i].pos, w.units[i].faction, goal, ROUTE_CROWD)));
-                            }
-                        })
-                    })
-                    .collect();
-                hands.into_iter().map(|h| h.join().expect("寻路线程")).collect()
-            });
-            paths.resize(jobs.len(), Vec::new());
-            for (k, p) in done.into_iter().flatten() {
-                paths[k] = p;
-            }
-            self.scratch_pool = pool;
-        }
+        thread_local!(static SCRATCH: std::cell::RefCell<PathScratch> = std::cell::RefCell::default());
+        let w = &*self;
+        let paths = spread_if(16, jobs, |&(i, goal)| SCRATCH.with_borrow_mut(|s| w.path_with(s, w.units[i].pos, w.units[i].faction, goal, ROUTE_CROWD)));
         for (&(i, _), path) in jobs.iter().zip(paths) {
             self.set_safe_path(i, path);
         }
@@ -2782,7 +2776,7 @@ impl World {
         let mut keep = std::collections::HashMap::with_capacity(orders.len());
         for u in self.units.iter().filter(|u| u.strength > 0.0) {
             let Some(ti) = self.tile_idx(u.pos) else { continue };
-            let face = orders.remove_entry(&u.id).filter(|(_, (at, _))| *at == u.pos);
+            let face = if orders.is_empty() { None } else { orders.remove_entry(&u.id).filter(|(_, (at, _))| *at == u.pos) };
             if u.path.is_empty() && !self.afloat(u.pos) {
                 stopped.push((ti, u.faction, face.as_ref().map(|x| x.1.1)));
             }
@@ -2809,7 +2803,12 @@ impl World {
         // 大地图势力多、地方大，给每家建一张全图的表太慢：敌军按 16 格一块分好，只查附近几块
         let mut blocks: HashMap<(i32, i32), Vec<(Axial, Faction)>> = HashMap::new();
         if self.many {
-            for u in self.units.iter().filter(|u| u.strength > 0.0 && is_combat(u.kind) && self.tile_idx(u.pos).is_some()) {
+            // 附近全是自己人的，谁也用不着查到他
+            let edge = spread(&self.units, |u| {
+                let (col, row) = axial_to_offset(u.pos);
+                u.strength > 0.0 && is_combat(u.kind) && self.tile_idx(u.pos).is_some() && self.occ.foe_near(col, row, u.faction)
+            });
+            for (u, _) in self.units.iter().zip(edge).filter(|x| x.1) {
                 let b = blocks.entry((u.pos.q >> 4, u.pos.r >> 4)).or_default();
                 if !b.contains(&(u.pos, u.faction)) {
                     b.push((u.pos, u.faction));

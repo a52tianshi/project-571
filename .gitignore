@@ -18,9 +18,13 @@ frontend/node_modules/
 .vscode/
 *.log
 
-# 全国地图和各地区的拼图块（约 470 MB，用 scripts/nation 里的 pack.py、region.py 生成）
+# 全国底图和各地区的细地形（约 440 MB，只管画面，用 scripts/nation 里的 pack.py、region.py 生成）；规则用的地区地图块 32 MB 进仓库
 rust/data/*
 !rust/data/zhejiang.map
 !rust/data/zhejiang.relief
 !rust/data/three.map
 !rust/data/three.relief
+!rust/data/regions/
+rust/data/regions/*
+!rust/data/regions/*.map
+!rust/data/regions/index.json

@@ -253,12 +253,17 @@ impl Mail {
 }
 
 /// 看得见的兵牌。`show(第几个, 部队)` 决定画不画；`me` = 从哪一方看，别家的补给看不见。
-pub(crate) fn dots(g: &Grand, show: impl Fn(usize, &Unit) -> bool, me: Option<Faction>) -> Vec<Dot> {
-    let (w, mut out) = (&g.world, Vec::with_capacity(g.world.units.len()));
-    for (_, u) in w.units.iter().enumerate().filter(|(i, u)| show(*i, u)) {
+pub(crate) fn dots(g: &Grand, show: impl Fn(usize, &Unit) -> bool + Sync, me: Option<Faction>) -> Vec<Dot> {
+    let w = &g.world;
+    let all: Vec<usize> = (0..w.units.len()).collect();
+    spread_if(4000, &all, |&i| {
+        let u = &w.units[i];
+        if !show(i, u) {
+            return None;
+        }
         let ((c, r), t) = (axial_to_offset(u.pos), tpl(u.kind));
         let bat = g.bats.get(&unit_battalion(&u.id)).filter(|_| unit_battalion(&u.id) < MILITIA);
-        out.push(Dot {
+        Some(Dot {
             col: c as u16,
             row: r as u16,
             who: u.faction.0,
@@ -273,9 +278,11 @@ pub(crate) fn dots(g: &Grand, show: impl Fn(usize, &Unit) -> bool, me: Option<Fa
             supply: if me.is_none_or(|f| f == u.faction) { (u.supply / t.max_supply * 100.0).ceil() as u8 } else { 255 },
             group: unit_battalion(&u.id),
             no: unit_company(&u.id),
-        });
-    }
-    out
+        })
+    })
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// 第 `i` 个县现在的样子。

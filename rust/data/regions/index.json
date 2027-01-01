@@ -1,0 +1,224 @@
+[
+{
+"id": "310000",
+"name": "上海",
+"counties": 10,
+"group": "华东"
+},
+{
+"id": "320000",
+"name": "江苏",
+"counties": 81,
+"group": "华东"
+},
+{
+"id": "330000",
+"name": "浙江",
+"counties": 84,
+"group": "华东"
+},
+{
+"id": "340000",
+"name": "安徽",
+"counties": 83,
+"group": "华东"
+},
+{
+"id": "350000",
+"name": "福建",
+"counties": 74,
+"group": "华东"
+},
+{
+"id": "360000",
+"name": "江西",
+"counties": 92,
+"group": "华东"
+},
+{
+"id": "370000",
+"name": "山东",
+"counties": 124,
+"group": "华东"
+},
+{
+"id": "410000",
+"name": "河南",
+"counties": 132,
+"group": "华中"
+},
+{
+"id": "420000",
+"name": "湖北",
+"counties": 88,
+"group": "华中"
+},
+{
+"id": "430000",
+"name": "湖南",
+"counties": 108,
+"group": "华中"
+},
+{
+"id": "440000",
+"name": "广东",
+"counties": 109,
+"group": "华南"
+},
+{
+"id": "450000",
+"name": "广西",
+"counties": 96,
+"group": "华南"
+},
+{
+"id": "460000",
+"name": "海南",
+"counties": 21,
+"group": "华南"
+},
+{
+"id": "810000",
+"name": "香港",
+"counties": 1,
+"group": "华南"
+},
+{
+"id": "820000",
+"name": "澳门",
+"counties": 1,
+"group": "华南"
+},
+{
+"id": "110000",
+"name": "北京",
+"counties": 11,
+"group": "华北"
+},
+{
+"id": "120000",
+"name": "天津",
+"counties": 7,
+"group": "华北"
+},
+{
+"id": "130000",
+"name": "河北",
+"counties": 152,
+"group": "华北"
+},
+{
+"id": "140000",
+"name": "山西",
+"counties": 108,
+"group": "华北"
+},
+{
+"id": "150000",
+"name": "内蒙古",
+"counties": 97,
+"group": "华北"
+},
+{
+"id": "210000",
+"name": "辽宁",
+"counties": 66,
+"group": "东北"
+},
+{
+"id": "220000",
+"name": "吉林",
+"counties": 50,
+"group": "东北"
+},
+{
+"id": "230000",
+"name": "黑龙江",
+"counties": 89,
+"group": "东北"
+},
+{
+"id": "500000",
+"name": "重庆",
+"counties": 33,
+"group": "西南"
+},
+{
+"id": "510000",
+"name": "四川",
+"counties": 172,
+"group": "西南"
+},
+{
+"id": "520000",
+"name": "贵州",
+"counties": 84,
+"group": "西南"
+},
+{
+"id": "530000",
+"name": "云南",
+"counties": 126,
+"group": "西南"
+},
+{
+"id": "540000",
+"name": "西藏",
+"counties": 74,
+"group": "西南"
+},
+{
+"id": "610000",
+"name": "陕西",
+"counties": 99,
+"group": "西北"
+},
+{
+"id": "620000",
+"name": "甘肃",
+"counties": 84,
+"group": "西北"
+},
+{
+"id": "630000",
+"name": "青海",
+"counties": 41,
+"group": "西北"
+},
+{
+"id": "640000",
+"name": "宁夏",
+"counties": 20,
+"group": "西北"
+},
+{
+"id": "650000",
+"name": "新疆",
+"counties": 101,
+"group": "西北"
+},
+{
+"id": "TWN",
+"name": "台湾",
+"counties": 21,
+"group": "可选"
+},
+{
+"id": "KOR",
+"name": "韩国",
+"counties": 166,
+"group": "可选"
+},
+{
+"id": "PRK",
+"name": "朝鲜",
+"counties": 179,
+"group": "可选"
+},
+{
+"id": "MNG",
+"name": "外蒙古",
+"counties": 22,
+"group": "可选"
+}
+]

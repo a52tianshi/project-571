@@ -22,7 +22,7 @@ cd rust && cargo build --release
 ./target/release/p571-desktop --blue encircle --red counter --speed 100 --play   # 本机看两个 AI 对打
 ./target/release/p571-desktop --red-cmd "python3 ../bots/python/charge_bot.py"   # 红方换成你写的程序
 ./target/release/p571-desktop --solo counter                                     # 单机：你指挥一方，对手是这个 AI
-./target/release/p571-nation                                                    # 大地图战争（浙江、江西、福建），先挑一个县；--map data/zhejiang.map 只打浙江，--map 全国 或 浙江+上海+江苏 用地区拼图（先用 scripts/nation/region.py 生成）；--as 瑞安 直接开局，--watch 看 AI 混战
+./target/release/p571-nation                                                    # 大地图战争（浙江、江西、福建），先挑一个县；--map data/zhejiang.map 只打浙江，--map 全国 或 浙江+上海+江苏 用地区拼图；--as 瑞安 直接开局，--watch 看 AI 混战
 ./target/release/p571-grand-server                                              # 大地图战争的联机服务器，端口 5712
 ./target/release/p571-desktop --solo ai-守城 --campaign wenzhou1941               # 已归档，大厅没有入口。温州战役：你指挥日军（--view red 指挥国军）；另有 wenzhou1942、wenzhou1944
 ./target/release/p571-desktop --solo ai-围歼 --campaign menglianggu               # 孟良崮：你指挥国军（指挥解放军用 --solo ai-解围 --view red），按师、团下令

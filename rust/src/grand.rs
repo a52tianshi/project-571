@@ -212,9 +212,9 @@ pub struct Bat {
 }
 
 pub struct Grand {
-    /// 各势力的部队名册和它是什么时候记的，见 `team`。
-    roster: std::sync::Mutex<(Option<(i32, usize, u32)>, Vec<Vec<usize>>)>,
-    stirred: u32,
+    /// 名册，见 `team`、`army`。
+    roster: std::sync::Mutex<Arc<Army>>,
+    pub(crate) stirred: u32,
     /// 每个县 `NIGH` 格以内还有哪些县（不含自己），从小到大。城不会动，开局算一次。
     pub(crate) nigh: std::sync::Arc<Vec<Vec<u16>>>,
     pub world: World,
@@ -446,21 +446,31 @@ impl Grand {
 
     /// 势力 `f` 有哪些部队，从小到大。名册一回合记一次；中途征了兵、换了旗（`stir`）就重记。
     pub(crate) fn team(&self, f: Faction) -> Vec<usize> {
+        self.army().teams[f.0 as usize].clone()
+    }
+
+    fn army(&self) -> Arc<Army> {
         let key = (self.world.tick, self.world.units.len(), self.stirred);
         let mut r = self.roster.lock().unwrap();
-        if r.0 != Some(key) {
-            r.1.iter_mut().for_each(Vec::clear);
-            r.1.resize(self.lords.len(), Vec::new());
-            for (i, u) in self.world.units.iter().enumerate() {
-                r.1[u.faction.0 as usize].push(i);
+        if r.key != Some(key) {
+            let n = self.lords.len();
+            let mut a = Army { key: Some(key), teams: vec![Vec::new(); n], of: vec![Vec::new(); n], members: HashMap::new() };
+            for (b, x) in &self.bats {
+                a.of[x.lord as usize].push(*b);
             }
-            r.0 = Some(key);
+            for (i, u) in self.world.units.iter().enumerate() {
+                a.teams[u.faction.0 as usize].push(i);
+                if !is_militia(u) {
+                    a.members.entry(unit_battalion(&u.id)).or_default().push(i);
+                }
+            }
+            *r = Arc::new(a);
         }
-        r.1[f.0 as usize].clone()
+        r.clone()
     }
 
     pub fn battalions(&self, k: u16) -> usize {
-        self.bats.values().filter(|b| b.lord == k).count()
+        self.army().of.get(k as usize).map_or(0, Vec::len)
     }
 
     pub fn seed(&self) -> u64 {
@@ -696,6 +706,7 @@ impl Grand {
         let nth = self.numbered(id);
         let x = self.bats.get_mut(&b).unwrap();
         (x.lord, x.corps, x.nth) = (id, 0, nth);
+        self.stirred += 1;
         let at = self.sites[i].at;
         self.told(me, what, at);
         self.titles();
@@ -732,6 +743,7 @@ impl Grand {
             }
         }
         self.bats.retain(|_, x| x.left > 0);
+        self.stirred += 1;
         let mut live = vec![false; self.lords.len()];
         for b in self.bats.values() {
             live[b.lord as usize] = true;
@@ -855,7 +867,7 @@ impl Grand {
 
     /// `k` 的第 `c` 团有几个营。
     pub fn corps_load(&self, k: u16, c: u16) -> usize {
-        self.bats.values().filter(|b| b.lord == k && b.corps == c).count()
+        self.army().of[k as usize].iter().filter(|b| self.bats[b].corps == c).count()
     }
 
     /// 第 `i` 个县保安团的第 `k` 个连，站在市中心自己的岗位上。
@@ -964,6 +976,7 @@ impl Grand {
             u.faction = f;
             self.world.units.push(u);
         }
+        self.stirred += 1;
         self.bats.insert(g, Bat { lord: k, corps: c, nth, guns: guns as u8, left: BATTALION as u32 });
         let [men, ind] = price(guns);
         let what = format!("在{}征兵：新建{nth}营 {BATTALION} 个连{}，用 {men:.0} 人力、{ind:.0} 工业（{}）", self.sites[i].name, if guns > 1 { format!("（炮营，{guns} 个炮兵连）") } else { String::new() }, l.corps.get(c as usize).map_or("", |s| s));
@@ -1322,11 +1335,22 @@ pub struct Staff {
 pub fn turn(staff: &mut [Staff], g: &mut Grand) {
     use rayon::prelude::*;
     g.settle_down();
-    staff.iter_mut().for_each(|s| s.greet(g));
+    // 打下过县的才可能有战利品要处置
+    let won: HashSet<u16> = g.sites.iter().filter_map(|s| s.won).collect();
+    staff.iter_mut().for_each(|s| s.greet(g, &won));
     g.settle_down();
     let seen = &*g;
     staff.par_iter_mut().for_each(|s| s.ponder(seen));
     staff.iter_mut().for_each(|s| s.act(g));
+}
+
+/// 名册：各势力有哪些部队、各军阀有哪些营、各营有哪些连。都从小到大。
+#[derive(Default)]
+struct Army {
+    key: Option<(i32, usize, u32)>,
+    teams: Vec<Vec<usize>>,
+    of: Vec<Vec<u16>>,
+    members: HashMap<u16, Vec<usize>>,
 }
 
 #[derive(Default, Clone)]
@@ -1419,13 +1443,10 @@ impl Staff {
     fn groups(&self, g: &Grand) -> BTreeMap<u16, Group> {
         let (w, f) = (&g.world, g.head(self.me));
         let mut out: BTreeMap<u16, Group> = BTreeMap::new();
-        for i in g.team(f) {
+        let army = g.army();
+        for (b, i) in army.of[self.me as usize].iter().filter_map(|b| Some((*b, army.members.get(b)?))).flat_map(|(b, v)| v.iter().map(move |&i| (b, i))) {
             let u = &w.units[i];
-            if u.strength <= 0.0 || is_militia(u) {
-                continue;
-            }
-            let b = unit_battalion(&u.id);
-            if g.bats.get(&b).is_none_or(|x| x.lord != self.me) {
+            if u.strength <= 0.0 || u.faction != f {
                 continue;
             }
             let g = out.entry(b).or_default();
@@ -1447,11 +1468,11 @@ impl Staff {
     }
 
     /// 第一步，按次序来：人情往来、给新兵安排炮。
-    fn greet(&mut self, g: &mut Grand) {
+    fn greet(&mut self, g: &mut Grand, won: &HashSet<u16>) {
         if !self.deploys || g.lords[self.me as usize].out {
             return;
         }
-        self.court(g);
+        self.court(g, won);
         if (g.world.tick + self.me as i32 * 3) % THINK == 0 {
             self.arm(g);
         }
@@ -1510,11 +1531,12 @@ impl Staff {
                 None => self.march(&g.world, b, grp, &foes, &mut out),
             }
         }
-        g.world.apply_orders(f, &out);
+        let (who, orders): (Vec<usize>, Vec<Order>) = out.into_iter().unzip();
+        g.world.apply_known(f, &who, &orders);
     }
 
     /// 人情往来（各派共用）：答复劝说、劝人归顺、给下属派差事、办上级的差事。一小时看一次，平时没事就不看。
-    fn court(&mut self, g: &mut Grand) {
+    fn court(&mut self, g: &mut Grand, won: &HashSet<u16>) {
         let (me, slot) = (self.me, g.world.tick + self.me as i32 * 5);
         if slot % brains::EVERY != 0 {
             return;
@@ -1532,7 +1554,7 @@ impl Staff {
         // 有怨气的下属四小时盘算一次
         let brew = !head && slot % (DAY as i32 / 6) == 0 && (self.plot.is_some() || g.lords[me as usize].grudge >= 40.0);
         self.duty.retain(|b| (job.is_some() || self.plot.is_some()) && g.bats.get(b).is_some_and(|x| x.lord == me));
-        if !woo && !boss && !brew && job.is_none() && !g.offers.iter().any(|o| o.to == me) && !(0..g.sites.len()).any(|i| g.prize(i) == Some(me)) {
+        if !woo && !boss && !brew && job.is_none() && !g.offers.iter().any(|o| o.to == me) && !(won.contains(&me) && (0..g.sites.len()).any(|i| g.prize(i) == Some(me))) {
             return;
         }
         let goals: HashMap<u16, Axial> = self.missions.iter().map(|(&b, m)| (b, m.goal)).collect();
@@ -1813,7 +1835,8 @@ impl Staff {
     /// 各派共用：工业有富余就造炮营，省人力。先有两个普通营，炮营不超过三分之一。
     fn arm(&mut self, g: &mut Grand) {
         let (me, f) = (self.me, g.head(self.me));
-        let (n, guns) = (g.battalions(me), g.bats.values().filter(|b| b.lord == me && b.guns > 1).count());
+        let army = g.army();
+        let (n, guns) = (g.battalions(me), army.of[me as usize].iter().filter(|b| g.bats[b].guns > 1).count());
         let [men, ind] = price(BATTERY);
         if (guns + 1) * 3 > n + 1 || n >= MAX_CORPS * CORPS_SIZE || g.lords[me as usize].industry < ind + LARDER * (n + 1) as f64 {
             return;
@@ -1954,7 +1977,7 @@ impl Staff {
     }
 
     /// 清城：头三个连守住市中心，其余各连分头去找；看得见的敌人先打，看不见就在城区里一片片搜。
-    fn sweep(&self, w: &World, b: u16, grp: &Group, s: &Site, foes: &Foes, out: &mut Vec<Order>) {
+    fn sweep(&self, w: &World, b: u16, grp: &Group, s: &Site, foes: &Foes, out: &mut Vec<(usize, Order)>) {
         let zone: HashSet<Axial> = s.zone.iter().copied().collect();
         let known: Vec<Axial> = foes.within(s.at, 60).filter(|p| zone.contains(p)).collect();
         for (n, &i) in grp.members.iter().enumerate() {
@@ -1966,7 +1989,7 @@ impl Staff {
             let close = near.is_some_and(|p| hex_distance(p, u.pos) <= CONTACT);
             let weak = u.morale < 0.35 * tpl(u.kind).max_morale;
             if weak || u.kind == UnitKind::Artillery && close {
-                out.push(Order { unit: u.id.clone(), hold: true, ..Default::default() });
+                out.push((i, Order { unit: u.id.clone(), hold: true, ..Default::default() }));
                 continue;
             }
             let to = if n < 3 && !close {
@@ -1980,12 +2003,12 @@ impl Staff {
                 s.zone[(n * 37 + b as usize * 101 + (w.tick / THINK) as usize * 53) % s.zone.len()]
             };
             if to != u.pos && u.path.last() != Some(&to) {
-                out.push(Order { unit: u.id.clone(), move_to: Some(to), ..Default::default() });
+                out.push((i, Order { unit: u.id.clone(), move_to: Some(to), ..Default::default() }));
             }
         }
     }
 
-    fn march(&self, w: &World, b: u16, grp: &Group, foes: &Foes, out: &mut Vec<Order>) {
+    fn march(&self, w: &World, b: u16, grp: &Group, foes: &Foes, out: &mut Vec<(usize, Order)>) {
         let Some(m) = self.missions.get(&b) else { return };
         let at = grp.mid();
         let tired = grp.org < 0.35 * grp.members.len() as f64;
@@ -2004,7 +2027,7 @@ impl Staff {
             let foe = foes.within(u.pos, if sea(u.pos) { -1 } else { CONTACT }).min_by_key(|&p| (hex_distance(p, u.pos), p.q, p.r));
             let gun = u.kind == UnitKind::Artillery;
             if tired && !sea(u.pos) || gun && foe.is_some() || foe.is_some_and(sea) {
-                out.push(Order { unit: u.id.clone(), hold: true, ..Default::default() });
+                out.push((i, Order { unit: u.id.clone(), hold: true, ..Default::default() }));
                 continue;
             }
             let to = match foe {
@@ -2019,7 +2042,7 @@ impl Staff {
                 }
             };
             if to != u.pos && u.path.last() != Some(&to) {
-                out.push(Order { unit: u.id.clone(), move_to: Some(to), ..Default::default() });
+                out.push((i, Order { unit: u.id.clone(), move_to: Some(to), ..Default::default() }));
             }
         }
     }

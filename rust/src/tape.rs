@@ -8,6 +8,7 @@ use crate::room::{dots, photograph, town, Dot, Shot, Town};
 use std::collections::HashMap;
 use std::io::{self, Error, ErrorKind, Read, Write};
 use std::path::Path;
+use std::sync::mpsc::{Receiver, SyncSender};
 
 pub const MAGIC: &[u8; 8] = b"p571war4";
 /// 一个兵牌几个字节。
@@ -67,11 +68,111 @@ fn read_marks(z: &mut impl Read) -> io::Result<Vec<u32>> {
 
 /// 一回合里除了兵牌以外变了什么。
 #[derive(Default, serde::Serialize, serde::Deserialize)]
-struct Light {
+pub struct Light {
     tick: i32,
     fights: Vec<(u16, u16)>,
     towns: Vec<(u16, Town)>,
     news: Vec<(i32, u16, String, i32, i32)>,
+}
+
+/// 一回合要记的东西，从战局里抄出来以后就和战局无关了。
+pub enum Page {
+    /// 完整照片。
+    Whole(Shot),
+    /// 各兵牌、各城，和这一回合的交火、消息。
+    Turn(Vec<Row>, Vec<Town>, Light),
+}
+
+/// 抄 [`Page`] 的。
+#[derive(Default)]
+pub struct Camera {
+    open: bool,
+}
+
+impl Camera {
+    /// 抄下这一回合。`whole` = 一定要完整照片。
+    pub fn snap(&mut self, g: &mut Grand, whole: bool) -> Page {
+        let t = g.world.tick;
+        if !self.open || t % FRAME == 0 || whole {
+            self.open = true;
+            return Page::Whole(photograph(g, None, None, "", 0.0));
+        }
+        let rows = dots(g, |_, _| true, None).iter().map(row).collect();
+        let all: Vec<usize> = (0..g.sites.len()).collect();
+        let towns = crate::engine::spread_if(500, &all, |&i| town(g, i, None));
+        let mut l = Light { tick: t, ..Default::default() };
+        l.fights = g.world.events.iter().map(|e| crate::engine::axial_to_offset(e.at)).map(|(c, r)| (c as u16, r as u16)).collect();
+        l.news = g.news.iter().rev().take_while(|n| n.0 >= t - 1).filter(|n| n.0 == t).map(|n| { let p = crate::engine::axial_to_offset(n.3); (n.0, n.1, n.2.clone(), p.0, p.1) }).collect();
+        Page::Turn(rows, towns, l)
+    }
+
+    /// 这一块收尾了，下一张要完整照片。
+    pub fn close(&mut self) {
+        self.open = false;
+    }
+}
+
+enum Job {
+    Page(Page),
+    /// 把手上这一块收尾，写完回个话。
+    Finish,
+}
+
+/// 在另一个线程上压缩、写文件，不耽误打仗。丢掉它的时候会等它写完。
+pub struct Writer {
+    jobs: Option<SyncSender<Job>>,
+    done: Receiver<io::Result<()>>,
+    hand: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Writer {
+    pub fn new(mut file: impl Write + Send + 'static) -> io::Result<Writer> {
+        file.write_all(MAGIC)?;
+        // 写得慢的时候最多攒这么多回合，再多就等它
+        let (jobs, todo) = std::sync::mpsc::sync_channel(64);
+        let (tell, done) = std::sync::mpsc::channel();
+        let hand = std::thread::spawn(move || {
+            let mut r = Recorder::default();
+            let mut put = |b: Option<Vec<u8>>| b.map_or(Ok(()), |b| file.write_all(&b));
+            let mut work = |j: Job| -> io::Result<bool> {
+                match j {
+                    Job::Page(p) => put(r.take(p)?).map(|_| false),
+                    Job::Finish => put(r.finish()?).map(|_| true),
+                }
+            };
+            for j in todo {
+                match work(j) {
+                    Ok(false) => {}
+                    Ok(true) => drop(tell.send(Ok(()))),
+                    Err(e) => return drop(tell.send(Err(e))),
+                }
+            }
+        });
+        Ok(Writer { jobs: Some(jobs), done, hand: Some(hand) })
+    }
+
+    fn send(&self, j: Job) -> io::Result<()> {
+        self.jobs.as_ref().unwrap().send(j).or_else(|_| self.done.recv().unwrap_or_else(|_| Err(bad("录像线程停了"))))
+    }
+
+    pub fn page(&self, p: Page) -> io::Result<()> {
+        self.send(Job::Page(p))
+    }
+
+    /// 把手上的收尾、写进磁盘，等它写完。
+    pub fn finish(&self) -> io::Result<()> {
+        self.send(Job::Finish)?;
+        self.done.recv().unwrap_or_else(|_| Err(bad("录像线程停了")))
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.jobs = None;
+        if let Some(h) = self.hand.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 /// 正在录的一块。
@@ -93,23 +194,14 @@ fn face(t: &Town) -> (u16, u16, bool, Option<u16>, u16, u8, Option<(u16, u32)>, 
 }
 
 impl Recorder {
-    /// 记下这一回合。返回写满的一块（要接着写进文件）。`whole` = 一定要完整照片。
-    pub fn step(&mut self, g: &mut Grand, whole: bool) -> io::Result<Option<Vec<u8>>> {
-        let t = g.world.tick;
-        if self.count == 0 || t % FRAME == 0 || whole {
-            let out = self.finish()?;
-            let s = photograph(g, None, None, "", 0.0);
-            let day = t.div_euclid(crate::grand::DAY as i32);
-            self.shares = if self.day.replace(day) != Some(day) { s.lords.iter().map(|l| l.share).collect() } else { Vec::new() };
-            (self.first, self.count) = (t, 1);
-            write_shot(&mut self.body, &s)?;
-            self.rows = s.dots.iter().map(row).collect();
-            self.towns = s.towns;
-            self.index();
-            return Ok(out);
-        }
+    /// 记下这一回合。返回写满的一块（要接着写进文件）。
+    pub fn take(&mut self, p: Page) -> io::Result<Option<Vec<u8>>> {
+        let (now, towns, mut l) = match p {
+            Page::Turn(..) if self.count == 0 => return Err(bad("录像要从完整照片开始")),
+            Page::Turn(r, t, l) => (r, t, l),
+            Page::Whole(s) => return self.start(s),
+        };
         self.count += 1;
-        let now: Vec<Row> = dots(g, |_, _| true, None).iter().map(row).collect();
         let mut kept = vec![false; self.rows.len()];
         let (mut moved, mut fresh) = (Vec::new(), Vec::new());
         for r in now {
@@ -126,16 +218,12 @@ impl Recorder {
         moved.sort_unstable_by_key(|x| x.0);
         let diff: Vec<Row> = moved.iter().map(|(i, r)| std::array::from_fn(|k| r[k] ^ self.rows[*i as usize][k])).collect();
         let gone: Vec<u32> = (0..kept.len() as u32).filter(|&i| !kept[i as usize]).collect();
-        let mut l = Light { tick: t, ..Default::default() };
-        l.fights = g.world.events.iter().map(|e| crate::engine::axial_to_offset(e.at)).map(|(c, r)| (c as u16, r as u16)).collect();
-        for i in 0..self.towns.len() {
-            let x = town(g, i, None);
+        for (i, x) in towns.into_iter().enumerate() {
             if face(&x) != face(&self.towns[i]) {
                 self.towns[i] = x;
                 l.towns.push((i as u16, x));
             }
         }
-        l.news = g.news.iter().rev().take_while(|n| n.0 >= t - 1).filter(|n| n.0 == t).map(|n| { let p = crate::engine::axial_to_offset(n.3); (n.0, n.1, n.2.clone(), p.0, p.1) }).collect();
         let j = serde_json::to_vec(&l)?;
         let z = &mut self.body;
         z.write_all(&(j.len() as u32).to_le_bytes())?;
@@ -154,6 +242,19 @@ impl Recorder {
             self.index();
         }
         Ok(None)
+    }
+
+    fn start(&mut self, s: Shot) -> io::Result<Option<Vec<u8>>> {
+        let out = self.finish()?;
+        let t = s.tick;
+        let day = t.div_euclid(crate::grand::DAY as i32);
+        self.shares = if self.day.replace(day) != Some(day) { s.lords.iter().map(|l| l.share).collect() } else { Vec::new() };
+        (self.first, self.count) = (t, 1);
+        write_shot(&mut self.body, &s)?;
+        self.rows = s.dots.iter().map(row).collect();
+        self.towns = s.towns;
+        self.index();
+        Ok(out)
     }
 
     fn index(&mut self) {
@@ -323,14 +424,14 @@ mod tests {
     #[test]
     fn every_tick_reads_back() {
         let mut g = Grand::new(&Nation::load_war("data/zhejiang.map").unwrap(), 5);
-        let (mut staff, mut rec) = (Vec::new(), Recorder::default());
+        let (mut staff, mut cam, mut rec) = (Vec::new(), Camera::default(), Recorder::default());
         let (mut file, mut truth) = (MAGIC.to_vec(), Vec::new());
         let n = 8 * crate::grand::DAY as usize;
         for i in 0..n {
             enlist(&mut staff, &mut g);
             crate::grand::turn(&mut staff, &mut g);
             g.advance();
-            file.extend(rec.step(&mut g, false).unwrap().unwrap_or_default());
+            file.extend(rec.take(cam.snap(&mut g, false)).unwrap().unwrap_or_default());
             if i % 7 == 0 || i > n - 40 {
                 truth.push(photograph(&mut g, None, None, "", 0.0));
             }

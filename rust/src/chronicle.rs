@@ -42,8 +42,8 @@ struct Siege {
 pub struct Chronicle {
     dir: PathBuf,
     seed: u64,
-    frames: BufWriter<File>,
-    tape: tape::Recorder,
+    frames: tape::Writer,
+    camera: tape::Camera,
     decisions: BufWriter<File>,
     days: String,
     sieges: Vec<Siege>,
@@ -66,10 +66,9 @@ fn day(tick: i32) -> f64 {
 impl Chronicle {
     pub fn new(dir: &Path, g: &mut Grand, seed: u64) -> io::Result<Chronicle> {
         std::fs::create_dir_all(dir)?;
-        let mut frames = BufWriter::new(File::create(dir.join("回放.p571w"))?);
-        frames.write_all(tape::MAGIC)?;
-        let mut tape = tape::Recorder::default();
-        tape.step(g, true)?;
+        let frames = tape::Writer::new(File::create(dir.join("回放.p571w"))?)?;
+        let mut camera = tape::Camera::default();
+        frames.page(camera.snap(g, true))?;
         let mut began = BTreeMap::new();
         for &a in &g.ai {
             *began.entry(a).or_default() += 1;
@@ -78,7 +77,7 @@ impl Chronicle {
             dir: dir.into(),
             seed,
             frames,
-            tape,
+            camera,
             decisions: BufWriter::new(File::create(dir.join("决策.jsonl"))?),
             days: "天,编号,势力,AI,县,资源占比,直辖占比,军阀数,嫡系营,嫡系人数,保安团人数,首领金库,首领日收入,累计征兵营,累计损失连\n".into(),
             sieges: Vec::new(),
@@ -128,9 +127,7 @@ impl Chronicle {
             self.watch(g);
         }
         let over = g.world.winner.is_some();
-        if let Some(b) = self.tape.step(g, over)? {
-            self.frames.write_all(&b)?;
-        }
+        self.frames.page(self.camera.snap(g, over))?;
         if t % DAY as i32 == 0 || over {
             self.daily(g);
             self.flush()?;
@@ -178,7 +175,6 @@ impl Chronicle {
 
     /// 写到一半的都落盘，文本也重写一遍：中途关掉最多丢一天。
     fn flush(&mut self) -> io::Result<()> {
-        self.frames.flush()?;
         self.decisions.flush()?;
         std::fs::write(self.dir.join("每日.csv"), &self.days)
     }
@@ -196,9 +192,8 @@ impl Chronicle {
 
     /// 写攻城表和总结；打到一半也能写。
     pub fn report(&mut self, g: &Grand) -> io::Result<()> {
-        if let Some(b) = self.tape.finish()? {
-            self.frames.write_all(&b)?;
-        }
+        self.frames.finish()?;
+        self.camera.close();
         self.flush()?;
         let (who, ai) = (|k: u16| g.lords[k as usize].name.as_str(), |k: u16| g.ai[k as usize]);
         let mut t = String::from("开始天,历时小时,县,守方,守方AI,守方最多连,攻方,攻方AI,攻方最多连,结果,得手的,得手的AI\n");
