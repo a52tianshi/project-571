@@ -82,7 +82,7 @@ pub struct Tiles {
     rows: i32,
     /// 开局归谁：None = 左半蓝、右半红。
     base: Option<Faction>,
-    /// 0 = 还是开局的主人，1 = 蓝，2 = 红。
+    /// 0 = 还是开局的主人，否则是势力编号 + 1。
     ctrl: Paged<u8>,
     dug: Paged<[u8; 6]>,
 }
@@ -114,15 +114,14 @@ impl Tiles {
     #[inline]
     pub fn controller(&self, i: usize) -> Faction {
         match *self.ctrl.get(i) {
-            1 => Faction::Blue,
-            2 => Faction::Red,
-            _ => self.base.unwrap_or(if (i as i32 % self.cols) < self.cols / 2 { Faction::Blue } else { Faction::Red }),
+            n @ 1.. => Faction(n - 1),
+            0 => self.base.unwrap_or(if (i as i32 % self.cols) < self.cols / 2 { Faction::Blue } else { Faction::Red }),
         }
     }
 
     pub fn set_controller(&mut self, i: usize, f: Faction) {
         if self.controller(i) != f {
-            *self.ctrl.get_mut(i) = if f == Faction::Blue { 1 } else { 2 };
+            *self.ctrl.get_mut(i) = f.0 + 1;
         }
     }
 
@@ -162,12 +161,12 @@ impl Serialize for Tiles {
     }
 }
 
-/// 一格里双方各有几个单位、第一个是谁（同格的按部队下标从小到大串起来）。
+/// 一格里有几个单位、第一个是谁（同格的按部队下标从小到大串起来）。
 #[derive(Clone, Copy, Default)]
-pub struct Cell {
-    pub count: [u32; 2],
+struct Cell {
+    count: u32,
     /// 部队下标 + 1，0 = 没有。
-    head: [u32; 2],
+    head: u32,
 }
 
 /// 粗格边长（列、行）：比最远的视野、射程都大，先看粗格就能排除没有敌人的地方。
@@ -178,43 +177,46 @@ const BLOCK: i32 = 16;
 pub struct Occupancy {
     cells: Paged<Cell>,
     next: Vec<u32>,
+    /// 每个部队是哪一方的。
+    side: Vec<Faction>,
     touched: Vec<u32>,
     block_cols: i32,
-    /// 每个粗格里双方有没有部队。
-    blocks: [Vec<bool>; 2],
+    /// 每个粗格里有哪些势力（位图）。
+    blocks: Vec<u128>,
 }
 
 impl Occupancy {
-    /// 按 (格子, 是不是红方) 重排；格子为负的（阵亡、越界）不进表。
-    pub fn rebuild(&mut self, cols: i32, rows: i32, units: impl DoubleEndedIterator<Item = (i32, bool)> + ExactSizeIterator) {
+    /// 按 (格子, 哪一方) 重排；格子为负的（阵亡、越界）不进表。
+    pub fn rebuild(&mut self, cols: i32, rows: i32, units: impl DoubleEndedIterator<Item = (i32, Faction)> + ExactSizeIterator) {
         let n = cols as usize * rows as usize;
         if self.cells.len() != n || self.cells.used() > 4 * units.len() + 1024 {
             self.cells = Paged::new(n);
             self.block_cols = cols / BLOCK + 1;
-            self.blocks = [(); 2].map(|_| vec![false; (self.block_cols * (rows / BLOCK + 1)) as usize]);
+            self.blocks = vec![0; (self.block_cols * (rows / BLOCK + 1)) as usize];
         } else {
             for &c in &self.touched {
                 *self.cells.get_mut(c as usize) = Cell::default();
-                let b = ((c as i32 / cols / BLOCK) * self.block_cols + c as i32 % cols / BLOCK) as usize;
-                self.blocks[0][b] = false;
-                self.blocks[1][b] = false;
+                self.blocks[((c as i32 / cols / BLOCK) * self.block_cols + c as i32 % cols / BLOCK) as usize] = 0;
             }
         }
         self.touched.clear();
         self.next.clear();
         self.next.resize(units.len(), 0);
-        for (i, (c, red)) in units.enumerate().rev() {
+        self.side.clear();
+        self.side.resize(units.len(), Faction::Blue);
+        for (i, (c, f)) in units.enumerate().rev() {
+            self.side[i] = f;
             if c < 0 {
                 continue;
             }
-            let (cell, s) = (self.cells.get_mut(c as usize), red as usize);
-            if cell.count == [0, 0] {
+            let cell = self.cells.get_mut(c as usize);
+            if cell.count == 0 {
                 self.touched.push(c as u32);
             }
-            cell.count[s] += 1;
-            self.next[i] = cell.head[s];
-            cell.head[s] = i as u32 + 1;
-            self.blocks[s][((c / cols / BLOCK) * self.block_cols + c % cols / BLOCK) as usize] = true;
+            cell.count += 1;
+            self.next[i] = cell.head;
+            cell.head = i as u32 + 1;
+            self.blocks[((c / cols / BLOCK) * self.block_cols + c % cols / BLOCK) as usize] |= 1 << f.0;
         }
     }
 
@@ -222,18 +224,19 @@ impl Occupancy {
         !self.cells.is_empty()
     }
 
-    pub fn cells(&self) -> &Paged<Cell> {
-        &self.cells
-    }
-
+    /// 一格里 `f` 有几个单位、有没有它的敌人。
     #[inline]
-    pub fn count(&self, c: usize, side: usize) -> i32 {
-        self.cells.get(c).count[side] as i32
+    pub fn tally(&self, c: usize, f: Faction) -> (i32, bool) {
+        let all = self.cells.get(c).count as i32;
+        if all == 0 {
+            return (0, false);
+        }
+        let own = self.at(c, f).count() as i32;
+        (own, own < all)
     }
 
-    /// 一格里某方的部队下标，从小到大。
-    pub fn at(&self, c: usize, side: usize) -> impl Iterator<Item = usize> + '_ {
-        let mut k = self.cells.get(c).head[side];
+    fn all(&self, c: usize) -> impl Iterator<Item = usize> + '_ {
+        let mut k = self.cells.get(c).head;
         std::iter::from_fn(move || {
             let i = (k as usize).checked_sub(1)?;
             k = self.next[i];
@@ -241,11 +244,34 @@ impl Occupancy {
         })
     }
 
-    /// (列, 行) 周围一个粗格以内有没有某方的部队：没有就不用一圈圈找了。
-    pub fn near(&self, col: i32, row: i32, side: usize) -> bool {
-        let b = &self.blocks[side];
-        let rows = b.len() as i32 / self.block_cols.max(1);
+    /// 一格里 `f` 的部队下标，从小到大。
+    pub fn at(&self, c: usize, f: Faction) -> impl Iterator<Item = usize> + '_ {
+        self.all(c).filter(move |&i| self.side[i] == f)
+    }
+
+    /// 一格里 `f` 的敌人，从小到大。
+    pub fn foes(&self, c: usize, f: Faction) -> impl Iterator<Item = usize> + '_ {
+        self.all(c).filter(move |&i| self.side[i] != f)
+    }
+
+    /// (列, 行) 周围一个粗格以内有哪些势力：没有要找的就不用一圈圈找了。
+    fn around(&self, col: i32, row: i32) -> u128 {
+        let rows = self.blocks.len() as i32 / self.block_cols.max(1);
         let (x, y) = (col / BLOCK, row / BLOCK);
-        (y - 1..=y + 1).any(|y| (x - 1..=x + 1).any(|x| x >= 0 && y >= 0 && x < self.block_cols && y < rows && b[(y * self.block_cols + x) as usize]))
+        let mut m = 0;
+        for y in (y - 1).max(0)..=(y + 1).min(rows - 1) {
+            for x in (x - 1).max(0)..=(x + 1).min(self.block_cols - 1) {
+                m |= self.blocks[(y * self.block_cols + x) as usize];
+            }
+        }
+        m
+    }
+
+    pub fn near(&self, col: i32, row: i32, f: Faction) -> bool {
+        self.around(col, row) >> f.0 & 1 == 1
+    }
+
+    pub fn foe_near(&self, col: i32, row: i32, f: Faction) -> bool {
+        self.around(col, row) & !(1 << f.0) != 0
     }
 }

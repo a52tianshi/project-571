@@ -580,11 +580,11 @@ impl App {
     /// 大厅里的大地图战争入口：在另一个窗口里打。
     fn grand_box(&mut self, ui: &mut egui::Ui) {
         ui.heading("浙江战争");
-        ui.weak("半实时，可暂停、可调速。占住县城攒人力，占住工业点攒工业，攒够了手动部署新的营；控制全图四分之三的资源就赢。");
+        ui.weak("半实时，可暂停、可调速。全省 80 个县各是一个独立势力，挑一个县开局：占城插旗，攒人力和工业，攒够了手动部署新的营；控制四分之三的资源就赢。联机也从这里进。");
         ui.horizontal(|ui| {
-            for (l, side) in [("▶ 指挥蓝方（南）", "blue"), ("▶ 指挥红方（北）", "red"), ("观战 AI 对打", "watch")] {
+            for (l, args) in [("▶ 挑一个县开局（单机 / 联机）", &[][..]), ("观战 AI 群雄混战", &["--watch"][..])] {
                 if ui.button(egui::RichText::new(l).strong()).clicked() {
-                    let go = super::sibling("p571-nation").and_then(|p| std::process::Command::new(p).args(["--side", side]).spawn());
+                    let go = super::sibling("p571-nation").and_then(|p| std::process::Command::new(p).args(args).spawn());
                     if let Err(e) = go {
                         self.error = Some(format!("浙江战争启动失败：{e}"));
                     }

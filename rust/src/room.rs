@@ -1,11 +1,11 @@
 //! 大地图战争的房间：收命令、推进、按各方视野出画面。单机时房间就在窗口程序里；联机时在服务器上，窗口用 TCP 连。
 //! 两种情况窗口拿到的都是一个 [`Mail`]：往里放 [`Cmd`]，从里取 [`Shot`]。看不见的敌军不会放进画面，联机时也就不会发出去。
 use crate::engine::*;
-use crate::grand::{unit_battalion, Grand, Staff};
+use crate::grand::{unit_battalion, unit_company, Grand, Staff, FLAG_TICKS};
 use crate::nation::Nation;
 use crate::terrain::Terrain;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 pub const PORT: u16 = 5712;
 /// 对不上就不让进：两边程序版本不同，画面会解不开。
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 const MAX_ROOMS: usize = 8;
 const MAX_CLIENTS: usize = 64;
 /// 房间里没人这么久就关掉。
@@ -31,7 +31,8 @@ const MAX_PLAIN: u64 = 64 << 20;
 pub struct Dot {
     pub col: u16,
     pub row: u16,
-    pub red: bool,
+    /// 哪个势力的。
+    pub who: u8,
     pub gun: bool,
     pub routing: bool,
     pub marching: bool,
@@ -42,36 +43,59 @@ pub struct Dot {
     pub no: u8,
 }
 
-/// 模拟线程每回合交出来的一张照片。
+/// 一座城现在的样子。
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct Town {
+    pub owner: u8,
+    /// 攒了多少人力；别人的城看不见，是 -1。
+    pub pool: f32,
+    /// 谁在插旗、插了几成（0～1）。
+    pub flag: Option<(u8, f32)>,
+}
+
+/// 一个势力的公开情况。
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct PowerView {
+    pub towns: u16,
+    pub share: f32,
+    pub alive: bool,
+    /// None = AI 管着；Some = 有玩家，在不在线。
+    pub player: Option<bool>,
+}
+
+/// 我方自己才知道的账。观战时没有。
+#[derive(Default, Clone, Serialize, Deserialize)]
+pub struct Books {
+    pub units: usize,
+    pub lost: i32,
+    pub raised: u32,
+    pub industry: f64,
+    /// 每天产出 [人力, 工业]。
+    pub income: [f64; 2],
+    /// 各军团的名字；每个营归哪个军团；各营的目标。
+    pub corps: Vec<String>,
+    pub corps_of: HashMap<u16, u8>,
+    pub goals: Vec<(u16, i32, i32)>,
+}
+
+/// 房间每回合交出来的一张照片。
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Shot {
     pub tick: i32,
     pub dots: Vec<Dot>,
     /// 交火的格子。
     pub fights: Vec<(u16, u16)>,
-    pub count: [usize; 2],
-    pub lost: [i32; 2],
-    pub routing: usize,
     pub engine_ms: f32,
     pub over: String,
-    /// 每个资源点归谁（true = 红）、攒了多少人力。先是各县，再是各工业点，顺序同地图文件。
-    pub owner: Vec<(bool, f32)>,
-    /// 我方各军团的名字；每个营归哪个军团。
-    pub corps: Vec<String>,
-    pub corps_of: HashMap<u16, u8>,
-    pub share: [f64; 2],
-    pub income: [[f64; 2]; 2],
-    pub industry: [f64; 2],
-    pub raised: [u32; 2],
-    pub news: Vec<(i32, bool, String, i32, i32)>,
-    /// 我方各营的目标。
-    pub goals: Vec<(u16, i32, i32)>,
+    /// 各县、各势力，顺序同地图文件里的县。
+    pub towns: Vec<Town>,
+    pub powers: Vec<PowerView>,
+    pub books: Books,
+    pub news: Vec<(i32, u8, String, i32, i32)>,
     pub note: String,
     pub playing: bool,
     /// 每秒几回合。
     pub speed: u32,
-    /// 双方在不在（AI 总是在）。
-    pub here: [bool; 2],
 }
 
 /// 玩家在窗口里下的命令，交给房间执行。
@@ -112,96 +136,131 @@ fn photograph(g: &mut Grand, me: Option<Faction>, staff: Option<&Staff>, note: &
     // 亲手指挥时只画看得见的敌军
     let seen: Option<HashSet<usize>> = me.map(|f| g.world.visible_foes(f).into_iter().collect());
     let w = &g.world;
-    let mut s = Shot { tick: w.tick, lost: [w.blue_lost, w.red_destroyed], routing: w.routing.len(), engine_ms, over: w.win_reason.clone(), note: note.into(), ..Default::default() };
+    let mut s = Shot { tick: w.tick, engine_ms, over: w.win_reason.clone(), note: note.into(), ..Default::default() };
     let show = |i: usize, u: &Unit| me.is_none_or(|f| f == u.faction) || seen.as_ref().is_some_and(|v| v.contains(&i));
-    for (i, u) in w.units.iter().enumerate() {
-        let ((c, r), t, red) = (axial_to_offset(u.pos), tpl(u.kind), u.faction == Faction::Red);
-        s.count[red as usize] += 1;
-        if show(i, u) {
-            s.dots.push(Dot {
-                col: c as u16,
-                row: r as u16,
-                red,
-                gun: u.kind == UnitKind::Artillery,
-                routing: w.is_routing(&u.id),
-                marching: !u.path.is_empty(),
-                dug: (u.entrench * 100 / ENTRENCH_MAX) as u8,
-                strength: (u.strength / t.max_strength * 100.0).ceil() as u8,
-                org: (u.morale / t.max_morale * 100.0).ceil() as u8,
-                group: unit_battalion(&u.id),
-                no: u.id[6..].parse().unwrap_or(0),
-            });
-        }
+    for (_, u) in w.units.iter().enumerate().filter(|(i, u)| show(*i, u)) {
+        let ((c, r), t) = (axial_to_offset(u.pos), tpl(u.kind));
+        s.dots.push(Dot {
+            col: c as u16,
+            row: r as u16,
+            who: u.faction.0,
+            gun: u.kind == UnitKind::Artillery,
+            routing: w.is_routing(&u.id),
+            marching: !u.path.is_empty(),
+            dug: (u.entrench * 100 / ENTRENCH_MAX) as u8,
+            strength: (u.strength / t.max_strength * 100.0).ceil() as u8,
+            org: (u.morale / t.max_morale * 100.0).ceil() as u8,
+            group: unit_battalion(&u.id),
+            no: unit_company(&u.id),
+        });
     }
     let known: Option<HashSet<(u16, u16)>> = me.map(|_| s.dots.iter().map(|d| (d.col, d.row)).collect());
     s.fights = w.events.iter().map(|e| axial_to_offset(e.at)).map(|(c, r)| (c as u16, r as u16)).filter(|k| known.as_ref().is_none_or(|v| v.contains(k))).collect();
-    s.owner = g.sites.iter().map(|x| (x.owner == Faction::Red, x.pool as f32)).collect();
-    if let Some(f) = me {
-        (s.corps, s.corps_of) = (g.corps[side_no(f)].clone(), g.corps_of[side_no(f)].clone());
-    }
-    let both = [Faction::Blue, Faction::Red];
-    (s.share, s.income) = (both.map(|f| g.share(f)), both.map(|f| g.income(f)));
-    (s.industry, s.raised) = (g.industry, g.raised);
+    let mine = |f: Faction| me.is_none_or(|m| m == f);
+    s.towns = g.sites.iter().map(|x| Town { owner: x.owner.0, pool: if mine(x.owner) { x.pool as f32 } else { -1.0 }, flag: x.flag.map(|(f, n)| (f.0, n as f32 / FLAG_TICKS as f32)) }).collect();
+    let armed: HashSet<u8> = w.units.iter().map(|u| u.faction.0).collect();
+    s.powers = g.shares().iter().enumerate().map(|(k, &v)| {
+        let towns = g.sites.iter().filter(|x| x.owner.0 as usize == k).count() as u16;
+        PowerView { towns, share: v as f32, alive: towns > 0 || armed.contains(&(k as u8)), player: None }
+    }).collect();
     // 占领是公开消息；部署只告诉自己人
-    let open = |f: Faction, t: &str| me.is_none_or(|m| m == f) || t.starts_with("占领");
-    s.news = g.news.iter().rev().filter(|n| open(n.1, &n.2)).take(6).map(|n| (n.0, n.1 == Faction::Red, n.2.clone(), axial_to_offset(n.3).0, axial_to_offset(n.3).1)).collect();
-    if let Some(st) = staff {
-        let mine: HashSet<u16> = s.dots.iter().filter(|d| (d.red as usize) == side_no(st.me)).map(|d| d.group).collect();
-        s.goals = mine.into_iter().filter_map(|b| st.goal_of(b).map(axial_to_offset).map(|(c, r)| (b, c, r))).collect();
+    s.news = g.news.iter().rev().filter(|n| mine(n.1) || n.2.starts_with('从')).take(6).map(|n| (n.0, n.1 .0, n.2.clone(), axial_to_offset(n.3).0, axial_to_offset(n.3).1)).collect();
+    if let Some(f) = me {
+        let p = g.power(f);
+        let own: HashSet<u16> = s.dots.iter().filter(|d| d.who == f.0).map(|d| d.group).collect();
+        let goals = staff.map(|st| own.into_iter().filter_map(|b| st.goal_of(b).map(axial_to_offset).map(|(c, r)| (b, c, r))).collect()).unwrap_or_default();
+        s.books = Books {
+            units: s.dots.iter().filter(|d| d.who == f.0).count(),
+            lost: w.losses.get(&f).copied().unwrap_or(0),
+            raised: p.raised,
+            industry: p.industry,
+            income: g.income(f),
+            corps: p.corps.clone(),
+            corps_of: p.corps_of.clone(),
+            goals,
+        };
     }
     s
 }
 
+/// 人坐的座位：势力编号 → 信箱。没人坐的由 AI 管。
+type Seats = Arc<Mutex<BTreeMap<u8, Arc<Mail>>>>;
+
 struct Room {
     g: Grand,
-    staff: [Staff; 2],
-    /// 人坐的座位；None = AI。
-    seats: [Option<Arc<Mail>>; 2],
-    /// 两边都是 AI 时的观众。
+    staff: Vec<Staff>,
+    seats: Seats,
+    /// 上一轮每个座位上的人在不在；玩家有没有把闲着的营交给参谋。
+    here: BTreeMap<u8, bool>,
+    handed: HashMap<u8, bool>,
+    /// 只看不下令的观众。
     watcher: Option<Arc<Mail>>,
-    notes: [String; 2],
+    notes: HashMap<u8, String>,
     playing: bool,
     speed: u32,
 }
 
 impl Room {
-    fn new(map: &Nation, seed: u64, seats: [Option<Arc<Mail>>; 2], watcher: Option<Arc<Mail>>, speed: u32) -> Room {
-        let staff = [Faction::Blue, Faction::Red].map(|f| Staff::new(f, seats[side_no(f)].is_none()));
-        // 有人指挥就先停着，看清形势、下完令再开打
-        let playing = watcher.is_some();
-        let mut r = Room { g: Grand::new(map, seed), staff, seats, watcher, notes: Default::default(), playing, speed };
+    fn new(map: &Nation, seed: u64, seats: Seats, watcher: Option<Arc<Mail>>, speed: u32, playing: bool) -> Room {
+        let g = Grand::new(map, seed);
+        let staff = (0..g.powers.len()).map(|k| Staff::new(Faction(k as u8), true)).collect();
+        let mut r = Room { g, staff, seats, here: BTreeMap::new(), handed: HashMap::new(), watcher, notes: HashMap::new(), playing, speed };
+        r.roll_call();
         r.publish(0.0);
         r
     }
 
-    fn here(&self) -> [bool; 2] {
-        [0, 1].map(|k| self.seats[k].as_ref().is_none_or(|m| m.online.load(SeqCst)))
+    /// 点名：谁来了、谁掉线了。掉线就先停下；别人要是接着打，掉线的由 AI 代管，回来再交还。返回有没有变化。
+    fn roll_call(&mut self) -> bool {
+        let now: BTreeMap<u8, bool> = self.seats.lock().unwrap().iter().map(|(&k, m)| (k, m.online.load(SeqCst))).collect();
+        if now == self.here {
+            return false;
+        }
+        let first = self.here.is_empty();
+        let mut said = Vec::new();
+        for (&k, &on) in &now {
+            if self.here.get(&k).copied().unwrap_or(false) == on {
+                continue;
+            }
+            let st = &mut self.staff[k as usize];
+            (st.auto, st.deploys) = if on { (self.handed.get(&k).copied().unwrap_or(false), false) } else { (true, true) };
+            if on {
+                said.push(format!("{}由玩家指挥", self.g.powers[k as usize].name));
+            } else {
+                self.playing = false;
+                said.push(format!("{}掉线了，先停下；接着播放就由 AI 代管", self.g.powers[k as usize].name));
+            }
+        }
+        self.here = now;
+        if !first && !said.is_empty() {
+            self.say(said.join("；"));
+        }
+        true
     }
 
     fn say(&mut self, text: String) {
-        self.notes = [text.clone(), text];
+        for &k in self.here.keys() {
+            self.notes.insert(k, text.clone());
+        }
     }
 
     fn publish(&mut self, ms: f32) {
-        let here = self.here();
-        for f in [Faction::Blue, Faction::Red] {
-            let k = side_no(f);
-            if let Some(m) = self.seats[k].clone() {
-                let mut s = photograph(&mut self.g, Some(f), Some(&self.staff[k]), &self.notes[k], ms);
-                (s.playing, s.speed, s.here) = (self.playing, self.speed, here);
-                m.put(s);
+        let seats: Vec<(u8, Arc<Mail>)> = self.seats.lock().unwrap().iter().map(|(&k, m)| (k, m.clone())).collect();
+        let to = seats.into_iter().map(|(k, m)| (Some(k), m)).chain(self.watcher.clone().map(|m| (None, m)));
+        for (k, m) in to {
+            let note = k.and_then(|k| self.notes.get(&k)).cloned().unwrap_or_default();
+            let mut s = photograph(&mut self.g, k.map(Faction), k.map(|k| &self.staff[k as usize]), &note, ms);
+            (s.playing, s.speed) = (self.playing, self.speed);
+            for (&k, &on) in &self.here {
+                s.powers[k as usize].player = Some(on);
             }
-        }
-        if let Some(m) = &self.watcher {
-            let mut s = photograph(&mut self.g, None, None, "", ms);
-            (s.playing, s.speed, s.here) = (self.playing, self.speed, here);
             m.put(s);
         }
     }
 
     fn obey(&mut self, f: Option<Faction>, c: Cmd) {
-        let name = f.map_or("", |f| if f == Faction::Blue { "蓝方" } else { "红方" });
-        // 暂停、调速：两边都能动，会告诉对方是谁动的
+        let name = f.map_or(String::new(), |f| self.g.power(f).name.clone());
+        // 暂停、调速：谁都能动，会告诉大家是谁动的
         match c {
             Cmd::Play(v) => {
                 self.playing = v;
@@ -214,15 +273,15 @@ impl Room {
             _ => {}
         }
         let Some(f) = f else { return };
-        let k = side_no(f);
-        let (g, st) = (&mut self.g, &mut self.staff[k]);
+        let k = f.0;
+        let (g, st) = (&mut self.g, &mut self.staff[k as usize]);
         // 只认本方现有的营，编号重复的只算一次
         let own = |b: Vec<u16>, g: &Grand| -> Vec<u16> {
             let live: HashSet<u16> = g.world.units.iter().filter(|u| u.faction == f).map(|u| unit_battalion(&u.id)).collect();
             let ask: std::collections::BTreeSet<u16> = b.into_iter().filter(|b| live.contains(b)).collect();
             ask.into_iter().collect()
         };
-        self.notes[k] = match c {
+        let note = match c {
             Cmd::Send(b, c, r) => {
                 let b = own(b, g);
                 if !(0..g.world.cols).contains(&c) || !(0..g.world.rows).contains(&r) {
@@ -244,37 +303,37 @@ impl Room {
             }
             Cmd::Auto(v) => {
                 st.auto = v;
+                self.handed.insert(k, v);
                 if v { "闲着的营交给参谋".into() } else { "全部由你指挥".into() }
             }
             Cmd::Deploy(i, c) => {
-                let to = c.unwrap_or(g.corps[k].len().min(249) as u8);
+                let to = c.unwrap_or(g.power(f).corps.len().min(249) as u8);
                 match g.deploy(f, i, c) {
-                    Ok(b) => format!("{}部署了{b}营，编入{}", g.sites[i].name, g.corps[k][to as usize]),
+                    Ok(b) => format!("{}部署了{b}营，编入{}", g.sites[i].name, g.power(f).corps[to as usize]),
                     Err(e) => e,
                 }
             }
             Cmd::Play(_) | Cmd::Speed(_) => unreachable!(),
         };
+        self.notes.insert(k, note);
     }
 
     /// 处理命令、推进至多一回合。返回这一轮有没有推进。
     fn turn(&mut self) -> bool {
         let t = Instant::now();
-        let mut changed = false;
-        for k in 0..2 {
-            let cmds = self.seats[k].as_ref().map(|m| std::mem::take(&mut *m.cmds.lock().unwrap())).unwrap_or_default();
-            for c in cmds {
-                self.obey(Some([Faction::Blue, Faction::Red][k]), c);
-                changed = true;
-            }
+        let mut changed = self.roll_call();
+        let mut cmds: Vec<(Option<Faction>, Cmd)> = Vec::new();
+        for (&k, m) in self.seats.lock().unwrap().iter() {
+            cmds.extend(std::mem::take(&mut *m.cmds.lock().unwrap()).into_iter().map(|c| (Some(Faction(k)), c)));
         }
-        let cmds = self.watcher.as_ref().map(|m| std::mem::take(&mut *m.cmds.lock().unwrap())).unwrap_or_default();
-        for c in cmds {
-            self.obey(None, c);
+        if let Some(m) = &self.watcher {
+            cmds.extend(std::mem::take(&mut *m.cmds.lock().unwrap()).into_iter().map(|c| (None, c)));
+        }
+        for (f, c) in cmds {
+            self.obey(f, c);
             changed = true;
         }
-        // 有一方不在就等着
-        let run = self.playing && self.here() == [true; 2] && self.g.world.winner.is_none();
+        let run = self.playing && self.g.world.winner.is_none();
         if run {
             for s in &mut self.staff {
                 s.command(&mut self.g);
@@ -287,23 +346,19 @@ impl Room {
         run
     }
 
-    fn run(mut self, stop: &AtomicBool) {
-        let (mut before, mut empty) = (self.here(), Instant::now());
-        while !stop.load(SeqCst) {
+    /// 一直跑到没人要：单机是窗口关了，联机是所有人离开超过 `EMPTY_FOR`。
+    fn run(mut self, local: bool) {
+        let mut empty = Instant::now();
+        loop {
             let t = Instant::now();
             let run = self.turn();
-            let here = self.here();
-            if here != before {
-                let who = |k: usize| ["蓝方", "红方"][k];
-                for k in 0..2 {
-                    if here[k] != before[k] {
-                        self.say(format!("{}{}", who(k), if here[k] { "进来了" } else { "掉线了，先停下来等" }));
-                    }
+            if local {
+                // 只剩房间自己的引用 = 窗口不看了
+                let gone = self.watcher.as_ref().is_none_or(|m| Arc::strong_count(m) == 1) && self.seats.lock().unwrap().values().all(|m| Arc::strong_count(m) == 1);
+                if gone {
+                    return;
                 }
-                before = here;
-                self.publish(0.0);
-            }
-            if self.seats.iter().flatten().any(|m| m.online.load(SeqCst)) || self.watcher.is_some() {
+            } else if self.here.values().any(|&on| on) {
                 empty = Instant::now();
             } else if empty.elapsed() > EMPTY_FOR {
                 return;
@@ -314,15 +369,15 @@ impl Room {
     }
 }
 
-/// 单机：房间开在本程序里，`me` 由人指挥（None = 两边都是 AI，只看）。
-pub fn solo(map: &Nation, me: Option<Faction>, seed: u64, speed: u32) -> Arc<Mail> {
+/// 单机：房间开在本程序里，`me` 由人指挥（None = 全是 AI，只看）。`playing` = 一开始就走。
+pub fn solo(map: &Nation, me: Option<Faction>, seed: u64, speed: u32, playing: bool) -> Arc<Mail> {
     let mail = Arc::new(Mail { online: AtomicBool::new(true), ..Default::default() });
-    let mut seats = [None, None];
+    let seats = Seats::default();
     if let Some(f) = me {
-        seats[side_no(f)] = Some(mail.clone());
+        seats.lock().unwrap().insert(f.0, mail.clone());
     }
-    let room = Room::new(map, seed, seats, me.is_none().then(|| mail.clone()), speed);
-    std::thread::spawn(move || room.run(&AtomicBool::new(false)));
+    let room = Room::new(map, seed, seats, me.is_none().then(|| mail.clone()), speed, playing);
+    std::thread::spawn(move || room.run(true));
     mail
 }
 
@@ -333,7 +388,8 @@ struct Hello {
     version: u32,
     /// 房间暗号：两个人填一样的就进同一局。
     room: String,
-    red: bool,
+    /// 要指挥哪个势力（县的序号）。
+    power: u8,
     /// 地图指纹：两边地图不同就不让进。
     map: u64,
 }
@@ -376,7 +432,7 @@ fn read_msg<T: DeserializeOwned>(s: &mut TcpStream, most: usize) -> io::Result<T
     serde_json::from_reader(io::BufReader::new(plain)).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
-type Rooms = Arc<Mutex<HashMap<String, [Arc<Mail>; 2]>>>;
+type Rooms = Arc<Mutex<HashMap<String, Seats>>>;
 
 /// 开服务器，一直运行。每个暗号一局，先到的人进来就建房。
 pub fn serve(listener: TcpListener, map: Arc<Nation>) -> io::Result<()> {
@@ -396,7 +452,7 @@ pub fn serve(listener: TcpListener, map: Arc<Nation>) -> io::Result<()> {
     Ok(())
 }
 
-/// 找到（或新建）房间，占住座位。
+/// 找到（或新建）房间，占住座位。同一个暗号里，每个势力坐一个人，没人坐的是 AI。
 fn sit(h: &Hello, rooms: &Rooms, map: &Arc<Nation>, print: u64) -> Result<Arc<Mail>, String> {
     if h.version != VERSION {
         return Err(format!("版本对不上：服务器 {VERSION}，你的 {}，请换成同一个版本", h.version));
@@ -408,22 +464,25 @@ fn sit(h: &Hello, rooms: &Rooms, map: &Arc<Nation>, print: u64) -> Result<Arc<Ma
     if name.is_empty() || name.chars().count() > 20 {
         return Err("房间暗号要 1 到 20 个字".into());
     }
+    if h.power as usize >= map.extra.counties.len() {
+        return Err("没有这个势力".into());
+    }
     let mut all = rooms.lock().unwrap();
     if !all.contains_key(name) {
         if all.len() >= MAX_ROOMS {
             return Err(format!("服务器满了（最多 {MAX_ROOMS} 局），过一会儿再来"));
         }
-        let mails: [Arc<Mail>; 2] = Default::default();
-        all.insert(name.into(), mails.clone());
+        let seats = Seats::default();
+        all.insert(name.into(), seats.clone());
         let (rooms, map, key) = (rooms.clone(), map.clone(), name.to_string());
         std::thread::spawn(move || {
-            Room::new(&map, random_u64(), mails.map(Some), None, 5).run(&AtomicBool::new(false));
+            Room::new(&map, random_u64(), seats, None, 5, false).run(false);
             rooms.lock().unwrap().remove(&key);
         });
     }
-    let mail = all[name][h.red as usize].clone();
+    let mail = all[name].lock().unwrap().entry(h.power).or_default().clone();
     if mail.online.swap(true, SeqCst) {
-        return Err(format!("{}已经有人了，换一方或者换个暗号", if h.red { "红方" } else { "蓝方" }));
+        return Err(format!("{}已经有人了，换一个势力或者换个暗号", map.power_name(h.power as usize)));
     }
     Ok(mail)
 }
@@ -490,7 +549,7 @@ fn dial(addr: &str, h: &Hello) -> io::Result<TcpStream> {
 /// 连上服务器的房间，等到第一张画面。之后掉线会自动重连，座位给你留着。
 pub fn join(map: &Nation, addr: &str, room: &str, me: Faction) -> io::Result<Arc<Mail>> {
     let addr = if addr.contains(':') { addr.to_string() } else { format!("{addr}:{PORT}") };
-    let hello = Hello { version: VERSION, room: room.into(), red: me == Faction::Red, map: fingerprint(map) };
+    let hello = Hello { version: VERSION, room: room.into(), power: me.0, map: fingerprint(map) };
     let mut s = dial(&addr, &hello)?;
     let mail = Arc::new(Mail::default());
     mail.put(read_msg(&mut s, MAX_OUT)?);

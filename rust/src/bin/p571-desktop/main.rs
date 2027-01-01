@@ -729,7 +729,7 @@ impl App {
             cam_yaw: if opts.cam_hq {
                 // 站在己方大本营身后往敌方看：红方大本营在东，镜头放东边朝西看；蓝方反之
                 match opts.view.unwrap_or(Faction::Red) {
-                    Faction::Red => std::f32::consts::FRAC_PI_2,
+                    _ => std::f32::consts::FRAC_PI_2,
                     Faction::Blue => -std::f32::consts::FRAC_PI_2,
                 }
             } else {

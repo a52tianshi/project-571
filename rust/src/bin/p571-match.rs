@@ -130,7 +130,7 @@ fn main() {
     let summary = run_match(listener, &cfg).expect("对战失败");
     let who = |f: Option<Faction>| match f {
         Some(Faction::Blue) => format!("蓝方（{}）", summary.blue.name),
-        Some(Faction::Red) => format!("红方（{}）", summary.red.name),
+        Some(_) => format!("红方（{}）", summary.red.name),
         None => "无".to_string(),
     };
     println!("[p571-match] 结束：第 {} 回合，胜方 {}，{}", summary.tick, who(summary.winner), summary.reason);

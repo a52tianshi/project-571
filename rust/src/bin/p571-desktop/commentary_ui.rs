@@ -60,7 +60,7 @@ impl CommentaryView {
 fn side_color(e: &Entry) -> Color32 {
     match e.side {
         Some(Faction::Blue) => flag::edge(Faction::Blue),
-        Some(Faction::Red) => flag::edge(Faction::Red),
+        Some(_) => flag::edge(Faction::Red),
         None => Color32::from_rgb(200, 205, 215),
     }
 }

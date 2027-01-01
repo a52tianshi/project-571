@@ -13,7 +13,7 @@ fn main() {
             }
             match w.winner {
                 Some(Faction::Blue) => blue += 1,
-                Some(Faction::Red) => red += 1,
+                Some(_) => red += 1,
                 None => draw += 1,
             }
         }

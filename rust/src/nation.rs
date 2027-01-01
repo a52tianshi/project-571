@@ -30,18 +30,40 @@ pub struct Extra {
 pub struct Nation {
     pub terrain: Arc<Terrain>,
     pub extra: Extra,
+    /// 大地图战争：每个县城占哪些格，第一格是中心。只有 `load_war` 读的图才有。
+    pub towns: Vec<Vec<Axial>>,
 }
 
 pub const MAP_FILE: &str = "data/china.map";
 
 impl Nation {
-    /// 读地图。相对路径先在当前目录找，再到程序旁边找（target/release 往上两层就是 rust 目录）。
-    pub fn load(path: &str) -> std::io::Result<Nation> {
-        Self::load_as(path, false)
+    /// 大地图战争用的地图：县城铺成城区（每 25 万人一格，最多 19 格），水面可以坐船。
+    pub fn load_war(path: &str) -> std::io::Result<Nation> {
+        let mut n = Self::load(path)?;
+        if n.extra.counties.is_empty() || n.extra.counties.len() > Faction::MOST {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("这张图有 {} 个县，大地图战争只支持 1～{} 个", n.extra.counties.len(), Faction::MOST)));
+        }
+        let mut taken = HashSet::new();
+        for p in &n.extra.counties {
+            let size = (p.3 / 25.0).round().clamp(1.0, 19.0) as usize;
+            let cells = muster(&n.terrain, (p.1 as f64, p.2 as f64), size, &taken);
+            assert!(!cells.is_empty(), "{}没有落脚的地方", p.0);
+            taken.extend(cells.iter().copied());
+            n.towns.push(cells);
+        }
+        n.terrain = n.terrain.for_war(&n.towns.concat());
+        Ok(n)
     }
 
-    /// `swap`：双方对调南北（查有没有偏向某一方）。
-    pub fn load_as(path: &str, swap: bool) -> std::io::Result<Nation> {
+    /// 第 `i` 个县的势力叫什么：县名去掉「市区」「县」之类。
+    pub fn power_name(&self, i: usize) -> String {
+        let full = &self.extra.counties[i].0;
+        let short = ["市区", "畲族自治县", "自治县", "市", "县", "区"].iter().find_map(|x| full.strip_suffix(x)).unwrap_or(full);
+        if short.chars().count() < 2 { full.clone() } else { short.into() }
+    }
+
+    /// 读地图。相对路径先在当前目录找，再到程序旁边找（target/release 往上两层就是 rust 目录）。
+    pub fn load(path: &str) -> std::io::Result<Nation> {
         let exe = std::env::current_exe().unwrap_or_default();
         let near = exe.ancestors().skip(1).take(3).map(|d| d.join(path));
         let path = std::iter::once(std::path::PathBuf::from(path)).chain(near).find(|p| p.exists()).unwrap_or_else(|| path.into());
@@ -67,12 +89,9 @@ impl Nation {
         if extra.fronts.is_empty() {
             extra.fronts = FRONTS.iter().map(|f| f.iter().map(|c| c.to_string()).collect()).collect();
         }
-        if swap {
-            extra.hq.reverse();
-        }
         let at = |name: &str| extra.cities.iter().find(|c| c.0 == name).map(|c| offset_to_axial(c.1, c.2)).ok_or_else(|| bad("缺少城市"));
         let hq = [at(&extra.hq[0])?, at(&extra.hq[1])?];
-        Ok(Nation { terrain: Terrain::wide(cols, rows, h, ground, hq), extra })
+        Ok(Nation { terrain: Terrain::wide(cols, rows, h, ground, hq), extra, towns: Vec::new() })
     }
 
     fn city(&self, name: &str) -> (f64, f64) {

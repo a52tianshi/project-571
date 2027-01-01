@@ -28,7 +28,7 @@ fn main() {
             }
         }
         let left = |f: Faction| w.units.iter().filter(|u| u.faction == f).count();
-        match w.winner { Some(Faction::Blue) => bw += 1, Some(Faction::Red) => rw += 1, None => {} }
+        match w.winner { Some(Faction::Blue) => bw += 1, Some(_) => rw += 1, None => {} }
         hq += w.win_reason.contains("大本营") as i32;
         println!("第{}局 T{} 胜方 {:?} 剩余 蓝{} 红{} {}", s, w.tick, w.winner, left(Faction::Blue), left(Faction::Red), w.win_reason);
     }

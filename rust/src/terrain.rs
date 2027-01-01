@@ -23,6 +23,8 @@ pub const UPHILL_PENALTY_MAX: f64 = 0.30;
 pub const CITY_COVER: f64 = 0.7;
 /// 走进水田、灌丛疏林、密林，各多要多少行军进度。
 pub const PADDY_COST: i32 = 3;
+/// 装船、下船各要多少行军进度：步兵 96 / 3 = 32 回合 = 2 小时。到了水上照平地走。
+pub const EMBARK_COST: i32 = 96;
 pub const SCRUB_COST: i32 = 1;
 pub const WOOD_COST: i32 = 3;
 /// 打灌丛疏林、密林里的部队，伤害乘这个数。
@@ -117,6 +119,8 @@ pub struct Terrain {
     pub campaign: Option<&'static Campaign>,
     /// 全国级的大地图：视线现算不存，双方大本营单独给。
     wide: Option<[Axial; 2]>,
+    /// 可以装船过水。
+    naval: bool,
 }
 
 impl PartialEq for Terrain {
@@ -133,7 +137,7 @@ impl std::fmt::Debug for Terrain {
 
 impl Terrain {
     pub fn flat(cols: i32, rows: i32) -> Arc<Terrain> {
-        Arc::new(Terrain { cols, rows, h: Vec::new(), vis: Vec::new(), ground: Vec::new(), walk: Vec::new(), land: Vec::new(), campaign: None, wide: None })
+        Arc::new(Terrain { cols, rows, h: Vec::new(), vis: Vec::new(), ground: Vec::new(), walk: Vec::new(), land: Vec::new(), campaign: None, wide: None, naval: false })
     }
 
     /// 按给定海拔建地形（全平或长度不对时当平地图）。
@@ -154,7 +158,7 @@ impl Terrain {
             h = vec![0; n];
         }
         let walk = walls(&h, &ground);
-        let mut t = Terrain { cols, rows, h, vis: Vec::new(), ground, walk, land: Vec::new(), campaign, wide: None };
+        let mut t = Terrain { cols, rows, h, vis: Vec::new(), ground, walk, land: Vec::new(), campaign, wide: None, naval: false };
         t.land = t.lands();
         let mut vis = vec![[0u64; WORDS]; t.h.len()];
         for (i, v) in vis.iter_mut().enumerate() {
@@ -173,7 +177,21 @@ impl Terrain {
     pub fn wide(cols: i32, rows: i32, h: Vec<u8>, ground: Vec<u8>, hq: [Axial; 2]) -> Arc<Terrain> {
         assert!(h.len() == cols as usize * rows as usize && ground.len() == h.len(), "地形长度不对");
         let walk = walls(&h, &ground);
-        Arc::new(Terrain { cols, rows, h, vis: Vec::new(), ground, walk, land: Vec::new(), campaign: None, wide: Some(hq) })
+        Arc::new(Terrain { cols, rows, h, vis: Vec::new(), ground, walk, land: Vec::new(), campaign: None, wide: Some(hq), naval: false })
+    }
+
+    /// 大地图战争用的同一张图：水面可以坐船走，`towns` 这些格是城区。
+    pub fn for_war(&self, towns: &[Axial]) -> Arc<Terrain> {
+        let (mut ground, hq) = (self.ground.clone(), self.wide.expect("只有大地图能这样用"));
+        for c in towns.iter().filter_map(|&a| self.cell(a)) {
+            ground[c] = CITY;
+        }
+        let walk = self.h.iter().zip(&ground).map(|(&h, &g)| if g == OUTSIDE { WALL } else { h }).collect();
+        Arc::new(Terrain { cols: self.cols, rows: self.rows, h: self.h.clone(), vis: Vec::new(), ground, walk, land: Vec::new(), campaign: None, wide: Some(hq), naval: true })
+    }
+
+    pub fn is_naval(&self) -> bool {
+        self.naval
     }
 
     pub fn is_wide(&self) -> bool {
@@ -311,6 +329,7 @@ impl Terrain {
     #[inline]
     pub fn extra_cost(&self, a: Axial, b: Axial) -> i32 {
         (self.height(b) - self.height(a)).max(0) * CLIMB_COST + if self.ground.is_empty() { 0 } else { rough(self.ground(b)) }
+            + if self.naval && (self.ground(a) == WATER) != (self.ground(b) == WATER) { EMBARK_COST } else { 0 }
     }
 
     /// 从 from 打到 to 的伤害倍数：目标更高就打折，往低处打没有加成。

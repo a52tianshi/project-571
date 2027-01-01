@@ -32,9 +32,9 @@ const CN_EDGE: Color32 = Color32::from_rgb(172, 222, 255);
 pub fn edge_of(f: Faction, set: u8) -> Color32 {
     match (f, set == 1) {
         (Faction::Blue, true) => JP_EDGE,
-        (Faction::Red, true) => CN_EDGE,
+        (_, true) => CN_EDGE,
         (Faction::Blue, false) => Color32::from_rgb(124, 184, 255),
-        (Faction::Red, false) => Color32::from_rgb(255, 148, 148),
+        (_, false) => Color32::from_rgb(255, 148, 148),
     }
 }
 
@@ -46,7 +46,7 @@ pub fn edge(f: Faction) -> Color32 {
 pub fn body(f: Faction) -> Color32 {
     match f {
         Faction::Blue => pick(Color32::from_rgb(214, 168, 38), Color32::from_rgb(29, 77, 140)),
-        Faction::Red => pick(Color32::from_rgb(120, 184, 226), Color32::from_rgb(140, 35, 35)),
+        _ => pick(Color32::from_rgb(120, 184, 226), Color32::from_rgb(140, 35, 35)),
     }
 }
 
@@ -54,7 +54,7 @@ pub fn body(f: Faction) -> Color32 {
 pub fn block(f: Faction) -> Color32 {
     match f {
         Faction::Blue => pick(Color32::from_rgb(222, 174, 44), Color32::from_rgb(70, 104, 150)),
-        Faction::Red => pick(Color32::from_rgb(128, 190, 230), Color32::from_rgb(150, 62, 52)),
+        _ => pick(Color32::from_rgb(128, 190, 230), Color32::from_rgb(150, 62, 52)),
     }
 }
 
@@ -62,7 +62,7 @@ pub fn block(f: Faction) -> Color32 {
 pub fn land(f: Faction) -> Color32 {
     match f {
         Faction::Blue => pick(Color32::from_rgb(222, 176, 40), Color32::from_rgb(64, 104, 178)),
-        Faction::Red => pick(Color32::from_rgb(110, 176, 226), Color32::from_rgb(178, 68, 58)),
+        _ => pick(Color32::from_rgb(110, 176, 226), Color32::from_rgb(178, 68, 58)),
     }
 }
 

@@ -60,7 +60,7 @@ fn framed<M: Message>(m: &M) -> Vec<u8> {
 fn side(f: Faction) -> i32 {
     match f {
         Faction::Blue => pb::Side::Blue as i32,
-        Faction::Red => pb::Side::Red as i32,
+        _ => pb::Side::Red as i32,
     }
 }
 
