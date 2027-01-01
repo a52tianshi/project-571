@@ -97,7 +97,7 @@ impl View<'_> {
                 l.up.is_some() && l.head != self.me && !l.out && !l.settled && l.holds > 0 && !self.closed.contains(&k)
             })
             .filter_map(|k| {
-                let gap = self.towns.iter().filter(|t| t.taxed && t.lord == k).flat_map(|t| self.of(self.me).map(move |x| hex_distance(x.at, t.at))).min()?;
+                let gap = self.held_by(k).into_iter().flat_map(|i| self.of(self.me).map(move |x| hex_distance(x.at, self.towns[i].at))).min()?;
                 (gap <= REACH).then_some(((self.rate(k) + 20.0) / (gap as f64 + 40.0), k))
             })
             .max_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)))

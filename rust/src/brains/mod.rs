@@ -181,6 +181,8 @@ pub struct View<'a> {
     pub towns: Vec<Town>,
     /// 各势力占着哪些县；每个县 `NIGH` 格以内的邻县。都从小到大。
     pub seats: Vec<Vec<usize>>,
+    /// （收税的军阀，县），排好序，见 `held_by`。
+    taxes: Vec<(u16, usize)>,
     pub nigh: std::sync::Arc<Vec<Vec<u16>>>,
     pub lords: Vec<Power>,
     /// 归自己调动的嫡系营；正在给上级办差的不在里面，只记个数 `away`。
@@ -413,6 +415,11 @@ pub(crate) fn look<'a>(g: &Grand, me: u16, goals: &HashMap<u16, Axial>, duty: &H
             Power { head: head.0, up: l.up, out: l.out, towns: seats[k].len(), share: share[k], direct: direct[k], holds: 0, subs: 0, bats: (head == f).then(|| g.battalions(k as u16)), chest: (head == f).then_some(l.industry), job: l.task.as_ref().filter(|_| head == f).map(|t| t.job), grudge: (k as u16 == me || l.up == Some(me) || l.up.is_some() && l.up == g.lords[me as usize].up).then_some(l.grudge), plea: l.plea.is_some() && l.up == Some(me) || k as u16 == me && l.plea.is_some(), eased: if l.up == Some(me) { l.eased } else { 0.0 }, sulky: l.beaten.is_some_and(|x| g.head(x) == f), may_plead: l.plea.is_none() && l.pleaded.is_none_or(|t| tick - t >= LAW_DAYS * DAY as i32), trust: l.trust, settled: g.loyal(k as u16) > 0, human: l.human }
         }).collect(),
         seats,
+        taxes: {
+            let mut v: Vec<(u16, usize)> = (0..g.sites.len()).filter_map(|i| Some((g.taxed(i)?, i))).collect();
+            v.sort_unstable();
+            v
+        },
         nigh: g.nigh.clone(),
         bats: Vec::new(),
         away: 0,

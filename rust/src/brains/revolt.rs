@@ -29,8 +29,9 @@ pub(crate) enum Plan {
 
 impl View<'_> {
     /// 军阀 `k` 正在收税的县。
-    fn held_by(&self, k: u16) -> Vec<usize> {
-        (0..self.towns.len()).filter(|&i| self.towns[i].taxed && self.towns[i].lord == k).collect()
+    pub(super) fn held_by(&self, k: u16) -> Vec<usize> {
+        let from = self.taxes.partition_point(|x| x.0 < k);
+        self.taxes[from..].iter().take_while(|x| x.0 == k).map(|x| x.1).collect()
     }
 
     /// 军阀 `k` 名下各县的平均税率。

@@ -1049,7 +1049,6 @@ pub struct World {
 
     /// 谁站在哪一格（`rebuild_occupancy` 时重排）。
     pub(crate) occ: Occupancy,
-    scratch: PathScratch,
     /// 多线程寻路时每个线程一份草稿。
     /// 每格站着谁的战斗部队，见 `standing`；留着反复用，全国图每回合新开一张太贵。
     board: std::sync::Arc<(Paged<Who>, Vec<u32>)>,
@@ -1315,7 +1314,6 @@ impl World {
             attack_mul: [1.0; 2],
             pending: Vec::new(),
             occ: Occupancy::default(),
-            scratch: PathScratch::default(),
             board: std::sync::Arc::new((Paged::new(0), Vec::new())),
         };
 
@@ -1622,11 +1620,10 @@ impl World {
 
     // ------------------------------------------------------------ 寻路与命令
 
-    fn plan_path(&mut self, pos: Axial, faction: Faction, goal: Axial, crowd_weight: i32) -> Vec<Axial> {
-        let mut scratch = std::mem::take(&mut self.scratch);
-        let path = self.path_with(&mut scratch, pos, faction, goal, crowd_weight);
-        self.scratch = scratch;
-        path
+    /// 只看占位表和地形，不改局面：几个核可以同时找。草稿纸每个线程一份，反复用。
+    fn plan_path(&self, pos: Axial, faction: Faction, goal: Axial, crowd_weight: i32) -> Vec<Axial> {
+        thread_local!(static SCRATCH: std::cell::RefCell<PathScratch> = std::cell::RefCell::default());
+        SCRATCH.with_borrow_mut(|s| self.path_with(s, pos, faction, goal, crowd_weight))
     }
 
     fn path_with(&self, scratch: &mut PathScratch, pos: Axial, faction: Faction, goal: Axial, crowd_weight: i32) -> Vec<Axial> {
@@ -1634,7 +1631,7 @@ impl World {
     }
 
     /// 供外部指挥官使用的寻路（与引擎内部同一套 A*：绕开敌占格、避开己方拥挤处）。
-    pub fn find_route(&mut self, pos: Axial, faction: Faction, goal: Axial) -> Vec<Axial> {
+    pub fn find_route(&self, pos: Axial, faction: Faction, goal: Axial) -> Vec<Axial> {
         self.plan_path(pos, faction, goal, ROUTE_CROWD)
     }
 
@@ -1792,12 +1789,20 @@ impl World {
         }
     }
 
+    /// 炮兵打得着那一格：下令去那里就是炮击。
+    fn can_shell(&self, i: usize, target: Axial) -> bool {
+        let u = &self.units[i];
+        let d = hex_distance(u.pos, target);
+        u.kind == UnitKind::Artillery && self.foe_at(target, u.faction) && d >= 2 && d <= tpl(u.kind).range && self.can_spot(i, target)
+    }
+
     fn assign_target(&mut self, i: usize, target: Axial) {
-        let (kind, faction, pos) = (self.units[i].kind, self.units[i].faction, self.units[i].pos);
-        let t = tpl(kind);
-        let has_enemy = self.foe_at(target, faction);
-        let dist = hex_distance(pos, target);
-        if kind == UnitKind::Artillery && has_enemy && dist >= 2 && dist <= t.range && self.can_spot(i, target) {
+        self.assign_way(i, target, None);
+    }
+
+    /// 同上；`way` = 已经找好的路。
+    fn assign_way(&mut self, i: usize, target: Axial, way: Option<Vec<Axial>>) {
+        if self.can_shell(i, target) {
             let u = &mut self.units[i];
             u.bombard_target = Some(target);
             u.path.clear();
@@ -1806,7 +1811,7 @@ impl World {
             return;
         }
         self.units[i].bombard_target = None;
-        let path = self.plan_path(pos, faction, target, 0);
+        let path = way.unwrap_or_else(|| self.plan_path(self.units[i].pos, self.units[i].faction, target, 0));
         if path.is_empty() {
             return;
         }
@@ -1866,7 +1871,6 @@ impl World {
             attack_mul: [1.0; 2],
             pending: Vec::new(),
             occ: Occupancy::default(),
-            scratch: PathScratch::default(),
             board: std::sync::Arc::new((Paged::new(0), Vec::new())),
         };
         w.rebuild_occupancy();
@@ -2106,19 +2110,31 @@ impl World {
         if orders.iter().any(|o| o.deliver.is_some() || !index.contains_key(&o.unit)) {
             index = self.units.iter().enumerate().map(|(i, u)| (u.id.clone(), i)).collect();
         }
-        self.carry_out(faction, orders, &index, &mut rejected);
+        self.carry_out(faction, orders, &index, Vec::new(), &mut rejected);
         rejected
     }
 
     /// 同上，已经知道每道命令给的是第几个单位：不用把本方部队翻一遍。不能有送货命令。
-    pub(crate) fn apply_known(&mut self, faction: Faction, who: &[usize], orders: &[Order]) {
+    /// `ways` = [`World::scout`] 先找好的路。
+    pub(crate) fn apply_known(&mut self, faction: Faction, who: &[usize], orders: &[Order], ways: Vec<Option<Vec<Axial>>>) {
         self.rebuild_occupancy();
         let index = who.iter().zip(orders).map(|(&i, o)| (o.unit.clone(), i)).collect();
-        self.carry_out(faction, orders, &index, &mut Vec::new());
+        self.carry_out(faction, orders, &index, ways, &mut Vec::new());
     }
 
-    fn carry_out(&mut self, faction: Faction, orders: &[Order], index: &HashMap<String, usize>, rejected: &mut Vec<String>) {
-        for o in orders {
+    /// 替要赶路的单位先把路找好，不改局面。占位表要先核对过；下令之前局面不能再变。
+    pub(crate) fn scout(&self, who: &[usize], orders: &[Order]) -> Vec<Option<Vec<Axial>>> {
+        let jobs: Vec<(usize, &Order)> = who.iter().copied().zip(orders).collect();
+        spread_if(8, &jobs, |&(i, o)| {
+            let u = &self.units[i];
+            let t = o.move_to.filter(|&t| !o.hold && o.bombard.is_none() && o.path.is_none() && self.grid_index(t) >= 0 && t != u.pos)?;
+            (is_combat(u.kind) && !self.routing.contains(&u.id) && !self.can_shell(i, t)).then(|| self.plan_path(u.pos, u.faction, t, 0))
+        })
+    }
+
+    fn carry_out(&mut self, faction: Faction, orders: &[Order], index: &HashMap<String, usize>, mut ways: Vec<Option<Vec<Axial>>>, rejected: &mut Vec<String>) {
+        ways.resize(orders.len(), None);
+        for (o, way) in orders.iter().zip(ways) {
             let Some(&i) = index.get(&o.unit) else {
                 rejected.push(format!("{}：部队不存在或已覆没", o.unit));
                 continue;
@@ -2199,7 +2215,7 @@ impl World {
                     u.move_progress = 0;
                     u.move_required = 0;
                 } else {
-                    self.assign_target(i, t);
+                    self.assign_way(i, t, way);
                 }
             } else if o.dig.is_none() {
                 rejected.push(format!("{}：空命令（hold / bombard / path / move / dig 至少给一个）", o.unit));
@@ -2678,9 +2694,7 @@ impl World {
     /// 给一批单位（运输队、溃退的连）寻路，在第一个敌占格之前停下（不穿过敌占格）。
     /// 每条路只看本回合的占位表，互不影响，所以分到几个线程上算，结果和一条条算完全一样。
     fn route_all(&mut self, jobs: &[(usize, Axial)]) {
-        thread_local!(static SCRATCH: std::cell::RefCell<PathScratch> = std::cell::RefCell::default());
-        let w = &*self;
-        let paths = spread_if(16, jobs, |&(i, goal)| SCRATCH.with_borrow_mut(|s| w.path_with(s, w.units[i].pos, w.units[i].faction, goal, ROUTE_CROWD)));
+        let paths = spread_if(16, jobs, |&(i, goal)| self.plan_path(self.units[i].pos, self.units[i].faction, goal, ROUTE_CROWD));
         for (&(i, _), path) in jobs.iter().zip(paths) {
             self.set_safe_path(i, path);
         }

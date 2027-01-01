@@ -860,6 +860,11 @@ impl Grand {
         out
     }
 
+    /// `f` 有没有没人收税、也不等下属处置的县。
+    fn has_idle(&self, f: Faction) -> bool {
+        (0..self.sites.len()).any(|i| self.sites[i].owner == f && self.taxed(i).is_none() && self.prize(i).is_none())
+    }
+
     /// `k` 最多能有几个嫡系营：看他手下（隔几层都算，不算他自己收的）有几个 100% 上缴的县。
     /// 后来县丢了、减税了，多出来的营留着，只是不能再征。
     pub fn quota(&self, k: u16) -> usize {
@@ -1383,7 +1388,34 @@ pub fn turn(staff: &mut [Staff], g: &mut Grand) {
     g.settle_down();
     let seen = &*g;
     staff.par_iter_mut().for_each(|s| s.ponder(seen));
-    staff.iter_mut().for_each(|s| s.act(g));
+    // 下令只改自己各连的路线，不碍着别家挑目标、找路：攒到有人要改动大局，再一起算、按次序下
+    let mut from = 0;
+    for i in 0..staff.len() {
+        if staff[i].stirs(g) {
+            march_all(&mut staff[from..i], g);
+            staff[i].manage(g);
+            from = i;
+        }
+    }
+    march_all(&mut staff[from..], g);
+}
+
+/// 一个军阀这回合要下的赶路、接敌的命令，和已经找好的路。
+struct Marching {
+    f: Faction,
+    who: Vec<usize>,
+    orders: Vec<Order>,
+    ways: Vec<Option<Vec<Axial>>>,
+}
+
+fn march_all(staff: &mut [Staff], g: &mut Grand) {
+    use rayon::prelude::*;
+    g.world.rebuild_occupancy();
+    let seen = &*g;
+    let all: Vec<Option<Marching>> = staff.par_iter_mut().map(|s| s.plan(seen)).collect();
+    for m in all.into_iter().flatten() {
+        g.world.apply_known(m.f, &m.who, &m.orders, m.ways);
+    }
 }
 
 /// 名册：各势力有哪些部队、各军阀有哪些营、各营有哪些连。都从小到大。
@@ -1531,34 +1563,53 @@ impl Staff {
         self.ready = brain.think(&brains::look(g, self.me, &goals, &self.duty, &refused, &self.dead));
     }
 
-    /// 第三步，按次序来：下令、赶路、接敌。
-    fn act(&mut self, g: &mut Grand) {
-        let cmds = std::mem::take(&mut self.ready);
+    /// 这回合会不会改动大局（征兵、调县……）；只派营赶路的不算。
+    fn stirs(&self, g: &Grand) -> bool {
         if g.lords[self.me as usize].out {
-            return;
+            return false;
         }
+        self.ready.iter().any(|c| !matches!(c, Cmd::Send(..)))
+            || self.deploys && self.brain.is_none() && (g.world.tick + self.me as i32) % THINK == 0 && (self.can_build(g) || g.has_idle(g.head(self.me)))
+    }
+
+    /// 第三步里改动大局的部分，只能按次序来。
+    fn manage(&mut self, g: &mut Grand) {
+        let cmds = std::mem::take(&mut self.ready);
         self.carry_out(g, cmds);
-        let (tick, f) = (g.world.tick, g.head(self.me));
-        // 各军阀、各营错开想，免得都挤在同一回合
-        let shift = self.me as i32 * 7 + tick;
-        let smart = self.deploys && self.brain.is_some();
-        let due = |b: u16| (b as i32 * 5 + shift) % THINK == 0;
-        if self.deploys && !smart && (tick + self.me as i32) % THINK == 0 {
+        if self.deploys && self.brain.is_none() && (g.world.tick + self.me as i32) % THINK == 0 {
             self.govern(g);
             self.build(g);
         }
+    }
+
+    /// 第三步的其余部分：挑目标、赶路、接敌。只看局面，写好命令、找好路，由 [`turn`] 按次序下。
+    fn plan(&mut self, g: &Grand) -> Option<Marching> {
+        let cmds = std::mem::take(&mut self.ready);
+        if g.lords[self.me as usize].out {
+            return None;
+        }
+        let mut budget = 4;
+        for c in cmds.into_iter().take(64) {
+            let Cmd::Send(b, x, y) = &c else { unreachable!("别的命令在 manage 里办") };
+            let r = self.dispatch(g, b, *x, *y, &mut budget);
+            self.note(g.world.tick, c, r);
+        }
+        let (tick, f) = (g.world.tick, g.head(self.me));
+        // 各军阀、各营错开想，免得都挤在同一回合
+        let shift = self.me as i32 * 7 + tick;
+        let due = |b: u16| (b as i32 * 5 + shift) % THINK == 0;
         let groups = self.groups(g);
         self.missions.retain(|b, _| groups.contains_key(b));
         self.manual.retain(|b| groups.contains_key(b));
         if !groups.keys().any(|&b| due(b)) {
-            return;
+            return None;
         }
-        let mut seen = g.world.visible_foes(f);
+        let mut seen = g.world.foes_in_sight(f);
         seen.extend(g.revealed.iter().filter(|x| x.0 == f).map(|x| x.1));
         let seen: Vec<Axial> = seen.into_iter().map(|i| g.world.units[i].pos).collect();
         let foes = Foes::new(seen.into_iter());
         let due: Vec<u16> = groups.keys().copied().filter(|&b| due(b)).collect();
-        if self.auto && !smart {
+        if self.auto && !(self.deploys && self.brain.is_some()) {
             self.assign(g, &groups, &due, &foes);
         }
         let mut out = Vec::new();
@@ -1574,7 +1625,8 @@ impl Staff {
             }
         }
         let (who, orders): (Vec<usize>, Vec<Order>) = out.into_iter().unzip();
-        g.world.apply_known(f, &who, &orders);
+        let ways = g.world.scout(&who, &orders);
+        Some(Marching { f, who, orders, ways })
     }
 
     /// 人情往来（各派共用）：答复劝说、劝人归顺、给下属派差事、办上级的差事。一小时看一次，平时没事就不看。
@@ -1687,19 +1739,24 @@ impl Staff {
                 Cmd::Halt(_) | Cmd::Deploy(..) | Cmd::Battery(..) | Cmd::Refill(_) | Cmd::Reassign(..) | Cmd::Law(..) | Cmd::Appoint(..) | Cmd::Woo(..) | Cmd::Task(..) | Cmd::Give(..) | Cmd::Lend(..) => self.obey(g, c.clone()).map(|_| true),
                 _ => Err("AI 不能下这种命令".into()),
             };
-            match r {
-                Ok(true) => self.log.push((g.world.tick, c, None)),
-                Ok(false) => {}
-                Err(e) => {
-                    self.log.push((g.world.tick, c.clone(), Some(e.clone())));
-                    self.refused.push((c, e));
-                }
+            self.note(g.world.tick, c, r);
+        }
+    }
+
+    /// 记下一条命令办成没有；没办成的告诉 AI。
+    fn note(&mut self, tick: i32, c: Cmd, r: Result<bool, String>) {
+        match r {
+            Ok(true) => self.log.push((tick, c, None)),
+            Ok(false) => {}
+            Err(e) => {
+                self.log.push((tick, c.clone(), Some(e.clone())));
+                self.refused.push((c, e));
             }
         }
     }
 
     /// AI 派营：目标没变就什么也不做（返回 false）。去县城的长路线查县到县的老路线。
-    fn dispatch(&mut self, g: &mut Grand, bats: &[u16], c: i32, r: i32, budget: &mut i32) -> Result<bool, String> {
+    fn dispatch(&mut self, g: &Grand, bats: &[u16], c: i32, r: i32, budget: &mut i32) -> Result<bool, String> {
         if !(0..g.world.cols).contains(&c) || !(0..g.world.rows).contains(&r) {
             return Err("目标在地图外".into());
         }
@@ -1851,11 +1908,15 @@ impl Staff {
         let _ = g.appoint(me, i, b, who, if f.0 == me { FULL } else { g.sites[i].law });
     }
 
+    fn can_build(&self, g: &Grand) -> bool {
+        g.lords[self.me as usize].industry >= COST_IND + LARDER * g.battalions(self.me) as f64 && !g.at_quota(self.me)
+    }
+
     /// AI 部署：工业够就在人力攒够的县里，挑离别人最近的部署，编进最近的、有空位的团。
     fn build(&mut self, g: &mut Grand) {
         let (me, f) = (self.me, g.head(self.me));
         let keep = COST_IND + LARDER * g.battalions(me) as f64;
-        if g.lords[me as usize].industry < keep || g.at_quota(me) {
+        if !self.can_build(g) {
             return;
         }
         let foe: Vec<Axial> = g.sites.iter().filter(|s| s.owner != f).map(|s| s.at).collect();
@@ -1900,7 +1961,7 @@ impl Staff {
     }
 
     /// 给闲着的营派目标：几个营凑在一起抢最近、最值钱的城；自家的城告急就回防；总留一部分看家。
-    fn assign(&mut self, g: &mut Grand, groups: &BTreeMap<u16, Group>, due: &[u16], foes: &Foes) {
+    fn assign(&mut self, g: &Grand, groups: &BTreeMap<u16, Group>, due: &[u16], foes: &Foes) {
         let f = g.head(self.me);
         // 同势力别人管的县，只帮近处的
         let others: Vec<bool> = (0..g.sites.len()).map(|i| g.sites[i].owner == f && g.recruiter(i) != self.me).collect();
@@ -2004,7 +2065,7 @@ impl Staff {
     }
 
     /// 从 `at` 去 `goal`（第 `to` 个县）。离得远就先查县到县的老路线，不用每个营都找一遍。
-    fn route(&mut self, g: &mut Grand, from: usize, to: usize, at: Axial, goal: Axial) -> Arc<Vec<Axial>> {
+    fn route(&mut self, g: &Grand, from: usize, to: usize, at: Axial, goal: Axial) -> Arc<Vec<Axial>> {
         if hex_distance(at, goal) <= 40 && !self.dead.contains(&(from, to)) {
             let r = g.world.find_route(at, g.head(self.me), goal);
             if r.is_empty() && at != goal {
