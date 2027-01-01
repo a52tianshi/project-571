@@ -533,7 +533,7 @@ fn own_troops_are_refilled_behind_the_lines() {
     pass(&mut g, six * 2);
     assert_eq!(ready(&g), BATTALION);
     assert!(g.world.units.iter().any(|u| unit_battalion(&u.id) == b && u.kind == UnitKind::Artillery));
-    assert!((g.lords[i].refilled[0] - (90.0 + 30.0 + 150.0)).abs() < 1.0 && (g.lords[i].refilled[1] - (90.0 + 600.0 + 150.0)).abs() < 1.0, "{:?}", g.lords[i].refilled);
+    assert!((g.lords[i].refilled[0] - (90.0 + 30.0 + 150.0) * WOUNDED).abs() < 1.0 && (g.lords[i].refilled[1] - (90.0 + 600.0 + 150.0)).abs() < 1.0, "{:?}", g.lords[i].refilled);
 }
 
 /// 补给照引擎的规则消耗，由军阀花工业补，1 点换 1 点；离自己的县太远、金库空了都补不上；保安团不花钱
@@ -601,4 +601,38 @@ fn titles_follow_the_battalions_he_has_led() {
     g.world.units.retain(is_militia);
     g.advance();
     assert_eq!(g.lords[i].name, format!("瑞安旅长{who}"), "打输了不降");
+}
+
+/// 炮营：4 个炮兵连，省人力、费工业；打光的炮兵连还补成炮兵
+#[test]
+fn a_battery_trades_industry_for_men() {
+    let mut g = game();
+    let i = town(&g, "瑞安市");
+    g.world.units.retain(|u| is_militia(u) && u.faction == Faction(i as u8));
+    let [men, ind] = price(BATTERY);
+    assert_eq!((price(1), [men, ind]), ([COST_MEN, COST_IND], [1020.0, 3300.0]));
+    (g.lords[i].industry, g.sites[i].pool) = (ind, g.sites[i].cap());
+    let pool = g.sites[i].pool;
+    let b = g.deploy_with(i as u8, i, Some(0), BATTERY).unwrap();
+    assert!((pool - g.sites[i].pool - men).abs() < 1e-6 && g.lords[i].industry.abs() < 1e-6);
+    let guns = |g: &Grand| g.world.units.iter().filter(|u| unit_battalion(&u.id) == b && u.kind == UnitKind::Artillery).count();
+    assert_eq!(guns(&g), BATTERY);
+    g.world.units.retain(|u| unit_battalion(&u.id) != b || unit_company(&u.id) != 2);
+    g.world.rebuild_occupancy();
+    (g.lords[i].industry, g.sites[i].pool) = (1e5, g.sites[i].cap());
+    pass(&mut g, REFILL_HOURS * 3600 / SECONDS_PER_TICK);
+    assert_eq!(guns(&g), BATTERY);
+}
+
+/// 保安团的残连补人：一半伤兵归队，只花一半人力
+#[test]
+fn half_of_the_militia_losses_come_back() {
+    let mut g = game();
+    let i = town(&g, "瑞安市");
+    g.world.units.retain(|u| is_militia(u) && u.faction == Faction(i as u8));
+    g.world.units[0].strength /= 2.0;
+    g.sites[i].guard_pool = 1e4;
+    pass(&mut g, MILITIA_HOURS * 3600 / SECONDS_PER_TICK);
+    assert!(g.world.units.iter().all(|u| u.strength == tpl(u.kind).max_strength));
+    assert!((g.lords[i].guard_men - 150.0 * 0.5 * WOUNDED).abs() < 1e-6, "{}", g.lords[i].guard_men);
 }

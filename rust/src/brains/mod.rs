@@ -4,10 +4,12 @@
 //! 怎么沿路线行军、接敌、分头清城，由参谋部（`grand::Staff`）统一代劳，AI 只管把哪个营派去哪个县、在哪征兵、派谁收税。
 //! 加一派：新建一个文件，实现 [`Brain`]，登记到 [`ALL`]。
 mod claude;
+mod court;
 mod gemini;
 mod gpt;
 mod hermes;
 
+use crate::court::{Job, Task};
 use crate::engine::*;
 use crate::grand::*;
 use crate::room::Cmd;
@@ -91,6 +93,8 @@ pub struct Town {
 pub struct Bat {
     pub id: u16,
     pub corps: u8,
+    /// 编制里几个炮兵连（普通营 1，炮营 4）。
+    pub guns: u8,
     pub at: Axial,
     /// 离得最近的县。
     pub near: usize,
@@ -138,6 +142,8 @@ pub struct Power {
     pub subs: usize,
     /// 几个嫡系营；别的势力的看不见。
     pub bats: Option<usize>,
+    /// 手上的差事；别的势力的看不见。
+    pub job: Option<Job>,
     pub human: bool,
 }
 
@@ -151,7 +157,9 @@ pub struct View<'a> {
     pub head: u8,
     pub towns: Vec<Town>,
     pub lords: Vec<Power>,
+    /// 归自己调动的嫡系营；正在给上级办差的不在里面，只记个数 `away`。
     pub bats: Vec<Bat>,
+    pub away: usize,
     pub allies: Vec<Ally>,
     pub foes: Vec<Foe>,
     /// 金库（工业）；每天 [留下的税, 上缴的税]；昨天补给花了多少。
@@ -163,6 +171,11 @@ pub struct View<'a> {
     pub refill: bool,
     /// 首领今天还能不能改派收税人（一天一次）。
     pub can_reassign: bool,
+    /// 谁在劝我归顺、送多少工业；我现在不能去劝的人（等答复，或刚回绝过）。
+    pub offers: Vec<(u8, f64)>,
+    pub closed: Vec<u8>,
+    /// 上级交代的差事（参谋部会照 `comply` 去办）。
+    pub task: Option<Task>,
     /// 上次的命令里没办成的：（命令, 原因）。
     pub refused: &'a [(Cmd, String)],
     /// 已经知道走不通的县到县（隔海没路、断崖）。
@@ -232,7 +245,7 @@ impl View<'_> {
     pub fn can_deploy(&self, i: usize) -> Option<Option<u8>> {
         let t = &self.towns[i];
         let men: f64 = self.towns.iter().filter(|x| x.owner == self.head && x.recruiter == self.me && hex_distance(x.at, t.at) <= LEVY).map(|x| x.pool).sum();
-        if !self.ours(i) || t.recruiter != self.me || self.industry < COST_IND || men < COST_MEN || self.bats.len() >= MAX_CORPS * CORPS_SIZE || self.foes_near(t.at, DEPLOY_CLEAR) > 0.0 {
+        if !self.ours(i) || t.recruiter != self.me || self.industry < COST_IND || men < COST_MEN || self.bats.len() + self.away >= MAX_CORPS * CORPS_SIZE || self.foes_near(t.at, DEPLOY_CLEAR) > 0.0 {
             return None;
         }
         // 先补进在附近的团
@@ -274,7 +287,7 @@ impl View<'_> {
 }
 
 /// 给军阀 `me` 照一张局势。
-pub(crate) fn look<'a>(g: &mut Grand, me: u8, goals: &HashMap<u16, Axial>, refused: &'a [(Cmd, String)], dead: &'a HashSet<(usize, usize)>) -> View<'a> {
+pub(crate) fn look<'a>(g: &mut Grand, me: u8, goals: &HashMap<u16, Axial>, duty: &HashSet<u16>, refused: &'a [(Cmd, String)], dead: &'a HashSet<(usize, usize)>) -> View<'a> {
     let f = g.head(me);
     let mut seen = g.world.visible_foes(f);
     seen.extend(g.revealed.iter().filter(|x| x.0 == f).map(|x| x.1));
@@ -320,9 +333,10 @@ pub(crate) fn look<'a>(g: &mut Grand, me: u8, goals: &HashMap<u16, Axial>, refus
         }).collect(),
         lords: (0..g.lords.len()).map(|k| {
             let (l, head) = (&g.lords[k], g.head(k as u8));
-            Power { head: head.0, up: l.up, out: l.out, towns: g.sites.iter().filter(|s| s.owner.0 as usize == k).count(), share: share[k], holds: 0, subs: 0, bats: (head == f).then(|| g.battalions(k as u8)), human: l.human }
+            Power { head: head.0, up: l.up, out: l.out, towns: g.sites.iter().filter(|s| s.owner.0 as usize == k).count(), share: share[k], holds: 0, subs: 0, bats: (head == f).then(|| g.battalions(k as u8)), job: l.task.as_ref().filter(|_| head == f).map(|t| t.job), human: l.human }
         }).collect(),
         bats: Vec::new(),
+        away: 0,
         allies: Vec::new(),
         foes,
         industry: g.lords[me as usize].industry,
@@ -331,6 +345,9 @@ pub(crate) fn look<'a>(g: &mut Grand, me: u8, goals: &HashMap<u16, Axial>, refus
         corps: (0..g.lords[me as usize].corps.len() as u8).map(|c| g.corps_load(me, c)).collect(),
         refill: !g.lords[me as usize].no_refill,
         can_reassign: f.0 == me && g.can_reassign(me),
+        offers: g.offers.iter().filter(|o| o.to == me).map(|o| (o.from, o.gift)).collect(),
+        closed: (0..g.lords.len() as u8).filter(|&k| g.snubbed(me, k) > 0 || g.offers.iter().any(|o| o.from == me && o.to == k)).collect(),
+        task: g.lords[me as usize].task.clone(),
         refused,
         dead,
     };
@@ -354,10 +371,15 @@ pub(crate) fn look<'a>(g: &mut Grand, me: u8, goals: &HashMap<u16, Axial>, refus
             v.allies.push(Ally { lord: x.lord, at, men });
             continue;
         }
+        if duty.contains(b) {
+            v.away += 1;
+            continue;
+        }
         let avg = |f: &dyn Fn(&Unit) -> f64| m.iter().map(|&i| f(u(i))).sum::<f64>() / n as f64;
         v.bats.push(Bat {
             id: *b,
             corps: x.corps,
+            guns: x.guns,
             at,
             near: v.nearest(at),
             companies: m.len(),

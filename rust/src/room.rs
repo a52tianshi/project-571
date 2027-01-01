@@ -1,5 +1,6 @@
 //! 大地图战争的房间：收命令、推进、按各方视野出画面。单机时房间就在窗口程序里；联机时在服务器上，窗口用 TCP 连。
 //! 两种情况窗口拿到的都是一个 [`Mail`]：往里放 [`Cmd`]，从里取 [`Shot`]。看不见的敌军不会放进画面，联机时也就不会发出去。
+use crate::court::{Job, Offer, Task};
 use crate::engine::*;
 use crate::grand::{enlist, unit_battalion, unit_company, Grand, Staff, FLAG_TICKS, MILITIA};
 use crate::chronicle::Chronicle;
@@ -16,7 +17,7 @@ use std::time::{Duration, Instant};
 
 pub const PORT: u16 = 5712;
 /// 对不上就不让进：两边程序版本不同，画面会解不开。
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 /// 每张照片带最近多少条战报；窗口自己把它们攒成全程记录。
 const NEWS: usize = 60;
 const MAX_ROOMS: usize = 8;
@@ -111,6 +112,9 @@ pub struct LordView {
     pub ai: String,
     /// None = AI 管着；Some = 有玩家，在不在线。
     pub player: Option<bool>,
+    /// 上级交代的差事；别的势力的看不见。
+    #[serde(default)]
+    pub task: Option<Task>,
 }
 
 /// 我方自己才知道的账。观战时没有。
@@ -131,6 +135,11 @@ pub struct Books {
     pub corps: Vec<String>,
     pub corps_of: HashMap<u16, u8>,
     pub goals: Vec<(u16, i32, i32)>,
+    /// 别人劝我的、我劝别人还没答复的；回绝过我的人和还要等几天。
+    #[serde(default)]
+    pub offers: Vec<Offer>,
+    #[serde(default)]
+    pub snubs: Vec<(u8, i32)>,
 }
 
 /// 房间每回合交出来的一张照片。
@@ -165,6 +174,8 @@ pub enum Cmd {
     Auto(bool),
     /// 在第几个县部署、编进第几团（None = 新建一个）。
     Deploy(usize, Option<u8>),
+    /// 同上，部署的是炮营。
+    Battery(usize, Option<u8>),
     /// 嫡系要不要自动补充。
     Refill(bool),
     /// 第几个县的税改派给哪个军阀。
@@ -173,6 +184,15 @@ pub enum Cmd {
     Law(usize, u8),
     /// 拨出一个县和一个营，提拔新军阀（None）或者起用在野的。
     Appoint(usize, u16, Option<u8>),
+    /// 首领劝独立军阀归顺，答应送多少工业；答复某个首领的劝说。
+    Woo(u8, f64),
+    Answer(u8, bool),
+    /// 给直属下属派差事（None = 自便）；下属答复照不照办。
+    Task(u8, Option<Job>),
+    Reply(bool),
+    /// 拨工业、拨一个营给直属下属。
+    Give(u8, f64),
+    Lend(u8, u16),
     Play(bool),
     Speed(u32),
     /// 放复盘时跳到第几回合。
@@ -261,10 +281,11 @@ pub(crate) fn photograph(g: &mut Grand, lord: Option<u8>, staff: Option<&Staff>,
             beaten: l.beaten,
             ai: g.ai.get(k).map_or(String::new(), |a| crate::brains::title(a).into()),
             player: None,
+            task: l.task.clone().filter(|_| mine(head)),
         }
     }).collect();
     // 占领、下野是公开消息；征兵、任免只告诉自己人
-    s.news = g.news.iter().rev().filter(|n| mine(g.head(n.1)) || n.2.starts_with('从') || n.2.ends_with("下野了")).take(NEWS).map(|n| (n.0, n.1, n.2.clone(), axial_to_offset(n.3).0, axial_to_offset(n.3).1)).collect();
+    s.news = g.news.iter().rev().filter(|n| mine(g.head(n.1)) || n.2.starts_with('从') || n.2.starts_with("归顺") || n.2.ends_with("下野了")).take(NEWS).map(|n| (n.0, n.1, n.2.clone(), axial_to_offset(n.3).0, axial_to_offset(n.3).1)).collect();
     if let Some(k) = lord {
         let l = &g.lords[k as usize];
         let own: HashSet<u16> = g.bats.iter().filter(|(_, b)| b.lord == k).map(|(&b, _)| b).collect();
@@ -280,6 +301,8 @@ pub(crate) fn photograph(g: &mut Grand, lord: Option<u8>, staff: Option<&Staff>,
             corps: l.corps.clone(),
             corps_of: g.bats.iter().filter(|(_, b)| b.lord == k).map(|(&n, b)| (n, b.corps)).collect(),
             goals,
+            offers: g.offers.iter().filter(|o| o.from == k || o.to == k).cloned().collect(),
+            snubs: (0..g.lords.len() as u8).map(|x| (x, g.snubbed(k, x))).filter(|x| x.1 > 0).collect(),
         };
     }
     s

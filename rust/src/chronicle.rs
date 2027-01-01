@@ -104,6 +104,11 @@ impl Chronicle {
             let now = g.sites[i].owner.0;
             if now != self.owners[i] {
                 let old = std::mem::replace(&mut self.owners[i], now);
+                // 归顺改的旗不算打下来的
+                if g.sites[i].taken != t {
+                    self.sieges.extend(self.open.remove(&i));
+                    continue;
+                }
                 self.won.entry(g.ai[now as usize]).or_default()[0] += 1;
                 self.won.entry(g.ai[old as usize]).or_default()[1] += 1;
                 let mut s = self.open.remove(&i).unwrap_or(Siege { town: i, from: t, last: t, owner: old, foe: now, most: 0, guard: 0, fell: None });
@@ -252,6 +257,10 @@ impl Chronicle {
             }
             t += "\n";
         }
+        let _ = writeln!(t, "\n## 收编（{} 次）\n", g.joined.len());
+        for j in &g.joined {
+            let _ = writeln!(t, "- 第 {:.1} 天 {}归顺{}（{}）：{} 个县，送 {:.0} 工业", day(j.at), g.lords[j.who as usize].person, g.lords[j.head as usize].name, brains::title(g.ai[j.head as usize]), j.towns, j.gift);
+        }
         t += "\n## 没办成的命令\n\n";
         for (a, m) in &self.refused {
             let mut v: Vec<_> = m.iter().collect();
@@ -281,10 +290,16 @@ fn told(g: &Grand, c: &Cmd) -> String {
         }
         Cmd::Halt(b) => format!("{} 个营固守", b.len()),
         Cmd::Deploy(i, _) => format!("在{}部署一个营", town(*i)),
+        Cmd::Battery(i, _) => format!("在{}部署一个炮营", town(*i)),
         Cmd::Refill(v) => format!("{}自动补充", if *v { "打开" } else { "关掉" }),
         Cmd::Reassign(i, k) => format!("{}改由{}收税", town(*i), lord(*k)),
         Cmd::Law(i, l) => format!("{}改成第 {l} 档上缴", town(*i)),
         Cmd::Appoint(i, b, _) => format!("拨出{}和第 {b} 营，提拔军阀", town(*i)),
+        Cmd::Woo(k, x) => format!("劝{}归顺，送 {x:.0} 工业", lord(*k)),
+        Cmd::Answer(k, yes) => format!("{}{}的劝说", if *yes { "答应" } else { "回绝" }, lord(*k)),
+        Cmd::Task(k, j) => format!("命{}{}", lord(*k), j.map_or("自便".into(), |j| g.says(j))),
+        Cmd::Give(k, x) => format!("拨给{} {x:.0} 工业", lord(*k)),
+        Cmd::Lend(k, b) => format!("把第 {b} 营拨给{}", lord(*k)),
         x => format!("{x:?}"),
     }
 }

@@ -4,7 +4,8 @@
 use eframe::egui::{self, epaint::Mesh, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2};
 use project571_rs::campaign::{CITY, OUTSIDE, WATER};
 use project571_rs::engine::*;
-use project571_rs::grand::{men_cap, BATTALION, CENTER, CORPS_SIZE, COST_IND, COST_MEN, DAY, FLAG_HOURS, HOLD_DAYS, LAWS, LAW_DAYS, LEVY, MAX_CORPS, MAX_LORDS, MAX_SITES, MAX_SUBS, MILITIA, MILITIA_SIZE, SUPPLY_RANGE, WIN_SHARE};
+use project571_rs::court::{Job, Task};
+use project571_rs::grand::{men_cap, price, BATTALION, BATTERY, INDUSTRY, TOKEN, CENTER, CORPS_SIZE, COST_IND, COST_MEN, DAY, FLAG_HOURS, HOLD_DAYS, LAWS, LAW_DAYS, LEVY, MAX_CORPS, MAX_LORDS, MAX_SITES, MAX_SUBS, MILITIA, MILITIA_SIZE, SUPPLY_RANGE, WIN_SHARE};
 use project571_rs::room::{self, Cmd, Dot, Mail, Shot, Tally};
 use project571_rs::nation::Nation;
 use project571_rs::terrain::Terrain;
@@ -658,6 +659,7 @@ impl App {
                 if !s.over.is_empty() {
                     ui.strong(&s.over);
                 }
+                self.inbox(ui, s);
                 if self.me.is_some() {
                     ui.horizontal(|ui| {
                         if ui.checkbox(&mut self.auto, "闲着的营交给参谋自动指挥").changed() {
@@ -717,6 +719,7 @@ impl App {
                     ui.label(format!("每天产人力 {:.0}、工业 {:.0}；城区 {} 格（金框是控制区）", c.3, self.industry(i), self.map.towns[i].len()));
                     let guards = s.dots.iter().filter(|d| d.group == MILITIA + i as u16).count();
                     self.taxes(ui, s, i);
+                    self.dealings(ui, s, i);
                     if ours || self.me.is_none() {
                         ui.label(format!("保安团 {guards} / {} 个连，只守本县；不满编时先分走本县一半人力来补", MILITIA_SIZE));
                     } else {
@@ -754,6 +757,10 @@ impl App {
                             if ui.add_enabled(ready, egui::Button::new(format!("部署一个营（{BATTALION} 个连）"))).clicked() {
                                 self.send(Cmd::Deploy(i, self.corps));
                             }
+                            let [men, ind] = price(BATTERY);
+                            if ui.add_enabled(near as f64 >= men && have >= ind, egui::Button::new(format!("部署炮营（{BATTERY} 个炮兵连）"))).on_hover_text(format!("用 {men:.0} 人力、{ind:.0} 工业：省人力，费工业")).clicked() {
+                                self.send(Cmd::Battery(i, self.corps));
+                            }
                         });
                     }
                 }
@@ -764,6 +771,103 @@ impl App {
                 }
             });
         });
+    }
+
+    /// 和这个县的人打交道：劝独立的归顺；派下属来打、来守；给这里的下属拨钱拨兵。
+    fn dealings(&self, ui: &mut egui::Ui, s: &Shot, i: usize) {
+        let Some(me) = self.me else { return };
+        let (t, b) = (&s.towns[i], &s.books);
+        let head = s.lords[me as usize].head;
+        if t.owner != head && s.lords[me as usize].up.is_none() {
+            ui.horizontal(|ui| {
+                ui.label(format!("劝{}归顺（上缴 {:.0}%）", s.lords[t.owner as usize].name, LAWS[TOKEN as usize].1 * 100.0));
+                if b.offers.iter().any(|o| o.from == me && o.to == t.owner) {
+                    ui.weak("已经派人去了，等他答复");
+                } else if let Some((_, d)) = b.snubs.iter().find(|x| x.0 == t.owner) {
+                    ui.weak(format!("刚被回绝，{d} 天后再谈"));
+                } else {
+                    for n in 0..3 {
+                        let gift = n as f64 * COST_IND;
+                        if ui.add_enabled(b.industry >= gift, egui::Button::new(if n == 0 { "空口劝".into() } else { format!("送 {gift:.0} 工业") })).clicked() {
+                            self.send(Cmd::Woo(t.owner, gift));
+                        }
+                    }
+                }
+            });
+        }
+        let subs: Vec<u8> = (0..s.lords.len() as u8).filter(|&k| s.lords[k as usize].up == Some(me) && !s.lords[k as usize].out).collect();
+        if !subs.is_empty() {
+            ui.horizontal(|ui| {
+                let job = if t.owner == head { Job::Hold(i) } else { Job::Take(i) };
+                ui.label(if t.owner == head { "派下属来守：" } else { "派下属来打：" });
+                for &k in &subs {
+                    let on = s.lords[k as usize].task.as_ref().is_some_and(|x| x.job == job);
+                    if ui.selectable_label(on, &s.lords[k as usize].name).on_hover_text("再点一次收回命令").clicked() {
+                        self.send(Cmd::Task(k, (!on).then_some(job)));
+                    }
+                }
+            });
+        }
+        if t.taxed && subs.contains(&t.lord) {
+            let k = t.lord;
+            ui.horizontal(|ui| {
+                ui.label(format!("给{}：", s.lords[k as usize].name));
+                if ui.add_enabled(b.industry >= COST_IND, egui::Button::new(format!("拨 {COST_IND:.0} 工业"))).clicked() {
+                    self.send(Cmd::Give(k, COST_IND));
+                }
+                let one = (self.chosen.len() == 1).then(|| *self.chosen.iter().next().unwrap());
+                if ui.add_enabled(one.is_some(), egui::Button::new("把选中的营拨给他")).clicked() {
+                    self.send(Cmd::Lend(k, one.unwrap()));
+                }
+                ui.menu_button("派别的下属增援他", |ui| {
+                    for &x in subs.iter().filter(|&&x| x != k) {
+                        if ui.button(&s.lords[x as usize].name).clicked() {
+                            self.send(Cmd::Task(x, Some(Job::Help(k))));
+                            ui.close();
+                        }
+                    }
+                });
+                if s.lords[k as usize].task.is_some() && ui.button("让他自便").clicked() {
+                    self.send(Cmd::Task(k, None));
+                }
+            });
+        }
+    }
+
+    /// 一件差事说成话。
+    fn job(&self, s: &Shot, t: &Task) -> String {
+        let what = match t.job {
+            Job::Take(i) => format!("进攻{}", self.map.power_name(i)),
+            Job::Hold(i) => format!("防守{}", self.map.power_name(i)),
+            Job::Help(k) => format!("增援{}", s.lords[k as usize].name),
+        };
+        format!("{what}：{}{}{}", t.reply.title(), if t.why.is_empty() { "" } else { "，" }, t.why)
+    }
+
+    /// 等我答复的事：谁在劝我、上级派了什么差事。
+    fn inbox(&self, ui: &mut egui::Ui, s: &Shot) {
+        let Some(me) = self.me else { return };
+        for o in s.books.offers.iter().filter(|o| o.to == me) {
+            ui.horizontal(|ui| {
+                ui.colored_label(GOLD, format!("{}劝你归顺：送 {:.0} 工业，只上缴 {:.0}%。当了下属就不算赢", s.lords[o.from as usize].name, o.gift, LAWS[TOKEN as usize].1 * 100.0));
+                if ui.button("答应").clicked() {
+                    self.send(Cmd::Answer(o.from, true));
+                }
+                if ui.button("回绝").clicked() {
+                    self.send(Cmd::Answer(o.from, false));
+                }
+            });
+        }
+        if let Some(t) = &s.lords[me as usize].task {
+            ui.horizontal(|ui| {
+                ui.colored_label(GOLD, format!("上级命你{}", self.job(s, t)));
+                for (yes, name) in [(true, "照办"), (false, "推脱")] {
+                    if ui.button(name).clicked() {
+                        self.send(Cmd::Reply(yes));
+                    }
+                }
+            });
+        }
     }
 
     /// 一个县的税：谁收、上缴几成、存着多少；首领可以改派，直属上级可以改法，收税人自己可以拨给新人。
@@ -797,7 +901,8 @@ impl App {
         if t.taxed && who.up == Some(me) {
             ui.horizontal(|ui| {
                 ui.label("上缴法");
-                for (k, (name, rate)) in LAWS.iter().enumerate() {
+                for k in [TOKEN as usize, 0, 1, 2] {
+                    let (name, rate) = LAWS[k];
                     if ui.add_enabled(t.law_wait == 0, egui::Button::selectable(t.law as usize == k, format!("{name} {:.0}%", rate * 100.0))).clicked() {
                         self.send(Cmd::Law(i, k as u8));
                     }
@@ -872,6 +977,9 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.add_space(deep as f32 * 22.0);
                         ui.label(l.tally.as_ref().map_or("兵力不明".into(), Self::force));
+                        if let Some(t) = &l.task {
+                            ui.colored_label(GOLD, self.job(s, t));
+                        }
                     });
                     todo.extend((0..s.lords.len() as u8).rev().filter(|&x| s.lords[x as usize].up == Some(k)).map(|x| (x, deep + 1)));
                 }
@@ -1172,7 +1280,7 @@ impl App {
         let e = &self.map.extra;
         let c = &e.counties[i];
         let all: f64 = e.counties.iter().filter(|x| x.4 == c.4).map(|x| x.3).sum();
-        e.works.iter().find(|w| w.0 == c.4).map_or(0.0, |w| w.3) * c.3 / all
+        e.works.iter().find(|w| w.0 == c.4).map_or(0.0, |w| w.3) * INDUSTRY * c.3 / all
     }
 
     /// 开局挑县。
