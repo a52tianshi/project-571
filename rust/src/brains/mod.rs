@@ -354,9 +354,9 @@ impl View<'_> {
 }
 
 /// 给军阀 `me` 照一张局势。
-pub(crate) fn look<'a>(g: &mut Grand, me: u16, goals: &HashMap<u16, Axial>, duty: &HashSet<u16>, refused: &'a [(Cmd, String)], dead: &'a HashSet<(usize, usize)>) -> View<'a> {
+pub(crate) fn look<'a>(g: &Grand, me: u16, goals: &HashMap<u16, Axial>, duty: &HashSet<u16>, refused: &'a [(Cmd, String)], dead: &'a HashSet<(usize, usize)>) -> View<'a> {
     let f = g.head(me);
-    let mut seen = g.world.visible_foes(f);
+    let mut seen = g.world.foes_in_sight(f);
     seen.extend(g.revealed.iter().filter(|x| x.0 == f).map(|x| x.1));
     seen.sort_unstable();
     seen.dedup();

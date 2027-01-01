@@ -492,10 +492,7 @@ impl Room {
         let run = self.playing && self.g.world.winner.is_none();
         if run {
             enlist(&mut self.staff, &mut self.g);
-            self.g.settle_down();
-            for s in &mut self.staff {
-                s.command(&mut self.g);
-            }
+            crate::grand::turn(&mut self.staff, &mut self.g);
             self.g.advance();
             self.write_down();
         }

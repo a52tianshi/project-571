@@ -328,7 +328,7 @@ mod tests {
         let n = 8 * crate::grand::DAY as usize;
         for i in 0..n {
             enlist(&mut staff, &mut g);
-            staff.iter_mut().for_each(|s| s.command(&mut g));
+            crate::grand::turn(&mut staff, &mut g);
             g.advance();
             file.extend(rec.step(&mut g, false).unwrap().unwrap_or_default());
             if i % 7 == 0 || i > n - 40 {

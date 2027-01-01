@@ -384,10 +384,7 @@ pub fn play(map: &crate::nation::Nation, seed: u64, days: f64, lineup: &[&'stati
     let mut c = dir.map(|d| Chronicle::new(d, &mut g, seed)).transpose()?;
     while g.world.winner.is_none() && (g.world.tick as f64) < days * DAY {
         enlist(&mut staff, &mut g);
-        g.settle_down();
-        for s in &mut staff {
-            s.command(&mut g);
-        }
+        crate::grand::turn(&mut staff, &mut g);
         g.advance();
         match &mut c {
             Some(c) => c.step(&mut g, &mut staff)?,

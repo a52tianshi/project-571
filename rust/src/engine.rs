@@ -2867,6 +2867,11 @@ impl World {
     /// `f` 一方现在看得见的敌军战斗单位（下标）。大地图的 AI 和玩家画面用。
     pub fn visible_foes(&mut self, f: Faction) -> Vec<usize> {
         self.rebuild_occupancy();
+        self.foes_in_sight(f)
+    }
+
+    /// 同上，占位表要先核对过（`rebuild_occupancy`）。几家同时看的时候用。
+    pub(crate) fn foes_in_sight(&self, f: Faction) -> Vec<usize> {
         let near: Vec<(usize, usize)> = self.occ.close_foes(f, self.cols).into_iter().filter(|&i| is_combat(self.units[i].kind)).filter_map(|i| Some((i, self.tile_idx(self.units[i].pos)?))).collect();
         let mut at: Vec<usize> = near.iter().map(|x| x.1).collect();
         at.sort_unstable();

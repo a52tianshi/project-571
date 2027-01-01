@@ -1312,8 +1312,21 @@ pub struct Staff {
     brain: Option<Box<dyn Brain>>,
     school: &'static str,
     refused: Vec<(Cmd, String)>,
+    /// 这一回合想好、还没下的命令。
+    ready: Vec<Cmd>,
     /// AI 下过的命令（回合、命令、没办成的原因），复盘用；谁取走谁清空。
     pub log: Vec<(i32, Cmd, Option<String>)>,
+}
+
+/// 各家参谋走一回合。同一回合要想的 AI 看的是同一个局面，谁也不占先。
+pub fn turn(staff: &mut [Staff], g: &mut Grand) {
+    use rayon::prelude::*;
+    g.settle_down();
+    staff.iter_mut().for_each(|s| s.greet(g));
+    g.settle_down();
+    let seen = &*g;
+    staff.par_iter_mut().for_each(|s| s.ponder(seen));
+    staff.iter_mut().for_each(|s| s.act(g));
 }
 
 #[derive(Default, Clone)]
@@ -1357,7 +1370,7 @@ impl Foes {
 
 impl Staff {
     pub fn new(me: u16, auto: bool) -> Staff {
-        Staff { me, auto, deploys: auto, missions: BTreeMap::new(), manual: HashSet::new(), duty: HashSet::new(), plot: None, side: me, roads: HashMap::new(), dead: HashSet::new(), brain: None, school: brains::OLD, refused: Vec::new(), log: Vec::new() }
+        Staff { me, auto, deploys: auto, missions: BTreeMap::new(), manual: HashSet::new(), duty: HashSet::new(), plot: None, side: me, roads: HashMap::new(), dead: HashSet::new(), brain: None, school: brains::OLD, refused: Vec::new(), ready: Vec::new(), log: Vec::new() }
     }
 
     /// 玩家命令：这些营去 `goal`。返回有几个营走得到。
@@ -1428,23 +1441,44 @@ impl Staff {
     }
 
     /// 每回合调用一次：派目标、赶路、接敌。只用本方看得见的敌军；各城归谁、谁在插旗是公开的。
+    /// 只有一家时用；好几家一起用 `turn`。
     pub fn command(&mut self, g: &mut Grand) {
+        turn(std::slice::from_mut(self), g);
+    }
+
+    /// 第一步，按次序来：人情往来、给新兵安排炮。
+    fn greet(&mut self, g: &mut Grand) {
+        if !self.deploys || g.lords[self.me as usize].out {
+            return;
+        }
+        self.court(g);
+        if (g.world.tick + self.me as i32 * 3) % THINK == 0 {
+            self.arm(g);
+        }
+    }
+
+    /// 第二步，各家同时来：看一眼局势，想好命令先记着。只看不改，所以和用几个核、谁先谁后都无关。
+    fn ponder(&mut self, g: &Grand) {
+        if !self.deploys || g.lords[self.me as usize].out || (g.world.tick + self.me as i32 * 5) % brains::EVERY != 0 {
+            return;
+        }
+        let Some(brain) = &mut self.brain else { return };
+        let goals: HashMap<u16, Axial> = self.missions.iter().map(|(&b, m)| (b, m.goal)).collect();
+        let refused = std::mem::take(&mut self.refused);
+        self.ready = brain.think(&brains::look(g, self.me, &goals, &self.duty, &refused, &self.dead));
+    }
+
+    /// 第三步，按次序来：下令、赶路、接敌。
+    fn act(&mut self, g: &mut Grand) {
+        let cmds = std::mem::take(&mut self.ready);
         if g.lords[self.me as usize].out {
             return;
         }
+        self.carry_out(g, cmds);
         let (tick, f) = (g.world.tick, g.head(self.me));
         // 各军阀、各营错开想，免得都挤在同一回合
         let shift = self.me as i32 * 7 + tick;
         let smart = self.deploys && self.brain.is_some();
-        if self.deploys {
-            self.court(g);
-            if (tick + self.me as i32 * 3) % THINK == 0 {
-                self.arm(g);
-            }
-        }
-        if smart && (tick + self.me as i32 * 5) % brains::EVERY == 0 {
-            self.consult(g);
-        }
         let due = |b: u16| (b as i32 * 5 + shift) % THINK == 0;
         if self.deploys && !smart && (tick + self.me as i32) % THINK == 0 {
             self.govern(g);
@@ -1502,6 +1536,7 @@ impl Staff {
             return;
         }
         let goals: HashMap<u16, Axial> = self.missions.iter().map(|(&b, m)| (b, m.goal)).collect();
+        g.world.rebuild_occupancy();
         let v = brains::look(g, me, &goals, &HashSet::new(), &[], &self.dead);
         let mut said: Vec<(u16, Result<f64, &str>)> = v.offers.iter().map(|&(k, gift)| (k, v.weigh(k, gift))).collect();
         // 最好的价码先答
@@ -1578,13 +1613,8 @@ impl Staff {
         }
     }
 
-    /// 让自己这一派的 AI 看一眼局势，照它的话办。
-    fn consult(&mut self, g: &mut Grand) {
-        let Some(mut brain) = self.brain.take() else { return };
-        let goals: HashMap<u16, Axial> = self.missions.iter().map(|(&b, m)| (b, m.goal)).collect();
-        let refused = std::mem::take(&mut self.refused);
-        let cmds = brain.think(&brains::look(g, self.me, &goals, &self.duty, &refused, &self.dead));
-        self.brain = Some(brain);
+    /// 照自己这一派 AI 想好的办。局势可能刚被别家改过，办不到的照样会被驳回。
+    fn carry_out(&mut self, g: &mut Grand, cmds: Vec<Cmd>) {
         // 找长路很慢：一次最多新找几条
         let mut budget = 4;
         for c in cmds.into_iter().take(64) {
