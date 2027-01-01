@@ -8,8 +8,9 @@ mod court;
 mod gemini;
 mod gpt;
 mod hermes;
+mod revolt;
 
-pub use court::TAKE_HALF;
+pub(crate) use revolt::Plan;
 
 use crate::court::{Job, Task};
 use crate::engine::*;
@@ -151,6 +152,12 @@ pub struct Power {
     pub chest: Option<f64>,
     /// 手上的差事；别的势力的看不见。
     pub job: Option<Job>,
+    /// 对上级的怨气：自己、自己的直属下属、同一个上级的同僚才看得见。在请求减税。
+    pub grudge: Option<f64>,
+    pub plea: bool,
+    /// 信用（0～100）；刚换过旗，还不能再换。
+    pub trust: f64,
+    pub settled: bool,
     pub human: bool,
 }
 
@@ -181,6 +188,10 @@ pub struct View<'a> {
     /// 谁在劝我归顺、送多少工业；我现在不能去劝的人（等答复，或刚回绝过）。
     pub offers: Vec<(u8, f64)>,
     pub closed: Vec<u8>,
+    /// 我这边最近：3 天里吃了亏；10 天里资源少了一半；1～3 天前有人反了。
+    pub shaken: bool,
+    pub falling: bool,
+    pub uprising: bool,
     /// 上级交代的差事（参谋部会照 `comply` 去办）。
     pub task: Option<Task>,
     /// 上次的命令里没办成的：（命令, 原因）。
@@ -340,7 +351,7 @@ pub(crate) fn look<'a>(g: &mut Grand, me: u8, goals: &HashMap<u16, Axial>, duty:
         }).collect(),
         lords: (0..g.lords.len()).map(|k| {
             let (l, head) = (&g.lords[k], g.head(k as u8));
-            Power { head: head.0, up: l.up, out: l.out, towns: g.sites.iter().filter(|s| s.owner.0 as usize == k).count(), share: share[k], direct: direct[k], holds: 0, subs: 0, bats: (head == f).then(|| g.battalions(k as u8)), chest: (head == f).then_some(l.industry), job: l.task.as_ref().filter(|_| head == f).map(|t| t.job), human: l.human }
+            Power { head: head.0, up: l.up, out: l.out, towns: g.sites.iter().filter(|s| s.owner.0 as usize == k).count(), share: share[k], direct: direct[k], holds: 0, subs: 0, bats: (head == f).then(|| g.battalions(k as u8)), chest: (head == f).then_some(l.industry), job: l.task.as_ref().filter(|_| head == f).map(|t| t.job), grudge: (k as u8 == me || l.up == Some(me) || l.up.is_some() && l.up == g.lords[me as usize].up).then_some(l.grudge), plea: l.plea.is_some() && l.up == Some(me) || k as u8 == me && l.plea.is_some(), trust: l.trust, settled: g.loyal(k as u8) > 0, human: l.human }
         }).collect(),
         bats: Vec::new(),
         away: 0,
@@ -354,6 +365,9 @@ pub(crate) fn look<'a>(g: &mut Grand, me: u8, goals: &HashMap<u16, Axial>, duty:
         can_reassign: f.0 == me && g.can_reassign(me),
         offers: g.offers.iter().filter(|o| o.to == me).map(|o| (o.from, o.gift)).collect(),
         closed: (0..g.lords.len() as u8).filter(|&k| g.snubbed(me, k) > 0 || g.offers.iter().any(|o| o.from == me && o.to == k)).collect(),
+        shaken: g.shaken(f.0),
+        falling: g.falling(f.0),
+        uprising: g.uprising(f.0),
         task: g.lords[me as usize].task.clone(),
         refused,
         dead,

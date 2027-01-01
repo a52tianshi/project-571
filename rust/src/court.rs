@@ -2,6 +2,7 @@
 //! 这里只管办不办得成；答不答应、听不听令由军阀自己定（玩家，或 `brains::court`）。
 use crate::engine::*;
 use crate::grand::*;
+use crate::revolt::*;
 use serde::{Deserialize, Serialize};
 
 /// 开价以后多少天没答复就作废；被回绝以后多少天内不能再开口。
@@ -54,7 +55,7 @@ pub struct Task {
     pub why: String,
 }
 
-/// 一次归顺：哪一回合、谁、归了哪个首领、挂在谁名下、带去几个县。
+/// 一次换旗：哪一回合、谁、归了哪个首领、挂在谁名下、带去几个县；怎么来的，原来的首领是谁（归顺的是他自己）。
 #[derive(Clone, Debug)]
 pub struct Joined {
     pub at: i32,
@@ -63,6 +64,8 @@ pub struct Joined {
     pub up: u8,
     pub towns: usize,
     pub gift: f64,
+    pub how: How,
+    pub old: u8,
 }
 
 impl Grand {
@@ -94,8 +97,8 @@ impl Grand {
         if self.head(to).0 == me {
             return Err(format!("{}本来就是你这边的", l.name));
         }
-        if l.up.is_some() {
-            return Err(format!("{}有上级，现在还不能策反", l.name));
+        if l.up.is_some() && self.loyal(to) > 0 {
+            return Err(format!("{}刚换过旗，{} 天后再谈", l.name, self.loyal(to)));
         }
         if self.offers.iter().any(|o| o.from == me && o.to == to) {
             return Err("已经开过价了，等他答复".into());
@@ -110,7 +113,7 @@ impl Grand {
         if self.host(me, to).is_none() {
             return Err(format!("你这边每个人都带满 {MAX_SUBS} 个下属了，没有空位"));
         }
-        let (what, at) = (format!("劝{}归顺{}", l.name, if gift > 0.0 { format!("，答应送 {gift:.0} 工业") } else { String::new() }), self.sites[l.home].at);
+        let (what, at) = (format!("{}{}", if l.up.is_some() { format!("派人策反{}", l.name) } else { format!("劝{}归顺", l.name) }, if gift > 0.0 { format!("，答应送 {gift:.0} 工业") } else { String::new() }), self.sites[l.home].at);
         self.offers.push(Offer { from: me, to, gift, at: self.world.tick });
         self.told(me, what, at);
         Ok(())
@@ -128,16 +131,31 @@ impl Grand {
             return Ok(());
         }
         // 开价以后情况可能变了
-        if self.lords[from as usize].up.is_some() || self.lords[from as usize].out || self.lords[me as usize].up.is_some() {
+        if self.lords[from as usize].up.is_some() || self.lords[from as usize].out || self.head(me).0 == from {
             return Err("他现在已经做不了主了".into());
         }
         if self.lords[from as usize].industry < o.gift {
             return Err("他拿不出答应的工业了".into());
         }
+        let turn = self.lords[me as usize].up.is_some();
+        if turn {
+            self.may_leave(me)?;
+        }
         let up = self.host(from, me).ok_or("他那边没有空位了")?;
         self.lords[from as usize].industry -= o.gift;
         self.lords[me as usize].industry += o.gift;
-        self.join(me, up, o.gift);
+        if turn {
+            self.depart(&[me], Some(up), How::Turn);
+            self.joined.last_mut().unwrap().gift = o.gift;
+        } else {
+            // 不想跟着走的手下先自立门户
+            for x in 0..self.lords.len() as u8 {
+                if self.lords[x as usize].up == Some(me) && self.lords[x as usize].grudge >= STAY && self.battalions(x) > 0 {
+                    self.depart(&[x], None, How::Secede);
+                }
+            }
+            self.join(me, up, o.gift);
+        }
         Ok(())
     }
 
@@ -160,14 +178,16 @@ impl Grand {
                 s.flag = s.flag.filter(|f| f.0 != old);
             }
         }
-        self.lords[k as usize].up = Some(up);
+        let l = &mut self.lords[k as usize];
+        (l.up, l.grudge, l.moved) = (Some(up), JOIN_GRUDGE, Some(tick));
+        l.why.clear();
         self.offers.retain(|o| o.from != k && o.to != k);
         self.regroup();
         // 正在互相开炮的，停火
         for u in self.world.units.iter_mut().filter(|u| u.faction == new) {
             u.bombard_target = None;
         }
-        self.joined.push(Joined { at: tick, who: k, head: new.0, up, towns, gift });
+        self.joined.push(Joined { at: tick, who: k, head: new.0, up, towns, gift, how: How::Join, old: k });
         let under = if up == new.0 { String::new() } else { format!("，挂在{}名下", self.lords[up as usize].name) };
         self.told(k, format!("归顺{}，{towns} 个县改旗{under}，上缴 {TOKEN}%", self.lords[new.0 as usize].name), at);
         self.titles();
@@ -176,7 +196,7 @@ impl Grand {
     /// 每回合：没人理的价码作废，过期的差事收掉。
     pub(crate) fn tidy(&mut self) {
         let tick = self.world.tick;
-        let late: Vec<Offer> = self.offers.iter().filter(|o| tick - o.at > OFFER_DAYS * DAY as i32 || self.lords[o.to as usize].out || self.lords[o.to as usize].up.is_some() || self.lords[o.from as usize].out || self.lords[o.from as usize].up.is_some()).cloned().collect();
+        let late: Vec<Offer> = self.offers.iter().filter(|o| tick - o.at > OFFER_DAYS * DAY as i32 || self.lords[o.to as usize].out || self.head(o.to).0 == o.from || self.lords[o.from as usize].out || self.lords[o.from as usize].up.is_some()).cloned().collect();
         for o in late {
             let _ = self.answer(o.to, o.from, false, "没有答复");
         }
@@ -248,6 +268,7 @@ impl Grand {
         }
         self.lords[me as usize].industry -= ind;
         self.lords[k as usize].industry += ind;
+        self.soothed(k, ind);
         let (what, at) = (format!("拨给{} {ind:.0} 工业", self.lords[k as usize].name), self.sites[self.lords[k as usize].home].at);
         self.told(me, what, at);
         Ok(())

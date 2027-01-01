@@ -6,6 +6,7 @@
 //! - `总结.md`：排名、各派 AI 的战绩、大事记。后四样是文本，给 AI 学习用。
 use crate::brains;
 use crate::engine::*;
+use crate::revolt::How;
 use crate::grand::*;
 use crate::room::{photograph, Cmd, Dot, Shot};
 use std::collections::{BTreeMap, HashMap};
@@ -257,9 +258,10 @@ impl Chronicle {
             }
             t += "\n";
         }
-        let _ = writeln!(t, "\n## 收编（{} 次）\n", g.joined.len());
+        let n = |h: How| g.joined.iter().filter(|j| j.how == h).count();
+        let _ = writeln!(t, "\n## 换旗（收编 {} 次，倒戈 {} 次，独立 {} 次，叛乱 {} 人次）\n", n(How::Join), n(How::Turn), n(How::Secede), n(How::Revolt));
         for j in &g.joined {
-            let _ = writeln!(t, "- 第 {:.1} 天 {}归顺{}（{}）：{} 个县，送 {:.0} 工业", day(j.at), g.lords[j.who as usize].person, g.lords[j.head as usize].name, brains::title(g.ai[j.head as usize]), j.towns, j.gift);
+            let _ = writeln!(t, "- 第 {:.1} 天 {}：{}（原属{}）归{}（{}），{} 个县，送 {:.0} 工业", day(j.at), j.how.title(), g.lords[j.who as usize].person, g.lords[j.old as usize].person, g.lords[j.head as usize].person, brains::title(g.ai[j.head as usize]), j.towns, j.gift);
         }
         t += "\n## 没办成的命令\n\n";
         for (a, m) in &self.refused {
@@ -298,6 +300,9 @@ fn told(g: &Grand, c: &Cmd) -> String {
         Cmd::Woo(k, x) => format!("劝{}归顺，送 {x:.0} 工业", lord(*k)),
         Cmd::Answer(k, yes) => format!("{}{}的劝说", if *yes { "答应" } else { "回绝" }, lord(*k)),
         Cmd::Task(k, j) => format!("命{}{}", lord(*k), j.map_or("自便".into(), |j| g.says(j))),
+        Cmd::Secede => "脱离上级，独立".into(),
+        Cmd::Swear(yes) => if *yes { "立誓和同僚一起反" } else { "作罢，不反了" }.into(),
+        Cmd::Plead => "请求减税".into(),
         Cmd::Give(k, x) => format!("拨给{} {x:.0} 工业", lord(*k)),
         Cmd::Lend(k, b) => format!("把第 {b} 营拨给{}", lord(*k)),
         x => format!("{x:?}"),

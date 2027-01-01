@@ -6,7 +6,8 @@ use project571_rs::campaign::{CITY, OUTSIDE, WATER};
 use project571_rs::engine::*;
 use project571_rs::court::{Job, Task};
 use project571_rs::grand::{men_cap, price, BATTALION, BATTERY, INDUSTRY, TOKEN, CENTER, CORPS_SIZE, COST_IND, COST_MEN, DAY, FLAG_HOURS, HOLD_DAYS, FULL, LAW_DAYS, LEVY, MAX_CORPS, MAX_LORDS, MAX_SITES, MAX_SUBS, MILITIA, MILITIA_SIZE, SUPPLY_RANGE, WIN_DIRECT};
-use project571_rs::room::{self, Cmd, Dot, Mail, Shot, Tally};
+use project571_rs::revolt::LAW_STEP;
+use project571_rs::room::{self, Cmd, Dot, LordView, Mail, Shot, Tally};
 use project571_rs::nation::Nation;
 use project571_rs::terrain::Terrain;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -16,6 +17,11 @@ use std::time::{Duration, Instant};
 const GOLD: Color32 = Color32::from_rgb(255, 225, 80);
 
 /// 每个势力一个颜色：色相按黄金分割跳，编号挨着的也分得开。
+/// 怨气的颜色：平静、不满、要反。
+fn anger(x: f32) -> Color32 {
+    if x >= 60.0 { Color32::from_rgb(255, 90, 80) } else if x >= 40.0 { Color32::from_rgb(255, 170, 80) } else { Color32::GRAY }
+}
+
 fn power_color(k: u8) -> Color32 {
     let (sat, val) = [(0.72, 0.86), (0.55, 0.74), (0.85, 0.66)][k as usize % 3];
     egui::epaint::Hsva::new((k as f32 * 0.618_034) % 1.0, sat, val, 1.0).into()
@@ -804,6 +810,26 @@ impl App {
                 }
             });
         }
+        let him = &s.lords[t.lord as usize];
+        if t.owner != head && s.lords[me as usize].up.is_none() && t.taxed && him.up.is_some() {
+            ui.horizontal(|ui| {
+                ui.label(format!("策反{}（税率 {}%，投过来只收 {TOKEN}%）", him.name, t.rate));
+                if b.offers.iter().any(|o| o.from == me && o.to == t.lord) {
+                    ui.weak("已经派人去了，等他答复");
+                } else if let Some((_, d)) = b.snubs.iter().find(|x| x.0 == t.lord) {
+                    ui.weak(format!("刚被回绝，{d} 天后再谈"));
+                } else if him.loyal > 0 {
+                    ui.weak(format!("他刚换过旗，{} 天后再谈", him.loyal));
+                } else {
+                    for n in 0..3 {
+                        let gift = n as f64 * COST_IND;
+                        if ui.add_enabled(b.industry >= gift, egui::Button::new(if n == 0 { "空口劝".into() } else { format!("送 {gift:.0} 工业") })).clicked() {
+                            self.send(Cmd::Woo(t.lord, gift));
+                        }
+                    }
+                }
+            });
+        }
         let subs: Vec<u8> = (0..s.lords.len() as u8).filter(|&k| s.lords[k as usize].up == Some(me) && !s.lords[k as usize].out).collect();
         if !subs.is_empty() {
             ui.horizontal(|ui| {
@@ -858,7 +884,7 @@ impl App {
         let Some(me) = self.me else { return };
         for o in s.books.offers.iter().filter(|o| o.to == me) {
             ui.horizontal(|ui| {
-                ui.colored_label(GOLD, format!("{}劝你归顺：送 {:.0} 工业，只上缴 {TOKEN}%。当了下属就不算赢", s.lords[o.from as usize].name, o.gift));
+                ui.colored_label(GOLD, format!("{}劝你{}：送 {:.0} 工业，只上缴 {TOKEN}%。{}", s.lords[o.from as usize].name, if s.lords[me as usize].up.is_some() { "倒戈" } else { "归顺" }, o.gift, if s.lords[me as usize].up.is_some() { "只有你的营守着的县会跟着改旗" } else { "当了下属就不算赢" }));
                 if ui.button("答应").clicked() {
                     self.send(Cmd::Answer(o.from, true));
                 }
@@ -877,6 +903,32 @@ impl App {
                 }
             });
         }
+        let l = &s.lords[me as usize];
+        if let (Some(up), Some(x)) = (l.up, l.grudge) {
+            ui.horizontal(|ui| {
+                ui.colored_label(anger(x), format!("你对{}的怨气 {x:.0} / 100", s.lords[up as usize].name)).on_hover_text(Self::reasons(l));
+                if ui.add_enabled(!l.plea, egui::Button::new(if l.plea { "已请求减税" } else { "请求减税" })).clicked() {
+                    self.send(Cmd::Plead);
+                }
+                if l.loyal > 0 {
+                    ui.weak(format!("刚换过旗，{} 天后才能再换", l.loyal));
+                    return;
+                }
+                if ui.button("独立").on_hover_text("马上脱离上级，自己当首领。控制区里有你的营、没有原势力别人的营的县，跟着你改旗；手下怨气到 50 的不跟你走").clicked() {
+                    self.send(Cmd::Secede);
+                }
+                if ui.selectable_label(l.oath, if l.oath { "已立誓，点一下反悔" } else { "和同僚一起反" }).on_hover_text("立誓以后，下一个零点，同一个上级手下至少两人立了誓，就一起反").clicked() {
+                    self.send(Cmd::Swear(!l.oath));
+                }
+            });
+        }
+    }
+
+    /// 怨气是怎么来的。
+    fn reasons(l: &LordView) -> String {
+        let mut v: Vec<&(String, f32)> = l.why.iter().collect();
+        v.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
+        if v.is_empty() { "还没有恩怨".into() } else { v.iter().map(|(w, x)| format!("{w} {x:+.0}")).collect::<Vec<_>>().join("\n") }
     }
 
     /// 一个县的税：谁收、上缴几成、存着多少；首领可以改派，直属上级可以改法，收税人自己可以拨给新人。
@@ -913,16 +965,18 @@ impl App {
                 let id = egui::Id::new(("rate", i));
                 let mut r = ui.data(|d| d.get_temp::<u8>(id)).unwrap_or(t.rate);
                 ui.label("税率");
-                ui.add_enabled_ui(t.law_wait == 0, |ui| {
+                ui.add_enabled_ui(true, |ui| {
                     ui.spacing_mut().slider_width = 220.0;
-                    ui.add(egui::Slider::new(&mut r, 1..=FULL).suffix("%"));
+                    let most = if t.law_wait == 0 { t.rate.saturating_add(LAW_STEP).min(FULL) } else { t.rate };
+                    r = r.min(most);
+                    ui.add(egui::Slider::new(&mut r, 1..=most.max(2)).suffix("%")).on_hover_text(format!("减税随时可以；加税每 {LAW_DAYS} 天最多 {LAW_STEP} 个点"));
                     ui.data_mut(|d| d.insert_temp(id, r));
-                    if ui.add_enabled(r != t.rate, egui::Button::new("改")).clicked() {
+                    if ui.add_enabled(r != t.rate && r <= most, egui::Button::new("改")).clicked() {
                         self.send(Cmd::Law(i, r));
                     }
                 });
                 if t.law_wait > 0 {
-                    ui.weak(format!("{} 天后才能再改（改一次管 {LAW_DAYS} 天）", t.law_wait));
+                    ui.weak(format!("{} 天后才能加税（减税随时可以）", t.law_wait));
                 }
             });
         }
@@ -991,6 +1045,12 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.add_space(deep as f32 * 22.0);
                         ui.label(l.tally.as_ref().map_or("兵力不明".into(), Self::force));
+                        if let Some(x) = l.grudge {
+                            ui.colored_label(anger(x), format!("怨气 {x:.0}{}", if l.plea { "，求减税" } else { "" })).on_hover_text(Self::reasons(l));
+                        }
+                        if l.oath {
+                            ui.colored_label(anger(100.0), "准备造反");
+                        }
                         if let Some(t) = &l.task {
                             ui.colored_label(GOLD, self.job(s, t));
                         }

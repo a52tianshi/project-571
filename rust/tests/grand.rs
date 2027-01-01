@@ -369,8 +369,12 @@ fn taxes_climb_the_ladder_by_county_law() {
     assert_eq!((g.head(low), g.holds(mid), g.subs(top)), (Faction(top), 1, 1));
     // 越级不行，自己也不行
     assert!(g.set_law(top, k, 50).is_err() && g.set_law(low, k, 10).is_err() && g.set_law(top, j, 50).is_err() && g.set_law(mid, k, 0).is_err() && g.set_law(mid, k, 101).is_err());
-    g.set_law(mid, k, 50).unwrap();
-    assert!(g.set_law(mid, k, 10).unwrap_err().contains("10 天"));
+    // 10 天只能加 1 个点；减税随时可以
+    assert!(g.set_law(mid, k, 32).unwrap_err().contains("1 个点"));
+    g.set_law(mid, k, 31).unwrap();
+    assert!(g.set_law(mid, k, 32).unwrap_err().contains("10 天"));
+    g.set_law(mid, k, 20).unwrap();
+    g.sites[k].law = 50;
     g.sites.iter_mut().for_each(|s| s.tax = 0.0);
     g.sites[k].tax = 1000.0;
     for x in [top, mid, low] {

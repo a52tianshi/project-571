@@ -58,8 +58,8 @@ fn refusals_and_bad_offers() {
         g.advance();
     }
     assert!(g.offers.is_empty() && g.snubbed(me, c) > 0);
-    g.lords[c as usize].up = Some(he);
-    assert!(g.woo(town(&g, "文成县") as u8, c, 0.0).is_err(), "有上级的要策反，不是收编");
+    (g.lords[c as usize].up, g.lords[c as usize].moved) = (Some(he), Some(g.world.tick));
+    assert!(g.woo(town(&g, "文成县") as u8, c, 0.0).is_err(), "刚换过旗的，10 天内不能策反");
     assert!(g.woo(c, me, 0.0).is_err(), "只有首领能出面");
 }
 

@@ -450,36 +450,7 @@ impl Gemini {
             .filter(|&k| !v.lords[k as usize].out && v.lords[k as usize].head == v.head)
             .collect();
 
-        // 动态税率：下属前期轻税（10%）助其快出兵
-        let mut law_changes = 0;
-        for (i, t) in v.towns.iter().enumerate() {
-            if law_changes >= 2 {
-                break;
-            }
-            if !t.taxed || t.law_wait > 0 {
-                continue;
-            }
-            let sub = t.lord;
-            if v.lords[sub as usize].up != Some(v.me) {
-                continue;
-            }
-            let sub_bats = v.lords[sub as usize].bats.unwrap_or(0);
-            let want_law = if v.bats.len() >= 10
-                || (sub_bats < 4 && (v.income[0] >= 900.0 || v.industry >= 2200.0))
-            {
-                10
-            } else if sub_bats >= 7 && v.bats.len() < 8 && v.industry < 2200.0 {
-                50
-            } else {
-                30
-            };
-            // 地盘大了以后，税率交给共用的“削藩”去定
-            if t.law != want_law && v.lords[v.head as usize].share < TAKE_HALF {
-                out.push(Cmd::Law(i, want_law));
-                law_changes += 1;
-            }
-        }
-
+        // 税率由各派共用的“削藩”去定（`brains::revolt`）
         let idle: Vec<usize> = (0..v.towns.len())
             .filter(|&i| v.ours(i) && !v.towns[i].taxed)
             .collect();

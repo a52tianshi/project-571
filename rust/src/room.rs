@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 pub const PORT: u16 = 5712;
 /// 对不上就不让进：两边程序版本不同，画面会解不开。
-pub const VERSION: u32 = 9;
+pub const VERSION: u32 = 10;
 /// 每张照片带最近多少条战报；窗口自己把它们攒成全程记录。
 const NEWS: usize = 60;
 const MAX_ROOMS: usize = 8;
@@ -121,6 +121,21 @@ pub struct LordView {
     /// 上级交代的差事；别的势力的看不见。
     #[serde(default)]
     pub task: Option<Task>,
+    /// 对直属上级的怨气和来由：自己和直属上级才看得见。还要几天才能换旗。
+    #[serde(default)]
+    pub grudge: Option<f32>,
+    #[serde(default)]
+    pub why: Vec<(String, f32)>,
+    #[serde(default)]
+    pub loyal: u8,
+    /// 信用（0～100），公开。
+    #[serde(default)]
+    pub trust: f32,
+    /// 正在请求减税；立了誓要反（只有自己知道）。
+    #[serde(default)]
+    pub plea: bool,
+    #[serde(default)]
+    pub oath: bool,
 }
 
 /// 我方自己才知道的账。观战时没有。
@@ -199,6 +214,10 @@ pub enum Cmd {
     /// 拨工业、拨一个营给直属下属。
     Give(u8, f64),
     Lend(u8, u16),
+    /// 下属脱离上级；立誓（反悔）和同僚一起反；请求减税。
+    Secede,
+    Swear(bool),
+    Plead,
     Play(bool),
     Speed(u32),
     /// 放复盘时跳到第几回合。
@@ -274,6 +293,8 @@ pub(crate) fn photograph(g: &mut Grand, lord: Option<u8>, staff: Option<&Staff>,
         }
     }).collect();
     let (share, direct, force, income) = (g.shares(), g.direct(), g.forces(), g.daily());
+    // 怨气只有本人和直属上级知道；观战都看得见
+    let close = |k: usize| lord.is_none_or(|m| m as usize == k || g.lords[k].up == Some(m));
     s.lords = g.lords.iter().enumerate().map(|(k, l)| {
         let (id, head) = (k as u8, g.head(k as u8));
         LordView {
@@ -290,10 +311,16 @@ pub(crate) fn photograph(g: &mut Grand, lord: Option<u8>, staff: Option<&Staff>,
             ai: g.ai.get(k).map_or(String::new(), |a| crate::brains::title(a).into()),
             player: None,
             task: l.task.clone().filter(|_| mine(head)),
+            grudge: (l.up.is_some() && close(k)).then_some(l.grudge as f32),
+            why: if close(k) { l.why.iter().map(|(w, x)| (w.to_string(), *x as f32)).collect() } else { Vec::new() },
+            loyal: g.loyal(id) as u8,
+            trust: l.trust as f32,
+            plea: l.plea.is_some() && close(k),
+            oath: l.oath.is_some() && lord.is_none_or(|m| m == id),
         }
     }).collect();
     // 占领、下野是公开消息；征兵、任免只告诉自己人
-    s.news = g.news.iter().rev().filter(|n| mine(g.head(n.1)) || n.2.starts_with('从') || n.2.starts_with("归顺") || n.2.ends_with("下野了")).take(NEWS).map(|n| (n.0, n.1, n.2.clone(), axial_to_offset(n.3).0, axial_to_offset(n.3).1)).collect();
+    s.news = g.news.iter().rev().filter(|n| mine(g.head(n.1)) || ["从", "归顺", "倒戈", "独立", "起兵"].iter().any(|w| n.2.starts_with(w)) || n.2.ends_with("下野了")).take(NEWS).map(|n| (n.0, n.1, n.2.clone(), axial_to_offset(n.3).0, axial_to_offset(n.3).1)).collect();
     if let Some(k) = lord {
         let l = &g.lords[k as usize];
         let own: HashSet<u16> = g.bats.iter().filter(|(_, b)| b.lord == k).map(|(&b, _)| b).collect();

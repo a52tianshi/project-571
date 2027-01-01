@@ -4,9 +4,10 @@
 //! 引擎管走路、坐船和打仗；这里管城镇、部署和胜负，以及替营一级行军的参谋、会抢城的 AI。
 use crate::brains::{self, Brain};
 use crate::campaign::{OUTSIDE, WATER};
-use crate::court::{Joined, Offer, Reply, Task};
+use crate::court::{Job, Joined, Offer, Reply, Task};
 use crate::engine::*;
 use crate::nation::{muster, Nation};
+use crate::revolt::LAW_STEP;
 use crate::room::Cmd;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -14,7 +15,7 @@ use std::sync::Arc;
 /// 一天多少回合。
 pub const DAY: f64 = (86_400 / SECONDS_PER_TICK) as f64;
 /// 开局时离上一个零点有多少回合。
-const MIDNIGHT: i32 = BATTLE_START_HOUR * 3600 / SECONDS_PER_TICK;
+pub const MIDNIGHT: i32 = BATTLE_START_HOUR * 3600 / SECONDS_PER_TICK;
 /// 一个营：9 个步兵连 + 1 个炮兵连。
 pub const BATTALION: usize = 10;
 /// 一个连要多少 [人力, 工业]：步兵连 150 人，炮兵连 30 人但炮很贵。1 点人力就是 1 个兵。
@@ -177,6 +178,16 @@ pub struct Lord {
     pub no_refill: bool,
     /// 上级交代的差事；None = 自便。
     pub task: Option<Task>,
+    /// 对直属上级的怨气（0～100），各种原因加起来各多少；今天已经被拨款消了多少。
+    pub grudge: f64,
+    pub why: BTreeMap<&'static str, f64>,
+    pub(crate) eased: f64,
+    /// 信用（0～100）：换一次旗扣 20，每天回 1。
+    pub trust: f64,
+    /// 哪一回合换的旗、请求减税、立誓要反。
+    pub moved: Option<i32>,
+    pub plea: Option<i32>,
+    pub oath: Option<i32>,
     /// 各团的名字。
     pub corps: Vec<String>,
 }
@@ -210,13 +221,15 @@ pub struct Grand {
     /// 各军阀用哪一派 AI，顺序同 `lords`；下属跟首领一样。
     pub ai: Vec<&'static str>,
     /// 哪一格在哪个县的控制区里。
-    zones: HashMap<Axial, usize>,
+    pub(crate) zones: HashMap<Axial, usize>,
     /// 藏不住的残敌：谁看得见、第几个单位。每回合重算。
     pub revealed: Vec<(Faction, usize)>,
     /// 还没答复的收编价码；谁回绝过谁、到哪一回合才能再谈；开战以来的归顺。
     pub offers: Vec<Offer>,
     pub(crate) snubs: HashMap<(u8, u8), i32>,
     pub joined: Vec<Joined>,
+    /// 最近 11 天零点各势力的家底：几个县、几个嫡系连、占全图几成资源。
+    pub(crate) past: std::collections::VecDeque<Vec<(usize, usize, f64)>>,
 }
 
 /// 从 `at` 一圈圈往外找第一个合适的格；附近实在没有就留在原地。
@@ -319,13 +332,13 @@ impl Grand {
             .collect();
         let total = [sites.iter().map(|s| s.men).sum(), sites.iter().map(|s| s.ind).sum()];
         let homes: Vec<String> = (0..sites.len()).map(|i| map.power_name(i)).collect();
-        let lords = (0..homes.len()).map(|i| Lord { person: lord_name(i, seed), home: i, corps: vec!["第1团".into()], ..Default::default() }).collect();
+        let lords = (0..homes.len()).map(|i| Lord { person: lord_name(i, seed), home: i, corps: vec!["第1团".into()], trust: 100.0, ..Default::default() }).collect();
         let mut world = World::from_units(GameMode::Ext, t.cols, t.rows, 128, 0, Vec::new(), seed, seed ^ 0x571);
         world.terrain = t.clone();
         world.ai_external = true;
         world.many = true;
         let zones = sites.iter().enumerate().flat_map(|(i, s)| s.zone.iter().map(move |&c| (c, i))).collect();
-        let mut g = Grand { world, sites, lords, bats: BTreeMap::new(), next: 1, seed, homes, news: Vec::new(), total, zones, revealed: Vec::new(), offers: Vec::new(), snubs: HashMap::new(), joined: Vec::new(), lineup: Vec::new(), ai: Vec::new() };
+        let mut g = Grand { world, sites, lords, bats: BTreeMap::new(), next: 1, seed, homes, news: Vec::new(), total, zones, revealed: Vec::new(), offers: Vec::new(), snubs: HashMap::new(), joined: Vec::new(), past: Default::default(), lineup: Vec::new(), ai: Vec::new() };
         g.titles();
         // 开局只有保安团；军阀的嫡系部队要自己攒人力、工业去造
         for i in 0..g.sites.len() {
@@ -484,6 +497,9 @@ impl Grand {
             return Err("今天已经改派过一个县了，零点以后再来".into());
         }
         let (what, at) = (if to == me { format!("自己收{}的税", s.name) } else { format!("派{}收{}的税", l.name, s.name) }, s.at);
+        if let Some(k) = self.taxed(i) {
+            self.sour(k, 15.0, "收走县");
+        }
         self.sites[i].lord = to;
         self.lords[me as usize].acted = Some(self.today());
         self.told(me, what, at);
@@ -509,11 +525,16 @@ impl Grand {
             return Err("本来就是这个税率".into());
         }
         let wait = self.law_wait(i);
-        if wait > 0 {
-            return Err(format!("刚改过，还要等 {wait} 天"));
+        if law > s.law && wait > 0 {
+            return Err(format!("刚改过，还要等 {wait} 天才能加税"));
         }
+        if law > s.law.saturating_add(LAW_STEP) {
+            return Err(format!("税率每 {LAW_DAYS} 天最多加 {LAW_STEP} 个点"));
+        }
+        let points = law as f64 - s.law as f64;
         let (what, at) = (format!("把{}的税率从 {}% 改成 {law}%，由{}上缴", s.name, s.law, self.lords[k as usize].name), s.at);
         (self.sites[i].law, self.sites[i].law_at) = (law, Some(self.world.tick));
+        self.taxed_more(k, points);
         self.told(me, what, at);
         Ok(())
     }
@@ -551,6 +572,8 @@ impl Grand {
         let l = &mut self.lords[id as usize];
         (l.up, l.out, l.beaten, l.corps) = (Some(me), false, None, vec!["第1团".into()]);
         (l.home, l.rank) = (i, 0);
+        (l.grudge, l.trust, l.moved, l.plea, l.oath) = (0.0, 100.0, None, None, None);
+        l.why.clear();
         let what = format!("{}{}，把{}和一个营交给他", if who.is_some() { "起用" } else { "提拔" }, l.person, self.sites[i].name);
         self.sites[i].lord = id;
         let nth = self.numbered(id);
@@ -576,10 +599,20 @@ impl Grand {
         for (&b, &(k, n)) in &left {
             self.bats.entry(b).or_insert(Bat { lord: k, corps: 0, nth: 1, guns: 1, left: n });
         }
+        let mut hurt = Vec::new();
         for (b, x) in &mut self.bats {
             let n = left.get(b).map_or(0, |v| v.1);
-            self.lords[x.lord as usize].lost += x.left.saturating_sub(n);
+            let down = x.left.saturating_sub(n);
+            self.lords[x.lord as usize].lost += down;
+            if down > 0 {
+                hurt.push((x.lord, down));
+            }
             x.left = n;
+        }
+        for (k, n) in hurt {
+            if self.lords[k as usize].task.as_ref().is_some_and(|t| matches!(t.job, Job::Take(_)) && t.reply == Reply::Yes) {
+                self.sour(k, 0.5 * n as f64, "奉命打仗损失");
+            }
         }
         self.bats.retain(|_, x| x.left > 0);
         let mut live = 0u128;
@@ -633,6 +666,11 @@ impl Grand {
                 format!("{short}{}{}", RANKS[l.rank].1, l.person)
             };
         }
+    }
+
+    /// 测试用：手工改了县的归属以后，让保安团跟上。
+    pub fn regroup_now(&mut self) {
+        self.regroup();
     }
 
     /// 换了首领的部队改旗号；和别家挤在一格的，退到最近的空格。
@@ -999,6 +1037,7 @@ impl Grand {
         }
         if (self.world.tick + MIDNIGHT) % DAY as i32 == 0 {
             self.settle();
+            self.mood();
         }
         if let Some((k, v)) = self.direct().into_iter().enumerate().find(|x| x.1 > WIN_DIRECT) {
             self.world.winner = Some(Faction(k as u8));
@@ -1103,8 +1142,11 @@ pub struct Staff {
     missions: BTreeMap<u16, Mission>,
     /// 玩家亲自下过令的营，AI 不碰。
     manual: HashSet<u16>,
-    /// 正在给上级办差的营。
+    /// 正在给上级办差、或者被悄悄调回自己县的营。
     duty: HashSet<u16>,
+    /// 从哪一回合开始收兵准备反；上次看时跟的是哪个首领。
+    plot: Option<i32>,
+    side: u8,
     /// 县到县的路线；空 = 走不通。
     roads: HashMap<(usize, usize), Arc<Vec<Axial>>>,
     /// 看着近、其实过不去的（隔着海或者断崖）。
@@ -1158,7 +1200,7 @@ impl Foes {
 
 impl Staff {
     pub fn new(me: u8, auto: bool) -> Staff {
-        Staff { me, auto, deploys: auto, missions: BTreeMap::new(), manual: HashSet::new(), duty: HashSet::new(), roads: HashMap::new(), dead: HashSet::new(), brain: None, school: brains::OLD, refused: Vec::new(), log: Vec::new() }
+        Staff { me, auto, deploys: auto, missions: BTreeMap::new(), manual: HashSet::new(), duty: HashSet::new(), plot: None, side: me, roads: HashMap::new(), dead: HashSet::new(), brain: None, school: brains::OLD, refused: Vec::new(), log: Vec::new() }
     }
 
     /// 玩家命令：这些营去 `goal`。返回有几个营走得到。
@@ -1282,11 +1324,20 @@ impl Staff {
         if slot % brains::EVERY != 0 {
             return;
         }
+        let side = g.head(me).0;
+        if std::mem::replace(&mut self.side, side) != side {
+            // 换了首领，原来的打算都作废
+            self.missions.clear();
+            self.duty.clear();
+            self.plot = None;
+        }
         let (head, job) = (g.lords[me as usize].up.is_none(), g.lords[me as usize].task.as_ref().map(|t| t.job));
         let woo = head && slot % DAY as i32 == 0;
         let boss = slot % (DAY as i32 / 4) == 0 && g.subs(me) > 0;
-        self.duty.retain(|b| job.is_some() && g.bats.get(b).is_some_and(|x| x.lord == me));
-        if !woo && !boss && job.is_none() && !g.offers.iter().any(|o| o.to == me) {
+        // 有怨气的下属四小时盘算一次
+        let brew = !head && slot % (DAY as i32 / 6) == 0 && (self.plot.is_some() || g.lords[me as usize].grudge >= 40.0);
+        self.duty.retain(|b| (job.is_some() || self.plot.is_some()) && g.bats.get(b).is_some_and(|x| x.lord == me));
+        if !woo && !boss && !brew && job.is_none() && !g.offers.iter().any(|o| o.to == me) {
             return;
         }
         let goals: HashMap<u16, Axial> = self.missions.iter().map(|(&b, m)| (b, m.goal)).collect();
@@ -1300,15 +1351,51 @@ impl Staff {
             cmds.extend(v.squeeze());
             cmds.extend(v.pay());
         }
-        let work = job.map(|j| v.comply(j, &self.duty));
+        let plan = brew.then(|| v.brew(self.plot));
+        if brew && v.beg() {
+            cmds.push(Cmd::Plead);
+        }
+        let mut work = job.map(|j| v.comply(j, &self.duty));
         drop(v);
+        match plan {
+            Some(brains::Plan::Calm) => {
+                self.plot = None;
+                if g.lords[me as usize].oath.is_some() {
+                    cmds.push(Cmd::Swear(false));
+                }
+            }
+            Some(brains::Plan::Gather(go)) => {
+                self.plot.get_or_insert(g.world.tick);
+                self.duty.extend(go.iter().map(|x| x.0));
+                let mut budget = 4;
+                for (b, i) in go {
+                    let (c, r) = axial_to_offset(g.sites[i].at);
+                    let _ = self.dispatch(g, &[b], c, r, &mut budget);
+                }
+            }
+            Some(brains::Plan::Ready) => {
+                self.plot.get_or_insert(g.world.tick);
+            }
+            Some(brains::Plan::Act(c)) => {
+                self.plot.get_or_insert(g.world.tick);
+                // 已经立过誓的不用再说
+                if c != Cmd::Swear(true) || g.lords[me as usize].oath.is_none() {
+                    cmds.push(c);
+                }
+            }
+            None => {}
+        }
+        // 正在收兵的，嘴上答复，兵不动
+        if self.plot.is_some() {
+            if let Some(w) = &mut work {
+                w.2.clear();
+            }
+        }
         for (from, x) in said {
             let yes = x.is_ok();
             let done = g.answer(me, from, yes, x.err().unwrap_or(""));
             self.log.push((g.world.tick, Cmd::Answer(from, yes), done.as_ref().err().cloned()));
             if yes && done.is_ok() {
-                // 换了首领，原来的打算都作废
-                self.missions.clear();
                 return;
             }
         }
@@ -1318,7 +1405,9 @@ impl Staff {
         }
         if let Some((r, why, go)) = work {
             let _ = g.reply(me, r, why);
-            self.duty = go.iter().map(|x| x.0).collect();
+            if self.plot.is_none() {
+                self.duty = go.iter().map(|x| x.0).collect();
+            }
             let mut budget = 4;
             for (b, i) in go {
                 let (c, r) = axial_to_offset(g.sites[i].at);
@@ -1459,6 +1548,9 @@ impl Staff {
             Cmd::Reply(yes) => g.reply(k, if yes { Reply::Yes } else { Reply::No }, "").map(|_| "答复送回去了".into()),
             Cmd::Give(to, x) => g.give(k, to, x).map(|_| format!("拨给{} {x:.0} 工业", g.lords[to as usize].name)),
             Cmd::Lend(to, b) => g.lend(k, to, b).map(|_| format!("一个营归{}了", g.lords[to as usize].name)),
+            Cmd::Secede => g.secede(k).map(|_| "你独立了".into()),
+            Cmd::Swear(yes) => g.swear(k, yes).map(|_| if yes { "立了誓：零点时，同一个上级手下立了誓的人一起反" } else { "作罢了" }.into()),
+            Cmd::Plead => g.plead(k).map(|_| "减税的请求送上去了".into()),
             Cmd::Play(_) | Cmd::Speed(_) | Cmd::Seek(_) => Err("这里办不了".into()),
         }
     }
