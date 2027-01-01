@@ -4,7 +4,7 @@
 use eframe::egui::{self, epaint::Mesh, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2};
 use project571_rs::campaign::{CITY, OUTSIDE, WATER};
 use project571_rs::engine::*;
-use project571_rs::grand::{men_cap, BATTALION, COST_IND, COST_MEN, FLAG_HOURS, LEVY, WIN_SHARE};
+use project571_rs::grand::{men_cap, militia_size, BATTALION, CENTER, COST_IND, COST_MEN, FLAG_HOURS, LEVY, MILITIA, WIN_SHARE};
 use project571_rs::room::{self, Cmd, Dot, Mail, Shot};
 use project571_rs::nation::Nation;
 use project571_rs::terrain::Terrain;
@@ -349,6 +349,20 @@ impl App {
                 used.push(spot.expand(2.0));
             }
         }
+        // 点中的县：描出控制区，要把里面别家的部队都清掉才能插旗
+        if let Some(i) = self.site {
+            let zone: HashSet<Axial> = self.map.zone(i, CENTER).into_iter().collect();
+            let z = self.zoom;
+            let mut mesh = Mesh::default();
+            for &a in &zone {
+                if a.neighbors().iter().all(|n| zone.contains(n)) && z < 6.0 {
+                    continue;
+                }
+                let (c, r) = axial_to_offset(a);
+                mesh.add_colored_rect(Rect::from_center_size(self.center(rect, c, r), Vec2::new(z, z * ROW)), GOLD.gamma_multiply(if z < 6.0 { 0.75 } else { 0.18 }));
+            }
+            p.add(mesh);
+        }
         // 部署范围：点中自己的县时，画出能抽人力的一圈
         if let Some(c) = self.site.filter(|&i| self.me == Some(Faction(s.towns[i].owner))).map(|i| &towns[i]) {
             p.circle_stroke(self.center(rect, c.1, c.2), LEVY as f32 * self.zoom, Stroke::new(1.5, GOLD.gamma_multiply(0.6)));
@@ -367,7 +381,7 @@ impl App {
             return Vec::new();
         }
         let mut sum: std::collections::BTreeMap<(u8, u16), (Vec2, usize, usize)> = Default::default();
-        for d in &s.dots {
+        for d in s.dots.iter().filter(|d| d.group < MILITIA || self.zoom >= 4.0) {
             let e = sum.entry((d.who, d.group)).or_default();
             *e = (e.0 + self.center(rect, d.col as i32, d.row as i32).to_vec2(), e.1 + 1, e.2 + d.routing as usize);
         }
@@ -399,7 +413,7 @@ impl App {
             let (fill, ink) = if rout { (Color32::from_gray(235), side) } else { (side, Color32::WHITE) };
             let edge = if mine && self.chosen.contains(&b) { Stroke::new(2.0, GOLD) } else if mine { Stroke::new(1.4, Color32::WHITE) } else { Stroke::new(1.0, Color32::BLACK) };
             p.rect(r, 0.0, fill, edge, egui::StrokeKind::Outside);
-            p.text(r.center(), Align2::CENTER_CENTER, n, FontId::proportional(10.0), ink);
+            p.text(r.center(), Align2::CENTER_CENTER, if b >= MILITIA { format!("保{n}") } else { n.to_string() }, FontId::proportional(10.0), ink);
         }
     }
 
@@ -506,7 +520,7 @@ impl App {
                         }
                         ui.weak(&s.note);
                     });
-                    ui.weak("左键点选一个营的兵牌（牌上是剩几个连；⌘/Ctrl 加选），Shift+左键拖动框选，右键派去目标，点自己的县可以部署；去海岛会自己装船；左键拖动平移，滚轮缩放，空格暂停。");
+                    ui.weak("左键点选一个营的兵牌（牌上是剩几个连；⌘/Ctrl 加选），Shift+左键拖动框选，右键派去目标，点自己的县可以部署；派到县城的营会自己清城；去海岛会自己装船；左键拖动平移，滚轮缩放，空格暂停。");
                 } else {
                     ui.weak("观战。左键拖动平移，滚轮缩放，空格暂停，点县城或兵牌看详情。");
                 }
@@ -539,7 +553,16 @@ impl App {
                         ui.strong(format!("{}（{}）", c.0, c.4));
                         ui.colored_label(power_color(t.owner), format!("归{}", self.name(t.owner)));
                     });
-                    ui.label(format!("每天产人力 {:.0}、工业 {:.0}；城区 {} 格", c.3, self.industry(i), self.map.towns[i].len()));
+                    ui.label(format!("每天产人力 {:.0}、工业 {:.0}；城区 {} 格（金框是控制区）", c.3, self.industry(i), self.map.towns[i].len()));
+                    let guards = s.dots.iter().filter(|d| d.group == MILITIA + i as u16).count();
+                    if mine || self.me.is_none() {
+                        ui.label(format!("保安团 {guards} / {} 个连，只守本县，用本县人力自己慢慢补", militia_size(c.3)));
+                    } else {
+                        ui.label(format!("保安团满编 {} 个连，看得见 {guards} 个", militia_size(c.3)));
+                    }
+                    if t.contested {
+                        ui.colored_label(Color32::from_rgb(255, 150, 90), "控制区里不止一家，清干净才能插旗");
+                    }
                     if let Some((who, full)) = t.flag {
                         ui.add(egui::ProgressBar::new(full).desired_width(300.0).fill(power_color(who)).text(format!("{}正在插旗 {:.0}%（满 {FLAG_HOURS} 小时易手）", self.name(who), full * 100.0)));
                     }
@@ -566,7 +589,7 @@ impl App {
                 }
                 if let Some(d) = self.picked.and_then(|(who, g, k)| s.dots.iter().find(|d| d.who == who && d.group == g && d.no == k)) {
                     ui.separator();
-                    ui.colored_label(power_color(d.who), format!("{}{}营{}连（{}）", self.name(d.who), d.group, d.no + 1, if d.gun { "炮兵" } else { "步兵" }));
+                    ui.colored_label(power_color(d.who), if d.group >= MILITIA { format!("{}保安团{}连（归{}，不能调走）", self.map.extra.counties[(d.group - MILITIA) as usize].0, d.no + 1, self.name(d.who)) } else { format!("{}{}营{}连（{}）", self.name(d.who), d.group, d.no + 1, if d.gun { "炮兵" } else { "步兵" }) });
                     ui.label(format!("兵力 {}% · 组织度 {}% · 战壕 {}% · {}", d.strength, d.org, d.dug, if d.routing { "溃退中" } else if self.map.terrain.ground(offset_to_axial(d.col as i32, d.row as i32)) == WATER { "在船上，不能攻击" } else if d.marching { "行军中" } else { "停着" }));
                 }
             });
@@ -596,8 +619,8 @@ impl App {
             }
             Some(i) => {
                 let c = &self.map.extra.counties[i];
-                let troops = s.dots.iter().filter(|d| d.who as usize == i).count();
-                ui.label(format!("{}（{}）：人口 {:.0} 万，每天产工业 {:.0}，开局 {} 个营", c.0, c.4, c.3, self.industry(i), troops / BATTALION));
+                let troops = s.dots.iter().filter(|d| d.who as usize == i && d.group < MILITIA).count();
+                ui.label(format!("{}（{}）：人口 {:.0} 万，每天产工业 {:.0}，开局 {} 个营，保安团 {} 个连", c.0, c.4, c.3, self.industry(i), troops / BATTALION, militia_size(c.3)));
                 if ui.button(egui::RichText::new(format!("▶ 就当{}", self.name(i as u8))).strong()).clicked() {
                     self.start(i);
                 }
@@ -629,7 +652,7 @@ impl eframe::App for App {
         }
         if let Some(a) = self.boxing.filter(|_| ui.input(|i| i.pointer.any_released())) {
             let zone = Rect::from_two_pos(a, mouse.unwrap_or(a));
-            self.chosen = s.dots.iter().filter(|d| Some(d.who) == me && zone.contains(self.center(rect, d.col as i32, d.row as i32))).map(|d| d.group).collect();
+            self.chosen = s.dots.iter().filter(|d| Some(d.who) == me && d.group < MILITIA && zone.contains(self.center(rect, d.col as i32, d.row as i32))).map(|d| d.group).collect();
             self.boxing = None;
         }
         let (space, hold, back) = ui.input(|i| (i.key_pressed(egui::Key::Space), i.key_pressed(egui::Key::H), i.key_pressed(egui::Key::Y)));
@@ -671,7 +694,7 @@ impl eframe::App for App {
             if let Some(f) = flags.iter().rev().find(|f| f.2.contains(m)) {
                 self.picked = s.dots.iter().find(|d| d.who == f.1 && d.group == f.0).map(|d| (d.who, d.group, d.no));
             }
-            match self.picked.filter(|p| Some(p.0) == me) {
+            match self.picked.filter(|p| Some(p.0) == me && p.1 < MILITIA) {
                 Some((_, b, _)) => {
                     if !cmd {
                         self.chosen.clear();

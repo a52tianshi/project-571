@@ -1,4 +1,5 @@
 //! 大地图战争：每个县城开局是一个独立势力。城镇出人力和工业，攒够了手动部署新部队；占城要插旗，插满几小时才易手。
+//! 每个县有保安团守城；要把整片城区里的别家部队都清掉，才能插旗。
 //! 引擎管走路、坐船和打仗；这里管城镇、部署和胜负，以及替营一级行军的参谋、会抢城的 AI。
 use crate::campaign::{OUTSIDE, WATER};
 use crate::engine::*;
@@ -21,7 +22,18 @@ pub const CAP_DAYS: f64 = 20.0;
 pub const START_DAYS: f64 = 10.0;
 /// 敌军离部署点这么近就不能部署。
 pub const DEPLOY_CLEAR: i32 = 8;
-/// 插旗要多少小时：城区里只有自己的战斗部队，连续占住才易手。
+/// 离县城中心这么近算市中心：插旗要有人站在这里；这一圈也并进控制区。
+pub const CENTER: i32 = 5;
+/// 保安团：每多少万人一个连（至少 2 个，最多 14 个），每连兵力只有正规步兵连的一半。
+pub const MILITIA_PER: f64 = 25.0;
+pub const MILITIA_STRENGTH: f64 = 50.0;
+/// 每隔多少小时补一次：补满一个残连，或者新建一个连。人力从本县出，和部署同价。
+pub const MILITIA_HOURS: i32 = 6;
+/// 营号从这里起是保安团：9000 + 第几个县。
+pub const MILITIA: u16 = 9000;
+/// 占住市中心、兵力是残敌这么多倍时，残敌的位置藏不住。
+pub const REVEAL: usize = 5;
+/// 插旗要多少小时：控制区里只有自己的战斗部队，连续占住才易手。
 pub const FLAG_HOURS: i32 = 6;
 pub const FLAG_TICKS: i32 = FLAG_HOURS * 3600 / SECONDS_PER_TICK;
 /// 控制全图这么多资源就赢（人力、工业各算份额再平均）。
@@ -33,6 +45,8 @@ pub struct Site {
     /// 城区中心，以及城区的全部格子。
     pub at: Axial,
     pub cells: Vec<Axial>,
+    /// 控制区：城区加上市中心一圈。里面只剩一家才能插旗。
+    pub zone: Vec<Axial>,
     /// 每天产出：人力（万人）、工业（亿元）。
     pub men: f64,
     pub ind: f64,
@@ -41,6 +55,19 @@ pub struct Site {
     pub pool: f64,
     /// 谁在插旗、插了几回合。
     pub flag: Option<(Faction, i32)>,
+    /// 控制区里有外来部队，而且不止一家在里面。
+    pub contested: bool,
+    /// 控制区里有外来部队（保安团不再补人）。
+    pub invaded: bool,
+}
+
+/// 保安团满编几个连。
+pub fn militia_size(men: f64) -> usize {
+    (men / MILITIA_PER).round().clamp(2.0, 14.0) as usize
+}
+
+pub fn is_militia(u: &Unit) -> bool {
+    unit_battalion(&u.id) >= MILITIA
 }
 
 pub fn men_cap(men: f64) -> f64 {
@@ -73,6 +100,10 @@ pub struct Grand {
     /// 最近发生的占领、部署：回合、谁、说什么、在哪。
     pub news: Vec<(i32, Faction, String, Axial)>,
     total: [f64; 2],
+    /// 哪一格在哪个县的控制区里。
+    zones: HashMap<Axial, usize>,
+    /// 藏不住的残敌：谁看得见、第几个单位。每回合重算。
+    pub revealed: Vec<(Faction, usize)>,
 }
 
 /// 部队编号 `f012-0003-07` = 第 12 个势力、第 3 营、第 8 连。
@@ -127,11 +158,14 @@ impl Grand {
                 name: c.0.clone(),
                 at: cells[0],
                 cells: cells.clone(),
+                zone: map.zone(i, CENTER),
                 men: c.3,
                 ind: gdp.get(c.4.as_str()).copied().unwrap_or(0.0) * c.3 / people[c.4.as_str()],
                 owner: Faction(i as u8),
                 pool: men_cap(c.3) / 2.0,
                 flag: None,
+                contested: false,
+                invaded: false,
             })
             .collect();
         let total = [sites.iter().map(|s| s.men).sum(), sites.iter().map(|s| s.ind).sum()];
@@ -140,8 +174,16 @@ impl Grand {
         world.terrain = t.clone();
         world.ai_external = true;
         world.many = true;
-        let mut g = Grand { world, sites, powers, news: Vec::new(), total };
+        let zones = sites.iter().enumerate().flat_map(|(i, s)| s.zone.iter().map(move |&c| (c, i))).collect();
+        let mut g = Grand { world, sites, powers, news: Vec::new(), total, zones, revealed: Vec::new() };
         let mut taken = HashSet::new();
+        for i in 0..g.sites.len() {
+            for k in 0..militia_size(g.sites[i].men) {
+                let u = g.guard(i, k);
+                taken.insert(u.pos);
+                g.world.units.push(u);
+            }
+        }
         for i in 0..g.sites.len() {
             for _ in 0..(g.sites[i].men * START_DAYS / COST_MEN).round().max(1.0) as usize {
                 g.raise(i, 0, &mut taken);
@@ -193,13 +235,75 @@ impl Grand {
         (v.len() - 1) as u8
     }
 
+    /// 第 `i` 个县保安团的第 `k` 个连，站在市中心自己的岗位上。
+    fn guard(&self, i: usize, k: usize) -> Unit {
+        let s = &self.sites[i];
+        let mut u = company(s.owner, "", 0, k + 1, self.post(i, k));
+        u.id = format!("f{i:03}-{}-{k:02}", MILITIA as usize + i);
+        u.name = format!("{}保安团{}连", s.name, k + 1);
+        u.strength = MILITIA_STRENGTH;
+        u
+    }
+
+    /// 岗位：控制区里离市中心第 `k` 近的格。
+    fn post(&self, i: usize, k: usize) -> Axial {
+        let s = &self.sites[i];
+        s.zone[k.min(s.zone.len() - 1)]
+    }
+
+    /// 保安团只守本县：被打散跑开的，收拢后回岗位；没有敌人时用本县人力慢慢补。
+    fn drill(&mut self) {
+        let tick = self.world.tick;
+        let every = MILITIA_HOURS * 3600 / SECONDS_PER_TICK;
+        let due: Vec<usize> = (0..self.sites.len()).filter(|&i| (tick + i as i32) % 16 == 0).collect();
+        if due.is_empty() {
+            return;
+        }
+        let mut team: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+        for (x, u) in self.world.units.iter().enumerate().filter(|(_, u)| is_militia(u) && u.strength > 0.0) {
+            team.entry((unit_battalion(&u.id) - MILITIA) as usize).or_default().push((unit_company(&u.id) as usize, x));
+        }
+        let per = COST_MEN / BATTALION as f64 / tpl(UnitKind::Infantry).max_strength;
+        for i in due {
+            let mine = team.remove(&i).unwrap_or_default();
+            let f = self.sites[i].owner;
+            let mut back = Vec::new();
+            for &(k, x) in &mine {
+                let (u, post) = (&self.world.units[x], self.post(i, k));
+                if u.pos != post && !self.world.is_routing(&u.id) && u.path.last() != Some(&post) {
+                    back.push(Order { unit: u.id.clone(), move_to: Some(post), ..Default::default() });
+                }
+            }
+            self.world.apply_orders(f, &back);
+            if (tick + i as i32) % every != 0 || self.sites[i].invaded || self.sites[i].flag.is_some() {
+                continue;
+            }
+            // 先补残连，再建新连
+            let hurt = mine.iter().map(|m| m.1).filter(|&x| self.world.units[x].strength < MILITIA_STRENGTH).min_by(|&a, &b| self.world.units[a].strength.total_cmp(&self.world.units[b].strength));
+            let free = (0..militia_size(self.sites[i].men)).find(|k| mine.iter().all(|m| m.0 != *k));
+            let want = hurt.map_or(if free.is_some() { MILITIA_STRENGTH } else { 0.0 }, |x| MILITIA_STRENGTH - self.world.units[x].strength);
+            if want <= 0.0 || self.sites[i].pool < want * per {
+                continue;
+            }
+            self.sites[i].pool -= want * per;
+            match (hurt, free) {
+                (Some(x), _) => self.world.units[x].strength = MILITIA_STRENGTH,
+                (None, Some(k)) => {
+                    let u = self.guard(i, k);
+                    self.world.units.push(u);
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// 在第 `i` 个县放一个营，编进第 `c` 军团。只管放人，不算账。
     fn raise(&mut self, i: usize, c: u8, taken: &mut HashSet<Axial>) -> Option<u16> {
         let (at, f) = (self.sites[i].at, self.sites[i].owner);
         let (col, row) = axial_to_offset(at);
         let cells = muster(&self.world.terrain, (col as f64, row as f64), BATTALION, taken);
         let p = &mut self.powers[f.0 as usize];
-        if cells.len() < BATTALION || p.next > 9999 {
+        if cells.len() < BATTALION || p.next >= MILITIA as u32 {
             return None;
         }
         let g = p.next;
@@ -271,6 +375,7 @@ impl Grand {
         if self.world.winner.is_some() {
             return;
         }
+        self.drill();
         self.world.advance();
         self.plant_flags();
         for s in &mut self.sites {
@@ -285,34 +390,58 @@ impl Grand {
         self.news.drain(..old);
     }
 
-    /// 城区里只有一家外来的战斗部队：旗往上插，插满就易手。主人还在城里、或者几家外来的挤在一起：停住。
-    /// 外来的走光了：旗一点点落回去。溃退的不算。
+    /// 整片控制区里只剩一家外来的战斗部队，而且市中心有他的人：旗往上插，插满就易手。
+    /// 主人（包括保安团）还在、或者几家外来的都在、或者市中心没人：停住。外来的走光了：旗一点点落回去。溃退的不算。
     fn plant_flags(&mut self) {
-        let spots: HashMap<Axial, usize> = self.sites.iter().enumerate().flat_map(|(i, s)| s.cells.iter().map(move |&c| (c, i))).collect();
-        let mut on: BTreeMap<usize, u128> = BTreeMap::new();
-        for u in &self.world.units {
-            if u.strength > 0.0 && is_combat(u.kind) {
-                if let Some(&k) = spots.get(&u.pos).filter(|_| !self.world.is_routing(&u.id)) {
-                    *on.entry(k).or_default() |= 1 << u.faction.0;
+        // 每个县：各家几个连、谁在市中心、都是第几个单位
+        #[derive(Default)]
+        struct Here {
+            count: BTreeMap<Faction, usize>,
+            center: u128,
+            units: Vec<usize>,
+        }
+        let mut on: BTreeMap<usize, Here> = BTreeMap::new();
+        for (x, u) in self.world.units.iter().enumerate().filter(|(_, u)| u.strength > 0.0 && is_combat(u.kind)) {
+            let Some(&i) = self.zones.get(&u.pos).filter(|_| !self.world.is_routing(&u.id)) else { continue };
+            let h = on.entry(i).or_default();
+            *h.count.entry(u.faction).or_default() += 1;
+            if hex_distance(u.pos, self.sites[i].at) <= CENTER {
+                h.center |= u.faction.bit();
+            }
+            h.units.push(x);
+        }
+        self.revealed.clear();
+        let mut fallen = Vec::new();
+        for (i, s) in self.sites.iter_mut().enumerate() {
+            let h = on.remove(&i).unwrap_or_default();
+            let strangers: Vec<Faction> = h.count.keys().copied().filter(|&f| f != s.owner).collect();
+            s.invaded = !strangers.is_empty();
+            s.contested = s.invaded && h.count.len() > 1;
+            for (&f, &n) in h.count.iter().filter(|(f, _)| h.center & f.bit() != 0) {
+                if n >= REVEAL * (h.units.len() - n) {
+                    self.revealed.extend(h.units.iter().filter(|&&x| self.world.units[x].faction != f).map(|&x| (f, x)));
                 }
             }
-        }
-        for (i, s) in self.sites.iter_mut().enumerate() {
-            let here = on.get(&i).copied().unwrap_or(0);
-            let strangers = here & !(1 << s.owner.0);
-            if strangers == 0 {
+            if strangers.is_empty() {
                 s.flag = s.flag.map(|(f, n)| (f, n - 1)).filter(|x| x.1 > 0);
-            } else if here == strangers && strangers.count_ones() == 1 {
-                let f = Faction(strangers.trailing_zeros() as u8);
+            } else if !s.contested && h.center & strangers[0].bit() != 0 {
+                let f = strangers[0];
                 let n = s.flag.filter(|x| x.0 == f).map_or(0, |x| x.1) + 1;
                 s.flag = Some((f, n));
                 if n >= FLAG_TICKS {
                     let old = std::mem::replace(&mut s.owner, f);
                     // 换了主人，攒下的人力就散了
                     (s.flag, s.pool) = (None, 0.0);
+                    fallen.push(MILITIA + i as u16);
                     self.news.push((self.world.tick, f, format!("从{}手里占领{}", self.powers[old.0 as usize].name, s.name), s.at));
                 }
             }
+        }
+        if !fallen.is_empty() {
+            // 旧保安团里还在外面溃逃的，就地散掉；新主人从零重建
+            self.world.units.retain(|u| !fallen.contains(&unit_battalion(&u.id)));
+            self.world.rebuild_occupancy();
+            self.revealed.clear();
         }
     }
 }
@@ -333,6 +462,8 @@ const CONTACT: i32 = 6;
 struct Mission {
     goal: Axial,
     route: Arc<Vec<Axial>>,
+    /// 进过市中心了：接着分头清城。
+    arrived: bool,
 }
 
 /// 一方的参谋部。玩家只给营定目标；`auto` 打开时，闲着的营由 AI 派去抢点、守点。
@@ -399,7 +530,7 @@ impl Staff {
             let start = groups[&b].members.iter().map(|&i| g.world.units[i].pos).min_by_key(|&p| (hex_distance(p, at), p.q, p.r)).unwrap();
             let route = g.world.find_route(start, self.me, goal);
             if !route.is_empty() {
-                self.missions.insert(b, Mission { goal, route: Arc::new(route) });
+                self.missions.insert(b, Mission { goal, route: Arc::new(route), arrived: false });
                 self.manual.insert(b);
                 ok += 1;
             }
@@ -435,7 +566,7 @@ impl Staff {
 
     fn groups(&self, w: &World) -> BTreeMap<u16, Group> {
         let mut out: BTreeMap<u16, Group> = BTreeMap::new();
-        for (i, u) in w.units.iter().enumerate().filter(|(_, u)| u.faction == self.me && u.strength > 0.0) {
+        for (i, u) in w.units.iter().enumerate().filter(|(_, u)| u.faction == self.me && u.strength > 0.0 && !is_militia(u)) {
             let g = out.entry(unit_battalion(&u.id)).or_default();
             g.members.push(i);
             g.q += u.pos.q as i64;
@@ -461,7 +592,8 @@ impl Staff {
         if !groups.keys().any(|&b| due(b)) {
             return;
         }
-        let seen = g.world.visible_foes(self.me);
+        let mut seen = g.world.visible_foes(self.me);
+        seen.extend(g.revealed.iter().filter(|x| x.0 == self.me).map(|x| x.1));
         let seen: Vec<Axial> = seen.into_iter().map(|i| g.world.units[i].pos).collect();
         let foes = Foes::new(seen.into_iter());
         let due: Vec<u16> = groups.keys().copied().filter(|&b| due(b)).collect();
@@ -470,7 +602,15 @@ impl Staff {
         }
         let mut out = Vec::new();
         for b in due {
-            self.march(&g.world, b, &groups[&b], &foes, &mut out);
+            let grp = &groups[&b];
+            let Some(m) = self.missions.get_mut(&b) else { continue };
+            m.arrived |= hex_distance(grp.mid(), m.goal) <= CENTER;
+            // 到了市中心，城里还不干净：分头去清
+            let city = g.sites.iter().find(|s| m.arrived && s.at == m.goal && s.contested);
+            match city {
+                Some(s) => self.sweep(&g.world, b, grp, s, &foes, &mut out),
+                None => self.march(&g.world, b, grp, &foes, &mut out),
+            }
         }
         g.world.apply_orders(self.me, &out);
     }
@@ -538,7 +678,7 @@ impl Staff {
                     }
                     let crowd = going.get(&p).copied().unwrap_or(0) as f64;
                     // 打别人的城至少凑两个营；看得见的守军越多，派得越多
-                    let need = if mine { 1.0 } else { 2.0 } + threat as f64 / 8.0;
+                    let need = if mine { 1.0 } else { 2.0 + militia_size(s.men) as f64 / 16.0 } + threat as f64 / 8.0;
                     let d = hex_distance(at, p) as f64 + 20.0;
                     let join = if crowd == 0.0 { 1.0 } else if crowd < need { 0.6 } else { (crowd / need + 1.0).powi(2) };
                     Some((d * join / value[i] * if mine { 0.5 } else { 1.0 }, i, p))
@@ -569,7 +709,7 @@ impl Staff {
                 if !route.is_empty() {
                     *going.entry(p).or_default() += 1;
                     raids += !ours(p) as usize;
-                    self.missions.insert(b, Mission { goal: p, route });
+                    self.missions.insert(b, Mission { goal: p, route, arrived: false });
                     break;
                 }
             }
@@ -589,6 +729,38 @@ impl Staff {
         let (a, b) = (g.sites[from].at, g.sites[to].at);
         let road = self.roads.entry((from, to)).or_insert_with(|| Arc::new(g.world.find_route(a, me, b))).clone();
         road
+    }
+
+    /// 清城：头三个连守住市中心，其余各连分头去找；看得见的敌人先打，看不见就在城区里一片片搜。
+    fn sweep(&self, w: &World, b: u16, grp: &Group, s: &Site, foes: &Foes, out: &mut Vec<Order>) {
+        let zone: HashSet<Axial> = s.zone.iter().copied().collect();
+        let known: Vec<Axial> = foes.within(s.at, 60).filter(|p| zone.contains(p)).collect();
+        for (n, &i) in grp.members.iter().enumerate() {
+            let u = &w.units[i];
+            if w.is_routing(&u.id) || u.bombard_target.is_some() {
+                continue;
+            }
+            let near = known.iter().copied().min_by_key(|&p| (hex_distance(p, u.pos), p.q, p.r));
+            let close = near.is_some_and(|p| hex_distance(p, u.pos) <= CONTACT);
+            let weak = u.morale < 0.35 * tpl(u.kind).max_morale;
+            if weak || u.kind == UnitKind::Artillery && close {
+                out.push(Order { unit: u.id.clone(), hold: true, ..Default::default() });
+                continue;
+            }
+            let to = if n < 3 && !close {
+                s.at.neighbors()[n]
+            } else if let Some(p) = near {
+                p
+            } else if !u.path.is_empty() {
+                continue;
+            } else {
+                // 每个连搜不同的地方，走到了再换下一处
+                s.zone[(n * 37 + b as usize * 101 + (w.tick / THINK) as usize * 53) % s.zone.len()]
+            };
+            if to != u.pos && u.path.last() != Some(&to) {
+                out.push(Order { unit: u.id.clone(), move_to: Some(to), ..Default::default() });
+            }
+        }
     }
 
     fn march(&self, w: &World, b: u16, grp: &Group, foes: &Foes, out: &mut Vec<Order>) {

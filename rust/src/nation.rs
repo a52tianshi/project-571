@@ -14,6 +14,9 @@ pub struct Extra {
     /// 人力点：县名、列、行、人口（万）、所属地级市。
     #[serde(default)]
     pub counties: Vec<(String, i32, i32, f64, String)>,
+    /// 每个县的真实建成区占哪些格，第一格是县城中心（2021 年卫星数据，见 scripts/nation/town.py）。
+    #[serde(default)]
+    pub towns: Vec<Vec<(i32, i32)>>,
     /// 工业点：地级市、列、行、GDP（亿元）。
     #[serde(default)]
     pub works: Vec<(String, i32, i32, f64)>,
@@ -37,22 +40,30 @@ pub struct Nation {
 pub const MAP_FILE: &str = "data/china.map";
 
 impl Nation {
-    /// 大地图战争用的地图：县城铺成城区（每 25 万人一格，最多 19 格），水面可以坐船。
+    /// 大地图战争用的地图：县城铺成城区（真实建成区），水面可以坐船。
     pub fn load_war(path: &str) -> std::io::Result<Nation> {
         let mut n = Self::load(path)?;
         if n.extra.counties.is_empty() || n.extra.counties.len() > Faction::MOST {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("这张图有 {} 个县，大地图战争只支持 1～{} 个", n.extra.counties.len(), Faction::MOST)));
         }
-        let mut taken = HashSet::new();
-        for p in &n.extra.counties {
-            let size = (p.3 / 25.0).round().clamp(1.0, 19.0) as usize;
-            let cells = muster(&n.terrain, (p.1 as f64, p.2 as f64), size, &taken);
-            assert!(!cells.is_empty(), "{}没有落脚的地方", p.0);
-            taken.extend(cells.iter().copied());
-            n.towns.push(cells);
+        if n.extra.towns.len() != n.extra.counties.len() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "这张图没有各县的建成区，不能打大地图战争"));
         }
+        n.towns = n.extra.towns.iter().map(|t| t.iter().map(|&(c, r)| offset_to_axial(c, r)).collect()).collect();
         n.terrain = n.terrain.for_war(&n.towns.concat());
         Ok(n)
+    }
+
+    /// 第 `i` 个县的控制区：整片城区，加上县城中心 `near` 格以内的陆地；离中心近的在前。
+    pub fn zone(&self, i: usize, near: i32) -> Vec<Axial> {
+        let (town, at) = (&self.towns[i], self.towns[i][0]);
+        let has: HashSet<Axial> = town.iter().copied().collect();
+        let t = &self.terrain;
+        let ring = (-near..=near).flat_map(|q| (-near..=near).map(move |r| Axial { q: at.q + q, r: at.r + r }));
+        let ring = ring.filter(|&p| hex_distance(p, at) <= near && !has.contains(&p) && t.cell(p).is_some() && !matches!(t.ground(p), WATER | OUTSIDE));
+        let mut all: Vec<Axial> = town.iter().copied().chain(ring).collect();
+        all.sort_by_key(|&p| (hex_distance(p, at), p.q, p.r));
+        all
     }
 
     /// 第 `i` 个县的势力叫什么：县名去掉「市区」「县」之类。

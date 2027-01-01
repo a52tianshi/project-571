@@ -141,7 +141,7 @@ impl Faction {
     }
 
     #[inline]
-    fn bit(self) -> u128 {
+    pub(crate) fn bit(self) -> u128 {
         1 << self.0
     }
 }

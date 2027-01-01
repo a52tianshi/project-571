@@ -1,7 +1,7 @@
 //! 大地图战争的房间：收命令、推进、按各方视野出画面。单机时房间就在窗口程序里；联机时在服务器上，窗口用 TCP 连。
 //! 两种情况窗口拿到的都是一个 [`Mail`]：往里放 [`Cmd`]，从里取 [`Shot`]。看不见的敌军不会放进画面，联机时也就不会发出去。
 use crate::engine::*;
-use crate::grand::{unit_battalion, unit_company, Grand, Staff, FLAG_TICKS};
+use crate::grand::{unit_battalion, unit_company, Grand, Staff, FLAG_TICKS, MILITIA};
 use crate::nation::Nation;
 use crate::terrain::Terrain;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 pub const PORT: u16 = 5712;
 /// 对不上就不让进：两边程序版本不同，画面会解不开。
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 const MAX_ROOMS: usize = 8;
 const MAX_CLIENTS: usize = 64;
 /// 房间里没人这么久就关掉。
@@ -51,6 +51,8 @@ pub struct Town {
     pub pool: f32,
     /// 谁在插旗、插了几成（0～1）。
     pub flag: Option<(u8, f32)>,
+    /// 控制区里不止一家：谁也插不了旗。
+    pub contested: bool,
 }
 
 /// 一个势力的公开情况。
@@ -134,7 +136,7 @@ impl Mail {
 
 fn photograph(g: &mut Grand, me: Option<Faction>, staff: Option<&Staff>, note: &str, engine_ms: f32) -> Shot {
     // 亲手指挥时只画看得见的敌军
-    let seen: Option<HashSet<usize>> = me.map(|f| g.world.visible_foes(f).into_iter().collect());
+    let seen: Option<HashSet<usize>> = me.map(|f| g.world.visible_foes(f).into_iter().chain(g.revealed.iter().filter(|x| x.0 == f).map(|x| x.1)).collect());
     let w = &g.world;
     let mut s = Shot { tick: w.tick, engine_ms, over: w.win_reason.clone(), note: note.into(), ..Default::default() };
     let show = |i: usize, u: &Unit| me.is_none_or(|f| f == u.faction) || seen.as_ref().is_some_and(|v| v.contains(&i));
@@ -157,7 +159,7 @@ fn photograph(g: &mut Grand, me: Option<Faction>, staff: Option<&Staff>, note: &
     let known: Option<HashSet<(u16, u16)>> = me.map(|_| s.dots.iter().map(|d| (d.col, d.row)).collect());
     s.fights = w.events.iter().map(|e| axial_to_offset(e.at)).map(|(c, r)| (c as u16, r as u16)).filter(|k| known.as_ref().is_none_or(|v| v.contains(k))).collect();
     let mine = |f: Faction| me.is_none_or(|m| m == f);
-    s.towns = g.sites.iter().map(|x| Town { owner: x.owner.0, pool: if mine(x.owner) { x.pool as f32 } else { -1.0 }, flag: x.flag.map(|(f, n)| (f.0, n as f32 / FLAG_TICKS as f32)) }).collect();
+    s.towns = g.sites.iter().map(|x| Town { owner: x.owner.0, pool: if mine(x.owner) { x.pool as f32 } else { -1.0 }, flag: x.flag.map(|(f, n)| (f.0, n as f32 / FLAG_TICKS as f32)), contested: x.contested }).collect();
     let armed: HashSet<u8> = w.units.iter().map(|u| u.faction.0).collect();
     s.powers = g.shares().iter().enumerate().map(|(k, &v)| {
         let towns = g.sites.iter().filter(|x| x.owner.0 as usize == k).count() as u16;
@@ -277,7 +279,7 @@ impl Room {
         let (g, st) = (&mut self.g, &mut self.staff[k as usize]);
         // 只认本方现有的营，编号重复的只算一次
         let own = |b: Vec<u16>, g: &Grand| -> Vec<u16> {
-            let live: HashSet<u16> = g.world.units.iter().filter(|u| u.faction == f).map(|u| unit_battalion(&u.id)).collect();
+            let live: HashSet<u16> = g.world.units.iter().filter(|u| u.faction == f).map(|u| unit_battalion(&u.id)).filter(|&b| b < MILITIA).collect();
             let ask: std::collections::BTreeSet<u16> = b.into_iter().filter(|b| live.contains(b)).collect();
             ask.into_iter().collect()
         };
@@ -557,7 +559,7 @@ pub fn join(map: &Nation, addr: &str, room: &str, me: Faction) -> io::Result<Arc
     std::thread::spawn(move || loop {
         let _ = pump(&mut s, &m);
         let _ = s.shutdown(std::net::Shutdown::Both);
-        let mut say = |t: String| {
+        let say = |t: String| {
             let mut x = (**m.shot.lock().unwrap()).clone();
             (x.note, x.playing) = (t, false);
             m.put(x);

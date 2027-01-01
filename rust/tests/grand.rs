@@ -16,7 +16,7 @@ fn town(g: &Grand, name: &str) -> usize {
 
 /// 只留 `f` 的一个步兵连，放到 `at`。
 fn lone(g: &mut Grand, f: Faction, at: Axial) {
-    let mut u = g.world.units.iter().find(|u| u.faction == f && u.kind == UnitKind::Infantry).unwrap().clone();
+    let mut u = g.world.units.iter().find(|u| u.faction == f && u.kind == UnitKind::Infantry && !is_militia(u)).unwrap().clone();
     (u.pos, u.path) = (at, Vec::new());
     g.world.units.retain(|x| x.faction != f);
     g.world.units.push(u);
@@ -49,6 +49,13 @@ fn a_town_changes_hands_only_after_the_flag_is_up() {
     let (i, foe) = (town(&g, "瑞安市"), Faction(town(&g, "平阳县") as u8));
     let (owner, at) = (g.sites[i].owner, g.sites[i].at);
     lone(&mut g, foe, at);
+    // 保安团还在：插不了旗
+    g.world.units.retain(|u| u.faction == foe || u.faction == owner && is_militia(u));
+    assert!(g.world.units.len() > 2);
+    pass(&mut g, 1);
+    assert!(g.sites[i].contested && g.sites[i].flag.is_none());
+    let mut g = game();
+    lone(&mut g, foe, at);
     g.world.units.retain(|u| u.faction == foe);
     pass(&mut g, FLAG_TICKS - 1);
     assert_eq!((g.sites[i].owner, g.sites[i].flag), (owner, Some((foe, FLAG_TICKS - 1))));
@@ -58,6 +65,56 @@ fn a_town_changes_hands_only_after_the_flag_is_up() {
     g.world.units.clear();
     pass(&mut g, 3);
     assert_eq!(g.sites[i].owner, foe);
+    // 新主人的保安团从零慢慢重建
+    let guards = |g: &Grand| g.world.units.iter().filter(|u| is_militia(u) && u.faction == foe).count();
+    pass(&mut g, 100);
+    assert!((1..3).contains(&guards(&g)), "{}", guards(&g));
+}
+
+/// 大城市要整片清干净：一个连躲在郊区，就插不了旗；兵力悬殊时他藏不住
+#[test]
+fn one_company_in_the_suburbs_holds_the_city() {
+    let mut g = game();
+    let i = town(&g, "瑞安市");
+    let (owner, foe) = (g.sites[i].owner, Faction(town(&g, "平阳县") as u8));
+    let (at, far) = (g.sites[i].at, *g.sites[i].zone.last().unwrap());
+    assert!(g.sites[i].cells.len() > 300 && hex_distance(at, far) > 30, "瑞安城区是真实大小");
+    lone(&mut g, owner, far);
+    let post: Vec<Axial> = g.sites[i].zone[..6].to_vec();
+    lone(&mut g, foe, post[0]);
+    g.world.units.retain(|u| u.faction == foe || u.faction == owner);
+    pass(&mut g, 2);
+    assert!(g.sites[i].contested && g.sites[i].flag.is_none() && g.revealed.is_empty());
+    let u = g.world.units.iter().find(|u| u.faction == foe).unwrap().clone();
+    for (k, &p) in post.iter().enumerate().skip(1) {
+        g.world.units.push(Unit { id: format!("{}x{k}", &u.id[..10]).replace('x', "9"), pos: p, ..u.clone() });
+    }
+    pass(&mut g, 1);
+    assert!(g.revealed.iter().any(|r| r.0 == foe), "6 比 1，残敌该露出来");
+    g.world.units.retain(|u| u.faction == foe);
+    pass(&mut g, 1);
+    assert_eq!(g.sites[i].flag, Some((foe, 1)));
+}
+
+/// 保安团：每县都有，人人在本县；调不动，跑散了会回岗位
+#[test]
+fn militia_stays_in_its_own_county() {
+    let mut g = game();
+    for (i, s) in g.sites.iter().enumerate() {
+        let team: Vec<&Unit> = g.world.units.iter().filter(|u| unit_battalion(&u.id) == MILITIA + i as u16).collect();
+        assert_eq!(team.len(), militia_size(s.men));
+        assert!(team.iter().all(|u| u.faction == s.owner && s.zone.contains(&u.pos) && u.strength == MILITIA_STRENGTH));
+    }
+    let i = town(&g, "瑞安市");
+    let f = g.sites[i].owner;
+    let at = g.sites[i].at;
+    let mut s = Staff::new(f, false);
+    assert_eq!(s.send(&mut g, &[MILITIA + i as u16], at), 0, "保安团不听调");
+    g.world.units.retain(|u| u.faction == f && is_militia(u));
+    let (home, away) = (g.world.units[0].pos, *g.sites[i].zone.last().unwrap());
+    g.world.units[0].pos = away;
+    pass(&mut g, 600);
+    assert_eq!(g.world.units[0].pos, home);
 }
 
 /// 中途走开，旗一点点落回去
@@ -84,7 +141,7 @@ fn three_powers_fight_each_other() {
     let near = [c, c.neighbors()[0], c.neighbors()[1]];
     let mut all = Vec::new();
     for (k, p) in near.into_iter().enumerate() {
-        let mut u = g.world.units.iter().find(|u| u.faction == Faction(k as u8) && u.kind == UnitKind::Infantry).unwrap().clone();
+        let mut u = g.world.units.iter().find(|u| u.faction == Faction(k as u8) && u.kind == UnitKind::Infantry && !is_militia(u)).unwrap().clone();
         u.pos = p;
         all.push(u);
     }
@@ -107,6 +164,10 @@ fn troops_cross_the_sea_by_boat() {
     let (a, b) = (g.sites[from].at, g.sites[to].at);
     lone(&mut g, f, a);
     g.world.units.retain(|u| u.faction == f);
+    // 只看渡海：各县没有人力，保安团补不出来
+    for s in &mut g.sites {
+        (s.pool, s.men) = (0.0, 0.0);
+    }
     let path = g.world.find_route(a, f, b);
     let wet = path.iter().filter(|&&p| g.world.terrain.ground(p) == WATER).count();
     assert!(wet > 5, "该走水路，水上 {wet} 格");
@@ -142,12 +203,12 @@ fn troops_cross_the_sea_by_boat() {
 #[test]
 fn men_pile_up_to_the_cap_and_nothing_deploys_by_itself() {
     let mut g = game();
-    g.world.units.clear();
+    g.world.units.retain(is_militia);
     let i = town(&g, "瑞安市");
     g.sites[i].pool = g.sites[i].cap() - g.sites[i].men / DAY * 1.5;
     pass(&mut g, 4);
     assert_eq!(g.sites[i].pool, g.sites[i].cap());
-    assert!(g.world.units.is_empty() && g.powers[i].industry > 0.0);
+    assert!(g.world.units.iter().all(is_militia) && g.powers[i].industry > 0.0);
 }
 
 /// 部署：扣附近自己各县的人力和全势力工业，部队出现在县城旁边，编进指定军团

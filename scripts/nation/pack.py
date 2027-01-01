@@ -117,6 +117,8 @@ def lines(name, ok):
             if len(cur) > 1: out.append(cur)
     return out
 plan = {'hq': ['温州', '湖州'], 'fronts': [['衢州', '金华', '绍兴', '宁波'], ['丽水', '温州']]} if ZHE else {}
+TOWNS = json.load(open(os.path.join(HERE, 'towns.json'))) if ZHE else {}   # 真实建成区，第一格是县城中心（town.py 算的）
+if ZHE: plan['towns'] = [[[c[1], c[2]]] + [p for p in TOWNS[c[0]] if p != [c[1], c[2]]] for c in counties]
 extra = json.dumps({**plan, 'counties': counties, 'works': works, 'cities': cities, 'rivers': lines('ne_10m_rivers_lake_centerlines', lambda p: (p.get('scalerank') or 9) <= 6), 'rails': lines('ne_10m_railroads', lambda p: True)}, ensure_ascii=False, separators=(',', ':')).encode()
 with gzip.open(OUT, 'wb', compresslevel=6) as f:
     f.write(struct.pack('<II', C, R)); f.write(H.tobytes()); f.write(ground.tobytes()); f.write(extra)
