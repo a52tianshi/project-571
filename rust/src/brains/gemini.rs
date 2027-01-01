@@ -467,13 +467,14 @@ impl Gemini {
             let want_law = if v.bats.len() >= 10
                 || (sub_bats < 4 && (v.income[0] >= 900.0 || v.industry >= 2200.0))
             {
-                0
+                10
             } else if sub_bats >= 7 && v.bats.len() < 8 && v.industry < 2200.0 {
-                2
+                50
             } else {
-                1
+                30
             };
-            if t.law != want_law {
+            // 地盘大了以后，税率交给共用的“削藩”去定
+            if t.law != want_law && v.lords[v.head as usize].share < TAKE_HALF {
                 out.push(Cmd::Law(i, want_law));
                 law_changes += 1;
             }

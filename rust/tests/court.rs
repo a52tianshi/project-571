@@ -30,7 +30,7 @@ fn joining_brings_towns_troops_and_a_token_tax() {
     g.answer(he, me, true, "").unwrap();
     assert_eq!((g.lords[a].industry, g.lords[b].industry), (3000.0, 2000.0));
     assert_eq!((g.lords[b].up, g.sites[b].owner, g.taxed(b), g.sites[b].law), (Some(me), Faction(me), Some(he), TOKEN));
-    assert!(g.set_law(me, b, 2).is_err(), "刚归顺，10 天内不能加税");
+    assert!(g.set_law(me, b, 50).is_err(), "刚归顺，10 天内不能加税");
     assert!(g.world.units.iter().filter(|u| unit_battalion(&u.id) == bat || unit_battalion(&u.id) == MILITIA + b as u16).all(|u| u.faction == Faction(me)));
     assert!(g.world.units.iter().all(|u| u.faction != Faction(he)));
     let d = g.daily();
@@ -106,4 +106,31 @@ fn a_battalion_can_be_handed_to_a_subordinate() {
     g.lend(0, 1, b).unwrap();
     assert_eq!((g.battalions(0), g.battalions(1), g.bats[&b].lord), (0, 1, 1));
     assert!(g.lend(0, 1, b).is_err(), "已经不是自己的了");
+}
+
+/// 赢要直辖过半：名义上全归顺不算，税率 99% 也不算，100% 才算
+#[test]
+fn only_direct_rule_wins() {
+    let mut g = game();
+    for k in 1..80u8 {
+        g.woo(0, k, 0.0).unwrap();
+        g.answer(k, 0, true, "").unwrap();
+    }
+    assert!((g.shares()[0] - 1.0).abs() < 1e-9, "名义上已经统一");
+    g.advance();
+    assert!(g.world.winner.is_none());
+    assert!(g.direct()[0] < 0.1);
+    g.sites.iter_mut().for_each(|s| s.law = 99);
+    g.advance();
+    assert!(g.world.winner.is_none());
+    // 一个县一个县地收到 100%，刚过半那一刻赢
+    for i in 1..80 {
+        g.sites[i].law = FULL;
+        g.advance();
+        assert_eq!(g.world.winner.is_some(), g.direct()[0] > WIN_DIRECT);
+        if g.world.winner.is_some() {
+            return assert!(i < 79 && g.world.win_reason.contains("直辖"));
+        }
+    }
+    panic!("没有赢");
 }

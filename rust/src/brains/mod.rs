@@ -9,6 +9,8 @@ mod gemini;
 mod gpt;
 mod hermes;
 
+pub use court::TAKE_HALF;
+
 use crate::court::{Job, Task};
 use crate::engine::*;
 use crate::grand::*;
@@ -65,7 +67,7 @@ pub struct Town {
     /// 每天产多少人力、多少工业。
     pub men: f64,
     pub ind: f64,
-    /// 占全图资源的几成（人力、工业各算份额再平均）；够 0.75 就赢。
+    /// 占全图资源的几成（人力、工业各算份额再平均）；直辖的加起来超过 0.5 就赢。
     pub worth: f64,
     /// 城区加市中心一共几格：要把这一整片清干净才能插旗。
     pub size: usize,
@@ -74,6 +76,7 @@ pub struct Town {
     pub lord: u8,
     pub taxed: bool,
     pub recruiter: u8,
+    /// 税率，百分之几。
     pub law: u8,
     pub law_wait: i32,
     /// 存着没收的税、攒下的人力、人力上限。
@@ -137,11 +140,15 @@ pub struct Power {
     /// 首领才有：控制几个县、占全图几成资源。
     pub towns: usize,
     pub share: f64,
+    /// 首领才有：直辖全图几成资源。
+    pub direct: f64,
     /// 直接收几个县的税、带几个下属军阀。
     pub holds: usize,
     pub subs: usize,
     /// 几个嫡系营；别的势力的看不见。
     pub bats: Option<usize>,
+    /// 金库里的工业；别的势力的看不见。
+    pub chest: Option<f64>,
     /// 手上的差事；别的势力的看不见。
     pub job: Option<Job>,
     pub human: bool,
@@ -301,7 +308,7 @@ pub(crate) fn look<'a>(g: &mut Grand, me: u8, goals: &HashMap<u16, Axial>, duty:
         groups.entry(unit_battalion(&u.id)).or_default().push(i);
     }
     let all: f64 = g.total[0];
-    let (share, tick) = (g.shares(), g.world.tick);
+    let (share, direct, tick) = (g.shares(), g.direct(), g.world.tick);
     let mut v = View {
         tick,
         day: tick as f64 / DAY,
@@ -333,7 +340,7 @@ pub(crate) fn look<'a>(g: &mut Grand, me: u8, goals: &HashMap<u16, Axial>, duty:
         }).collect(),
         lords: (0..g.lords.len()).map(|k| {
             let (l, head) = (&g.lords[k], g.head(k as u8));
-            Power { head: head.0, up: l.up, out: l.out, towns: g.sites.iter().filter(|s| s.owner.0 as usize == k).count(), share: share[k], holds: 0, subs: 0, bats: (head == f).then(|| g.battalions(k as u8)), job: l.task.as_ref().filter(|_| head == f).map(|t| t.job), human: l.human }
+            Power { head: head.0, up: l.up, out: l.out, towns: g.sites.iter().filter(|s| s.owner.0 as usize == k).count(), share: share[k], direct: direct[k], holds: 0, subs: 0, bats: (head == f).then(|| g.battalions(k as u8)), chest: (head == f).then_some(l.industry), job: l.task.as_ref().filter(|_| head == f).map(|t| t.job), human: l.human }
         }).collect(),
         bats: Vec::new(),
         away: 0,

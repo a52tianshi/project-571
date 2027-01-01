@@ -169,7 +169,7 @@ impl Grand {
         }
         self.joined.push(Joined { at: tick, who: k, head: new.0, up, towns, gift });
         let under = if up == new.0 { String::new() } else { format!("，挂在{}名下", self.lords[up as usize].name) };
-        self.told(k, format!("归顺{}，{towns} 个县改旗{under}，上缴 {:.0}%", self.lords[new.0 as usize].name, LAWS[TOKEN as usize].1 * 100.0), at);
+        self.told(k, format!("归顺{}，{towns} 个县改旗{under}，上缴 {TOKEN}%", self.lords[new.0 as usize].name), at);
         self.titles();
     }
 

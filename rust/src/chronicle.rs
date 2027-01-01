@@ -72,7 +72,7 @@ impl Chronicle {
             frames,
             held: vec![photograph(g, None, None, "", 0.0)],
             decisions: BufWriter::new(File::create(dir.join("决策.jsonl"))?),
-            days: "天,编号,势力,AI,县,资源占比,军阀数,嫡系营,嫡系人数,保安团人数,首领金库,首领日收入,累计征兵营,累计损失连\n".into(),
+            days: "天,编号,势力,AI,县,资源占比,直辖占比,军阀数,嫡系营,嫡系人数,保安团人数,首领金库,首领日收入,累计征兵营,累计损失连\n".into(),
             sieges: Vec::new(),
             open: BTreeMap::new(),
             owners: g.sites.iter().map(|s| s.owner.0).collect(),
@@ -153,7 +153,7 @@ impl Chronicle {
     }
 
     fn daily(&mut self, g: &Grand) {
-        let (t, share, force, income) = (g.world.tick, g.shares(), g.forces(), g.daily());
+        let (t, share, direct, force, income) = (g.world.tick, g.shares(), g.direct(), g.forces(), g.daily());
         for k in (0..g.lords.len()).filter(|&k| g.lords[k].up.is_none() && !g.lords[k].out) {
             let fam = (0..g.lords.len()).filter(|&x| !g.lords[x].out && g.head(x as u8).0 as usize == k);
             let (mut n, mut bats, mut raised, mut lost) = (0, 0, 0, 0);
@@ -161,7 +161,7 @@ impl Chronicle {
                 (n, bats, raised, lost) = (n + 1, bats + g.battalions(x as u8), raised + g.lords[x].raised, lost + g.lords[x].lost);
             }
             let f = &force[k];
-            let _ = writeln!(self.days, "{:.0},{k},{},{},{},{:.4},{n},{bats},{:.0},{:.0},{:.0},{:.0},{raised},{lost}", t as f64 / DAY, g.lords[k].name, g.ai[k], g.sites.iter().filter(|s| s.owner.0 as usize == k).count(), share[k], f[0].1 + f[1].1, f[2].1, g.lords[k].industry, income[k][0]);
+            let _ = writeln!(self.days, "{:.0},{k},{},{},{},{:.4},{:.4},{n},{bats},{:.0},{:.0},{:.0},{:.0},{raised},{lost}", t as f64 / DAY, g.lords[k].name, g.ai[k], g.sites.iter().filter(|s| s.owner.0 as usize == k).count(), share[k], direct[k], f[0].1 + f[1].1, f[2].1, g.lords[k].industry, income[k][0]);
         }
         if (t as f64 / DAY).round() as i32 % 10 == 0 {
             self.course.push((t, share));
@@ -220,7 +220,7 @@ impl Chronicle {
         let (share, force, sieges) = (g.shares(), g.forces(), self.all_sieges());
         let mut top: Vec<usize> = (0..share.len()).filter(|&k| share[k] > 0.0).collect();
         top.sort_by(|&a, &b| share[b].total_cmp(&share[a]).then(a.cmp(&b)));
-        let mut t = format!("# 浙江战争复盘（种子 {}）\n\n打了 {:.1} 天。{}\n\n控制全图 75% 的资源才算赢。编号、命令的含义见 `rust/src/brains/mod.rs`。\n\n## 各派 AI\n\n", self.seed, g.world.tick as f64 / DAY, if g.world.win_reason.is_empty() { "到时间了，没有分出胜负。" } else { &g.world.win_reason });
+        let mut t = format!("# 浙江战争复盘（种子 {}）\n\n打了 {:.1} 天。{}\n\n首领直辖（自己收税，或者下属 100% 上缴）超过全图 50% 的资源才算赢，名义上归顺的不算。编号、命令的含义见 `rust/src/brains/mod.rs`。\n\n## 各派 AI\n\n", self.seed, g.world.tick as f64 / DAY, if g.world.win_reason.is_empty() { "到时间了，没有分出胜负。" } else { &g.world.win_reason });
         t += "| AI | 编号 | 开局几家 | 还剩几家 | 资源 | 拿下县次 | 丢掉县次 | 攻城次数 | 攻下 | 征兵营 | 损失连 | 下令 | 没办成 |\n|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n";
         let all = Self::by_school(g);
         let mut rank: Vec<_> = all.iter().collect();
@@ -232,9 +232,9 @@ impl Chronicle {
             let (raised, lost) = (0..g.lords.len()).filter(|&k| mine(k)).fold((0, 0), |x, k| (x.0 + g.lords[k].raised, x.1 + g.lords[k].lost));
             let _ = writeln!(t, "| {} | {a} | {} | {} | {:.1}% | {w} | {l} | {} | {} | {raised} | {lost} | {} | {} |", brains::title(a), self.began.get(a).unwrap_or(&0), top.iter().filter(|&&k| mine(k)).count(), v * 100.0, tries.len(), tries.iter().filter(|s| s.fell == Some(s.foe)).count(), self.orders.get(a).unwrap_or(&0), self.refused.get(a).map_or(0, |m| m.values().sum::<usize>()));
         }
-        t += "\n## 最后的实力排名\n\n| 名次 | 势力 | AI | 县 | 资源 | 直辖人数 | 下属人数 | 保安团人数 |\n|---:|---|---|---:|---:|---:|---:|---:|\n";
+        t += "\n## 最后的实力排名\n\n| 名次 | 势力 | AI | 县 | 资源 | 其中直辖 | 直辖人数 | 下属人数 | 保安团人数 |\n|---:|---|---|---:|---:|---:|---:|---:|---:|\n";
         for (n, &k) in top.iter().take(20).enumerate() {
-            let _ = writeln!(t, "| {} | {} | {} | {} | {:.1}% | {:.0} | {:.0} | {:.0} |", n + 1, g.lords[k].name, brains::title(g.ai[k]), g.sites.iter().filter(|s| s.owner.0 as usize == k).count(), share[k] * 100.0, force[k][0].1, force[k][1].1, force[k][2].1);
+            let _ = writeln!(t, "| {} | {} | {} | {} | {:.1}% | {:.1}% | {:.0} | {:.0} | {:.0} |", n + 1, g.lords[k].name, brains::title(g.ai[k]), g.sites.iter().filter(|s| s.owner.0 as usize == k).count(), share[k] * 100.0, g.direct()[k] * 100.0, force[k][0].1, force[k][1].1, force[k][2].1);
         }
         t += "\n## 前几名怎么走过来的（每 10 天的资源占比）\n\n| 势力 |";
         for (at, _) in &self.course {
@@ -293,7 +293,7 @@ fn told(g: &Grand, c: &Cmd) -> String {
         Cmd::Battery(i, _) => format!("在{}部署一个炮营", town(*i)),
         Cmd::Refill(v) => format!("{}自动补充", if *v { "打开" } else { "关掉" }),
         Cmd::Reassign(i, k) => format!("{}改由{}收税", town(*i), lord(*k)),
-        Cmd::Law(i, l) => format!("{}改成第 {l} 档上缴", town(*i)),
+        Cmd::Law(i, l) => format!("{}税率改成 {l}%", town(*i)),
         Cmd::Appoint(i, b, _) => format!("拨出{}和第 {b} 营，提拔军阀", town(*i)),
         Cmd::Woo(k, x) => format!("劝{}归顺，送 {x:.0} 工业", lord(*k)),
         Cmd::Answer(k, yes) => format!("{}{}的劝说", if *yes { "答应" } else { "回绝" }, lord(*k)),
@@ -340,6 +340,9 @@ fn unpack(b: &[u8]) -> io::Result<Vec<Shot>> {
         let mut j = Vec::new();
         (&mut z).take(u32::from_le_bytes(word) as u64).read_to_end(&mut j)?;
         let mut s: Shot = serde_json::from_slice(&j).map_err(|e| bad(&e.to_string()))?;
+        for t in s.towns.iter_mut().filter(|t| t.rate == 0) {
+            t.rate = [10, 30, 50, 1][t.law.min(3) as usize];
+        }
         z.read_exact(&mut word)?;
         let m = u32::from_le_bytes(word) as usize;
         let mut v = Vec::new();

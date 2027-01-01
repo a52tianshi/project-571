@@ -11,6 +11,9 @@ const PRESSED: f64 = 20.0;
 const REACH: i32 = 80;
 /// 占到全图这么多，就自己当家，谁也不跟。
 const PROUD: f64 = 0.08;
+/// 势力占到全图这么多，就把下属的税率加到一半；过半了就全收，军权归首领。
+pub const TAKE_HALF: f64 = 0.25;
+const TAKE_ALL: f64 = 0.5;
 /// 首领开价时，至少比对方大这么多倍才开口。
 const BIGGER: f64 = 2.5;
 /// 手头至少给每个营留这么多工业当补给，多的才拿去送人。
@@ -86,6 +89,48 @@ impl View<'_> {
     /// 第 `i` 个县告急：有人插旗，或者来的人压过守军。
     fn alarm(&self, i: usize) -> bool {
         self.towns[i].flag.is_some() || self.foes_near(self.towns[i].at, 16) > self.towns[i].guard.max(3.0)
+    }
+
+    /// 削藩：势力大了，给直属下属加税。中间层也照办，税才到得了首领手里。
+    pub fn squeeze(&self) -> Vec<Cmd> {
+        let share = self.lords[self.head as usize].share;
+        let want = if share > TAKE_ALL { FULL } else if share >= TAKE_HALF { 50 } else { return Vec::new() };
+        (0..self.towns.len())
+            .filter(|&i| {
+                let t = &self.towns[i];
+                t.taxed && t.law_wait == 0 && t.law < want && self.lords[t.lord as usize].up == Some(self.me)
+            })
+            .map(|i| Cmd::Law(i, want))
+            .collect()
+    }
+
+    /// 养兵：税收上来了，下属没钱补给，就从自己金库里拨。
+    pub fn pay(&self) -> Vec<Cmd> {
+        let mut left = self.industry - LARDER * self.bats.len() as f64;
+        let mut out = Vec::new();
+        for (k, l) in self.lords.iter().enumerate().filter(|(_, l)| l.up == Some(self.me) && !l.out) {
+            // 他自己和他手下都要养，中间层再往下拨
+            let n = self.allies.iter().filter(|a| self.under(a.lord, k as u8)).count() as f64;
+            let need = n * LARDER - l.chest.unwrap_or(0.0);
+            if n > 0.0 && need > 0.5 * n * LARDER && left >= need {
+                left -= need;
+                out.push(Cmd::Give(k as u8, need));
+            }
+        }
+        out
+    }
+
+    /// `x` 是不是 `k` 本人或他手下的。
+    fn under(&self, x: u8, k: u8) -> bool {
+        let mut at = Some(x);
+        for _ in 0..MAX_LORDS {
+            match at {
+                Some(y) if y == k => return true,
+                Some(y) => at = self.lords[y as usize].up,
+                None => return false,
+            }
+        }
+        false
     }
 
     /// 给直属下属派差事：自家的县告急就叫近处的去守；自己正在打的县，叫近处的一起上；都没有就自便。

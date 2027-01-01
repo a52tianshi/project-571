@@ -368,9 +368,9 @@ fn taxes_climb_the_ladder_by_county_law() {
     let low = g.appoint(mid, k, b, None).unwrap();
     assert_eq!((g.head(low), g.holds(mid), g.subs(top)), (Faction(top), 1, 1));
     // 越级不行，自己也不行
-    assert!(g.set_law(top, k, 2).is_err() && g.set_law(low, k, 0).is_err() && g.set_law(top, j, 2).is_err());
-    g.set_law(mid, k, 2).unwrap();
-    assert!(g.set_law(mid, k, 0).unwrap_err().contains("10 天"));
+    assert!(g.set_law(top, k, 50).is_err() && g.set_law(low, k, 10).is_err() && g.set_law(top, j, 50).is_err() && g.set_law(mid, k, 0).is_err() && g.set_law(mid, k, 101).is_err());
+    g.set_law(mid, k, 50).unwrap();
+    assert!(g.set_law(mid, k, 10).unwrap_err().contains("10 天"));
     g.sites.iter_mut().for_each(|s| s.tax = 0.0);
     g.sites[k].tax = 1000.0;
     for x in [top, mid, low] {

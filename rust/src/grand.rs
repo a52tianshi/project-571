@@ -68,17 +68,19 @@ pub const MAX_CORPS: usize = 4;
 pub const CORPS_SIZE: usize = 4;
 /// 全局最多多少个军阀（引擎的编号上限）。
 pub const MAX_LORDS: usize = 128;
-/// 上缴法各档：收税的军阀把税的几成交给直属上级，上级再按同一档往上交。编号写进了复盘，新的只能加在后面。
-pub const LAWS: [(&str, f64); 4] = [("轻", 0.1), ("中", 0.3), ("重", 0.5), ("象征", 0.01)];
-/// 收编来的军阀默认用这一档。
-pub const TOKEN: u8 = 3;
+/// 税率 1～100：收税的军阀把税的百分之几交给直属上级，上级再按同样的税率往上交。开局的税率。
+pub const LAW: u8 = 30;
+/// 收编来的军阀默认只象征性上缴。
+pub const TOKEN: u8 = 1;
+/// 全部上缴：下属没钱养兵，军权归了首领，这样的县才算直辖。
+pub const FULL: u8 = 100;
 /// 一个县的法律改过以后，多少天内不能再改。
 pub const LAW_DAYS: i32 = 10;
 /// 收不走的税最多存多少天的。
 pub const HOLD_DAYS: f64 = 30.0;
 
-/// 控制全图这么多资源就赢（人力、工业各算份额再平均）。
-pub const WIN_SHARE: f64 = 0.75;
+/// 首领直辖的资源超过全图这么多就赢（人力、工业各算份额再平均）。只是名义上归顺的不算。
+pub const WIN_DIRECT: f64 = 0.5;
 
 /// 一座县城：人力、工业都出在这里。
 pub struct Site {
@@ -95,7 +97,7 @@ pub struct Site {
     pub owner: Faction,
     /// 税交给哪个军阀；易手时不变。他不在 `owner` 这边，税就存在县里。
     pub lord: u8,
-    /// 上缴法第几档（`LAWS`），哪一回合改的。
+    /// 税率（百分之几），哪一回合改的。
     pub law: u8,
     pub law_at: Option<i32>,
     /// 还没收走的税（工业）：平时攒到零点结一次。
@@ -303,7 +305,7 @@ impl Grand {
                 ind: INDUSTRY * gdp.get(c.4.as_str()).copied().unwrap_or(0.0) * c.3 / people[c.4.as_str()],
                 owner: Faction(i as u8),
                 lord: i as u8,
-                law: 1,
+                law: LAW,
                 law_at: None,
                 tax: 0.0,
                 pool: men_cap(c.3) / 2.0,
@@ -414,7 +416,7 @@ impl Grand {
         let mut out = vec![[0.0; 2]; self.lords.len()];
         for (i, s) in self.sites.iter().enumerate() {
             if let Some(k) = self.taxed(i) {
-                self.pass_up(k, s.ind, LAWS[s.law as usize].1, |k, keep, give| {
+                self.pass_up(k, s.ind, s.law as f64 / 100.0, |k, keep, give| {
                     out[k as usize][0] += keep;
                     out[k as usize][1] += give;
                 });
@@ -441,7 +443,7 @@ impl Grand {
                 s.tax = s.tax.min(s.ind * HOLD_DAYS);
                 continue;
             };
-            let (x, rate) = (std::mem::take(&mut self.sites[i].tax), LAWS[self.sites[i].law as usize].1);
+            let (x, rate) = (std::mem::take(&mut self.sites[i].tax), self.sites[i].law as f64 / 100.0);
             let mut flow = Vec::new();
             self.pass_up(k, x, rate, |k, keep, give| flow.push((k, keep, give)));
             for (k, keep, give) in flow {
@@ -493,24 +495,24 @@ impl Grand {
         (self.sites[i].law_at.map_or(0, |t| LAW_DAYS * DAY as i32 - (self.world.tick - t)).max(0) as f64 / DAY).ceil() as i32
     }
 
-    /// 改上缴档位。只有收税军阀的直属上级能改。
+    /// 改税率。只有收税军阀的直属上级能改。
     pub fn set_law(&mut self, me: u8, i: usize, law: u8) -> Result<(), String> {
         let s = self.sites.get(i).ok_or("没有这个地方")?;
-        if law as usize >= LAWS.len() {
-            return Err("没有这一档".into());
+        if !(1..=FULL).contains(&law) {
+            return Err("税率只能是 1%～100%".into());
         }
         let Some(k) = self.taxed(i) else { return Err("收税的军阀不在你这边，先改派收税人".into()) };
         if self.lords[k as usize].up != Some(me) {
             return Err("只有收税军阀的直属上级能改".into());
         }
         if s.law == law {
-            return Err("本来就是这一档".into());
+            return Err("本来就是这个税率".into());
         }
         let wait = self.law_wait(i);
         if wait > 0 {
             return Err(format!("刚改过，还要等 {wait} 天"));
         }
-        let (what, at) = (format!("把{}改成{}税，{}上缴 {:.0}%", s.name, LAWS[law as usize].0, self.lords[k as usize].name, LAWS[law as usize].1 * 100.0), s.at);
+        let (what, at) = (format!("把{}的税率从 {}% 改成 {law}%，由{}上缴", s.name, s.law, self.lords[k as usize].name), s.at);
         (self.sites[i].law, self.sites[i].law_at) = (law, Some(self.world.tick));
         self.told(me, what, at);
         Ok(())
@@ -664,6 +666,20 @@ impl Grand {
     pub fn shares(&self) -> Vec<f64> {
         let mut out = vec![0.0; self.lords.len()];
         for s in &self.sites {
+            out[s.owner.0 as usize] += (s.men / self.total[0] + s.ind / self.total[1]) / 2.0;
+        }
+        out
+    }
+
+    /// 第 `i` 个县是不是首领直辖：他自己收税，或者下属全部上缴。没人收税的不算。
+    pub fn is_direct(&self, i: usize) -> bool {
+        self.taxed(i).is_some_and(|k| Faction(k) == self.sites[i].owner || self.sites[i].law == FULL)
+    }
+
+    /// 各势力的首领直辖全图多少资源（0～1）。
+    pub fn direct(&self) -> Vec<f64> {
+        let mut out = vec![0.0; self.lords.len()];
+        for s in (0..self.sites.len()).filter(|&i| self.is_direct(i)).map(|i| &self.sites[i]) {
             out[s.owner.0 as usize] += (s.men / self.total[0] + s.ind / self.total[1]) / 2.0;
         }
         out
@@ -984,9 +1000,9 @@ impl Grand {
         if (self.world.tick + MIDNIGHT) % DAY as i32 == 0 {
             self.settle();
         }
-        if let Some((k, v)) = self.shares().into_iter().enumerate().find(|x| x.1 >= WIN_SHARE) {
+        if let Some((k, v)) = self.direct().into_iter().enumerate().find(|x| x.1 > WIN_DIRECT) {
             self.world.winner = Some(Faction(k as u8));
-            self.world.win_reason = format!("{}控制了全图 {:.0}% 的资源，赢得战争！", self.lords[k].name, v * 100.0);
+            self.world.win_reason = format!("{}直辖全图 {:.0}% 的资源，统一了军权，赢得战争！", self.lords[k].name, v * 100.0);
         }
         let old = self.news.len().saturating_sub(200);
         self.news.drain(..old);
@@ -1281,6 +1297,8 @@ impl Staff {
         let mut cmds = if woo { v.court() } else { Vec::new() };
         if boss {
             cmds.extend(v.instruct());
+            cmds.extend(v.squeeze());
+            cmds.extend(v.pay());
         }
         let work = job.map(|j| v.comply(j, &self.duty));
         drop(v);
@@ -1433,7 +1451,7 @@ impl Staff {
                 Ok(if v { "嫡系回到后方会自动补充" } else { "嫡系不再补充，省下人力和工业造新营" }.into())
             }
             Cmd::Reassign(i, to) => g.reassign(k, i, to).map(|_| format!("{}的税改由{}收", g.sites[i].name, g.lords[to as usize].name)),
-            Cmd::Law(i, law) => g.set_law(k, i, law).map(|_| format!("{}的法律改好了", g.sites[i].name)),
+            Cmd::Law(i, law) => g.set_law(k, i, law).map(|_| format!("{}的税率改成 {law}%", g.sites[i].name)),
             Cmd::Appoint(i, b, who) => g.appoint(k, i, b, who).map(|n| format!("{}成了你的直属军阀，掌管{}", g.lords[n as usize].name, g.sites[i].name)),
             Cmd::Woo(to, gift) => g.woo(k, to, gift).map(|_| format!("派人去劝{}了，两天内会有答复", g.lords[to as usize].name)),
             Cmd::Answer(from, yes) => g.answer(k, from, yes, "").map(|_| if yes { format!("归顺了{}", g.lords[from as usize].name) } else { "回绝了".into() }),

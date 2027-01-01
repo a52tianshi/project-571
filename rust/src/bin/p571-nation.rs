@@ -5,7 +5,7 @@ use eframe::egui::{self, epaint::Mesh, Align2, Color32, FontId, Pos2, Rect, Sens
 use project571_rs::campaign::{CITY, OUTSIDE, WATER};
 use project571_rs::engine::*;
 use project571_rs::court::{Job, Task};
-use project571_rs::grand::{men_cap, price, BATTALION, BATTERY, INDUSTRY, TOKEN, CENTER, CORPS_SIZE, COST_IND, COST_MEN, DAY, FLAG_HOURS, HOLD_DAYS, LAWS, LAW_DAYS, LEVY, MAX_CORPS, MAX_LORDS, MAX_SITES, MAX_SUBS, MILITIA, MILITIA_SIZE, SUPPLY_RANGE, WIN_SHARE};
+use project571_rs::grand::{men_cap, price, BATTALION, BATTERY, INDUSTRY, TOKEN, CENTER, CORPS_SIZE, COST_IND, COST_MEN, DAY, FLAG_HOURS, HOLD_DAYS, FULL, LAW_DAYS, LEVY, MAX_CORPS, MAX_LORDS, MAX_SITES, MAX_SUBS, MILITIA, MILITIA_SIZE, SUPPLY_RANGE, WIN_DIRECT};
 use project571_rs::room::{self, Cmd, Dot, Mail, Shot, Tally};
 use project571_rs::nation::Nation;
 use project571_rs::terrain::Terrain;
@@ -241,10 +241,16 @@ impl App {
     fn territory(&mut self, ui: &egui::Ui, rect: Rect, s: &Shot) {
         let (dye, side) = (self.dye, self.side());
         // 按流派上色时，颜色号换成流派号（从 200 起，不和军阀撞）
-        let own: Vec<u8> = s.towns.iter().map(|t| if dye { 200 + self.school_no(s, t.owner) } else { t.owner }).collect();
+        let mut own: Vec<u8> = s.towns.iter().map(|t| if dye { 200 + self.school_no(s, t.owner) } else { t.owner }).collect();
+        // 深浅：直辖最深，税率越低越浅，没人收税的最浅。分十级，免得老重画
+        let n = own.len();
+        own.extend(s.towns.iter().map(|t| if !t.taxed { 0 } else if t.lord == t.owner || t.rate == FULL { 10 } else { 1 + t.rate / 15 }));
         let (w, h) = land_size(&self.map.terrain);
         if self.land.as_ref().is_none_or(|l| l.0 != own) {
-            let px = self.near.iter().map(|&k| own.get(k as usize).map_or(Color32::TRANSPARENT, |&k| if k >= 200 { school_color(k - 200).gamma_multiply(0.5) } else { power_color(k).gamma_multiply(if side == Some(k) { 0.52 } else { 0.36 }) })).collect();
+            let px = self.near.iter().map(|&i| own[..n].get(i as usize).map_or(Color32::TRANSPARENT, |&k| {
+                let deep = own[n + i as usize] as f32 / 10.0;
+                if k >= 200 { school_color(k - 200).gamma_multiply(0.5) } else { power_color(k).gamma_multiply(0.2 + 0.32 * deep + if side == Some(k) { 0.08 } else { 0.0 }) }
+            })).collect();
             let tex = ui.ctx().load_texture("land", egui::ColorImage::new([w, h], px), egui::TextureOptions::NEAREST);
             self.land = Some((own, tex));
         }
@@ -620,24 +626,27 @@ impl App {
                 let mut x = bar.left();
                 for &k in &top {
                     let w = bar.width() * s.lords[k].share;
-                    ui.painter().rect_filled(Rect::from_min_size(Pos2::new(x, bar.top()), Vec2::new(w, 16.0)), 0.0, power_color(k as u8));
-                    if w > 100.0 {
-                        ui.painter().text(Pos2::new(x + w / 2.0, bar.center().y), Align2::CENTER_CENTER, format!("{} {:.0}%", self.name(k as u8), s.lords[k].share * 100.0), FontId::proportional(12.0), Color32::WHITE);
+                    // 深色是直辖，浅色是名义归顺
+                    let deep = bar.width() * s.lords[k].direct;
+                    ui.painter().rect_filled(Rect::from_min_size(Pos2::new(x, bar.top()), Vec2::new(w, 16.0)), 0.0, power_color(k as u8).lerp_to_gamma(Color32::from_gray(30), 0.6));
+                    ui.painter().rect_filled(Rect::from_min_size(Pos2::new(x, bar.top()), Vec2::new(deep, 16.0)), 0.0, power_color(k as u8));
+                    if w > 170.0 {
+                        ui.painter().text(Pos2::new(x + w / 2.0, bar.center().y), Align2::CENTER_CENTER, format!("{} 直辖 {:.0}% / {:.0}%", self.name(k as u8), s.lords[k].direct * 100.0, s.lords[k].share * 100.0), FontId::proportional(12.0), Color32::WHITE);
                     }
                     x += w;
                 }
-                ui.painter().vline(bar.left() + bar.width() * WIN_SHARE as f32, bar.y_range(), Stroke::new(2.0, Color32::WHITE));
+                ui.painter().vline(bar.left() + bar.width() * WIN_DIRECT as f32, bar.y_range(), Stroke::new(2.0, Color32::WHITE));
                 ui.horizontal(|ui| {
-                    ui.label(format!("还剩 {} 家，先控制 {:.0}% 资源的首领赢。", s.lords.iter().filter(|l| !l.out && l.up.is_none()).count(), WIN_SHARE * 100.0));
-                    for &k in top.iter().take(5) {
-                        ui.colored_label(power_color(k as u8), format!("{} {:.0}%（{} 县）", self.name(k as u8), s.lords[k].share * 100.0, s.lords[k].towns));
+                    ui.label(format!("还剩 {} 家，首领直辖（深色）超过 {:.0}% 就赢，名义归顺（浅色）不算。", s.lords.iter().filter(|l| !l.out && l.up.is_none()).count(), WIN_DIRECT * 100.0));
+                    for &k in top.iter().take(4) {
+                        ui.colored_label(power_color(k as u8), format!("{} 直辖 {:.0}% / {:.0}%", self.name(k as u8), s.lords[k].direct * 100.0, s.lords[k].share * 100.0));
                     }
                 });
                 if let Some(k) = self.me {
                     let (b, l) = (&s.books, &s.lords[k as usize]);
                     let Tally { bats, raised, lost, .. } = l.tally.unwrap_or_default();
                     let boss = l.up.map_or("首领".into(), |u| format!("上级是{}", self.name(u)));
-                    ui.colored_label(GOLD, format!("{}（你，{boss}）：势力 {:.1}% 资源 · 直接收税 {} / {MAX_SITES} 县 · 下属军阀 {} / {MAX_SUBS} · 嫡系 {bats} / {} 营 {} 连（征过 {raised} 营，损失 {lost} 连）", l.name, s.lords[l.head as usize].share * 100.0, l.holds, s.lords.iter().filter(|x| x.up == Some(k)).count(), MAX_CORPS * CORPS_SIZE, b.units));
+                    ui.colored_label(GOLD, format!("{}（你，{boss}）：直辖 {:.1}% / 势力 {:.1}% · 直接收税 {} / {MAX_SITES} 县 · 下属军阀 {} / {MAX_SUBS} · 嫡系 {bats} / {} 营 {} 连（征过 {raised} 营，损失 {lost} 连）", l.name, s.lords[l.head as usize].direct * 100.0, s.lords[l.head as usize].share * 100.0, l.holds, s.lords.iter().filter(|x| x.up == Some(k)).count(), MAX_CORPS * CORPS_SIZE, b.units));
                     if let Some(t) = &l.tally {
                         ui.colored_label(GOLD, Self::force(t));
                     }
@@ -780,7 +789,7 @@ impl App {
         let head = s.lords[me as usize].head;
         if t.owner != head && s.lords[me as usize].up.is_none() {
             ui.horizontal(|ui| {
-                ui.label(format!("劝{}归顺（上缴 {:.0}%）", s.lords[t.owner as usize].name, LAWS[TOKEN as usize].1 * 100.0));
+                ui.label(format!("劝{}归顺（上缴 {TOKEN}%）", s.lords[t.owner as usize].name));
                 if b.offers.iter().any(|o| o.from == me && o.to == t.owner) {
                     ui.weak("已经派人去了，等他答复");
                 } else if let Some((_, d)) = b.snubs.iter().find(|x| x.0 == t.owner) {
@@ -849,7 +858,7 @@ impl App {
         let Some(me) = self.me else { return };
         for o in s.books.offers.iter().filter(|o| o.to == me) {
             ui.horizontal(|ui| {
-                ui.colored_label(GOLD, format!("{}劝你归顺：送 {:.0} 工业，只上缴 {:.0}%。当了下属就不算赢", s.lords[o.from as usize].name, o.gift, LAWS[TOKEN as usize].1 * 100.0));
+                ui.colored_label(GOLD, format!("{}劝你归顺：送 {:.0} 工业，只上缴 {TOKEN}%。当了下属就不算赢", s.lords[o.from as usize].name, o.gift));
                 if ui.button("答应").clicked() {
                     self.send(Cmd::Answer(o.from, true));
                 }
@@ -874,9 +883,9 @@ impl App {
     fn taxes(&self, ui: &mut egui::Ui, s: &Shot, i: usize) {
         let t = &s.towns[i];
         let who = &s.lords[t.lord as usize];
-        let (name, rate) = LAWS[t.law as usize];
         if t.taxed {
-            ui.label(format!("收税人：{}{}。{name}税，上缴 {:.0}%", who.name, if self.me == Some(t.lord) { "（你）" } else { "" }, if who.up.is_some() { rate * 100.0 } else { 0.0 }));
+            let you = if self.me == Some(t.lord) { "（你）" } else { "" };
+            ui.label(if who.up.is_none() { format!("收税人：{}{you}。首领直辖", who.name) } else { format!("收税人：{}{you}。税率 {}%：{}", who.name, t.rate, if t.rate == FULL { "全部上缴，算首领直辖" } else { "只是名义归顺，不算直辖" }) });
         } else {
             let held = if t.held >= 0.0 { format!("，已经存了 {:.0}（最多 {HOLD_DAYS:.0} 天的）", t.held) } else { String::new() };
             ui.colored_label(Color32::from_rgb(255, 150, 90), format!("税籍还是{}的{}，税没人收，存在县里{held}", who.name, if who.out { "（已下野）" } else { "" }));
@@ -900,13 +909,18 @@ impl App {
         }
         if t.taxed && who.up == Some(me) {
             ui.horizontal(|ui| {
-                ui.label("上缴法");
-                for k in [TOKEN as usize, 0, 1, 2] {
-                    let (name, rate) = LAWS[k];
-                    if ui.add_enabled(t.law_wait == 0, egui::Button::selectable(t.law as usize == k, format!("{name} {:.0}%", rate * 100.0))).clicked() {
-                        self.send(Cmd::Law(i, k as u8));
+                // 拖到想要的税率再点“改”
+                let id = egui::Id::new(("rate", i));
+                let mut r = ui.data(|d| d.get_temp::<u8>(id)).unwrap_or(t.rate);
+                ui.label("税率");
+                ui.add_enabled_ui(t.law_wait == 0, |ui| {
+                    ui.spacing_mut().slider_width = 220.0;
+                    ui.add(egui::Slider::new(&mut r, 1..=FULL).suffix("%"));
+                    ui.data_mut(|d| d.insert_temp(id, r));
+                    if ui.add_enabled(r != t.rate, egui::Button::new("改")).clicked() {
+                        self.send(Cmd::Law(i, r));
                     }
-                }
+                });
                 if t.law_wait > 0 {
                     ui.weak(format!("{} 天后才能再改（改一次管 {LAW_DAYS} 天）", t.law_wait));
                 }
@@ -954,7 +968,7 @@ impl App {
         let (mut open, mut go) = (self.tree, None);
         egui::Window::new("军阀").open(&mut open).default_pos(Pos2::new(12.0, 480.0)).default_size(Vec2::new(580.0, 380.0)).show(ctx, |ui| {
             let n = s.lords.iter().filter(|l| l.head == head && !l.out).count();
-            ui.strong(format!("{}一家：{n} 个军阀，控制 {} 县，占 {:.0}% 资源", self.name(head), s.lords[head as usize].towns, s.lords[head as usize].share * 100.0));
+            ui.strong(format!("{}一家：{n} 个军阀，控制 {} 县，占 {:.0}% 资源，其中直辖 {:.0}%", self.name(head), s.lords[head as usize].towns, s.lords[head as usize].share * 100.0, s.lords[head as usize].direct * 100.0));
             ui.weak(format!("每人最多直接收 {MAX_SITES} 个县的税、带 {MAX_SUBS} 个下属军阀、{} 个嫡系营。点县名跳过去。", MAX_CORPS * CORPS_SIZE));
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 let mut todo = vec![(head, 0)];
@@ -968,7 +982,7 @@ impl App {
                         }
                         ui.colored_label(power_color(head), t);
                         for (i, x) in s.towns.iter().enumerate().filter(|(_, x)| x.taxed && x.lord == k) {
-                            let t = if l.up.is_some() { format!("{}·{}", self.map.power_name(i), LAWS[x.law as usize].0) } else { self.map.power_name(i) };
+                            let t = if l.up.is_some() { format!("{} {}%", self.map.power_name(i), x.rate) } else { self.map.power_name(i) };
                             if ui.small_button(t).clicked() {
                                 go = Some(i);
                             }
@@ -1060,7 +1074,7 @@ impl App {
                 By::Power => {
                     let mut v: Vec<usize> = (0..s.lords.len()).filter(|&k| head(k)).collect();
                     v.sort_by(|&a, &b| s.lords[b].share.total_cmp(&s.lords[a].share).then(a.cmp(&b)));
-                    table(ui, "powers", &["名次", "势力", "AI", "县", "资源 %", "比昨天", "比十天前", "营", "总兵力", "日收入"], &mut |ui| {
+                    table(ui, "powers", &["名次", "势力", "AI", "县", "直辖 %", "资源 %", "比昨天", "比十天前", "营", "总兵力", "日收入"], &mut |ui| {
                         for (n, &k) in v.iter().take(self.most).enumerate() {
                             let l = &s.lords[k];
                             ui.label(format!("{}", n + 1));
@@ -1069,6 +1083,7 @@ impl App {
                             }
                             ui.label(if l.player.is_some() { "玩家" } else { &l.ai });
                             ui.label(l.towns.to_string());
+                            ui.strong(format!("{:.1}", l.direct * 100.0));
                             ui.label(format!("{:.1}", l.share * 100.0));
                             for d in [1, 10] {
                                 ui.label(change(l.share, old(d).map(|p| p.get(k).copied().unwrap_or(0.0))));

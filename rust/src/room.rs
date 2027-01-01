@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 pub const PORT: u16 = 5712;
 /// 对不上就不让进：两边程序版本不同，画面会解不开。
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 9;
 /// 每张照片带最近多少条战报；窗口自己把它们攒成全程记录。
 const NEWS: usize = 60;
 const MAX_ROOMS: usize = 8;
@@ -60,7 +60,10 @@ pub struct Town {
     pub lord: u8,
     pub taxed: bool,
     pub recruiter: u8,
-    /// 上缴法第几档，还要几天才能改。
+    /// 税率（百分之几），还要几天才能改。`law` 是老复盘里的档位，读进来就换算掉。
+    #[serde(default)]
+    pub rate: u8,
+    #[serde(default, skip_serializing)]
     pub law: u8,
     pub law_wait: u8,
     /// 存在县里的税；控制方和税籍那一方看得见，别人是 -1。
@@ -102,6 +105,9 @@ pub struct LordView {
     /// 首领才有：控制几个县、占全图多少资源。
     pub towns: u16,
     pub share: f32,
+    /// 首领才有：直辖全图多少资源；超过一半就赢。
+    #[serde(default)]
+    pub direct: f32,
     /// 直接收几个县的税。
     pub holds: u8,
     /// 兵和开销；别的势力的看不见，是 None。
@@ -180,7 +186,7 @@ pub enum Cmd {
     Refill(bool),
     /// 第几个县的税改派给哪个军阀。
     Reassign(usize, u8),
-    /// 第几个县改成第几档上缴法。
+    /// 第几个县的税率改成百分之几。
     Law(usize, u8),
     /// 拨出一个县和一个营，提拔新军阀（None）或者起用在野的。
     Appoint(usize, u16, Option<u8>),
@@ -258,7 +264,8 @@ pub(crate) fn photograph(g: &mut Grand, lord: Option<u8>, staff: Option<&Staff>,
             lord: x.lord,
             taxed,
             recruiter: g.recruiter(i),
-            law: x.law,
+            rate: x.law,
+            law: 0,
             law_wait: g.law_wait(i) as u8,
             held: if known { x.tax as f32 } else { -1.0 },
             pool: if mine(x.owner) { x.pool as f32 } else { -1.0 },
@@ -266,7 +273,7 @@ pub(crate) fn photograph(g: &mut Grand, lord: Option<u8>, staff: Option<&Staff>,
             contested: x.contested,
         }
     }).collect();
-    let (share, force, income) = (g.shares(), g.forces(), g.daily());
+    let (share, direct, force, income) = (g.shares(), g.direct(), g.forces(), g.daily());
     s.lords = g.lords.iter().enumerate().map(|(k, l)| {
         let (id, head) = (k as u8, g.head(k as u8));
         LordView {
@@ -276,6 +283,7 @@ pub(crate) fn photograph(g: &mut Grand, lord: Option<u8>, staff: Option<&Staff>,
             out: l.out,
             towns: g.sites.iter().filter(|x| x.owner.0 == id).count() as u16,
             share: share[k] as f32,
+            direct: direct[k] as f32,
             holds: g.holds(id) as u8,
             tally: mine(head).then(|| Tally { bats: g.battalions(id) as u16, raised: l.raised, lost: l.lost, spent: l.spent.map(|v| v as f32), refilled: l.refilled.map(|v| v as f32), fed: l.fed as f32, chest: l.industry as f32, income: income[k][0] as f32, force: force[k].map(|x| (x.0, x.1 as f32)) }),
             beaten: l.beaten,
