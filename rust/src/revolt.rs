@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashSet};
 /// 换过旗以后，多少天内不能再换。
 pub const LOYAL_DAYS: i32 = 10;
 /// 税率每 `LAW_DAYS` 天最多加几个点；减税不限，也不用等。
-pub const LAW_STEP: u8 = 1;
+pub const LAW_STEP: u8 = 2;
 /// 请求减税，几天没有回音就算被拒。
 pub const PLEA_DAYS: i32 = 3;
 /// 立誓以后几天没等到同伙就作罢。

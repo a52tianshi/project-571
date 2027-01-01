@@ -585,7 +585,7 @@ impl Gemini {
     }
 
     fn maybe_deploy(&self, v: &View, snap: &Snapshot, out: &mut Vec<Cmd>) {
-        if v.bats.len() >= MAX_CORPS * CORPS_SIZE {
+        if v.bats.len() >= v.quota {
             return;
         }
         let keep = COST_IND + self.larder_needed(v, snap);

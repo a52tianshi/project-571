@@ -280,7 +280,7 @@ impl Grand {
         if self.bats.get(&b).is_none_or(|x| x.lord != me) {
             return Err("只能拨自己的营".into());
         }
-        if self.battalions(k) >= MAX_CORPS * CORPS_SIZE {
+        if self.at_quota(k) {
             return Err(format!("{}的营已经满了", self.lords[k as usize].name));
         }
         let room = (0..self.lords[k as usize].corps.len() as u16).find(|&c| self.corps_load(k, c) < CORPS_SIZE);

@@ -8,7 +8,7 @@ use eframe::egui::{self, epaint::Mesh, Align2, Color32, FontId, Pos2, Rect, Sens
 use project571_rs::campaign::{CITY, OUTSIDE, WATER};
 use project571_rs::engine::*;
 use project571_rs::court::{Job, Task};
-use project571_rs::grand::{men_cap, price, BATTALION, BATTERY, INDUSTRY, LAW, PRIZE_DAYS, TOKEN, CENTER, CORPS_SIZE, COST_IND, COST_MEN, DAY, FLAG_HOURS, HOLD_DAYS, FULL, LAW_DAYS, LEVY, MAX_CORPS, MAX_LORDS, MAX_SITES, MAX_SUBS, MILITIA, MILITIA_SIZE, SUPPLY_RANGE, WIN_DIRECT};
+use project571_rs::grand::{men_cap, price, BATTALION, BATTERY, INDUSTRY, LAW, PRIZE_DAYS, TOKEN, CENTER, CORPS_SIZE, COST_IND, COST_MEN, DAY, FLAG_HOURS, HOLD_DAYS, FULL, LAW_DAYS, LEVY, BASE_BATS, MOST_BATS, MAX_LORDS, MAX_SITES, MAX_SUBS, MILITIA, MILITIA_SIZE, SUPPLY_RANGE, WIN_DIRECT};
 use project571_rs::revolt::LAW_STEP;
 use project571_rs::room::{self, Cmd, Dot, LordView, Mail, Shot, Tally};
 use project571_rs::nation::{war_name, Nation, WAR_MAPS};
@@ -836,7 +836,7 @@ impl App {
                     let (b, l) = (&s.books, &s.lords[k as usize]);
                     let Tally { bats, raised, lost, .. } = l.tally.unwrap_or_default();
                     let boss = l.up.map_or("首领".into(), |u| format!("上级是{}", self.name(u)));
-                    ui.colored_label(GOLD, format!("{}（你，{boss}）：直辖 {:.1}% / 势力 {:.1}% · 直接收税 {} / {MAX_SITES} 县 · 下属军阀 {} / {MAX_SUBS} · 嫡系 {bats} / {} 营 {} 连（征过 {raised} 营，损失 {lost} 连）", l.name, s.lords[l.head as usize].direct * 100.0, s.lords[l.head as usize].share * 100.0, l.holds, s.lords.iter().filter(|x| x.up == Some(k)).count(), MAX_CORPS * CORPS_SIZE, b.units));
+                    ui.colored_label(GOLD, format!("{}（你，{boss}）：直辖 {:.1}% / 势力 {:.1}% · 直接收税 {} / {MAX_SITES} 县 · 下属军阀 {} / {MAX_SUBS} · 嫡系 {bats} / {} 营 {} 连（征过 {raised} 营，损失 {lost} 连）", l.name, s.lords[l.head as usize].direct * 100.0, s.lords[l.head as usize].share * 100.0, l.holds, s.lords.iter().filter(|x| x.up == Some(k)).count(), b.quota, b.units));
                     if let Some(t) = &l.tally {
                         ui.colored_label(GOLD, Self::force(t));
                     }
@@ -948,7 +948,7 @@ impl App {
                                 for (c, name) in s.books.corps.iter().enumerate() {
                                     ui.selectable_value(&mut self.corps, Some(c as u16), name);
                                 }
-                                if s.books.corps.len() < MAX_CORPS {
+                                if s.books.corps.len() < s.books.quota.div_ceil(CORPS_SIZE) {
                                     ui.selectable_value(&mut self.corps, None, "新建一个团");
                                 }
                             });
@@ -1216,7 +1216,7 @@ impl App {
         egui::Window::new("军阀").open(&mut open).default_pos(Pos2::new(12.0, 480.0)).default_size(Vec2::new(580.0, 380.0)).show(ctx, |ui| {
             let n = s.lords.iter().filter(|l| l.head == head && !l.out).count();
             ui.strong(format!("{}一家：{n} 个军阀，控制 {} 县，占 {:.0}% 资源，其中直辖 {:.0}%", self.name(head), s.lords[head as usize].towns, s.lords[head as usize].share * 100.0, s.lords[head as usize].direct * 100.0));
-            ui.weak(format!("每人最多直接收 {MAX_SITES} 个县的税、带 {MAX_SUBS} 个下属军阀、{} 个嫡系营。点县名跳过去。", MAX_CORPS * CORPS_SIZE));
+            ui.weak(format!("每人最多直接收 {MAX_SITES} 个县的税、带 {MAX_SUBS} 个下属军阀、{BASE_BATS} 个嫡系营；首领每有一个下属 100% 上缴的县多一个营，最多 {MOST_BATS} 个。点县名跳过去。"));
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 let mut todo = vec![(head, 0)];
                 while let Some((k, deep)) = todo.pop() {

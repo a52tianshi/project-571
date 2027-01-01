@@ -62,11 +62,13 @@ pub const REVEAL: usize = 5;
 /// 插旗要多少小时：控制区里只有自己的战斗部队，连续占住才易手。
 pub const FLAG_HOURS: i32 = 6;
 pub const FLAG_TICKS: i32 = FLAG_HOURS * 3600 / SECONDS_PER_TICK;
-/// 一个军阀最多直接管几个交税的县、几个下属军阀、几个团，一个团最多几个营。
+/// 一个军阀最多直接管几个交税的县、几个下属军阀；一个团最多几个营。
 pub const MAX_SITES: usize = 4;
 pub const MAX_SUBS: usize = 4;
-pub const MAX_CORPS: usize = 4;
 pub const CORPS_SIZE: usize = 4;
+/// 一个军阀起码能有几个嫡系营；首领每有一个下属 100% 上缴的县多一个，最多几个。见 [`Grand::quota`]。
+pub const BASE_BATS: usize = 16;
+pub const MOST_BATS: usize = 128;
 /// 全局最多多少个军阀（引擎的编号上限）。
 pub const MAX_LORDS: usize = Faction::MOST;
 /// 下属打下来的县，几天里归他自己处置。
@@ -855,12 +857,26 @@ impl Grand {
         out
     }
 
+    /// `k` 最多能有几个嫡系营。县税全归首领，所以 100% 上缴的县只算给首领。
+    /// 后来县丢了、减税了，多出来的营留着，只是不能再征。
+    pub fn quota(&self, k: u16) -> usize {
+        let paid = |i: &usize| { let s = &self.sites[*i]; s.owner.0 == k && s.law == FULL && self.taxed(*i).is_some_and(|x| x != k) };
+        (BASE_BATS + (0..self.sites.len()).filter(paid).count()).min(MOST_BATS)
+    }
+
+    /// `k` 的嫡系营满了没有。
+    pub fn at_quota(&self, k: u16) -> bool {
+        let n = self.battalions(k);
+        n >= BASE_BATS && n >= self.quota(k)
+    }
+
     /// `k` 新建一个团，返回编号。
     pub fn new_corps(&mut self, k: u16) -> Result<u16, String> {
-        let v = &mut self.lords[k as usize].corps;
-        if v.len() >= MAX_CORPS {
-            return Err(format!("最多 {MAX_CORPS} 个团"));
+        let n = self.lords[k as usize].corps.len();
+        if n >= BASE_BATS / CORPS_SIZE && n >= self.quota(k).div_ceil(CORPS_SIZE) {
+            return Err(format!("最多 {n} 个团"));
         }
+        let v = &mut self.lords[k as usize].corps;
         v.push(format!("第{}团", v.len() + 1));
         Ok((v.len() - 1) as u16)
     }
@@ -1121,8 +1137,8 @@ impl Grand {
         if c.is_some_and(|c| c as usize >= l.corps.len()) {
             return Err("没有这个团".into());
         }
-        if self.battalions(k) >= MAX_CORPS * CORPS_SIZE {
-            return Err(format!("嫡系最多 {} 个营，想要更多兵只能靠下属", MAX_CORPS * CORPS_SIZE));
+        if self.at_quota(k) {
+            return Err(format!("嫡系最多 {} 个营，想要更多兵，得靠下属，或者让更多下属的县 100% 上缴", self.quota(k)));
         }
         if c.is_some_and(|c| self.corps_load(k, c) >= CORPS_SIZE) {
             return Err(format!("这个团满了，一个团最多 {CORPS_SIZE} 个营"));
@@ -1813,7 +1829,7 @@ impl Staff {
     fn build(&mut self, g: &mut Grand) {
         let (me, f) = (self.me, g.head(self.me));
         let keep = COST_IND + LARDER * g.battalions(me) as f64;
-        if g.lords[me as usize].industry < keep || g.battalions(me) >= MAX_CORPS * CORPS_SIZE {
+        if g.lords[me as usize].industry < keep || g.at_quota(me) {
             return;
         }
         let foe: Vec<Axial> = g.sites.iter().filter(|s| s.owner != f).map(|s| s.at).collect();
@@ -1838,7 +1854,7 @@ impl Staff {
         let army = g.army();
         let (n, guns) = (g.battalions(me), army.of[me as usize].iter().filter(|b| g.bats[b].guns > 1).count());
         let [men, ind] = price(BATTERY);
-        if (guns + 1) * 3 > n + 1 || n >= MAX_CORPS * CORPS_SIZE || g.lords[me as usize].industry < ind + LARDER * (n + 1) as f64 {
+        if (guns + 1) * 3 > n + 1 || g.at_quota(me) || g.lords[me as usize].industry < ind + LARDER * (n + 1) as f64 {
             return;
         }
         // 离前线最近、人力够的县

@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 pub const PORT: u16 = 5712;
 /// 对不上就不让进：两边程序版本不同，画面会解不开。
-pub const VERSION: u32 = 14;
+pub const VERSION: u32 = 15;
 /// 每张照片带最近多少条战报；窗口自己把它们攒成全程记录。
 const NEWS: usize = 60;
 const MAX_ROOMS: usize = 8;
@@ -156,6 +156,9 @@ pub struct Books {
     pub can_reassign: bool,
     /// 嫡系自动补充开着没有。
     pub refill: bool,
+    /// 最多能有几个嫡系营。
+    #[serde(default)]
+    pub quota: usize,
     /// 各团的名字；每个营归哪个团；各营的目标。
     pub corps: Vec<String>,
     pub corps_of: HashMap<u16, u16>,
@@ -368,6 +371,7 @@ pub(crate) fn photograph(g: &mut Grand, lord: Option<u16>, staff: Option<&Staff>
             fed: l.fed_day,
             can_reassign: l.up.is_none() && g.can_reassign(k),
             refill: !l.no_refill,
+            quota: g.quota(k),
             corps: l.corps.clone(),
             corps_of: g.bats.iter().filter(|(_, b)| b.lord == k).map(|(&n, b)| (n, b.corps)).collect(),
             goals,

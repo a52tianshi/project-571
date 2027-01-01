@@ -192,8 +192,10 @@ pub struct View<'a> {
     pub industry: f64,
     pub income: [f64; 2],
     pub fed: f64,
-    /// 各团几个营（一个团最多 4 个营，最多 4 个团）。
+    /// 各团几个营（一个团最多 4 个营）。
     pub corps: Vec<usize>,
+    /// 我最多能有几个嫡系营：16 个起，首领每有一个下属 100% 上缴的县多一个，最多 128 个。
+    pub quota: usize,
     pub refill: bool,
     /// 首领今天还能不能改派收税人（一天一次）。
     pub can_reassign: bool,
@@ -277,7 +279,7 @@ impl View<'_> {
     pub fn can_deploy(&self, i: usize) -> Option<Option<u16>> {
         let t = &self.towns[i];
         let men: f64 = self.towns.iter().filter(|x| x.owner == self.head && x.recruiter == self.me && hex_distance(x.at, t.at) <= LEVY).map(|x| x.pool).sum();
-        if !self.ours(i) || t.recruiter != self.me || self.industry < COST_IND || men < COST_MEN || self.bats.len() + self.away >= MAX_CORPS * CORPS_SIZE || self.foes_near(t.at, DEPLOY_CLEAR) > 0.0 {
+        if !self.ours(i) || t.recruiter != self.me || self.industry < COST_IND || men < COST_MEN || self.bats.len() + self.away >= self.quota || self.foes_near(t.at, DEPLOY_CLEAR) > 0.0 {
             return None;
         }
         // 先补进在附近的团
@@ -376,6 +378,7 @@ pub(crate) fn look<'a>(g: &Grand, me: u16, goals: &HashMap<u16, Axial>, duty: &H
     g.sites.iter().enumerate().for_each(|(i, s)| seats[s.owner.0 as usize].push(i));
     let (share, direct, tick) = (g.shares(), g.direct(), g.world.tick);
     let mut v = View {
+        quota: if g.battalions(me) < BASE_BATS { BASE_BATS } else { g.quota(me) },
         tick,
         day: tick as f64 / DAY,
         night: is_night(tick),

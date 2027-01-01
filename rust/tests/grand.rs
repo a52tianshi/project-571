@@ -372,10 +372,10 @@ fn taxes_climb_the_ladder_by_county_law() {
     // 派人时刚定过税率，10 天后才能加
     assert!(g.set_law(mid, k, 31).unwrap_err().contains("10 天"));
     g.sites[k].law_at = None;
-    // 10 天只能加 1 个点；减税随时可以
-    assert!(g.set_law(mid, k, 32).unwrap_err().contains("1 个点"));
-    g.set_law(mid, k, 31).unwrap();
-    assert!(g.set_law(mid, k, 32).unwrap_err().contains("10 天"));
+    // 10 天只能加 2 个点；减税随时可以
+    assert!(g.set_law(mid, k, 33).unwrap_err().contains("2 个点"));
+    g.set_law(mid, k, 32).unwrap();
+    assert!(g.set_law(mid, k, 33).unwrap_err().contains("10 天"));
     g.set_law(mid, k, 20).unwrap();
     g.sites[k].law = 50;
     g.sites.iter_mut().for_each(|s| s.tax = 0.0);
@@ -411,7 +411,7 @@ fn every_level_has_a_cap() {
     }
     assert!(g.reassign(top, more[0], top, FULL).unwrap_err().contains("4 个县"));
     (g.lords[j].industry, g.sites[j].pool) = (1e9, 1e9);
-    for n in 0..MAX_CORPS * CORPS_SIZE {
+    for n in 0..BASE_BATS {
         let c = (n / CORPS_SIZE) as u16;
         assert_eq!(g.corps_load(top, c), n % CORPS_SIZE);
         let to = if n % CORPS_SIZE == 0 && c > 0 { None } else { Some(c) };
@@ -493,7 +493,7 @@ fn ai_lords_build_a_ladder_within_the_caps() {
     let me = Faction(j as u16);
     let live: Vec<u16> = (0..g.lords.len() as u16).filter(|&k| !g.lords[k as usize].out).collect();
     for &k in &live {
-        assert!(g.holds(k) <= MAX_SITES && g.subs(k) <= MAX_SUBS && g.battalions(k) <= MAX_CORPS * CORPS_SIZE);
+        assert!(g.holds(k) <= MAX_SITES && g.subs(k) <= MAX_SUBS && g.battalions(k) <= g.quota(k));
     }
     let (own, taxed) = ((0..80).filter(|&i| g.sites[i].owner == me).count(), (0..80).filter(|&i| g.sites[i].owner == me && g.taxed(i).is_some()).count());
     assert!(own >= 30 && taxed >= 14, "{own} 县收税 {taxed}");
@@ -681,4 +681,39 @@ fn ids_go_past_three_digits() {
         let f: Faction = serde_json::from_str(&serde_json::to_string(&Faction(k)).unwrap()).unwrap();
         assert_eq!(f, Faction(k));
     }
+}
+
+/// 首领每有一个下属 100% 上缴的县，嫡系上限多一个营；自己收的、没交满的、下属自己都不算
+#[test]
+fn paid_up_counties_raise_the_battalion_cap() {
+    let mut g = game();
+    let j = town(&g, "平阳县");
+    let top = j as u16;
+    g.world.units.clear();
+    let more: Vec<usize> = (0..80).filter(|&x| x != j).take(3).collect();
+    for &x in &more {
+        g.sites[x].owner = Faction(top);
+        g.lords[x].up = Some(top);
+        g.sites[x].law = FULL;
+    }
+    g.sites[j].law = FULL;
+    assert_eq!((g.quota(top), g.quota(more[0] as u16)), (BASE_BATS + 3, BASE_BATS));
+    (g.lords[j].industry, g.sites[j].pool) = (1e9, 1e9);
+    for n in 0..BASE_BATS + 3 {
+        let c = (0..g.lords[j].corps.len() as u16).find(|&c| g.corps_load(top, c) < CORPS_SIZE);
+        g.deploy(top, j, c).unwrap_or_else(|e| panic!("第 {n} 个营：{e}"));
+    }
+    assert_eq!(g.lords[j].corps.len(), 5);
+    assert!(g.deploy(top, j, Some(4)).unwrap_err().contains("19 个营"));
+    // 减了税：上限跟着降，已有的营留着
+    g.sites[more[0]].law = FULL - 1;
+    assert_eq!((g.quota(top), g.battalions(top)), (BASE_BATS + 2, BASE_BATS + 3));
+    g.sites[more[0]].law = FULL;
+    // 再多也只有 128 个
+    for x in 0..g.sites.len() {
+        g.sites[x].owner = Faction(top);
+        g.sites[x].law = FULL;
+        g.lords[x].up = (x != j).then_some(top);
+    }
+    assert_eq!(g.quota(top), (BASE_BATS + g.sites.len() - 1).min(MOST_BATS));
 }

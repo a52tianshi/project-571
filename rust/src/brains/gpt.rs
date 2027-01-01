@@ -93,7 +93,7 @@ impl Steward {
     }
 
     fn deploy(v: &View, local: &[Local], out: &mut Vec<Cmd>) {
-        if v.bats.len() >= MAX_CORPS * CORPS_SIZE {
+        if v.bats.len() >= v.quota {
             return;
         }
         let active = v
