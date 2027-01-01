@@ -29,7 +29,7 @@ fn subordinates_follow_the_heads_school() {
     enlist(&mut staff, &mut g);
     let a = 0;
     let b = (0..80).find(|&k| g.ai[k] != g.ai[a]).unwrap();
-    g.lords[b].up = Some(a as u8);
+    g.lords[b].up = Some(a as u16);
     enlist(&mut staff, &mut g);
     assert_eq!(g.ai[a], g.ai[b]);
 }

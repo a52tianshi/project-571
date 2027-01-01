@@ -22,3 +22,5 @@ frontend/node_modules/
 rust/data/*
 !rust/data/zhejiang.map
 !rust/data/zhejiang.relief
+!rust/data/three.map
+!rust/data/three.relief

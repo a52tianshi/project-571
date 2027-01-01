@@ -53,6 +53,8 @@ fn noise(p: vec2f) -> f32 {
 }
 fn fbm(p: vec2f) -> f32 { return noise(p) * 0.55 + noise(p * 2.13 + 7.1) * 0.28 + noise(p * 4.31 + 3.7) * 0.17; }
 
+// 第 k 个县：势力、军阀的编号
+fn ids(k: u32) -> vec2u { let v = textureLoad(dye, vec2i(i32(k), 1), 0); return v.xz + v.yw * 256u; }
 fn haze() -> vec3f { return mix(vec3f(0.035, 0.05, 0.085), vec3f(0.56, 0.63, 0.67), u.sun.w); }
 fn sky(ray: vec3f) -> vec3f {
   let h = clamp(ray.z, 0.0, 1.0);
@@ -72,7 +74,7 @@ fn around(q: vec2f, id: u32, me: vec2u, r: f32) -> vec3f {
     let a = f32(i) * 0.6283185 + 0.3;
     let k = who(q + vec2f(cos(a), sin(a)) * r);
     if (k != 0u && k != id) {
-      let o = textureLoad(dye, vec2i(i32(k), 1), 0).rg;
+      let o = ids(k);
       n += vec3f(f32(o.x != me.x), f32(any(o != me)), 1.0);
     }
   }
@@ -101,7 +103,7 @@ fn around(q: vec2f, id: u32, me: vec2u, r: f32) -> vec3f {
   // 势力颜色
   let id = who(q);
   let paint = textureLoad(dye, vec2i(i32(id), 0), 0);
-  let me = textureLoad(dye, vec2i(i32(id), 1), 0).rg;
+  let me = ids(id);
   let wet = smoothstep(0.35, 0.65, c.a);
   let tint = vec3f(paint.rgb) / 255.0;
   let deep = f32(paint.a) / 255.0;

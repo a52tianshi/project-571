@@ -31,7 +31,7 @@ const MAX_NEW_ROUTES: usize = 3;
 
 #[derive(Clone, Default)]
 struct TownIntel {
-    last_owner: u8,
+    last_owner: u16,
     /// 最近一次观测到易手的天数；< 0 表示未观测到易手。
     flipped_day: f64,
     /// 近期持续处于 contested 状态的小时数（估算守军暗损）。
@@ -65,7 +65,7 @@ pub struct Gemini {
     intel: Vec<TownIntel>,
     strikes: BTreeMap<usize, Strike>,
     /// 起用时被拒绝的在野军阀（曾被我方打垮不肯来）。
-    rejected_lords: BTreeSet<u8>,
+    rejected_lords: BTreeSet<u16>,
 }
 
 /// 单回合预计算的公开/视野快照。
@@ -74,7 +74,7 @@ struct Snapshot {
     foes_22: Vec<f64>,
     allies_16: Vec<f64>,
     /// 主力正在外出的敌方首领（正在别处插旗，或有正规军在离己方城 18 格外活动）。
-    busy_owners: BTreeSet<u8>,
+    busy_owners: BTreeSet<u16>,
     front_dist: Vec<i32>,
     ours_dist: Vec<i32>,
     /// 每个我方县到最近“高价值敌县（worth>=0.015）”的距离，用于前出部署与驻防。
@@ -92,7 +92,7 @@ impl Gemini {
         let mut ours_dist = vec![999; n];
         let mut rich_front_dist = vec![999; n];
 
-        let mut owner_towns: BTreeMap<u8, Vec<Axial>> = BTreeMap::new();
+        let mut owner_towns: BTreeMap<u16, Vec<Axial>> = BTreeMap::new();
         for t in &v.towns {
             owner_towns.entry(t.owner).or_default().push(t.at);
             if let Some((flagger, _)) = t.flag {
@@ -440,13 +440,13 @@ impl Gemini {
     fn govern_smart(&self, v: &View, busy_bats: &BTreeSet<u16>) -> (Vec<Cmd>, Option<u16>) {
         let mut out = Vec::new();
         let mut given_bat = None;
-        let mut holds_of: BTreeMap<u8, Vec<usize>> = BTreeMap::new();
+        let mut holds_of: BTreeMap<u16, Vec<usize>> = BTreeMap::new();
         for (i, t) in v.towns.iter().enumerate() {
             if t.taxed {
                 holds_of.entry(t.lord).or_default().push(i);
             }
         }
-        let family: Vec<u8> = (0..v.lords.len() as u8)
+        let family: Vec<u16> = (0..v.lords.len() as u16)
             .filter(|&k| !v.lords[k as usize].out && v.lords[k as usize].head == v.head)
             .collect();
 
@@ -481,11 +481,11 @@ impl Gemini {
                 .map(|b| b.id)
         };
 
-        let pick_appoint_who = || -> Option<Option<u8>> {
+        let pick_appoint_who = || -> Option<Option<u16>> {
             if v.can_promote {
                 Some(None)
             } else {
-                (0..v.lords.len() as u8)
+                (0..v.lords.len() as u16)
                     .find(|&k| {
                         v.lords[k as usize].out
                             && !v.lords[k as usize].human
@@ -514,7 +514,7 @@ impl Gemini {
                     }
                 }
             }
-            let far = |k: u8| {
+            let far = |k: u16| {
                 holds_of
                     .get(&k)
                     .into_iter()
@@ -590,7 +590,7 @@ impl Gemini {
         if v.industry < keep {
             return;
         }
-        let mut candidates: Vec<(i32, usize, Option<u8>)> = Vec::new();
+        let mut candidates: Vec<(i32, usize, Option<u16>)> = Vec::new();
         for i in v.mine() {
             if self.intel[i].hidden_threat_until > v.day {
                 continue;

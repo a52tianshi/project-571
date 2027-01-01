@@ -1,6 +1,6 @@
 //! 大地图用的分块存储：全图按格子序号每 64 格一块，没碰过的块不占内存，读出来是默认值。
 //! 全国地图（约 9000 万格）上只有千分之一的格子有部队，整张表铺开会吃掉几十 GB。
-use crate::engine::{offset_to_axial, Axial, Faction};
+use crate::engine::{offset_to_axial, Axial, Faction, Sides};
 use serde::ser::{Serialize, SerializeSeq, Serializer};
 
 const BITS: usize = 6;
@@ -83,7 +83,7 @@ pub struct Tiles {
     /// 开局归谁：None = 左半蓝、右半红。
     base: Option<Faction>,
     /// 0 = 还是开局的主人，否则是势力编号 + 1。
-    ctrl: Paged<u8>,
+    ctrl: Paged<u16>,
     dug: Paged<[u8; 6]>,
 }
 
@@ -182,7 +182,7 @@ pub struct Occupancy {
     touched: Vec<u32>,
     block_cols: i32,
     /// 每个粗格里有哪些势力（位图）。
-    blocks: Vec<u128>,
+    blocks: Vec<Sides>,
 }
 
 impl Occupancy {
@@ -192,11 +192,11 @@ impl Occupancy {
         if self.cells.len() != n || self.cells.used() > 4 * units.len() + 1024 {
             self.cells = Paged::new(n);
             self.block_cols = cols / BLOCK + 1;
-            self.blocks = vec![0; (self.block_cols * (rows / BLOCK + 1)) as usize];
+            self.blocks = vec![Sides::default(); (self.block_cols * (rows / BLOCK + 1)) as usize];
         } else {
             for &c in &self.touched {
                 *self.cells.get_mut(c as usize) = Cell::default();
-                self.blocks[((c as i32 / cols / BLOCK) * self.block_cols + c as i32 % cols / BLOCK) as usize] = 0;
+                self.blocks[((c as i32 / cols / BLOCK) * self.block_cols + c as i32 % cols / BLOCK) as usize] = Sides::default();
             }
         }
         self.touched.clear();
@@ -216,7 +216,7 @@ impl Occupancy {
             cell.count += 1;
             self.next[i] = cell.head;
             cell.head = i as u32 + 1;
-            self.blocks[((c / cols / BLOCK) * self.block_cols + c % cols / BLOCK) as usize] |= 1 << f.0;
+            self.blocks[((c / cols / BLOCK) * self.block_cols + c % cols / BLOCK) as usize].add(f);
         }
     }
 
@@ -255,23 +255,23 @@ impl Occupancy {
     }
 
     /// (列, 行) 周围一个粗格以内有哪些势力：没有要找的就不用一圈圈找了。
-    fn around(&self, col: i32, row: i32) -> u128 {
+    fn around(&self, col: i32, row: i32) -> Sides {
         let rows = self.blocks.len() as i32 / self.block_cols.max(1);
         let (x, y) = (col / BLOCK, row / BLOCK);
-        let mut m = 0;
+        let mut m = Sides::default();
         for y in (y - 1).max(0)..=(y + 1).min(rows - 1) {
             for x in (x - 1).max(0)..=(x + 1).min(self.block_cols - 1) {
-                m |= self.blocks[(y * self.block_cols + x) as usize];
+                m.join(&self.blocks[(y * self.block_cols + x) as usize]);
             }
         }
         m
     }
 
     pub fn near(&self, col: i32, row: i32, f: Faction) -> bool {
-        self.around(col, row) >> f.0 & 1 == 1
+        self.around(col, row).has(f)
     }
 
     pub fn foe_near(&self, col: i32, row: i32, f: Faction) -> bool {
-        self.around(col, row) & !(1 << f.0) != 0
+        self.around(col, row).beyond(f)
     }
 }

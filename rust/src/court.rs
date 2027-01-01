@@ -12,8 +12,8 @@ pub const SNUB_DAYS: i32 = 5;
 /// 首领 `from` 劝独立军阀 `to` 归顺，答应就送 `gift` 工业。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Offer {
-    pub from: u8,
-    pub to: u8,
+    pub from: u16,
+    pub to: u16,
     pub gift: f64,
     pub at: i32,
 }
@@ -23,7 +23,7 @@ pub struct Offer {
 pub enum Job {
     Take(usize),
     Hold(usize),
-    Help(u8),
+    Help(u16),
 }
 
 /// 下属的答复。
@@ -59,34 +59,34 @@ pub struct Task {
 #[derive(Clone, Debug)]
 pub struct Joined {
     pub at: i32,
-    pub who: u8,
-    pub head: u8,
-    pub up: u8,
+    pub who: u16,
+    pub head: u16,
+    pub up: u16,
     pub towns: usize,
     pub gift: f64,
     pub how: How,
-    pub old: u8,
+    pub old: u16,
 }
 
 impl Grand {
     /// 新收编的 `to` 挂在谁名下：首领自己有空位就归首领，满了就挂到地盘离他最近的、有空位的下属名下。
-    pub fn host(&self, head: u8, to: u8) -> Option<u8> {
+    pub fn host(&self, head: u16, to: u16) -> Option<u16> {
         if self.subs(head) < MAX_SUBS {
             return Some(head);
         }
         let home = self.sites[self.lords[to as usize].home].at;
-        let near = |k: u8| (0..self.sites.len()).filter(|&i| self.taxed(i) == Some(k)).map(|i| hex_distance(self.sites[i].at, home)).min().unwrap_or(9999);
-        (0..self.lords.len() as u8).filter(|&k| !self.lords[k as usize].out && self.head(k).0 == head && self.subs(k) < MAX_SUBS).min_by_key(|&k| (near(k), k))
+        let near = |k: u16| (0..self.sites.len()).filter(|&i| self.taxed(i) == Some(k)).map(|i| hex_distance(self.sites[i].at, home)).min().unwrap_or(9999);
+        (0..self.lords.len() as u16).filter(|&k| !self.lords[k as usize].out && self.head(k).0 == head && self.subs(k) < MAX_SUBS).min_by_key(|&k| (near(k), k))
     }
 
     /// `to` 回绝过 `me`，还要几天才能再开口。
-    pub fn snubbed(&self, me: u8, to: u8) -> i32 {
+    pub fn snubbed(&self, me: u16, to: u16) -> i32 {
         let left = self.snubs.get(&(me, to)).map_or(0, |t| t - self.world.tick).max(0);
         (left as f64 / DAY).ceil() as i32
     }
 
     /// 首领 `me` 开价收编独立军阀 `to`。工业等他答应了才付。
-    pub fn woo(&mut self, me: u8, to: u8, gift: f64) -> Result<(), String> {
+    pub fn woo(&mut self, me: u16, to: u16, gift: f64) -> Result<(), String> {
         let l = self.lords.get(to as usize).ok_or("没有这个军阀")?;
         if self.lords[me as usize].up.is_some() {
             return Err("只有首领能出面收编".into());
@@ -120,7 +120,7 @@ impl Grand {
     }
 
     /// `me` 答复首领 `from` 的价码。`why` 是回绝的理由。
-    pub fn answer(&mut self, me: u8, from: u8, yes: bool, why: &str) -> Result<(), String> {
+    pub fn answer(&mut self, me: u16, from: u16, yes: bool, why: &str) -> Result<(), String> {
         let n = self.offers.iter().position(|o| o.from == from && o.to == me).ok_or("他没有开过价，或者已经作废了")?;
         let o = self.offers.remove(n);
         let at = self.sites[self.lords[me as usize].home].at;
@@ -149,7 +149,7 @@ impl Grand {
             self.joined.last_mut().unwrap().gift = o.gift;
         } else {
             // 不想跟着走的手下先自立门户
-            for x in 0..self.lords.len() as u8 {
+            for x in 0..self.lords.len() as u16 {
                 if self.lords[x as usize].up == Some(me) && self.lords[x as usize].grudge >= STAY && self.battalions(x) > 0 {
                     self.depart(&[x], None, How::Secede);
                 }
@@ -160,7 +160,7 @@ impl Grand {
     }
 
     /// 独立军阀 `k` 带着全家归到 `up` 名下：县和兵一起改旗，各县改成象征性上缴，`LAW_DAYS` 天内不能再改。
-    fn join(&mut self, k: u8, up: u8, gift: f64) {
+    fn join(&mut self, k: u16, up: u16, gift: f64) {
         let (old, new, tick) = (Faction(k), self.head(up), self.world.tick);
         let at = self.sites[self.lords[k as usize].home].at;
         let mut towns = 0;
@@ -202,7 +202,7 @@ impl Grand {
         }
         for k in 0..self.lords.len() {
             let Some(t) = &self.lords[k].task else { continue };
-            let head = self.head(k as u8);
+            let head = self.head(k as u16);
             let over = self.lords[k].out || self.lords[k].up.is_none() || match t.job {
                 Job::Take(i) => self.sites[i].owner == head,
                 Job::Hold(i) => self.sites[i].owner != head,
@@ -214,13 +214,13 @@ impl Grand {
         }
     }
 
-    fn mine(&self, me: u8, k: u8) -> Result<(), String> {
+    fn mine(&self, me: u16, k: u16) -> Result<(), String> {
         let l = self.lords.get(k as usize).ok_or("没有这个军阀")?;
         if l.up != Some(me) || l.out { Err(format!("{}不是你的直属下属", l.name)) } else { Ok(()) }
     }
 
     /// `me` 给直属下属 `k` 派差事；None = 自便。
-    pub fn order(&mut self, me: u8, k: u8, job: Option<Job>) -> Result<(), String> {
+    pub fn order(&mut self, me: u16, k: u16, job: Option<Job>) -> Result<(), String> {
         self.mine(me, k)?;
         let head = self.head(me);
         match job {
@@ -247,7 +247,7 @@ impl Grand {
     }
 
     /// 下属 `k` 答复手上的差事；和上次一样就不重复说。
-    pub fn reply(&mut self, k: u8, r: Reply, why: &str) -> Result<(), String> {
+    pub fn reply(&mut self, k: u16, r: Reply, why: &str) -> Result<(), String> {
         let l = &mut self.lords[k as usize];
         let t = l.task.as_mut().ok_or("上级没有派差事")?;
         if t.reply == r {
@@ -261,7 +261,7 @@ impl Grand {
     }
 
     /// `me` 从自己金库拨工业给直属下属。
-    pub fn give(&mut self, me: u8, k: u8, ind: f64) -> Result<(), String> {
+    pub fn give(&mut self, me: u16, k: u16, ind: f64) -> Result<(), String> {
         self.mine(me, k)?;
         if !ind.is_finite() || ind <= 0.0 || ind > self.lords[me as usize].industry {
             return Err("金库里没有这么多工业".into());
@@ -275,7 +275,7 @@ impl Grand {
     }
 
     /// `me` 把自己的一个营拨给直属下属。
-    pub fn lend(&mut self, me: u8, k: u8, b: u16) -> Result<(), String> {
+    pub fn lend(&mut self, me: u16, k: u16, b: u16) -> Result<(), String> {
         self.mine(me, k)?;
         if self.bats.get(&b).is_none_or(|x| x.lord != me) {
             return Err("只能拨自己的营".into());
@@ -283,7 +283,7 @@ impl Grand {
         if self.battalions(k) >= MAX_CORPS * CORPS_SIZE {
             return Err(format!("{}的营已经满了", self.lords[k as usize].name));
         }
-        let room = (0..self.lords[k as usize].corps.len() as u8).find(|&c| self.corps_load(k, c) < CORPS_SIZE);
+        let room = (0..self.lords[k as usize].corps.len() as u16).find(|&c| self.corps_load(k, c) < CORPS_SIZE);
         let c = match room {
             Some(c) => c,
             None => self.new_corps(k)?,

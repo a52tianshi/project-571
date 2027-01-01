@@ -40,7 +40,7 @@ pub struct Hermes {
     /// 打不动、走不到的：县 → 哪天解禁。
     avoid: BTreeMap<usize, f64>,
     /// 上次看到的归属和易手时刻。
-    seen: Vec<(u8, f64)>,
+    seen: Vec<(u16, f64)>,
 }
 
 impl Default for Hermes {

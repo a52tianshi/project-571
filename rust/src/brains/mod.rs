@@ -73,12 +73,12 @@ pub struct Town {
     /// 城区加市中心一共几格：要把这一整片清干净才能插旗。
     pub size: usize,
     /// 控制它的首领；收税的军阀；他收不收得到；谁能在这里征兵。
-    pub owner: u8,
-    pub lord: u8,
+    pub owner: u16,
+    pub lord: u16,
     pub taxed: bool,
     /// 是哪个下属刚打下来、等他自己处置的；首领抢先派给别人，他记仇。
-    pub prize: Option<u8>,
-    pub recruiter: u8,
+    pub prize: Option<u16>,
+    pub recruiter: u16,
     /// 税率，百分之几。
     pub law: u8,
     pub law_wait: i32,
@@ -87,7 +87,7 @@ pub struct Town {
     pub pool: f64,
     pub cap: f64,
     /// 谁在插旗、插了几成（0～1）。
-    pub flag: Option<(u8, f64)>,
+    pub flag: Option<(u16, f64)>,
     /// 控制区里不止一家。
     pub contested: bool,
     /// 保安团有几个连：自己这边的是实数，别人的是按公开消息估的（没易手过 = 满编 12）。
@@ -98,7 +98,7 @@ pub struct Town {
 #[derive(Clone, Debug)]
 pub struct Bat {
     pub id: u16,
-    pub corps: u8,
+    pub corps: u16,
     /// 编制里几个炮兵连（普通营 1，炮营 4）。
     pub guns: u8,
     pub at: Axial,
@@ -118,7 +118,7 @@ pub struct Bat {
 /// 看得见的一个敌军连。
 #[derive(Clone, Debug)]
 pub struct Foe {
-    pub who: u8,
+    pub who: u16,
     pub at: Axial,
     pub gun: bool,
     pub militia: bool,
@@ -129,7 +129,7 @@ pub struct Foe {
 /// 同势力别的军阀的一个营。
 #[derive(Clone, Debug)]
 pub struct Ally {
-    pub lord: u8,
+    pub lord: u16,
     pub at: Axial,
     pub men: f64,
 }
@@ -137,8 +137,8 @@ pub struct Ally {
 #[derive(Clone, Debug)]
 pub struct Power {
     /// 他的首领、直属上级。
-    pub head: u8,
-    pub up: Option<u8>,
+    pub head: u16,
+    pub up: Option<u16>,
     pub out: bool,
     /// 首领才有：控制几个县、占全图几成资源。
     pub towns: usize,
@@ -174,8 +174,8 @@ pub struct View<'a> {
     pub day: f64,
     pub night: bool,
     /// 我的编号；我这边首领的编号。相等 = 我就是首领。
-    pub me: u8,
-    pub head: u8,
+    pub me: u16,
+    pub head: u16,
     pub towns: Vec<Town>,
     pub lords: Vec<Power>,
     /// 归自己调动的嫡系营；正在给上级办差的不在里面，只记个数 `away`。
@@ -193,8 +193,8 @@ pub struct View<'a> {
     /// 首领今天还能不能改派收税人（一天一次）。
     pub can_reassign: bool,
     /// 谁在劝我归顺、送多少工业；我现在不能去劝的人（等答复，或刚回绝过）。
-    pub offers: Vec<(u8, f64)>,
-    pub closed: Vec<u8>,
+    pub offers: Vec<(u16, f64)>,
+    pub closed: Vec<u16>,
     /// 还有没有位子提拔新人；没有就只能起用在野的，见 [`View::recruit`]。
     pub can_promote: bool,
     /// 我这边最近：3 天里吃了亏；10 天里资源少了一半；1～3 天前有人反了。
@@ -269,35 +269,35 @@ impl View<'_> {
     }
 
     /// 能不能在第 `i` 个县部署一个营（工业、周围人力、编制够，城外没敌军）；够的话编进哪个团。
-    pub fn can_deploy(&self, i: usize) -> Option<Option<u8>> {
+    pub fn can_deploy(&self, i: usize) -> Option<Option<u16>> {
         let t = &self.towns[i];
         let men: f64 = self.towns.iter().filter(|x| x.owner == self.head && x.recruiter == self.me && hex_distance(x.at, t.at) <= LEVY).map(|x| x.pool).sum();
         if !self.ours(i) || t.recruiter != self.me || self.industry < COST_IND || men < COST_MEN || self.bats.len() + self.away >= MAX_CORPS * CORPS_SIZE || self.foes_near(t.at, DEPLOY_CLEAR) > 0.0 {
             return None;
         }
         // 先补进在附近的团
-        let mut room: Vec<u8> = (0..self.corps.len() as u8).filter(|&c| self.corps[c as usize] < CORPS_SIZE).collect();
+        let mut room: Vec<u16> = (0..self.corps.len() as u16).filter(|&c| self.corps[c as usize] < CORPS_SIZE).collect();
         room.sort_by_key(|&c| (self.bats.iter().filter(|b| b.corps == c).map(|b| hex_distance(b.at, t.at)).min().unwrap_or(500), c));
         Some(room.first().copied())
     }
 
     /// 在野的人里谁肯来。
-    pub fn recruit(&self) -> Option<u8> {
-        (0..self.lords.len() as u8).find(|&k| self.lords[k as usize].out && !self.lords[k as usize].human && !self.lords[k as usize].sulky)
+    pub fn recruit(&self) -> Option<u16> {
+        (0..self.lords.len() as u16).find(|&k| self.lords[k as usize].out && !self.lords[k as usize].human && !self.lords[k as usize].sulky)
     }
 
     /// `k` 是不是我手下的（隔几层都算）。
-    fn under_me(&self, k: u8) -> bool {
+    fn under_me(&self, k: u16) -> bool {
         std::iter::successors(self.lords[k as usize].up, |&x| self.lords[x as usize].up).take(MAX_LORDS).any(|x| x == self.me)
     }
 
     /// 我当下属时打下来的县：自己有空位就自己收，满了派给最近的下属；下属也没空位，就拨一个县、一个营提拔新人，腾出位子。
     pub(crate) fn spoils(&self) -> Vec<Cmd> {
         let mut out = Vec::new();
-        let mut room: std::collections::BTreeMap<u8, usize> = (0..self.lords.len() as u8).filter(|&k| k == self.me || !self.lords[k as usize].out && self.under_me(k)).map(|k| (k, MAX_SITES.saturating_sub(self.lords[k as usize].holds))).collect();
-        let held = |k: u8| (0..self.towns.len()).filter(move |&i| self.towns[i].taxed && self.towns[i].lord == k);
+        let mut room: std::collections::BTreeMap<u16, usize> = (0..self.lords.len() as u16).filter(|&k| k == self.me || !self.lords[k as usize].out && self.under_me(k)).map(|k| (k, MAX_SITES.saturating_sub(self.lords[k as usize].holds))).collect();
+        let held = |k: u16| (0..self.towns.len()).filter(move |&i| self.towns[i].taxed && self.towns[i].lord == k);
         for i in (0..self.towns.len()).filter(|&i| self.towns[i].prize == Some(self.me)) {
-            let far = |k: u8| held(k).map(|j| hex_distance(self.towns[j].at, self.towns[i].at)).min().unwrap_or(999);
+            let far = |k: u16| held(k).map(|j| hex_distance(self.towns[j].at, self.towns[i].at)).min().unwrap_or(999);
             let to = room.iter().filter(|x| *x.1 > 0).map(|x| *x.0).min_by_key(|&k| (k != self.me, far(k), k));
             if let Some(k) = to {
                 *room.get_mut(&k).unwrap() -= 1;
@@ -323,12 +323,12 @@ impl View<'_> {
         if idle.is_empty() {
             return out;
         }
-        let holds = |k: u8| (0..self.towns.len()).filter(|&i| self.towns[i].taxed && self.towns[i].lord == k).collect::<Vec<_>>();
-        let family: Vec<u8> = (0..self.lords.len() as u8).filter(|&k| !self.lords[k as usize].out && self.lords[k as usize].head == self.head).collect();
+        let holds = |k: u16| (0..self.towns.len()).filter(|&i| self.towns[i].taxed && self.towns[i].lord == k).collect::<Vec<_>>();
+        let family: Vec<u16> = (0..self.lords.len() as u16).filter(|&k| !self.lords[k as usize].out && self.lords[k as usize].head == self.head).collect();
         if self.is_head() && self.can_reassign {
             let rich = |i: usize| self.towns[i].held.max(0.0) + 5.0 * self.towns[i].ind;
             let i = *idle.iter().max_by(|&&a, &&b| rich(a).total_cmp(&rich(b)).then(b.cmp(&a))).unwrap();
-            let far = |k: u8| holds(k).iter().map(|&j| hex_distance(self.towns[j].at, self.towns[i].at)).min().unwrap_or(999);
+            let far = |k: u16| holds(k).iter().map(|&j| hex_distance(self.towns[j].at, self.towns[i].at)).min().unwrap_or(999);
             let to = if self.lords[self.me as usize].holds < MAX_SITES { Some(self.me) } else { family.iter().copied().filter(|&k| self.lords[k as usize].holds < MAX_SITES).min_by_key(|&k| (far(k), k)) };
             if let Some(k) = to {
                 out.push(Cmd::Reassign(i, k, FULL));
@@ -349,7 +349,7 @@ impl View<'_> {
 }
 
 /// 给军阀 `me` 照一张局势。
-pub(crate) fn look<'a>(g: &mut Grand, me: u8, goals: &HashMap<u16, Axial>, duty: &HashSet<u16>, refused: &'a [(Cmd, String)], dead: &'a HashSet<(usize, usize)>) -> View<'a> {
+pub(crate) fn look<'a>(g: &mut Grand, me: u16, goals: &HashMap<u16, Axial>, duty: &HashSet<u16>, refused: &'a [(Cmd, String)], dead: &'a HashSet<(usize, usize)>) -> View<'a> {
     let f = g.head(me);
     let mut seen = g.world.visible_foes(f);
     seen.extend(g.revealed.iter().filter(|x| x.0 == f).map(|x| x.1));
@@ -395,8 +395,8 @@ pub(crate) fn look<'a>(g: &mut Grand, me: u8, goals: &HashMap<u16, Axial>, duty:
             }
         }).collect(),
         lords: (0..g.lords.len()).map(|k| {
-            let (l, head) = (&g.lords[k], g.head(k as u8));
-            Power { head: head.0, up: l.up, out: l.out, towns: g.sites.iter().filter(|s| s.owner.0 as usize == k).count(), share: share[k], direct: direct[k], holds: 0, subs: 0, bats: (head == f).then(|| g.battalions(k as u8)), chest: (head == f).then_some(l.industry), job: l.task.as_ref().filter(|_| head == f).map(|t| t.job), grudge: (k as u8 == me || l.up == Some(me) || l.up.is_some() && l.up == g.lords[me as usize].up).then_some(l.grudge), plea: l.plea.is_some() && l.up == Some(me) || k as u8 == me && l.plea.is_some(), eased: if l.up == Some(me) { l.eased } else { 0.0 }, sulky: l.beaten.is_some_and(|x| g.head(x) == f), may_plead: l.plea.is_none() && l.pleaded.is_none_or(|t| tick - t >= LAW_DAYS * DAY as i32), trust: l.trust, settled: g.loyal(k as u8) > 0, human: l.human }
+            let (l, head) = (&g.lords[k], g.head(k as u16));
+            Power { head: head.0, up: l.up, out: l.out, towns: g.sites.iter().filter(|s| s.owner.0 as usize == k).count(), share: share[k], direct: direct[k], holds: 0, subs: 0, bats: (head == f).then(|| g.battalions(k as u16)), chest: (head == f).then_some(l.industry), job: l.task.as_ref().filter(|_| head == f).map(|t| t.job), grudge: (k as u16 == me || l.up == Some(me) || l.up.is_some() && l.up == g.lords[me as usize].up).then_some(l.grudge), plea: l.plea.is_some() && l.up == Some(me) || k as u16 == me && l.plea.is_some(), eased: if l.up == Some(me) { l.eased } else { 0.0 }, sulky: l.beaten.is_some_and(|x| g.head(x) == f), may_plead: l.plea.is_none() && l.pleaded.is_none_or(|t| tick - t >= LAW_DAYS * DAY as i32), trust: l.trust, settled: g.loyal(k as u16) > 0, human: l.human }
         }).collect(),
         bats: Vec::new(),
         away: 0,
@@ -405,11 +405,11 @@ pub(crate) fn look<'a>(g: &mut Grand, me: u8, goals: &HashMap<u16, Axial>, duty:
         industry: g.lords[me as usize].industry,
         income: g.daily()[me as usize],
         fed: g.lords[me as usize].fed_day,
-        corps: (0..g.lords[me as usize].corps.len() as u8).map(|c| g.corps_load(me, c)).collect(),
+        corps: (0..g.lords[me as usize].corps.len() as u16).map(|c| g.corps_load(me, c)).collect(),
         refill: !g.lords[me as usize].no_refill,
         can_reassign: f.0 == me && g.can_reassign(me),
         offers: g.offers.iter().filter(|o| o.to == me).map(|o| (o.from, o.gift)).collect(),
-        closed: (0..g.lords.len() as u8).filter(|&k| g.snubbed(me, k) > 0 || g.offers.iter().any(|o| o.from == me && o.to == k)).collect(),
+        closed: (0..g.lords.len() as u16).filter(|&k| g.snubbed(me, k) > 0 || g.offers.iter().any(|o| o.from == me && o.to == k)).collect(),
         can_promote: g.can_promote(),
         shaken: g.shaken(f.0),
         falling: g.falling(f.0),

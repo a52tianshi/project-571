@@ -170,7 +170,7 @@ impl Lens {
 pub struct Scene {
     pub land: Arc<Relief>,
     pub lens: Lens,
-    /// 各县（编号 + 1）：[红、绿、蓝、多浓]、[势力、军阀、0、0]，都是 256 个；0 = 省外和海。
+    /// 各县（编号 + 1）：[红、绿、蓝、多浓]、[势力、军阀]（各两个字节），都是 256 个；0 = 省外和海。
     pub dye: Arc<Vec<[u8; 4]>>,
     /// 秒；白天 1、黑夜 0。
     pub time: f32,

@@ -1,4 +1,4 @@
-"""各县真实建成区占哪些格 → towns.json。用法：python3 -I town.py <numpy、PIL 目录> <工作目录，里面有 get.py 取的 wc.npy> <Natural Earth 目录> <zhejiang.map>
+"""各县真实建成区占哪些格 → towns.json（三省图改名放成 towns_three.json）。用法：python3 -I town.py <numpy、PIL 目录> <工作目录，里面有 get.py 取的 wc.npy> <Natural Earth 目录> <zhejiang.map>
 数据：ESA WorldCover 2021 v200（CC BY 4.0，© ESA WorldCover project / 含 Copernicus Sentinel 数据）。从县城中心连片往外找，相邻两县连成一片时按离谁近分。"""
 import sys; sys.path.append(sys.argv[1])
 import numpy as np, math, json, gzip, struct, collections
@@ -13,9 +13,9 @@ f=[f for f in json.load(open(NE+'/ne_10m_admin_1_states_provinces.json'))['featu
 g=f['geometry']; po=[g['coordinates']] if g['type']=='Polygon' else g['coordinates']
 p=np.concatenate([np.array(q[0])[:,:2] for q in po if max(a[1] for a in q[0])>18.1]); x,y=fwd(p[:,0],p[:,1]); X0,Y1=x.min()-5,y.max()+5
 b=gzip.open(MAP).read(); C,R=struct.unpack('<II',b[:8]); ground=np.frombuffer(b,np.uint8,C*R,8+C*R).reshape(R,C); ex=json.loads(b[8+2*C*R:])
-m=np.load(D+'/wc.npy'); tot=np.zeros(C*R); bu=np.zeros(C*R); S=6/9000
-lon=117+(np.arange(9000)+.5)*S
-for i in range(0,9000,500):
+X0,Y1=ex.get('origin',(X0,Y1)); m=np.load(D+'/wc.npy',mmap_mode='r'); tot=np.zeros(C*R); bu=np.zeros(C*R); S=6/9000
+lon=123-(m.shape[1]-np.arange(m.shape[1])-.5)*S   # 右上角是东经 123、北纬 33
+for i in range(0,m.shape[0],500):
     la=33-(np.arange(i,i+500)+.5)*S; LO,LA=np.meshgrid(lon,la); X,Y=fwd(LO,LA); r=np.floor((Y1-Y)/DY).astype(int); c=np.floor((X-X0)/DX-.5*(r&1)).astype(int)
     ok=(r>=0)&(r<R)&(c>=0)&(c<C); k=(r*C+c)[ok]; v=m[i:i+500][ok]; tot+=np.bincount(k,minlength=C*R); bu+=np.bincount(k[v==50],minlength=C*R)
 fr=(bu/np.maximum(tot,1)).reshape(R,C); np.save(D+'/frac.npy',fr)
@@ -52,4 +52,4 @@ for o in res.values():
     for c,r in o: im[r,c]=(235,70,50)
 im=Image.fromarray(im).resize((C*2,int(R*2*.866)),0); d=ImageDraw.Draw(im)
 for t in T: x,y=t[1]*2,t[2]*2*.866; d.ellipse([x-3,y-3,x+3,y+3],outline=(255,255,0))
-im.save(D+'/out/town.png'); im.crop((700,150,1654,950)).save(D+'/out/north.png')
+im.save(D+'/out/town.png')

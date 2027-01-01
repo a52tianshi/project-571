@@ -15,7 +15,7 @@ fn town(g: &Grand, name: &str) -> usize {
 }
 
 /// 平白给 `k` 一个营，整营放进第 `i` 个县的控制区。
-fn troop(g: &mut Grand, k: u8, i: usize) -> u16 {
+fn troop(g: &mut Grand, k: u16, i: usize) -> u16 {
     let old = (g.lords[k as usize].industry, g.sites[i].pool);
     (g.lords[k as usize].industry, g.sites[i].pool) = (1e5, 1e5);
     // 部署要在自己收税的县
@@ -33,7 +33,7 @@ fn troop(g: &mut Grand, k: u8, i: usize) -> u16 {
 }
 
 /// 收编：`who` 归顺 `head`，过了冷却期。
-fn join(g: &mut Grand, head: u8, who: u8) {
+fn join(g: &mut Grand, head: u16, who: u16) {
     g.woo(head, who, 0.0).unwrap();
     g.answer(who, head, true, "").unwrap();
     g.lords[who as usize].moved = None;
@@ -52,8 +52,8 @@ fn midnight(g: &mut Grand) {
 #[test]
 fn turning_coat_splits_the_counties() {
     let mut g = game();
-    let (red, blue) = (town(&g, "瑞安市") as u8, town(&g, "乐清市") as u8);
-    let zhang = town(&g, "平阳县") as u8;
+    let (red, blue) = (town(&g, "瑞安市") as u16, town(&g, "乐清市") as u16);
+    let zhang = town(&g, "平阳县") as u16;
     let (a, b, c) = (zhang as usize, town(&g, "苍南县"), town(&g, "龙港市"));
     join(&mut g, red, zhang);
     for i in [b, c] {
@@ -98,8 +98,8 @@ fn turning_coat_splits_the_counties() {
 #[test]
 fn seceding_and_who_follows() {
     let mut g = game();
-    let (top, mid) = (town(&g, "瑞安市") as u8, town(&g, "平阳县") as u8);
-    let (low, sore) = (town(&g, "苍南县") as u8, town(&g, "龙港市") as u8);
+    let (top, mid) = (town(&g, "瑞安市") as u16, town(&g, "平阳县") as u16);
+    let (low, sore) = (town(&g, "苍南县") as u16, town(&g, "龙港市") as u16);
     join(&mut g, mid, low);
     join(&mut g, mid, sore);
     join(&mut g, top, mid);
@@ -112,7 +112,7 @@ fn seceding_and_who_follows() {
     g.secede(mid).unwrap();
     assert_eq!((g.head(mid), g.head(low), g.head(sore)), (Faction(mid), Faction(mid), Faction(top)));
     assert_eq!(g.lords[sore as usize].up, Some(top));
-    let own = |i: u8| g.sites[i as usize].owner;
+    let own = |i: u16| g.sites[i as usize].owner;
     assert_eq!((own(mid), own(low), own(sore), own(top)), (Faction(mid), Faction(mid), Faction(top), Faction(top)));
     assert_eq!((g.joined.last().unwrap().how, g.joined.last().unwrap().towns), (How::Secede, 2));
     for _ in 0..40 {
@@ -125,8 +125,8 @@ fn seceding_and_who_follows() {
 #[test]
 fn sworn_lords_rise_together() {
     let mut g = game();
-    let top = town(&g, "瑞安市") as u8;
-    let (a, b) = (town(&g, "平阳县") as u8, town(&g, "苍南县") as u8);
+    let top = town(&g, "瑞安市") as u16;
+    let (a, b) = (town(&g, "平阳县") as u16, town(&g, "苍南县") as u16);
     for k in [a, b] {
         join(&mut g, top, k);
         troop(&mut g, k, k as usize);
@@ -157,7 +157,7 @@ fn sworn_lords_rise_together() {
 fn grudges_add_up() {
     assert_eq!([1.0, 10.0, 20.0, 30.0, 50.0, 75.0, 100.0].map(tax_grudge), [0.0, 0.0, 0.5, 1.0, 4.0, 6.0, 8.0]);
     let mut g = game();
-    let (top, a) = (town(&g, "瑞安市") as u8, town(&g, "平阳县") as u8);
+    let (top, a) = (town(&g, "瑞安市") as u16, town(&g, "平阳县") as u16);
     join(&mut g, top, a);
     let i = a as usize;
     let now = |g: &Grand| g.lords[i].grudge;
@@ -189,7 +189,7 @@ fn grudges_add_up() {
 #[test]
 fn newcomers_take_over_empty_seats() {
     let mut g = game();
-    let me = town(&g, "瑞安市") as u8;
+    let me = town(&g, "瑞安市") as u16;
     while g.lords.len() < MAX_LORDS {
         let mut l = Lord::default();
         (l.person, l.out, l.beaten) = ("旧人".into(), true, Some(me));
@@ -208,7 +208,7 @@ fn newcomers_take_over_empty_seats() {
 #[test]
 fn terms_are_set_when_a_county_is_handed_out() {
     let mut g = game();
-    let (me, i, j) = (town(&g, "瑞安市") as u8, town(&g, "瑞安市"), town(&g, "平阳县"));
+    let (me, i, j) = (town(&g, "瑞安市") as u16, town(&g, "瑞安市"), town(&g, "平阳县"));
     let b = troop(&mut g, me, i);
     assert!(g.appoint(me, i, b, None, 0).is_err() && g.appoint(me, i, b, None, 101).is_err());
     let k = g.appoint(me, i, b, None, FULL).unwrap();
@@ -232,7 +232,7 @@ fn terms_are_set_when_a_county_is_handed_out() {
 #[test]
 fn spoils_go_to_whoever_took_the_town() {
     let mut g = game();
-    let (boss, mid) = (town(&g, "瑞安市") as u8, town(&g, "平阳县") as u8);
+    let (boss, mid) = (town(&g, "瑞安市") as u16, town(&g, "平阳县") as u16);
     join(&mut g, boss, mid);
     let (a, b, c) = (town(&g, "乐清市"), town(&g, "苍南县"), town(&g, "永嘉县"));
     let fall = |g: &mut Grand, i: usize| {

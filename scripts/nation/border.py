@@ -25,16 +25,18 @@ def gcj(lon, lat):
 def wgs(lon, lat):
     u, v = gcj(lon, lat); return 2 * lon - u, 2 * lat - v
 b = gzip.open(MAP).read(); C, R = struct.unpack('<II', b[:8]); n = C * R; ground = np.frombuffer(b, np.uint8, n, 8 + n).reshape(R, C); ex = json.loads(b[8 + 2 * n:])
+X0, Y1 = ex.get('origin', (X0, Y1))      # 三省图的左上角写在图里
 T = ex['counties']; no = {t[0]: i for i, t in enumerate(T)}; land = ~np.isin(ground, (1, 8))
 # 奇数行往右错半格，所以奇偶行各画一张
 ims = [Image.new('I', (C, R), 0) for _ in range(2)]; ds = [ImageDraw.Draw(i) for i in ims]; used = set()
 fb = gzip.open(FINE).read(); W, H, K = struct.unpack('<III', fb[:12]); cov = np.frombuffer(fb, np.uint8, W * H, 12 + 2 * W * H).reshape(H, W); fine = Image.new('I', (W, H), 0); fd = ImageDraw.Draw(fine)
 for fn in sorted(os.listdir(DL)):
-    if not fn[:6].isdigit() or fn.startswith('330000'): continue
-    for f in json.load(open(f'{DL}/{fn}'))['features']:
+    if not fn[:6].isdigit() or fn.startswith('0000', 2): continue
+    fs = json.load(open(f'{DL}/{fn}'))['features']; own = [T[no[f['properties']['name']]][4] for f in fs if f['properties']['name'] in no]; own = max(own, key=own.count)   # 这是哪个地级市
+    for f in fs:
         name = f['properties']['name']
         if name not in no:
-            pre = [t for t in T if t[0].endswith('市区') and no.get(t[0]) is not None and t[4] == {'3301': '杭州', '3302': '宁波', '3303': '温州', '3304': '嘉兴', '3307': '金华', '3308': '衢州'}.get(fn[:4])]
+            pre = [t for t in T if t[0].endswith('市区') and no.get(t[0]) is not None and t[4] == own]
             assert len(pre) == 1, name; print(name, '→', pre[0][0]); name = pre[0][0]
         used.add(name)
         for po in rings(f['geometry']):

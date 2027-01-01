@@ -15,10 +15,10 @@ fn main() {
             let mut top: Vec<usize> = (0..sh.len()).filter(|&k| sh[k] > 0.0).collect();
             top.sort_by(|&a, &b| sh[b].total_cmp(&sh[a]));
             let best: Vec<String> = top.iter().take(5).map(|&k| {
-                let fam: Vec<u8> = (0..g.lords.len() as u8).filter(|&x| !g.lords[x as usize].out && g.head(x).0 as usize == k).collect();
+                let fam: Vec<u16> = (0..g.lords.len() as u16).filter(|&x| !g.lords[x as usize].out && g.head(x).0 as usize == k).collect();
                 let deep = fam.iter().map(|&x| { let (mut n, mut y) = (1, x); while let Some(u) = g.lords[y as usize].up { y = u; n += 1 } n }).max().unwrap_or(0);
                 let (own, idle) = ((0..g.sites.len()).filter(|&i| g.sites[i].owner.0 as usize == k).count(), (0..g.sites.len()).filter(|&i| g.sites[i].owner.0 as usize == k && g.taxed(i).is_none()).count());
-                format!("{} {:.0}%（{}县{}没收税 {}人{deep}层 首领{}营）", g.lords[k].name, sh[k] * 100.0, own, idle, fam.len(), g.battalions(k as u8))
+                format!("{} {:.0}%（{}县{}没收税 {}人{deep}层 首领{}营）", g.lords[k].name, sh[k] * 100.0, own, idle, fam.len(), g.battalions(k as u16))
             }).collect();
             println!("第 {:.1} 天 剩 {} 家 {} 连 水上 {} 溃退 {} 阵亡 {} 部署 {} 营 | {}", t as f64 / DAY, top.len(), g.world.units.len(), sailed, g.world.routing.len(), g.world.losses.values().sum::<i32>(), g.lords.iter().map(|p| p.raised).sum::<u32>(), best.join(" "));
         }

@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 pub const PORT: u16 = 5712;
 /// 对不上就不让进：两边程序版本不同，画面会解不开。
-pub const VERSION: u32 = 12;
+pub const VERSION: u32 = 13;
 /// 每张照片带最近多少条战报；窗口自己把它们攒成全程记录。
 const NEWS: usize = 60;
 const MAX_ROOMS: usize = 8;
@@ -37,8 +37,8 @@ pub struct Dot {
     pub col: u16,
     pub row: u16,
     /// 哪个势力的（首领的编号）、哪个军阀的（保安团 = 首领）、是他的第几营。
-    pub who: u8,
-    pub lord: u8,
+    pub who: u16,
+    pub lord: u16,
     pub nth: u16,
     pub gun: bool,
     pub routing: bool,
@@ -55,14 +55,14 @@ pub struct Dot {
 /// 一座城现在的样子。
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct Town {
-    pub owner: u8,
+    pub owner: u16,
     /// 税籍在谁手里；在不在收（不在就存在县里）；谁能在这里征兵。
-    pub lord: u8,
+    pub lord: u16,
     pub taxed: bool,
     /// 是哪个下属刚打下来、等他自己处置的。
     #[serde(default)]
-    pub prize: Option<u8>,
-    pub recruiter: u8,
+    pub prize: Option<u16>,
+    pub recruiter: u16,
     /// 税率（百分之几），还要几天才能改。`law` 是老复盘里的档位，读进来就换算掉。
     #[serde(default)]
     pub rate: u8,
@@ -74,7 +74,7 @@ pub struct Town {
     /// 攒了多少人力；别人的城看不见，是 -1。
     pub pool: f32,
     /// 谁在插旗、插了几成（0～1）。
-    pub flag: Option<(u8, f32)>,
+    pub flag: Option<(u16, f32)>,
     /// 控制区里不止一家：谁也插不了旗。
     pub contested: bool,
 }
@@ -101,9 +101,9 @@ pub struct Tally {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct LordView {
     pub name: String,
-    pub up: Option<u8>,
+    pub up: Option<u16>,
     /// 他的首领。
-    pub head: u8,
+    pub head: u16,
     pub out: bool,
     /// 首领才有：控制几个县、占全图多少资源。
     pub towns: u16,
@@ -116,7 +116,7 @@ pub struct LordView {
     /// 兵和开销；别的势力的看不见，是 None。
     pub tally: Option<Tally>,
     /// 被谁打垮的（在野时有用）。
-    pub beaten: Option<u8>,
+    pub beaten: Option<u16>,
     /// 用的是哪一派 AI。
     pub ai: String,
     /// None = AI 管着；Some = 有玩家，在不在线。
@@ -157,13 +157,13 @@ pub struct Books {
     pub refill: bool,
     /// 各团的名字；每个营归哪个团；各营的目标。
     pub corps: Vec<String>,
-    pub corps_of: HashMap<u16, u8>,
+    pub corps_of: HashMap<u16, u16>,
     pub goals: Vec<(u16, i32, i32)>,
     /// 别人劝我的、我劝别人还没答复的；回绝过我的人和还要等几天。
     #[serde(default)]
     pub offers: Vec<Offer>,
     #[serde(default)]
-    pub snubs: Vec<(u8, i32)>,
+    pub snubs: Vec<(u16, i32)>,
 }
 
 /// 房间每回合交出来的一张照片。
@@ -179,7 +179,7 @@ pub struct Shot {
     pub towns: Vec<Town>,
     pub lords: Vec<LordView>,
     pub books: Books,
-    pub news: Vec<(i32, u8, String, i32, i32)>,
+    pub news: Vec<(i32, u16, String, i32, i32)>,
     pub note: String,
     pub playing: bool,
     /// 每秒几回合。
@@ -197,26 +197,26 @@ pub enum Cmd {
     Release(Vec<u16>),
     Auto(bool),
     /// 在第几个县部署、编进第几团（None = 新建一个）。
-    Deploy(usize, Option<u8>),
+    Deploy(usize, Option<u16>),
     /// 同上，部署的是炮营。
-    Battery(usize, Option<u8>),
+    Battery(usize, Option<u16>),
     /// 嫡系要不要自动补充。
     Refill(bool),
     /// 第几个县的税改派给哪个军阀、定多少税率。
-    Reassign(usize, u8, u8),
+    Reassign(usize, u16, u8),
     /// 第几个县的税率改成百分之几。
     Law(usize, u8),
     /// 拨出一个县和一个营，提拔新军阀（None）或者起用在野的；定多少税率。
-    Appoint(usize, u16, Option<u8>, u8),
+    Appoint(usize, u16, Option<u16>, u8),
     /// 首领劝独立军阀归顺，答应送多少工业；答复某个首领的劝说。
-    Woo(u8, f64),
-    Answer(u8, bool),
+    Woo(u16, f64),
+    Answer(u16, bool),
     /// 给直属下属派差事（None = 自便）；下属答复照不照办。
-    Task(u8, Option<Job>),
+    Task(u16, Option<Job>),
     Reply(bool),
     /// 拨工业、拨一个营给直属下属。
-    Give(u8, f64),
-    Lend(u8, u16),
+    Give(u16, f64),
+    Lend(u16, u16),
     /// 下属脱离上级；立誓（反悔）和同僚一起反；请求减税。
     Secede,
     Swear(bool),
@@ -248,7 +248,7 @@ impl Mail {
     }
 }
 
-pub(crate) fn photograph(g: &mut Grand, lord: Option<u8>, staff: Option<&Staff>, note: &str, engine_ms: f32) -> Shot {
+pub(crate) fn photograph(g: &mut Grand, lord: Option<u16>, staff: Option<&Staff>, note: &str, engine_ms: f32) -> Shot {
     let me = lord.map(|k| g.head(k));
     // 亲手指挥时只画看得见的敌军
     let seen: Option<HashSet<usize>> = me.map(|f| g.world.visible_foes(f).into_iter().chain(g.revealed.iter().filter(|x| x.0 == f).map(|x| x.1)).collect());
@@ -300,7 +300,7 @@ pub(crate) fn photograph(g: &mut Grand, lord: Option<u8>, staff: Option<&Staff>,
     // 怨气只有本人和直属上级知道；观战都看得见
     let close = |k: usize| lord.is_none_or(|m| m as usize == k || g.lords[k].up == Some(m));
     s.lords = g.lords.iter().enumerate().map(|(k, l)| {
-        let (id, head) = (k as u8, g.head(k as u8));
+        let (id, head) = (k as u16, g.head(k as u16));
         LordView {
             name: l.name.clone(),
             up: l.up,
@@ -341,25 +341,25 @@ pub(crate) fn photograph(g: &mut Grand, lord: Option<u8>, staff: Option<&Staff>,
             corps_of: g.bats.iter().filter(|(_, b)| b.lord == k).map(|(&n, b)| (n, b.corps)).collect(),
             goals,
             offers: g.offers.iter().filter(|o| o.from == k || o.to == k).cloned().collect(),
-            snubs: (0..g.lords.len() as u8).map(|x| (x, g.snubbed(k, x))).filter(|x| x.1 > 0).collect(),
+            snubs: (0..g.lords.len() as u16).map(|x| (x, g.snubbed(k, x))).filter(|x| x.1 > 0).collect(),
         };
     }
     s
 }
 
 /// 人坐的座位：军阀编号 → 信箱。没人坐的由 AI 管。
-type Seats = Arc<Mutex<BTreeMap<u8, Arc<Mail>>>>;
+type Seats = Arc<Mutex<BTreeMap<u16, Arc<Mail>>>>;
 
 struct Room {
     g: Grand,
     staff: Vec<Staff>,
     seats: Seats,
     /// 上一轮每个座位上的人在不在；玩家有没有把闲着的营交给参谋。
-    here: BTreeMap<u8, bool>,
-    handed: HashMap<u8, bool>,
+    here: BTreeMap<u16, bool>,
+    handed: HashMap<u16, bool>,
     /// 只看不下令的观众。
     watcher: Option<Arc<Mail>>,
-    notes: HashMap<u8, String>,
+    notes: HashMap<u16, String>,
     /// 复盘存到哪（None = 不存）；开始走了才建文件夹。
     save: Option<PathBuf>,
     record: Option<Chronicle>,
@@ -380,7 +380,7 @@ impl Room {
 
     /// 点名：谁来了、谁掉线了。掉线就先停下；别人要是接着打，掉线的由 AI 代管，回来再交还。返回有没有变化。
     fn roll_call(&mut self) -> bool {
-        let now: BTreeMap<u8, bool> = self.seats.lock().unwrap().iter().map(|(&k, m)| (k, m.online.load(SeqCst))).collect();
+        let now: BTreeMap<u16, bool> = self.seats.lock().unwrap().iter().map(|(&k, m)| (k, m.online.load(SeqCst))).collect();
         if now == self.here {
             return false;
         }
@@ -414,7 +414,7 @@ impl Room {
     }
 
     fn publish(&mut self, ms: f32) {
-        let seats: Vec<(u8, Arc<Mail>)> = self.seats.lock().unwrap().iter().map(|(&k, m)| (k, m.clone())).collect();
+        let seats: Vec<(u16, Arc<Mail>)> = self.seats.lock().unwrap().iter().map(|(&k, m)| (k, m.clone())).collect();
         let to = seats.into_iter().map(|(k, m)| (Some(k), m)).chain(self.watcher.clone().map(|m| (None, m)));
         for (k, m) in to {
             let note = k.and_then(|k| self.notes.get(&k)).cloned().unwrap_or_default();
@@ -427,7 +427,7 @@ impl Room {
         }
     }
 
-    fn obey(&mut self, k: Option<u8>, c: Cmd) {
+    fn obey(&mut self, k: Option<u16>, c: Cmd) {
         let name = k.map_or(String::new(), |k| self.g.lords[k as usize].name.clone());
         // 暂停、调速：谁都能动，会告诉大家是谁动的
         match c {
@@ -454,7 +454,7 @@ impl Room {
     fn turn(&mut self) -> bool {
         let t = Instant::now();
         let mut changed = self.roll_call();
-        let mut cmds: Vec<(Option<u8>, Cmd)> = Vec::new();
+        let mut cmds: Vec<(Option<u16>, Cmd)> = Vec::new();
         for (&k, m) in self.seats.lock().unwrap().iter() {
             cmds.extend(std::mem::take(&mut *m.cmds.lock().unwrap()).into_iter().map(|c| (Some(k), c)));
         }
@@ -531,7 +531,7 @@ impl Room {
 }
 
 /// 单机：房间开在本程序里，`me` 由人指挥（None = 全是 AI，只看）。`playing` = 一开始就走。
-pub fn solo(map: &Nation, me: Option<u8>, seed: u64, speed: u32, playing: bool, save: Option<PathBuf>) -> Arc<Mail> {
+pub fn solo(map: &Nation, me: Option<u16>, seed: u64, speed: u32, playing: bool, save: Option<PathBuf>) -> Arc<Mail> {
     let mail = Arc::new(Mail { online: AtomicBool::new(true), ..Default::default() });
     let seats = Seats::default();
     if let Some(k) = me {
@@ -606,7 +606,7 @@ struct Hello {
     /// 房间暗号：两个人填一样的就进同一局。
     room: String,
     /// 要当哪个县的军阀（县的序号）。
-    power: u8,
+    power: u16,
     /// 地图指纹：两边地图不同就不让进。
     map: u64,
 }
@@ -764,7 +764,7 @@ fn dial(addr: &str, h: &Hello) -> io::Result<TcpStream> {
 }
 
 /// 连上服务器的房间，等到第一张画面。之后掉线会自动重连，座位给你留着。
-pub fn join(map: &Nation, addr: &str, room: &str, me: u8) -> io::Result<Arc<Mail>> {
+pub fn join(map: &Nation, addr: &str, room: &str, me: u16) -> io::Result<Arc<Mail>> {
     let addr = if addr.contains(':') { addr.to_string() } else { format!("{addr}:{PORT}") };
     let hello = Hello { version: VERSION, room: room.into(), power: me, map: fingerprint(map) };
     let mut s = dial(&addr, &hello)?;

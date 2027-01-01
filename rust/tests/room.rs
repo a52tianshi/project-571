@@ -23,7 +23,7 @@ fn players_share_one_game_over_tcp() {
     let addr = l.local_addr().unwrap().to_string();
     let m = map.clone();
     std::thread::spawn(move || serve(l, m));
-    let id = |n: &str| map.extra.counties.iter().position(|c| c.0 == n).unwrap() as u8;
+    let id = |n: &str| map.extra.counties.iter().position(|c| c.0 == n).unwrap() as u16;
     let (wz, hz) = (id("温州市区"), id("杭州市区"));
 
     let a = join(&map, &addr, "测试", wz).unwrap();

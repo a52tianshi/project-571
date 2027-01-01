@@ -29,20 +29,20 @@ pub(crate) enum Plan {
 
 impl View<'_> {
     /// 军阀 `k` 正在收税的县。
-    fn held_by(&self, k: u8) -> Vec<usize> {
+    fn held_by(&self, k: u16) -> Vec<usize> {
         (0..self.towns.len()).filter(|&i| self.towns[i].taxed && self.towns[i].lord == k).collect()
     }
 
     /// 军阀 `k` 名下各县的平均税率。
-    pub(crate) fn rate(&self, k: u8) -> f64 {
+    pub(crate) fn rate(&self, k: u16) -> f64 {
         let own = self.held_by(k);
         own.iter().map(|&i| self.towns[i].law as f64).sum::<f64>() / own.len().max(1) as f64
     }
 
     /// 这几个军阀（连同手下）要反，是原势力在他们各县周围的几倍：（他们的兵，别人的兵）。
-    fn sides(&self, team: &[u8]) -> (f64, f64) {
+    fn sides(&self, team: &[u16]) -> (f64, f64) {
         let towns: Vec<Axial> = team.iter().flat_map(|&k| self.held_by(k)).map(|i| self.towns[i].at).collect();
-        let rebel = |x: u8| team.iter().any(|&k| self.under(x, k));
+        let rebel = |x: u16| team.iter().any(|&k| self.under(x, k));
         let (mut ours, mut theirs) = (0.0, 0.0);
         let mine = self.bats.iter().map(|b| (self.me, b.at, b.men));
         for (k, at, men) in mine.chain(self.allies.iter().map(|a| (a.lord, a.at, a.men))) {
@@ -56,7 +56,7 @@ impl View<'_> {
     }
 
     /// 首领 `from` 来策反我这个下属，跟不跟。
-    pub(crate) fn turn(&self, from: u8, gift: f64) -> Result<f64, &'static str> {
+    pub(crate) fn turn(&self, from: u16, gift: f64) -> Result<f64, &'static str> {
         let me = &self.lords[self.me as usize];
         if me.settled {
             return Err("刚换过旗");
@@ -88,18 +88,18 @@ impl View<'_> {
     pub(crate) fn brew(&self, since: Option<i32>) -> Plan {
         let me = &self.lords[self.me as usize];
         let grudge = me.grudge.unwrap_or(0.0);
-        let troops = |k: u8| self.lords[k as usize].bats.unwrap_or(0);
+        let troops = |k: u16| self.lords[k as usize].bats.unwrap_or(0);
         if me.up.is_none() || me.settled || grudge < JOIN_IN || troops(self.me) == 0 || me.holds == 0 {
             return Plan::Calm;
         }
         // 同一个上级手下，一样不满的人
-        let mut team: Vec<u8> = (0..self.lords.len() as u8)
+        let mut team: Vec<u16> = (0..self.lords.len() as u16)
             .filter(|&k| {
                 let l = &self.lords[k as usize];
                 k != self.me && l.up == me.up && !l.out && !l.human && !l.settled && troops(k) > 0 && l.holds > 0 && l.grudge.unwrap_or(0.0) >= JOIN_IN
             })
             .collect();
-        let dare = |t: &[u8]| {
+        let dare = |t: &[u16]| {
             let (ours, theirs) = self.sides(t);
             ours >= theirs
         };
@@ -143,8 +143,8 @@ impl View<'_> {
     pub(crate) fn squeeze(&self) -> Vec<Cmd> {
         let mut out = Vec::new();
         let mut spare = self.industry - LARDER * self.bats.len() as f64;
-        let sore = |k: u8| self.lords[k as usize].grudge.unwrap_or(0.0);
-        let mut subs: Vec<u8> = (0..self.lords.len() as u8).filter(|&k| self.lords[k as usize].up == Some(self.me) && !self.lords[k as usize].out).collect();
+        let sore = |k: u16| self.lords[k as usize].grudge.unwrap_or(0.0);
+        let mut subs: Vec<u16> = (0..self.lords.len() as u16).filter(|&k| self.lords[k as usize].up == Some(self.me) && !self.lords[k as usize].out).collect();
         subs.sort_by(|&a, &b| sore(b).total_cmp(&sore(a)).then(a.cmp(&b)));
         for k in subs {
             let l = &self.lords[k as usize];

@@ -22,23 +22,23 @@ pub(super) fn gift_worth(gift: f64) -> f64 {
 }
 
 impl View<'_> {
-    fn of(&self, head: u8) -> impl Iterator<Item = &Town> {
+    fn of(&self, head: u16) -> impl Iterator<Item = &Town> {
         self.towns.iter().filter(move |t| t.owner == head)
     }
 
     /// 两家的地盘最近隔多少格。
-    pub fn gap(&self, a: u8, b: u8) -> i32 {
+    pub fn gap(&self, a: u16, b: u16) -> i32 {
         self.of(a).flat_map(|x| self.of(b).map(move |y| hex_distance(x.at, y.at))).min().unwrap_or(999)
     }
 
     /// 双方都知道的那部分账：他比我大多少、送多少礼。
-    fn terms(&self, big: u8, small: u8, gift: f64) -> f64 {
+    fn terms(&self, big: u16, small: u16, gift: f64) -> f64 {
         let (a, b) = (self.lords[big as usize].share, self.lords[small as usize].share.max(1e-4));
         10.0 * (a / b).log2().clamp(-2.0, 4.0) + gift_worth(gift) - 300.0 * b
     }
 
     /// 我（独立的）跟不跟 `from`：分数，和不跟的理由。
-    pub fn weigh(&self, from: u8, gift: f64) -> Result<f64, &'static str> {
+    pub fn weigh(&self, from: u16, gift: f64) -> Result<f64, &'static str> {
         if !self.is_head() {
             return self.turn(from, gift);
         }
@@ -68,10 +68,10 @@ impl View<'_> {
             return Vec::new();
         }
         let spare = ((self.industry - COST_IND - LARDER * self.bats.len() as f64) / COST_IND).floor().clamp(0.0, 2.0);
-        let share = |k: u8| self.lords[k as usize].share;
+        let share = |k: u16| self.lords[k as usize].share;
         // 他的县有人插旗，或者我的兵正开过去
-        let hurt = |k: u8| (0..self.towns.len()).any(|i| self.towns[i].owner == k && (self.towns[i].flag.is_some() || !self.going(i).is_empty()));
-        let best = (0..self.lords.len() as u8)
+        let hurt = |k: u16| (0..self.towns.len()).any(|i| self.towns[i].owner == k && (self.towns[i].flag.is_some() || !self.going(i).is_empty()));
+        let best = (0..self.lords.len() as u16)
             .filter(|&k| {
                 let l = &self.lords[k as usize];
                 l.head == k && k != self.me && !l.out && share(k) > 0.0 && share(k) < PROUD && share(self.me) >= BIGGER * share(k) && !self.closed.contains(&k)
@@ -84,7 +84,7 @@ impl View<'_> {
             })
             .max_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
         // 顺便看看别家有没有税重的下属可以挖
-        let poach = (0..self.lords.len() as u8)
+        let poach = (0..self.lords.len() as u16)
             .filter(|&k| {
                 let l = &self.lords[k as usize];
                 l.up.is_some() && l.head != self.me && !l.out && !l.settled && l.holds > 0 && !self.closed.contains(&k)
@@ -109,22 +109,22 @@ impl View<'_> {
         let mut out = Vec::new();
         for (k, l) in self.lords.iter().enumerate().filter(|(_, l)| l.up == Some(self.me) && !l.out) {
             // 他自己和他手下都要养，中间层再往下拨
-            let n = self.allies.iter().filter(|a| self.under(a.lord, k as u8)).count() as f64;
+            let n = self.allies.iter().filter(|a| self.under(a.lord, k as u16)).count() as f64;
             let need = n * LARDER - l.chest.unwrap_or(0.0);
             if n > 0.0 && need > 0.5 * n * LARDER && left >= need {
                 left -= need;
-                out.push(Cmd::Give(k as u8, need));
-            } else if self.rate(k as u8) >= 50.0 && l.chest.unwrap_or(0.0) < COST_IND + n * LARDER && left >= 3.0 * COST_IND {
+                out.push(Cmd::Give(k as u16, need));
+            } else if self.rate(k as u16) >= 50.0 && l.chest.unwrap_or(0.0) < COST_IND + n * LARDER && left >= 3.0 * COST_IND {
                 // 税都交上来了，他要添兵也得中央出钱
                 left -= COST_IND;
-                out.push(Cmd::Give(k as u8, COST_IND));
+                out.push(Cmd::Give(k as u16, COST_IND));
             }
         }
         out
     }
 
     /// `x` 是不是 `k` 本人或他手下的。
-    pub(super) fn under(&self, x: u8, k: u8) -> bool {
+    pub(super) fn under(&self, x: u16, k: u16) -> bool {
         let mut at = Some(x);
         for _ in 0..MAX_LORDS {
             match at {
@@ -141,7 +141,7 @@ impl View<'_> {
         let mut out = Vec::new();
         let going: Vec<usize> = (0..self.towns.len()).filter(|&i| !self.ours(i) && !self.going(i).is_empty()).collect();
         let help: Vec<usize> = (0..self.towns.len()).filter(|&i| self.ours(i) && self.alarm(i)).collect();
-        for k in 0..self.lords.len() as u8 {
+        for k in 0..self.lords.len() as u16 {
             let l = &self.lords[k as usize];
             if l.up != Some(self.me) || l.out || l.bats.unwrap_or(0) == 0 {
                 continue;

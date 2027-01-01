@@ -63,7 +63,7 @@ pub fn tax_grudge(rate: f64) -> f64 {
 
 impl Grand {
     /// 下属 `k` 对直属上级的怨气加 `x`（负数 = 消气）。首领没有上级，不记。
-    pub(crate) fn sour(&mut self, k: u8, x: f64, why: &'static str) {
+    pub(crate) fn sour(&mut self, k: u16, x: f64, why: &'static str) {
         let l = &mut self.lords[k as usize];
         if l.up.is_none() || l.out || x == 0.0 {
             return;
@@ -73,7 +73,7 @@ impl Grand {
     }
 
     /// 改了税率以后记账：按这个县占他名下几分之一算。
-    pub(crate) fn taxed_more(&mut self, k: u8, points: f64) {
+    pub(crate) fn taxed_more(&mut self, k: u16, points: f64) {
         let part = 1.0 / self.holds(k).max(1) as f64;
         self.sour(k, points * 0.7 * part, if points > 0.0 { "加税" } else { "减税" });
         if points < 0.0 {
@@ -82,7 +82,7 @@ impl Grand {
     }
 
     /// 上级拨来 `ind` 工业：消气，一天有上限。
-    pub(crate) fn soothed(&mut self, k: u8, ind: f64) {
+    pub(crate) fn soothed(&mut self, k: u16, ind: f64) {
         let x = (GIFT * ind / COST_IND).min(GIFT_MAX - self.lords[k as usize].eased).max(0.0);
         self.lords[k as usize].eased += x;
         self.sour(k, -x, "拨款");
@@ -95,7 +95,7 @@ impl Grand {
             now[s.owner.0 as usize].0 += 1;
         }
         // 嫡系都在哪：哪个军阀、哪一格
-        let troops: Vec<(u8, Axial)> = self.world.units.iter().filter(|u| u.strength > 0.0 && !is_militia(u)).filter_map(|u| Some((self.bats.get(&unit_battalion(&u.id))?.lord, u.pos))).collect();
+        let troops: Vec<(u16, Axial)> = self.world.units.iter().filter(|u| u.strength > 0.0 && !is_militia(u)).filter_map(|u| Some((self.bats.get(&unit_battalion(&u.id))?.lord, u.pos))).collect();
         for t in &troops {
             now[self.head(t.0).0 as usize].1 += 1;
         }
@@ -103,7 +103,7 @@ impl Grand {
         if self.past.len() > 11 {
             self.past.pop_front();
         }
-        for k in 0..self.lords.len() as u8 {
+        for k in 0..self.lords.len() as u16 {
             let l = &mut self.lords[k as usize];
             (l.eased, l.trust) = (0.0, (l.trust + 1.0).min(100.0));
             let Some(up) = l.up else { continue };
@@ -118,7 +118,7 @@ impl Grand {
             if self.lords[k as usize].industry < UPKEEP * self.battalions(k) as f64 {
                 self.sour(k, UNPAID, "欠饷");
             }
-            let might = |k: u8| troops.iter().filter(|t| self.serves(t.0, k)).count() as f64;
+            let might = |k: u16| troops.iter().filter(|t| self.serves(t.0, k)).count() as f64;
             let boss = troops.iter().filter(|t| t.0 == up).count() as f64;
             let pride = PRIDE * (might(k) / boss.max(1.0)).min(1.0);
             self.sour(k, pride, "兵强马壮");
@@ -139,7 +139,7 @@ impl Grand {
     }
 
     /// `x` 是 `k` 本人或他手下的。
-    fn serves(&self, x: u8, k: u8) -> bool {
+    fn serves(&self, x: u16, k: u16) -> bool {
         let mut at = Some(x);
         for _ in 0..MAX_LORDS {
             match at {
@@ -152,14 +152,14 @@ impl Grand {
     }
 
     /// 势力 `f` 正在走下坡：3 天里丢了县，或者少了两成以上的连。
-    pub fn shaken(&self, f: u8) -> bool {
+    pub fn shaken(&self, f: u16) -> bool {
         let n = self.past.len();
         let (Some(a), Some(b)) = (n.checked_sub(4).and_then(|i| self.past[i].get(f as usize)), self.past.back().and_then(|p| p.get(f as usize))) else { return false };
         b.0 < a.0 || (b.1 as f64) < a.1 as f64 * 0.8
     }
 
     /// 势力 `f` 快完了：10 天里资源少了一半。
-    pub fn falling(&self, f: u8) -> bool {
+    pub fn falling(&self, f: u16) -> bool {
         if self.past.len() < 11 {
             return false;
         }
@@ -168,19 +168,19 @@ impl Grand {
     }
 
     /// 势力 `f` 里 1～3 天前有人反了。当天还没传开。
-    pub fn uprising(&self, f: u8) -> bool {
+    pub fn uprising(&self, f: u16) -> bool {
         let day = DAY as i32;
         self.joined.iter().rev().any(|j| j.old == f && j.how != How::Join && (day..=3 * day).contains(&(self.world.tick - j.at)))
     }
 
     /// 还要几天才能再换旗。
-    pub fn loyal(&self, k: u8) -> i32 {
+    pub fn loyal(&self, k: u16) -> i32 {
         let left = self.lords[k as usize].moved.map_or(0, |t| LOYAL_DAYS * DAY as i32 - (self.world.tick - t)).max(0);
         (left as f64 / DAY).ceil() as i32
     }
 
     /// `k` 现在能不能反。
-    pub fn may_leave(&self, k: u8) -> Result<(), String> {
+    pub fn may_leave(&self, k: u16) -> Result<(), String> {
         let l = &self.lords[k as usize];
         if l.up.is_none() || l.out {
             return Err("你没有上级".into());
@@ -196,14 +196,14 @@ impl Grand {
     }
 
     /// 下属 `k` 脱离上级，自己当首领。
-    pub fn secede(&mut self, k: u8) -> Result<(), String> {
+    pub fn secede(&mut self, k: u16) -> Result<(), String> {
         self.may_leave(k)?;
         self.depart(&[k], None, How::Secede);
         Ok(())
     }
 
     /// 立誓（或反悔）：下一个零点，同一个上级手下立了誓的人一起反。
-    pub fn swear(&mut self, k: u8, yes: bool) -> Result<(), String> {
+    pub fn swear(&mut self, k: u16, yes: bool) -> Result<(), String> {
         if yes {
             self.may_leave(k)?;
         }
@@ -213,7 +213,7 @@ impl Grand {
     }
 
     /// 请直属上级减税。
-    pub fn plead(&mut self, k: u8) -> Result<(), String> {
+    pub fn plead(&mut self, k: u16) -> Result<(), String> {
         let l = &self.lords[k as usize];
         let Some(up) = l.up else { return Err("你没有上级".into()) };
         if l.plea.is_some() {
@@ -230,8 +230,8 @@ impl Grand {
 
     /// 零点：同一个上级手下至少两个人立了誓，就一起反；等不到同伙的作罢。
     fn rise(&mut self) {
-        let mut pacts: BTreeMap<u8, Vec<u8>> = BTreeMap::new();
-        for k in 0..self.lords.len() as u8 {
+        let mut pacts: BTreeMap<u16, Vec<u16>> = BTreeMap::new();
+        for k in 0..self.lords.len() as u16 {
             let Some(at) = self.lords[k as usize].oath else { continue };
             if self.may_leave(k).is_err() || self.world.tick - at > OATH_DAYS * DAY as i32 {
                 self.lords[k as usize].oath = None;
@@ -246,7 +246,7 @@ impl Grand {
 
     /// `team`（同一个上级的下属）离开原势力。`to` = 新上级；None = 自立，人多就推营最多的当首领。
     /// 结算顺序：换上级 → 手下表态 → 交接县 → 部队改旗、分开。
-    pub(crate) fn depart(&mut self, team: &[u8], to: Option<u8>, how: How) {
+    pub(crate) fn depart(&mut self, team: &[u16], to: Option<u16>, how: How) {
         let (old, tick) = (self.head(team[0]), self.world.tick);
         let chief = *team.iter().max_by_key(|&&k| (self.battalions(k), std::cmp::Reverse(k))).unwrap();
         for &k in team {
@@ -260,11 +260,11 @@ impl Grand {
             }
         }
         // 手下表态：恨他的留在原势力，别的跟着走，再问跟着走的人的手下
-        let mut ask: Vec<(u8, u8)> = team.iter().map(|&k| (k, k)).collect();
+        let mut ask: Vec<(u16, u16)> = team.iter().map(|&k| (k, k)).collect();
         // 走的人 → 是谁带走的
-        let mut gone: BTreeMap<u8, u8> = ask.iter().copied().collect();
+        let mut gone: BTreeMap<u16, u16> = ask.iter().copied().collect();
         while let Some((k, root)) = ask.pop() {
-            let under: Vec<u8> = (0..self.lords.len() as u8).filter(|&x| self.lords[x as usize].up == Some(k) && !team.contains(&x)).collect();
+            let under: Vec<u16> = (0..self.lords.len() as u16).filter(|&x| self.lords[x as usize].up == Some(k) && !team.contains(&x)).collect();
             for x in under {
                 if self.lords[x as usize].grudge >= STAY {
                     self.lords[x as usize].up = None;
@@ -289,7 +289,7 @@ impl Grand {
                 inside.entry(i).or_default().insert(self.head(b.lord));
             }
         }
-        let mut towns: BTreeMap<u8, usize> = BTreeMap::new();
+        let mut towns: BTreeMap<u16, usize> = BTreeMap::new();
         for (i, who) in inside {
             if self.sites[i].owner != old || who.len() != 1 || who.contains(&old) {
                 continue;

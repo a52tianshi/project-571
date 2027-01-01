@@ -19,7 +19,7 @@ fn town(g: &Grand, name: &str) -> usize {
 fn joining_brings_towns_troops_and_a_token_tax() {
     let mut g = game();
     let (a, b) = (town(&g, "瑞安市"), town(&g, "平阳县"));
-    let (me, he) = (a as u8, b as u8);
+    let (me, he) = (a as u16, b as u16);
     g.lords[a].industry = 5000.0;
     g.lords[b].industry = COST_IND;
     g.sites[b].pool = COST_MEN;
@@ -45,7 +45,7 @@ fn joining_brings_towns_troops_and_a_token_tax() {
 #[test]
 fn refusals_and_bad_offers() {
     let mut g = game();
-    let (me, he, c) = (town(&g, "瑞安市") as u8, town(&g, "平阳县") as u8, town(&g, "苍南县") as u8);
+    let (me, he, c) = (town(&g, "瑞安市") as u16, town(&g, "平阳县") as u16, town(&g, "苍南县") as u16);
     assert!(g.woo(me, he, 1.0).is_err(), "金库是空的");
     assert!(g.woo(me, he, f64::NAN).is_err());
     assert!(g.woo(me, me, 0.0).is_err() && g.woo(me, 200, 0.0).is_err());
@@ -59,7 +59,7 @@ fn refusals_and_bad_offers() {
     }
     assert!(g.offers.is_empty() && g.snubbed(me, c) > 0);
     (g.lords[c as usize].up, g.lords[c as usize].moved) = (Some(he), Some(g.world.tick));
-    assert!(g.woo(town(&g, "文成县") as u8, c, 0.0).is_err(), "刚换过旗的，10 天内不能策反");
+    assert!(g.woo(town(&g, "文成县") as u16, c, 0.0).is_err(), "刚换过旗的，10 天内不能策反");
     assert!(g.woo(c, me, 0.0).is_err(), "只有首领能出面");
 }
 
@@ -67,14 +67,14 @@ fn refusals_and_bad_offers() {
 #[test]
 fn a_full_lord_hands_newcomers_down() {
     let mut g = game();
-    for k in 1..=MAX_SUBS as u8 {
+    for k in 1..=MAX_SUBS as u16 {
         g.woo(0, k, 0.0).unwrap();
         g.answer(k, 0, true, "").unwrap();
     }
     g.woo(0, 9, 0.0).unwrap();
     g.answer(9, 0, true, "").unwrap();
     let up = g.lords[9].up.unwrap();
-    assert!((1..=MAX_SUBS as u8).contains(&up));
+    assert!((1..=MAX_SUBS as u16).contains(&up));
     assert_eq!(g.head(9), Faction(0));
     // 差事、拨工业都只能给直属下属
     let i = (0..80).find(|&i| g.sites[i].owner != Faction(0)).unwrap();
@@ -112,7 +112,7 @@ fn a_battalion_can_be_handed_to_a_subordinate() {
 #[test]
 fn only_direct_rule_wins() {
     let mut g = game();
-    for k in 1..80u8 {
+    for k in 1..80u16 {
         g.woo(0, k, 0.0).unwrap();
         g.answer(k, 0, true, "").unwrap();
     }

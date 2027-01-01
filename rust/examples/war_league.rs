@@ -1,5 +1,5 @@
-//! 大地图各派 AI 联赛。用法：war_league [--seeds 1,2,3] [--days 40] [--ai old,claude] [--save 文件夹] [--jobs 4]
-//! 每局 80 个县轮流分给各派（富县穷县都摊匀），种子不同分法不同。得分 = 资源占比 ÷ 开局家数占比，1 是平均水平。
+//! 大地图各派 AI 联赛。用法：war_league [--seeds 1,2,3] [--days 40] [--ai old,claude] [--save 文件夹] [--jobs 4] [--map data/three.map]
+//! 每局所有的县轮流分给各派（富县穷县都摊匀），种子不同分法不同。得分 = 资源占比 ÷ 开局家数占比，1 是平均水平。
 use project571_rs::{brains, chronicle::*, grand::DAY, nation::Nation};
 use std::sync::Mutex;
 fn main() {
@@ -11,7 +11,7 @@ fn main() {
     let want = get("--ai", &all.join(","));
     let line: Vec<&'static str> = want.split(',').map(|x| *all.iter().find(|y| **y == x).unwrap_or_else(|| panic!("没有这派 AI：{x}，可选：{}", all.join(" ")))).collect();
     let save = get("--save", "");
-    let map = Nation::load_war("data/zhejiang.map").expect("地图");
+    let map = Nation::load_war(&get("--map", "data/zhejiang.map")).expect("地图");
     let (next, out) = (Mutex::new(seeds.clone().into_iter()), Mutex::new(Vec::new()));
     std::thread::scope(|s| {
         for _ in 0..get("--jobs", "4").parse().expect("线程数") {

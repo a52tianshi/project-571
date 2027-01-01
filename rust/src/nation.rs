@@ -42,6 +42,14 @@ pub struct Nation {
 
 pub const MAP_FILE: &str = "data/china.map";
 
+/// 能打大地图战争的图：叫什么、几个县、文件。第一张是默认的。浙江那张原样嵌在三省图里。
+pub const WAR_MAPS: [(&str, usize, &str); 2] = [("浙赣闽战争", 244, "data/three.map"), ("浙江战争", 80, "data/zhejiang.map")];
+
+/// `n` 个县的图叫什么。
+pub fn war_name(n: usize) -> &'static str {
+    WAR_MAPS.iter().find(|m| m.1 == n).map_or("大地图战争", |m| m.0)
+}
+
 impl Nation {
     /// 大地图战争用的地图：县城铺成城区（真实建成区），水面可以坐船。
     pub fn load_war(path: &str) -> std::io::Result<Nation> {

@@ -1,6 +1,7 @@
 """全国地图（500 米一格）→ rust/data/china.map（gzip，不进 git）
-顺序：pack.py → relief.py（对齐海岸和大湖、做 3D 细地形）→ border.py（县界）。
-用法：python3 -I pack.py <china|zhejiang> <瓦片目录：terrarium x_y.png，全国用 8 级、浙江用 10 级> <Natural Earth geojson 目录> <输出文件> <预览图，不要写 -> [numpy、PIL 所在目录]
+顺序：pack.py → town.py（只有换了县表才要，之后重跑 pack.py）→ relief.py（对齐海岸和大湖、做 3D 细地形）→ border.py（县界）。
+三省图（three = 浙江、江西、福建）最后再跑 embed.py，把浙江图原样贴进去。
+用法：python3 -I pack.py <china|zhejiang|three> <瓦片目录：terrarium x_y.png，全国用 8 级、浙江用 10 级> <Natural Earth geojson 目录> <输出文件> <预览图，不要写 -> [numpy、PIL 所在目录]
 文件内容（gzip 之后）：列 u32、行 u32、每格海拔（10 米一档，2540 米以上封顶）、每格地面、
   再跟一段 JSON：城市 [名字, 列, 行]、人力点 [县名, 列, 行, 人口（万）, 地级市]、工业点 [地级市, 列, 行, GDP（亿元）]、大河和铁路折线（格子坐标）。
 cities.json：地级市的人口、GDP（以 2022 年为主，少数省是 2021、2023 年），来自维基百科；台湾没有分县市 GDP，按人口摊。
@@ -13,7 +14,8 @@ import numpy as np
 from PIL import Image, ImageDraw
 Image.MAX_IMAGE_PIXELS = None
 AREA, TILES, NE, OUT, PREVIEW = sys.argv[1:6]
-ZHE = AREA == 'zhejiang'
+PROVS = {'zhejiang': [('CN-ZJ', '浙江省')], 'three': [('CN-ZJ', '浙江省'), ('CN-JX', '江西省'), ('CN-FJ', '福建省')]}.get(AREA)
+ZHE = PROVS is not None
 Z = 10 if ZHE else 8; N = 2 ** Z
 P1, P2, P0, L0 = [math.radians(v) for v in (25, 47, 35, 105)]
 NN = (math.sin(P1) + math.sin(P2)) / 2
@@ -27,13 +29,18 @@ def fwd(lon, lat):
 DX, DY = .5, .5 * math.sqrt(3) / 2
 def load(n): return json.load(open(f'{NE}/{n}.json'))['features']
 def rings(g): return [g['coordinates']] if g['type'] == 'Polygon' else g['coordinates']
-CN = [f for f in load('ne_10m_admin_1_states_provinces') if f['properties'].get('iso_3166_2') == 'CN-ZJ'] if ZHE else [f for f in load('ne_10m_admin_0_countries') if f['properties'].get('ADM0_A3') in ('CHN', 'TWN', 'HKG', 'MAC')]
+CN = [f for f in load('ne_10m_admin_1_states_provinces') if f['properties'].get('iso_3166_2') in [p[0] for p in PROVS]] if ZHE else [f for f in load('ne_10m_admin_0_countries') if f['properties'].get('ADM0_A3') in ('CHN', 'TWN', 'HKG', 'MAC')]
 assert CN, '没找到边界'
 # 北纬 18 度以南的小岛不要，不然外框要多出一大截
 def keep(po): return max(a[1] for a in po[0]) > 18.1
 pts = np.concatenate([np.array(po[0])[:, :2] for f in CN for po in rings(f['geometry']) if keep(po)])
 x, y = fwd(pts[:, 0], pts[:, 1])
 X0, X1, Y0, Y1 = x.min() - 5, x.max() + 5, y.min() - 5, y.max() + 5
+inner = None
+if AREA == 'three':                      # 格子和浙江图对齐：浙江图的左上角落在这张图的 inner 格
+    q = np.concatenate([np.array(po[0])[:, :2] for f in CN if f['properties']['iso_3166_2'] == 'CN-ZJ' for po in rings(f['geometry']) if keep(po)]); u, v = fwd(q[:, 0], q[:, 1])
+    inner = [math.ceil((u.min() - 5 - X0) / DX), 2 * math.ceil((Y1 - v.max() - 5) / DY / 2)]
+    X0, Y1 = u.min() - 5 - inner[0] * DX, v.max() + 5 + inner[1] * DY
 C, R = int((X1 - X0) / DX), int((Y1 - Y0) / DY) // 2 * 2
 print('格数', C, R, C * R)
 def grid(lon, lat):
@@ -77,7 +84,8 @@ for s in range(0, R, 400):
 H[ground == WATER] = 0
 # 城市表：[名字, 经度, 纬度, 人口（万，2020 年普查）, GDP（亿元，约 2022 年）, 省]
 HERE = os.path.dirname(os.path.abspath(__file__))
-CITIES, COUNTIES = [[c for c in json.load(open(os.path.join(HERE, n))) if not ZHE or c[5] == '浙江省'] for n in ('cities.json', 'counties.json')]
+CITIES, COUNTIES = [json.load(open(os.path.join(HERE, n))) for n in ('cities.json', 'counties.json')]
+if ZHE: CITIES, COUNTIES = [[c for p in PROVS for c in t if c[5] == p[1]] for t in (CITIES, COUNTIES)]
 def land_near(c, r):
     """离 (c, r) 最近的陆地格。"""
     for k in range(0, 60):
@@ -117,9 +125,10 @@ def lines(name, ok):
                     cur = []
             if len(cur) > 1: out.append(cur)
     return out
-plan = {'hq': ['温州', '湖州'], 'fronts': [['衢州', '金华', '绍兴', '宁波'], ['丽水', '温州']]} if ZHE else {}
-TOWNS = json.load(open(os.path.join(HERE, 'towns.json'))) if ZHE else {}   # 真实建成区，第一格是县城中心（town.py 算的）
-if ZHE: plan['towns'] = [[[c[1], c[2]]] + [p for p in TOWNS[c[0]] if p != [c[1], c[2]]] for c in counties]
+plan = {'hq': ['温州', '湖州'], 'fronts': [['衢州', '金华', '绍兴', '宁波'], ['丽水', '温州']]} if AREA == 'zhejiang' else {'hq': ['福州', '南昌'], 'fronts': [['赣州', '龙岩', '三明', '南平', '衢州', '杭州']], 'origin': [X0, Y1], 'inner': inner, 'bridged': ['思明区', '东山县']} if ZHE else {}
+TF = os.path.join(HERE, {'zhejiang': 'towns.json', 'three': 'towns_three.json'}.get(AREA, '-'))
+TOWNS = json.load(open(TF)) if os.path.exists(TF) else {}   # 真实建成区，第一格是县城中心（town.py 算的）
+if TOWNS: plan['towns'] = [[[c[1], c[2]]] + [p for p in TOWNS[c[0]] if p != [c[1], c[2]]] for c in counties]
 extra = json.dumps({**plan, 'counties': counties, 'works': works, 'cities': cities, 'rivers': lines('ne_10m_rivers_lake_centerlines', lambda p: (p.get('scalerank') or 9) <= 6), 'rails': lines('ne_10m_railroads', lambda p: True)}, ensure_ascii=False, separators=(',', ':')).encode()
 with gzip.open(OUT, 'wb', compresslevel=6) as f:
     f.write(struct.pack('<II', C, R)); f.write(H.tobytes()); f.write(ground.tobytes()); f.write(extra)

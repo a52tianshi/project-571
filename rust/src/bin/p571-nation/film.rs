@@ -129,7 +129,7 @@ impl App {
         if let Some(b) = next {
             let f = ((tick - s.tick as f32) / (b.tick - s.tick).max(1) as f32).clamp(0.0, 1.0);
             let spot = |d: &Dot| Vec2::new(d.col as f32 + 0.5 + 0.5 * (d.row & 1) as f32, (d.row as f32 + 0.5) * ROW);
-            let to: HashMap<(u8, u16, u8), Vec2> = b.dots.iter().map(|d| ((d.lord, d.group, d.no), spot(d))).collect();
+            let to: HashMap<(u16, u16, u8), Vec2> = b.dots.iter().map(|d| ((d.lord, d.group, d.no), spot(d))).collect();
             for d in &s.dots {
                 if let Some(q) = to.get(&(d.lord, d.group, d.no)) {
                     let v = *q - spot(d);

@@ -17,20 +17,22 @@ use std::path::{Path, PathBuf};
 
 /// 隔多少回合存一张快照（32 回合 = 2 小时）。
 pub const FRAME: i32 = 32;
-const MAGIC: &[u8; 8] = b"p571war1";
+const MAGIC: &[u8; 8] = b"p571war2";
+/// 势力不超过 256 家时的老格式，编号只有一个字节。
+const MAGIC_1: &[u8; 8] = b"p571war1";
 
 /// 一次攻城，从有外人进控制区到没有外人或者易手。
 struct Siege {
     town: usize,
     from: i32,
     last: i32,
-    owner: u8,
+    owner: u16,
     /// 攻方里人最多的一家和它最多时的连数；守方最多时的连数。
-    foe: u8,
+    foe: u16,
     most: usize,
     guard: usize,
     /// 被谁拿下了。
-    fell: Option<u8>,
+    fell: Option<u16>,
 }
 
 pub struct Chronicle {
@@ -43,7 +45,7 @@ pub struct Chronicle {
     days: String,
     sieges: Vec<Siege>,
     open: BTreeMap<usize, Siege>,
-    owners: Vec<u8>,
+    owners: Vec<u16>,
     /// 开局各派几家；每派被拒的命令。
     began: BTreeMap<&'static str, usize>,
     refused: BTreeMap<&'static str, BTreeMap<String, usize>>,
@@ -134,7 +136,7 @@ impl Chronicle {
     fn watch(&mut self, g: &Grand) {
         let t = g.world.tick;
         for (i, s) in g.sites.iter().enumerate().filter(|(_, s)| s.invaded) {
-            let mut here: BTreeMap<u8, usize> = BTreeMap::new();
+            let mut here: BTreeMap<u16, usize> = BTreeMap::new();
             for u in g.world.units.iter().filter(|u| u.strength > 0.0 && is_combat(u.kind) && hex_distance(u.pos, s.at) <= 24 && s.zone.contains(&u.pos)) {
                 *here.entry(u.faction.0).or_default() += 1;
             }
@@ -156,10 +158,10 @@ impl Chronicle {
     fn daily(&mut self, g: &Grand) {
         let (t, share, direct, force, income) = (g.world.tick, g.shares(), g.direct(), g.forces(), g.daily());
         for k in (0..g.lords.len()).filter(|&k| g.lords[k].up.is_none() && !g.lords[k].out) {
-            let fam = (0..g.lords.len()).filter(|&x| !g.lords[x].out && g.head(x as u8).0 as usize == k);
+            let fam = (0..g.lords.len()).filter(|&x| !g.lords[x].out && g.head(x as u16).0 as usize == k);
             let (mut n, mut bats, mut raised, mut lost) = (0, 0, 0, 0);
             for x in fam {
-                (n, bats, raised, lost) = (n + 1, bats + g.battalions(x as u8), raised + g.lords[x].raised, lost + g.lords[x].lost);
+                (n, bats, raised, lost) = (n + 1, bats + g.battalions(x as u16), raised + g.lords[x].raised, lost + g.lords[x].lost);
             }
             let f = &force[k];
             let _ = writeln!(self.days, "{:.0},{k},{},{},{},{:.4},{:.4},{n},{bats},{:.0},{:.0},{:.0},{:.0},{raised},{lost}", t as f64 / DAY, g.lords[k].name, g.ai[k], g.sites.iter().filter(|s| s.owner.0 as usize == k).count(), share[k], direct[k], f[0].1 + f[1].1, f[2].1, g.lords[k].industry, income[k][0]);
@@ -195,7 +197,7 @@ impl Chronicle {
     /// 写攻城表和总结；打到一半也能写。
     pub fn report(&mut self, g: &Grand) -> io::Result<()> {
         self.flush()?;
-        let (who, ai) = (|k: u8| g.lords[k as usize].name.as_str(), |k: u8| g.ai[k as usize]);
+        let (who, ai) = (|k: u16| g.lords[k as usize].name.as_str(), |k: u16| g.ai[k as usize]);
         let mut t = String::from("开始天,历时小时,县,守方,守方AI,守方最多连,攻方,攻方AI,攻方最多连,结果,得手的,得手的AI\n");
         for s in self.all_sieges() {
             let end = match s.fell { Some(k) if k == s.foe => "攻下", Some(_) => "被第三家拿下", None => "没打下" };
@@ -221,7 +223,7 @@ impl Chronicle {
         let (share, force, sieges) = (g.shares(), g.forces(), self.all_sieges());
         let mut top: Vec<usize> = (0..share.len()).filter(|&k| share[k] > 0.0).collect();
         top.sort_by(|&a, &b| share[b].total_cmp(&share[a]).then(a.cmp(&b)));
-        let mut t = format!("# 浙江战争复盘（种子 {}）\n\n打了 {:.1} 天。{}\n\n首领直辖（自己收税，或者下属 100% 上缴）超过全图 50% 的资源才算赢，名义上归顺的不算。编号、命令的含义见 `rust/src/brains/mod.rs`。\n\n## 各派 AI\n\n", self.seed, g.world.tick as f64 / DAY, if g.world.win_reason.is_empty() { "到时间了，没有分出胜负。" } else { &g.world.win_reason });
+        let mut t = format!("# {}复盘（种子 {}）\n\n打了 {:.1} 天。{}\n\n首领直辖（自己收税，或者下属 100% 上缴）超过全图 50% 的资源才算赢，名义上归顺的不算。编号、命令的含义见 `rust/src/brains/mod.rs`。\n\n## 各派 AI\n\n", crate::nation::war_name(g.sites.len()), self.seed, g.world.tick as f64 / DAY, if g.world.win_reason.is_empty() { "到时间了，没有分出胜负。" } else { &g.world.win_reason });
         t += "| AI | 编号 | 开局几家 | 还剩几家 | 资源 | 拿下县次 | 丢掉县次 | 攻城次数 | 攻下 | 征兵营 | 损失连 | 下令 | 没办成 |\n|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n";
         let all = Self::by_school(g);
         let mut rank: Vec<_> = all.iter().collect();
@@ -283,7 +285,7 @@ impl Chronicle {
 /// 一条命令说成人话。
 fn told(g: &Grand, c: &Cmd) -> String {
     let town = |i: usize| g.sites.get(i).map_or("？", |s| s.name.as_str());
-    let lord = |k: u8| g.lords.get(k as usize).map_or("？", |l| l.name.as_str());
+    let lord = |k: u16| g.lords.get(k as usize).map_or("？", |l| l.name.as_str());
     match c {
         Cmd::Send(b, x, y) => {
             let p = offset_to_axial(*x, *y);
@@ -309,7 +311,8 @@ fn told(g: &Grand, c: &Cmd) -> String {
     }
 }
 
-const DOT: usize = 18;
+/// 一个兵牌几个字节；老格式没有最后两个（势力、军阀编号的高位）。
+const DOT: usize = 20;
 
 fn pack(shots: &[Shot]) -> io::Result<Vec<u8>> {
     let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
@@ -324,7 +327,7 @@ fn pack(shots: &[Shot]) -> io::Result<Vec<u8>> {
         z.write_all(&(dots.len() as u32).to_le_bytes())?;
         let rows: Vec<[u8; DOT]> = dots.iter().map(|d| {
             let (c, r, n, g) = (d.col.to_le_bytes(), d.row.to_le_bytes(), d.nth.to_le_bytes(), d.group.to_le_bytes());
-            [c[0], c[1], r[0], r[1], d.who, d.lord, n[0], n[1], d.gun as u8, d.routing as u8, d.marching as u8, d.dug, d.strength, d.org, d.supply, g[0], g[1], d.no]
+            [c[0], c[1], r[0], r[1], d.who as u8, d.lord as u8, n[0], n[1], d.gun as u8, d.routing as u8, d.marching as u8, d.dug, d.strength, d.org, d.supply, g[0], g[1], d.no, (d.who >> 8) as u8, (d.lord >> 8) as u8]
         }).collect();
         for k in 0..DOT {
             z.write_all(&rows.iter().map(|r| r[k]).collect::<Vec<u8>>())?;
@@ -333,7 +336,7 @@ fn pack(shots: &[Shot]) -> io::Result<Vec<u8>> {
     z.finish()
 }
 
-fn unpack(b: &[u8]) -> io::Result<Vec<Shot>> {
+fn unpack(b: &[u8], dot: usize) -> io::Result<Vec<Shot>> {
     let mut z = BufReader::new(flate2::read::GzDecoder::new(b).take(1 << 30));
     let mut word = [0; 4];
     let bad = |e: &str| io::Error::new(io::ErrorKind::InvalidData, e.to_string());
@@ -351,13 +354,14 @@ fn unpack(b: &[u8]) -> io::Result<Vec<Shot>> {
         z.read_exact(&mut word)?;
         let m = u32::from_le_bytes(word) as usize;
         let mut v = Vec::new();
-        (&mut z).take((m * DOT) as u64).read_to_end(&mut v)?;
-        if v.len() != m * DOT {
+        (&mut z).take((m * dot) as u64).read_to_end(&mut v)?;
+        if v.len() != m * dot {
             return Err(bad("快照不完整"));
         }
         let at = |k: usize, i: usize| v[k * m + i];
+        let wide = |k: usize, high: usize, i: usize| u16::from_le_bytes([at(k, i), if high < dot { at(high, i) } else { 0 }]);
         let two = |k: usize, i: usize| u16::from_le_bytes([at(k, i), at(k + 1, i)]);
-        s.dots = (0..m).map(|i| Dot { col: two(0, i), row: two(2, i), who: at(4, i), lord: at(5, i), nth: two(6, i), gun: at(8, i) > 0, routing: at(9, i) > 0, marching: at(10, i) > 0, dug: at(11, i), strength: at(12, i), org: at(13, i), supply: at(14, i), group: two(15, i), no: at(17, i) }).collect();
+        s.dots = (0..m).map(|i| Dot { col: two(0, i), row: two(2, i), who: wide(4, 18, i), lord: wide(5, 19, i), nth: two(6, i), gun: at(8, i) > 0, routing: at(9, i) > 0, marching: at(10, i) > 0, dug: at(11, i), strength: at(12, i), org: at(13, i), supply: at(14, i), group: two(15, i), no: at(17, i) }).collect();
         out.push(s);
     }
     Ok(out)
@@ -366,12 +370,13 @@ fn unpack(b: &[u8]) -> io::Result<Vec<Shot>> {
 /// 读回放：全部快照，按回合排好。文件尾巴不完整就读到最后一块完整的。
 pub fn load(path: &Path) -> io::Result<Vec<Shot>> {
     let b = std::fs::read(path)?;
-    let mut at = b.strip_prefix(MAGIC).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "不是浙江战争的回放文件"))?;
+    let old = b.starts_with(MAGIC_1);
+    let mut at = b.strip_prefix(if old { MAGIC_1 } else { MAGIC }).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "不是大地图战争的回放文件"))?;
     let mut out = Vec::new();
     while at.len() >= 4 {
         let n = u32::from_le_bytes(at[..4].try_into().unwrap()) as usize;
         let Some(x) = at.get(4..4 + n) else { break };
-        out.extend(unpack(x)?);
+        out.extend(unpack(x, if old { DOT - 2 } else { DOT })?);
         at = &at[4 + n..];
     }
     if out.is_empty() {

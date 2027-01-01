@@ -110,14 +110,14 @@ pub fn hex_distance(a: Axial, b: Axial) -> i32 {
 
 /// 势力编号。平地、战役只有 0 蓝、1 红两方；大地图战争可以有很多个（最多 `Faction::MOST`），编号不同就是敌人。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
-pub struct Faction(pub u8);
+pub struct Faction(pub u16);
 
 #[allow(non_upper_case_globals)]
 impl Faction {
     pub const Blue: Faction = Faction(0);
     pub const Red: Faction = Faction(1);
-    /// 占位表用 128 位的位图记「这一片有谁」。
-    pub const MOST: usize = 128;
+    /// 占位表用位图（`Sides`）记「这一片有谁」，位数就是这么多。
+    pub const MOST: usize = 512;
 
     /// 两方对局里的对手。势力多于两个时没有「唯一的对手」，别用。
     pub fn enemy(self) -> Faction {
@@ -139,10 +139,41 @@ impl Faction {
             Faction(n) => format!("{n} 号势力"),
         }
     }
+}
+
+/// 一批势力（位图）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Sides([u64; Faction::MOST / 64]);
+
+impl Sides {
+    #[inline]
+    pub fn add(&mut self, f: Faction) {
+        self.0[f.0 as usize / 64] |= 1 << (f.0 % 64);
+    }
 
     #[inline]
-    pub(crate) fn bit(self) -> u128 {
-        1 << self.0
+    pub fn has(&self, f: Faction) -> bool {
+        self.0[f.0 as usize / 64] >> (f.0 % 64) & 1 == 1
+    }
+
+    #[inline]
+    pub fn join(&mut self, o: &Sides) {
+        self.0.iter_mut().zip(o.0).for_each(|(a, b)| *a |= b);
+    }
+
+    pub fn len(&self) -> u32 {
+        self.0.iter().map(|x| x.count_ones()).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        *self == Sides::default()
+    }
+
+    /// 除了 `f` 还有没有别人。
+    #[inline]
+    pub fn beyond(&self, f: Faction) -> bool {
+        let own = f.0 as usize / 64;
+        self.0.iter().enumerate().any(|(i, &x)| if i == own { x & !(1 << (f.0 % 64)) != 0 } else { x != 0 })
     }
 }
 
@@ -3582,17 +3613,17 @@ impl World {
         }
 
         // 每格都有哪些势力要进：(战斗部队, 运输队)
-        let mut claim: HashMap<i32, (u128, u128)> = HashMap::with_capacity(moves.len());
+        let mut claim: HashMap<i32, (Sides, Sides)> = HashMap::with_capacity(moves.len());
         for &(i, _, cell) in &moves {
-            let (e, bit) = (claim.entry(cell).or_default(), self.units[i].faction.bit());
-            if is_combat(self.units[i].kind) { e.0 |= bit } else { e.1 |= bit }
+            let (e, f) = (claim.entry(cell).or_default(), self.units[i].faction);
+            if is_combat(self.units[i].kind) { e.0.add(f) } else { e.1.add(f) }
         }
         let mut moved = Vec::with_capacity(moves.len());
         for (i, next, cell) in moves {
             let faction = self.units[i].faction;
             // 和敌方战斗部队争一格时，运输队只有让的份
             let (fight, carts) = claim[&cell];
-            let clash = if is_combat(self.units[i].kind) { fight.count_ones() > 1 } else { (fight | carts) & !faction.bit() != 0 };
+            let clash = if is_combat(self.units[i].kind) { fight.len() > 1 } else { fight.beyond(faction) || carts.beyond(faction) };
             if clash {
                 self.units[i].move_progress = (self.units[i].move_required - self.current_speed(i)).max(0);
                 continue;
