@@ -2784,8 +2784,19 @@ impl World {
         self.dig_face = keep;
         let rings = hex_rings(self.vision());
         // 己方看得见的敌军战斗单位在哪些格：每方每回合只算一次，没人要自动选朝向就不算
-        let who: std::collections::BTreeSet<Faction> = digging.values().filter(|d| d.1.is_none()).map(|d| d.0).collect();
+        let who: std::collections::BTreeSet<Faction> = digging.values().filter(|d| d.1.is_none() && !self.many).map(|d| d.0).collect();
         let foes: HashMap<Faction, Paged<bool>> = who.into_iter().map(|f| (f, self.spotted(f, &rings))).collect();
+        // 大地图势力多、地方大，给每家建一张全图的表太慢：敌军按 16 格一块分好，只查附近几块
+        let mut blocks: HashMap<(i32, i32), Vec<(Axial, Faction)>> = HashMap::new();
+        if self.many {
+            for u in self.units.iter().filter(|u| u.strength > 0.0 && is_combat(u.kind) && self.tile_idx(u.pos).is_some()) {
+                let b = blocks.entry((u.pos.q >> 4, u.pos.r >> 4)).or_default();
+                if !b.contains(&(u.pos, u.faction)) {
+                    b.push((u.pos, u.faction));
+                }
+            }
+        }
+        let (range, near) = (self.vision(), self.vision() / 16 + 1);
         // 每格只看本回合的局面，互不影响，可以分给几个线程算
         let work: Vec<(usize, (Faction, Option<usize>))> = digging.into_iter().collect();
         spread(&work, |&(ti, (f, ordered))| {
@@ -2794,6 +2805,20 @@ impl World {
             }
             let pos = self.tiles.pos(ti);
             let dug = self.tiles.dug(ti);
+            if self.many {
+                let (a, b) = (pos.q >> 4, pos.r >> 4);
+                let mut at: Vec<(i32, i32, i32, i32)> = (a - near..=a + near)
+                    .flat_map(|x| (b - near..=b + near).map(move |y| (x, y)))
+                    .filter_map(|k| blocks.get(&k))
+                    .flatten()
+                    .filter(|x| x.1 != f && (1..=range).contains(&hex_distance(x.0, pos)))
+                    .map(|x| (hex_distance(x.0, pos), hex_dir_toward(pos, x.0).map_or(0, |d| dug[d]), x.0.q, x.0.r))
+                    .collect();
+                at.sort_unstable();
+                at.dedup();
+                let foe = at.into_iter().map(|x| Axial { q: x.2, r: x.3 }).find(|&p| self.seen_from_rings(f, p, &rings))?;
+                return hex_dir_toward(pos, foe).map(|d| (ti, d, f));
+            }
             let (col, row) = axial_to_offset(pos);
             let seen = foes.get(&f).filter(|_| self.occ.foe_near(col, row, f));
             let foe = seen.and_then(|seen| {
@@ -2823,7 +2848,11 @@ impl World {
     /// `f` 一方看得见的敌军战斗单位都在哪些格（`rings` = 视野内的各圈）。用占位表。
     fn spotted(&self, f: Faction, rings: &[Vec<Axial>]) -> Paged<bool> {
         let mut out = Paged::new(self.tiles.len());
-        let mut at: Vec<usize> = self.units.iter().filter(|u| u.strength > 0.0 && u.faction != f && is_combat(u.kind)).filter_map(|u| self.tile_idx(u.pos)).collect();
+        let close = |u: &Unit| {
+            let (c, r) = axial_to_offset(u.pos);
+            self.occ.near(c, r, f)
+        };
+        let mut at: Vec<usize> = self.units.iter().filter(|u| u.strength > 0.0 && u.faction != f && is_combat(u.kind) && close(u)).filter_map(|u| self.tile_idx(u.pos)).collect();
         at.sort_unstable();
         at.dedup();
         for (&k, seen) in at.iter().zip(spread(&at, |&k| self.seen_from_rings(f, self.tiles.pos(k), rings))) {
