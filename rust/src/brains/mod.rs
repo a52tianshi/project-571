@@ -1,0 +1,366 @@
+//! 大地图战争的各派 AI。一个势力（首领和他的各级下属）用同一派 AI，每个军阀各有一个独立的脑子。
+//!
+//! 规矩：AI 和玩家用同一双眼、同一双手。每隔 [`EVERY`] 回合拿到一张带迷雾的局势 [`View`]，交回一串 [`Cmd`]（玩家在窗口里点的也是这些命令）。
+//! 怎么沿路线行军、接敌、分头清城，由参谋部（`grand::Staff`）统一代劳，AI 只管把哪个营派去哪个县、在哪征兵、派谁收税。
+//! 加一派：新建一个文件，实现 [`Brain`]，登记到 [`ALL`]。
+mod claude;
+
+use crate::engine::*;
+use crate::grand::*;
+use crate::room::Cmd;
+use std::collections::{HashMap, HashSet};
+
+/// 隔多少回合想一次（16 回合 = 1 小时）。
+pub const EVERY: i32 = 16;
+/// 派往县城的路线最远多少格（约 65 公里）；更远的要一站一站走，见 [`View::hop`]。
+pub const FAR: i32 = 130;
+
+pub trait Brain: Send {
+    /// 看局势，下命令。命令按先后执行；办不到的会跳过，原因下次写在 `View::refused` 里。
+    /// 必须是确定的：同样的局势给同样的命令，不许用系统时间、系统随机数、文件、网络。
+    fn think(&mut self, v: &View) -> Vec<Cmd>;
+}
+
+/// 一派 AI：编号、中文名、怎么造。
+pub struct School {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub make: fn() -> Box<dyn Brain>,
+}
+
+/// 内置的老参谋：不走 [`Brain`]，写在 `grand::Staff` 里，留作对照。
+pub const OLD: &str = "old";
+
+pub const ALL: &[School] = &[
+    School { id: "claude", name: "集中决战", make: || Box::new(claude::Claude::default()) },
+];
+
+pub fn school(id: &str) -> Option<&'static School> {
+    ALL.iter().find(|s| s.id == id)
+}
+
+/// 界面上显示的名字。
+pub fn title(id: &str) -> &str {
+    if id == OLD { "老参谋" } else { school(id).map_or(id, |s| s.name) }
+}
+
+/// 全部可用的编号，老参谋在前。
+pub fn ids() -> Vec<&'static str> {
+    std::iter::once(OLD).chain(ALL.iter().map(|s| s.id)).collect()
+}
+
+/// 一个县。归谁、谁在插旗、人口产出是公开的；别人的存粮存税看不见，是 -1。
+#[derive(Clone, Debug)]
+pub struct Town {
+    pub name: String,
+    pub at: Axial,
+    /// 每天产多少人力、多少工业。
+    pub men: f64,
+    pub ind: f64,
+    /// 占全图资源的几成（人力、工业各算份额再平均）；够 0.75 就赢。
+    pub worth: f64,
+    /// 城区加市中心一共几格：要把这一整片清干净才能插旗。
+    pub size: usize,
+    /// 控制它的首领；收税的军阀；他收不收得到；谁能在这里征兵。
+    pub owner: u8,
+    pub lord: u8,
+    pub taxed: bool,
+    pub recruiter: u8,
+    pub law: u8,
+    pub law_wait: i32,
+    /// 存着没收的税、攒下的人力、人力上限。
+    pub held: f64,
+    pub pool: f64,
+    pub cap: f64,
+    /// 谁在插旗、插了几成（0～1）。
+    pub flag: Option<(u8, f64)>,
+    /// 控制区里不止一家。
+    pub contested: bool,
+    /// 保安团有几个连：自己这边的是实数，别人的是按公开消息估的（没易手过 = 满编 12）。
+    pub guard: f64,
+}
+
+/// 自己的一个嫡系营（满编 10 个连）。
+#[derive(Clone, Debug)]
+pub struct Bat {
+    pub id: u16,
+    pub corps: u8,
+    pub at: Axial,
+    /// 离得最近的县。
+    pub near: usize,
+    /// 还剩几个连；加起来相当于几个满员的连。
+    pub companies: usize,
+    pub men: f64,
+    /// 平均组织度、平均补给（0～1）；溃退的有几个连。补给不到 0.5 攻击打折。
+    pub org: f64,
+    pub food: f64,
+    pub routing: usize,
+    /// 正奉命去哪里；到了以后目标还在，直到改派或者 Halt。
+    pub goal: Option<Axial>,
+}
+
+/// 看得见的一个敌军连。
+#[derive(Clone, Debug)]
+pub struct Foe {
+    pub who: u8,
+    pub at: Axial,
+    pub gun: bool,
+    pub militia: bool,
+    /// 兵力还剩几成。
+    pub men: f64,
+}
+
+/// 同势力别的军阀的一个营。
+#[derive(Clone, Debug)]
+pub struct Ally {
+    pub lord: u8,
+    pub at: Axial,
+    pub men: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Power {
+    /// 他的首领、直属上级。
+    pub head: u8,
+    pub up: Option<u8>,
+    pub out: bool,
+    /// 首领才有：控制几个县、占全图几成资源。
+    pub towns: usize,
+    pub share: f64,
+    /// 直接收几个县的税、带几个下属军阀。
+    pub holds: usize,
+    pub subs: usize,
+    /// 几个嫡系营；别的势力的看不见。
+    pub bats: Option<usize>,
+    pub human: bool,
+}
+
+pub struct View<'a> {
+    pub tick: i32,
+    /// 开战第几天（带小数）。
+    pub day: f64,
+    pub night: bool,
+    /// 我的编号；我这边首领的编号。相等 = 我就是首领。
+    pub me: u8,
+    pub head: u8,
+    pub towns: Vec<Town>,
+    pub lords: Vec<Power>,
+    pub bats: Vec<Bat>,
+    pub allies: Vec<Ally>,
+    pub foes: Vec<Foe>,
+    /// 金库（工业）；每天 [留下的税, 上缴的税]；昨天补给花了多少。
+    pub industry: f64,
+    pub income: [f64; 2],
+    pub fed: f64,
+    /// 各团几个营（一个团最多 4 个营，最多 4 个团）。
+    pub corps: Vec<usize>,
+    pub refill: bool,
+    /// 首领今天还能不能改派收税人（一天一次）。
+    pub can_reassign: bool,
+    /// 上次的命令里没办成的：（命令, 原因）。
+    pub refused: &'a [(Cmd, String)],
+    /// 已经知道走不通的县到县（隔海没路、断崖）。
+    pub dead: &'a HashSet<(usize, usize)>,
+}
+
+impl View<'_> {
+    pub fn is_head(&self) -> bool {
+        self.me == self.head
+    }
+
+    /// 第 `i` 个县是不是我这边控制的。
+    pub fn ours(&self, i: usize) -> bool {
+        self.towns[i].owner == self.head
+    }
+
+    /// 我能征兵的县。
+    pub fn mine(&self) -> Vec<usize> {
+        (0..self.towns.len()).filter(|&i| self.ours(i) && self.towns[i].recruiter == self.me).collect()
+    }
+
+    /// 离 `p` 最近的县。
+    pub fn nearest(&self, p: Axial) -> usize {
+        (0..self.towns.len()).min_by_key(|&i| (hex_distance(self.towns[i].at, p), i)).unwrap()
+    }
+
+    /// 离 `p` 最近的别家县有多远（格）。
+    pub fn front(&self, p: Axial) -> i32 {
+        (0..self.towns.len()).filter(|&i| !self.ours(i)).map(|i| hex_distance(self.towns[i].at, p)).min().unwrap_or(999)
+    }
+
+    /// `p` 周围 `d` 格以内看得见几个满员敌军连。
+    pub fn foes_near(&self, p: Axial, d: i32) -> f64 {
+        self.foes.iter().filter(|f| hex_distance(f.at, p) <= d).map(|f| f.men).sum()
+    }
+
+    /// 第 `i` 个县的守军大约几个连：估计的保安团和看得见的敌军，取多的。
+    pub fn guard(&self, i: usize) -> f64 {
+        self.towns[i].guard.max(self.foes_near(self.towns[i].at, 16))
+    }
+
+    /// 目标是第 `i` 个县的有哪些营。
+    pub fn going(&self, i: usize) -> Vec<&Bat> {
+        self.bats.iter().filter(|b| b.goal == Some(self.towns[i].at)).collect()
+    }
+
+    /// 营 `b` 想去第 `to` 个县，这一程该先去哪个县：够近就是 `to`；太远就是顺路的自家县；没有就是 None。
+    pub fn hop(&self, b: &Bat, to: usize) -> Option<usize> {
+        let goal = self.towns[to].at;
+        if hex_distance(b.at, goal) <= FAR {
+            return (!self.dead.contains(&(b.near, to))).then_some(to);
+        }
+        let from = self.towns[b.near].at;
+        (0..self.towns.len())
+            .filter(|&k| k != b.near && self.ours(k) && hex_distance(self.towns[k].at, from) <= FAR && !self.dead.contains(&(b.near, k)))
+            .filter(|&k| hex_distance(self.towns[k].at, goal) < hex_distance(from, goal) - 10)
+            .min_by_key(|&k| (hex_distance(self.towns[k].at, goal), k))
+    }
+
+    /// 命令：派这些营去第 `i` 个县（攻、守、转场都是它）。
+    pub fn go(&self, bats: &[u16], i: usize) -> Cmd {
+        let (c, r) = axial_to_offset(self.towns[i].at);
+        Cmd::Send(bats.to_vec(), c, r)
+    }
+
+    /// 能不能在第 `i` 个县部署一个营（工业、周围人力、编制够，城外没敌军）；够的话编进哪个团。
+    pub fn can_deploy(&self, i: usize) -> Option<Option<u8>> {
+        let t = &self.towns[i];
+        let men: f64 = self.towns.iter().filter(|x| x.owner == self.head && x.recruiter == self.me && hex_distance(x.at, t.at) <= LEVY).map(|x| x.pool).sum();
+        if !self.ours(i) || t.recruiter != self.me || self.industry < COST_IND || men < COST_MEN || self.bats.len() >= MAX_CORPS * CORPS_SIZE || self.foes_near(t.at, DEPLOY_CLEAR) > 0.0 {
+            return None;
+        }
+        // 先补进在附近的团
+        let mut room: Vec<u8> = (0..self.corps.len() as u8).filter(|&c| self.corps[c as usize] < CORPS_SIZE).collect();
+        room.sort_by_key(|&c| (self.bats.iter().filter(|b| b.corps == c).map(|b| hex_distance(b.at, t.at)).min().unwrap_or(500), c));
+        Some(room.first().copied())
+    }
+
+    /// 首领的例行公事：给收不到税的县派收税人，一家子管不过来就提拔新人。多数 AI 直接用它就行。
+    pub fn govern(&self) -> Vec<Cmd> {
+        let mut out = Vec::new();
+        let idle: Vec<usize> = (0..self.towns.len()).filter(|&i| self.ours(i) && !self.towns[i].taxed).collect();
+        if idle.is_empty() {
+            return out;
+        }
+        let holds = |k: u8| (0..self.towns.len()).filter(|&i| self.towns[i].taxed && self.towns[i].lord == k).collect::<Vec<_>>();
+        let family: Vec<u8> = (0..self.lords.len() as u8).filter(|&k| !self.lords[k as usize].out && self.lords[k as usize].head == self.head).collect();
+        if self.is_head() && self.can_reassign {
+            let rich = |i: usize| self.towns[i].held.max(0.0) + 5.0 * self.towns[i].ind;
+            let i = *idle.iter().max_by(|&&a, &&b| rich(a).total_cmp(&rich(b)).then(b.cmp(&a))).unwrap();
+            let far = |k: u8| holds(k).iter().map(|&j| hex_distance(self.towns[j].at, self.towns[i].at)).min().unwrap_or(999);
+            let to = if self.lords[self.me as usize].holds < MAX_SITES { Some(self.me) } else { family.iter().copied().filter(|&k| self.lords[k as usize].holds < MAX_SITES).min_by_key(|&k| (far(k), k)) };
+            if let Some(k) = to {
+                out.push(Cmd::Reassign(i, k));
+                return out;
+            }
+        }
+        let room: usize = family.iter().map(|&k| MAX_SITES - self.lords[k as usize].holds.min(MAX_SITES)).sum();
+        let me = &self.lords[self.me as usize];
+        if idle.len() > room && me.holds >= MAX_SITES && me.subs < MAX_SUBS && self.bats.len() >= 2 {
+            // 拨出最穷的县，和离它最近的营
+            let i = holds(self.me).into_iter().min_by(|&a, &b| self.towns[a].ind.total_cmp(&self.towns[b].ind).then(a.cmp(&b))).unwrap();
+            let b = self.bats.iter().min_by_key(|b| (hex_distance(b.at, self.towns[i].at), b.id)).unwrap();
+            let who = if self.lords.len() < MAX_LORDS { None } else { (0..self.lords.len() as u8).find(|&k| self.lords[k as usize].out && !self.lords[k as usize].human) };
+            out.push(Cmd::Appoint(i, b.id, who));
+        }
+        out
+    }
+}
+
+/// 给军阀 `me` 照一张局势。
+pub(crate) fn look<'a>(g: &mut Grand, me: u8, goals: &HashMap<u16, Axial>, refused: &'a [(Cmd, String)], dead: &'a HashSet<(usize, usize)>) -> View<'a> {
+    let f = g.head(me);
+    let mut seen = g.world.visible_foes(f);
+    seen.extend(g.revealed.iter().filter(|x| x.0 == f).map(|x| x.1));
+    seen.sort_unstable();
+    seen.dedup();
+    let full = |u: &Unit| u.strength / tpl(u.kind).max_strength;
+    let foes = seen.into_iter().map(|i| &g.world.units[i]).map(|u| Foe { who: u.faction.0, at: u.pos, gun: u.kind == UnitKind::Artillery, militia: is_militia(u), men: full(u) }).collect();
+    // 自己这边的各营和保安团
+    let mut groups: std::collections::BTreeMap<u16, Vec<usize>> = Default::default();
+    for (i, u) in g.world.units.iter().enumerate().filter(|(_, u)| u.faction == f && u.strength > 0.0) {
+        groups.entry(unit_battalion(&u.id)).or_default().push(i);
+    }
+    let all: f64 = g.total[0];
+    let (share, tick) = (g.shares(), g.world.tick);
+    let mut v = View {
+        tick,
+        day: tick as f64 / DAY,
+        night: is_night(tick),
+        me,
+        head: f.0,
+        towns: g.sites.iter().enumerate().map(|(i, s)| {
+            let (mine, taxed) = (s.owner == f, g.taxed(i).is_some());
+            Town {
+                name: s.name.clone(),
+                at: s.at,
+                men: s.men,
+                ind: s.ind,
+                worth: (s.men / all + s.ind / g.total[1]) / 2.0,
+                size: s.zone.len(),
+                owner: s.owner.0,
+                lord: s.lord,
+                taxed,
+                recruiter: g.recruiter(i),
+                law: s.law,
+                law_wait: g.law_wait(i),
+                held: if !taxed && (mine || g.head(s.lord) == f) { s.tax } else { -1.0 },
+                pool: if mine { s.pool } else { -1.0 },
+                cap: s.cap(),
+                flag: s.flag.map(|(f, n)| (f.0, n as f64 / FLAG_TICKS as f64)),
+                contested: s.contested,
+                guard: if mine { groups.get(&(MILITIA + i as u16)).map_or(0.0, |m| m.iter().map(|&k| full(&g.world.units[k])).sum()) } else { s.guess(tick) },
+            }
+        }).collect(),
+        lords: (0..g.lords.len()).map(|k| {
+            let (l, head) = (&g.lords[k], g.head(k as u8));
+            Power { head: head.0, up: l.up, out: l.out, towns: g.sites.iter().filter(|s| s.owner.0 as usize == k).count(), share: share[k], holds: 0, subs: 0, bats: (head == f).then(|| g.battalions(k as u8)), human: l.human }
+        }).collect(),
+        bats: Vec::new(),
+        allies: Vec::new(),
+        foes,
+        industry: g.lords[me as usize].industry,
+        income: g.daily()[me as usize],
+        fed: g.lords[me as usize].fed_day,
+        corps: (0..g.lords[me as usize].corps.len() as u8).map(|c| g.corps_load(me, c)).collect(),
+        refill: !g.lords[me as usize].no_refill,
+        can_reassign: f.0 == me && g.can_reassign(me),
+        refused,
+        dead,
+    };
+    for i in 0..g.sites.len() {
+        if let Some(k) = g.taxed(i) {
+            v.lords[k as usize].holds += 1;
+        }
+    }
+    for k in 0..g.lords.len() {
+        if let Some(u) = g.lords[k].up {
+            v.lords[u as usize].subs += 1;
+        }
+    }
+    for (b, m) in groups.range(..MILITIA) {
+        let Some(x) = g.bats.get(b) else { continue };
+        let u = |i: usize| &g.world.units[i];
+        let n = m.len() as i64;
+        let at = Axial { q: (m.iter().map(|&i| u(i).pos.q as i64).sum::<i64>() / n) as i32, r: (m.iter().map(|&i| u(i).pos.r as i64).sum::<i64>() / n) as i32 };
+        let men: f64 = m.iter().map(|&i| full(u(i))).sum();
+        if x.lord != me {
+            v.allies.push(Ally { lord: x.lord, at, men });
+            continue;
+        }
+        let avg = |f: &dyn Fn(&Unit) -> f64| m.iter().map(|&i| f(u(i))).sum::<f64>() / n as f64;
+        v.bats.push(Bat {
+            id: *b,
+            corps: x.corps,
+            at,
+            near: v.nearest(at),
+            companies: m.len(),
+            men,
+            org: avg(&|u| u.morale / tpl(u.kind).max_morale),
+            food: avg(&|u| u.supply / tpl(u.kind).max_supply),
+            routing: m.iter().filter(|&&i| g.world.is_routing(&u(i).id)).count(),
+            goal: goals.get(b).copied(),
+        });
+    }
+    v
+}

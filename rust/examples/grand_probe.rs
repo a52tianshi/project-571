@@ -24,7 +24,7 @@ fn main() {
         }
         if g.world.winner.is_some() { println!("{}", g.world.win_reason); break }
         let c = Instant::now();
-        enlist(&mut s, &g);
+        enlist(&mut s, &mut g);
         for x in &mut s { x.command(&mut g) }
         plan.push(c.elapsed().as_secs_f64() * 1e3);
         let c = Instant::now();

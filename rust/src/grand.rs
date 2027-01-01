@@ -2,9 +2,11 @@
 //! 县归哪个势力、税交给哪个军阀是两回事。城镇出人力和工业，攒够了手动部署新部队；占城要插旗，插满几小时才易手。
 //! 每个县有保安团守城；要把整片城区里的别家部队都清掉，才能插旗。
 //! 引擎管走路、坐船和打仗；这里管城镇、部署和胜负，以及替营一级行军的参谋、会抢城的 AI。
+use crate::brains::{self, Brain};
 use crate::campaign::{OUTSIDE, WATER};
 use crate::engine::*;
 use crate::nation::{muster, Nation};
+use crate::room::Cmd;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -110,7 +112,7 @@ pub fn men_cap(men: f64) -> f64 {
 
 impl Site {
     /// 外人估计这里的保安团有几个连：没换过主人的是满编，换过的按人口推算补了多少。
-    fn guess(&self, tick: i32) -> f64 {
+    pub fn guess(&self, tick: i32) -> f64 {
         let all = MILITIA_SIZE as f64;
         if self.taken == 0 { all } else { ((tick - self.taken) as f64 / DAY * self.men * GUARD_SHARE / cost(UnitKind::Infantry)[0]).min(all) }
     }
@@ -182,7 +184,11 @@ pub struct Grand {
     homes: Vec<String>,
     /// 最近发生的占领、征兵、任免：回合、哪个军阀、说什么、在哪。
     pub news: Vec<(i32, u8, String, Axial)>,
-    total: [f64; 2],
+    pub(crate) total: [f64; 2],
+    /// 开局轮流分给各县的 AI 编号（`brains`）；空 = 全部都上。
+    pub lineup: Vec<&'static str>,
+    /// 各军阀用哪一派 AI，顺序同 `lords`；下属跟首领一样。
+    pub ai: Vec<&'static str>,
     /// 哪一格在哪个县的控制区里。
     zones: HashMap<Axial, usize>,
     /// 藏不住的残敌：谁看得见、第几个单位。每回合重算。
@@ -295,7 +301,7 @@ impl Grand {
         world.ai_external = true;
         world.many = true;
         let zones = sites.iter().enumerate().flat_map(|(i, s)| s.zone.iter().map(move |&c| (c, i))).collect();
-        let mut g = Grand { world, sites, lords, bats: BTreeMap::new(), next: 1, seed, homes, news: Vec::new(), total, zones, revealed: Vec::new() };
+        let mut g = Grand { world, sites, lords, bats: BTreeMap::new(), next: 1, seed, homes, news: Vec::new(), total, zones, revealed: Vec::new(), lineup: Vec::new(), ai: Vec::new() };
         g.titles();
         // 开局只有保安团；军阀的嫡系部队要自己攒人力、工业去造
         for i in 0..g.sites.len() {
@@ -1046,6 +1052,12 @@ pub struct Staff {
     roads: HashMap<(usize, usize), Arc<Vec<Axial>>>,
     /// 看着近、其实过不去的（隔着海或者断崖）。
     dead: HashSet<(usize, usize)>,
+    /// 这一派 AI 的脑子和编号；None = 用内置的老参谋。
+    brain: Option<Box<dyn Brain>>,
+    school: &'static str,
+    refused: Vec<(Cmd, String)>,
+    /// AI 下过的命令（回合、命令、没办成的原因），复盘用；谁取走谁清空。
+    pub log: Vec<(i32, Cmd, Option<String>)>,
 }
 
 #[derive(Default, Clone)]
@@ -1089,7 +1101,7 @@ impl Foes {
 
 impl Staff {
     pub fn new(me: u8, auto: bool) -> Staff {
-        Staff { me, auto, deploys: auto, missions: BTreeMap::new(), manual: HashSet::new(), roads: HashMap::new(), dead: HashSet::new() }
+        Staff { me, auto, deploys: auto, missions: BTreeMap::new(), manual: HashSet::new(), roads: HashMap::new(), dead: HashSet::new(), brain: None, school: brains::OLD, refused: Vec::new(), log: Vec::new() }
     }
 
     /// 玩家命令：这些营去 `goal`。返回有几个营走得到。
@@ -1163,8 +1175,12 @@ impl Staff {
         let (tick, f) = (g.world.tick, g.head(self.me));
         // 各军阀、各营错开想，免得都挤在同一回合
         let shift = self.me as i32 * 7 + tick;
+        let smart = self.deploys && self.brain.is_some();
+        if smart && (tick + self.me as i32 * 5) % brains::EVERY == 0 {
+            self.consult(g);
+        }
         let due = |b: u16| (b as i32 * 5 + shift) % THINK == 0;
-        if self.deploys && (tick + self.me as i32) % THINK == 0 {
+        if self.deploys && !smart && (tick + self.me as i32) % THINK == 0 {
             self.govern(g);
             self.build(g);
         }
@@ -1179,7 +1195,7 @@ impl Staff {
         let seen: Vec<Axial> = seen.into_iter().map(|i| g.world.units[i].pos).collect();
         let foes = Foes::new(seen.into_iter());
         let due: Vec<u16> = groups.keys().copied().filter(|&b| due(b)).collect();
-        if self.auto {
+        if self.auto && !smart {
             self.assign(g, &groups, &due, &foes);
         }
         let mut out = Vec::new();
@@ -1195,6 +1211,135 @@ impl Staff {
             }
         }
         g.world.apply_orders(f, &out);
+    }
+
+    /// 让自己这一派的 AI 看一眼局势，照它的话办。
+    fn consult(&mut self, g: &mut Grand) {
+        let Some(mut brain) = self.brain.take() else { return };
+        let goals: HashMap<u16, Axial> = self.missions.iter().map(|(&b, m)| (b, m.goal)).collect();
+        let refused = std::mem::take(&mut self.refused);
+        let cmds = brain.think(&brains::look(g, self.me, &goals, &refused, &self.dead));
+        self.brain = Some(brain);
+        // 找长路很慢：一次最多新找几条
+        let mut budget = 4;
+        for c in cmds.into_iter().take(64) {
+            let r = match &c {
+                Cmd::Send(b, x, y) => self.dispatch(g, b, *x, *y, &mut budget),
+                Cmd::Halt(_) | Cmd::Deploy(..) | Cmd::Refill(_) | Cmd::Reassign(..) | Cmd::Law(..) | Cmd::Appoint(..) => self.obey(g, c.clone()).map(|_| true),
+                _ => Err("AI 不能下这种命令".into()),
+            };
+            match r {
+                Ok(true) => self.log.push((g.world.tick, c, None)),
+                Ok(false) => {}
+                Err(e) => {
+                    self.log.push((g.world.tick, c.clone(), Some(e.clone())));
+                    self.refused.push((c, e));
+                }
+            }
+        }
+    }
+
+    /// AI 派营：目标没变就什么也不做（返回 false）。去县城的长路线查县到县的老路线。
+    fn dispatch(&mut self, g: &mut Grand, bats: &[u16], c: i32, r: i32, budget: &mut i32) -> Result<bool, String> {
+        if !(0..g.world.cols).contains(&c) || !(0..g.world.rows).contains(&r) {
+            return Err("目标在地图外".into());
+        }
+        let goal = offset_to_axial(c, r);
+        let groups = self.groups(g);
+        let (mut any, mut bad) = (false, None);
+        for b in bats {
+            let Some(grp) = groups.get(b) else {
+                bad = Some("没有这个营".to_string());
+                continue;
+            };
+            if self.missions.get(b).is_some_and(|m| m.goal == goal) {
+                continue;
+            }
+            let at = grp.mid();
+            if hex_distance(at, goal) > brains::FAR {
+                bad = Some("太远，先去顺路的自家县".into());
+                continue;
+            }
+            let from = (0..g.sites.len()).min_by_key(|&i| (hex_distance(g.sites[i].at, at), i)).unwrap();
+            let to = g.sites.iter().position(|s| s.at == goal).filter(|_| hex_distance(at, goal) > 40);
+            let route = match to {
+                Some(i) => {
+                    if !self.roads.contains_key(&(from, i)) {
+                        if *budget == 0 {
+                            bad = Some("这回合找的路太多，下次再派".into());
+                            continue;
+                        }
+                        *budget -= 1;
+                    }
+                    let r = self.route(g, from, i, at, goal);
+                    if r.is_empty() {
+                        self.dead.insert((from, i));
+                    }
+                    r
+                }
+                None => {
+                    let start = grp.members.iter().map(|&i| g.world.units[i].pos).min_by_key(|&p| (hex_distance(p, at), p.q, p.r)).unwrap();
+                    let r = g.world.find_route(start, g.head(self.me), goal);
+                    if let Some(i) = g.sites.iter().position(|s| s.at == goal).filter(|_| r.is_empty() && start != goal) {
+                        self.dead.insert((from, i));
+                    }
+                    if r.is_empty() && start == goal { Arc::new(vec![goal]) } else { Arc::new(r) }
+                }
+            };
+            if route.is_empty() {
+                bad = Some("走不到那里".into());
+                continue;
+            }
+            self.missions.insert(*b, Mission { goal, route, arrived: false });
+            any = true;
+        }
+        match bad {
+            Some(e) => Err(e),
+            None => Ok(any),
+        }
+    }
+
+    /// 照玩家（或 AI）的命令办，返回给人看的回话。暂停、调速归房间管。
+    pub fn obey(&mut self, g: &mut Grand, c: Cmd) -> Result<String, String> {
+        let k = self.me;
+        // 只认自己现有的营，编号重复的只算一次
+        let own = |b: Vec<u16>, g: &Grand| -> Vec<u16> {
+            let ask: std::collections::BTreeSet<u16> = b.into_iter().filter(|b| g.bats.get(b).is_some_and(|x| x.lord == k)).collect();
+            ask.into_iter().collect()
+        };
+        match c {
+            Cmd::Send(b, c, r) => {
+                let b = own(b, g);
+                if !(0..g.world.cols).contains(&c) || !(0..g.world.rows).contains(&r) {
+                    return Err("目标在地图外".into());
+                }
+                let ok = self.send(g, &b, offset_to_axial(c, r));
+                Ok(if ok == b.len() { format!("{ok} 个营出发") } else { format!("{ok} 个营出发，{} 个营走不到那里", b.len() - ok) })
+            }
+            Cmd::Halt(b) => {
+                let b = own(b, g);
+                self.halt(g, &b);
+                Ok(format!("{} 个营原地固守", b.len()))
+            }
+            Cmd::Release(b) => {
+                let b = own(b, g);
+                self.release(&b);
+                Ok(format!("{} 个营交回参谋", b.len()))
+            }
+            Cmd::Auto(v) => {
+                self.auto = v;
+                Ok(if v { "闲着的营交给参谋" } else { "全部由你指挥" }.into())
+            }
+            Cmd::Deploy(i, c) => g.deploy(k, i, c).map(|b| format!("{}部署了{}营，编入{}", g.sites[i].name, g.bats[&b].nth, g.lords[k as usize].corps[g.bats[&b].corps as usize])),
+            Cmd::Refill(v) => {
+                g.lords[k as usize].no_refill = !v;
+                Ok(if v { "嫡系回到后方会自动补充" } else { "嫡系不再补充，省下人力和工业造新营" }.into())
+            }
+            Cmd::Reassign(i, to) => g.reassign(k, i, to).map(|_| format!("{}的税改由{}收", g.sites[i].name, g.lords[to as usize].name)),
+            Cmd::Law(i, law) => g.set_law(k, i, law).map(|_| format!("{}的法律改好了", g.sites[i].name)),
+            Cmd::Appoint(i, b, who) => g.appoint(k, i, b, who).map(|n| format!("{}成了你的直属军阀，掌管{}", g.lords[n as usize].name, g.sites[i].name)),
+            Cmd::Play(_) | Cmd::Speed(_) | Cmd::Seek(_) => Err("这里办不了".into()),
+        }
     }
 
     /// AI 当家：首领给没人收税的县派收税人；一家子都管不过来了，就拨一个县、一个营提拔新人。
@@ -1353,6 +1498,8 @@ impl Staff {
                     raids += !ours(p) as usize;
                     idle = idle.saturating_sub(1);
                     self.missions.insert(b, Mission { goal: p, route, arrived: false });
+                    let (c, r) = axial_to_offset(p);
+                    self.log.push((g.world.tick, Cmd::Send(vec![b], c, r), None));
                     break;
                 }
             }
@@ -1446,9 +1593,40 @@ impl Staff {
     }
 }
 
-/// 新冒出来的军阀也配上参谋。
-pub fn enlist(staff: &mut Vec<Staff>, g: &Grand) {
-    for k in staff.len()..g.lords.len() {
-        staff.push(Staff::new(k as u8, true));
+/// 给每个军阀配上参谋和一派 AI。开局按 `lineup` 分：富县穷县分层，每层里各派摊得一样多；下属一律跟首领用同一派。
+pub fn enlist(staff: &mut Vec<Staff>, g: &mut Grand) {
+    let start = g.sites.len();
+    if g.ai.is_empty() {
+        let line = if g.lineup.is_empty() { brains::ids() } else { g.lineup.clone() };
+        g.ai = vec![brains::OLD; start];
+        let mut order: Vec<usize> = (0..start).collect();
+        order.sort_by(|&a, &b| g.sites[b].ind.total_cmp(&g.sites[a].ind).then(a.cmp(&b)));
+        let mut dice = g.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        for layer in order.chunks(line.len()) {
+            let mut deck = line.clone();
+            for &i in layer {
+                // xorshift：同一个种子永远分得一样
+                dice ^= dice << 13;
+                dice ^= dice >> 7;
+                dice ^= dice << 17;
+                g.ai[i] = deck.swap_remove((dice >> 32) as usize % deck.len());
+            }
+        }
+    }
+    for k in g.ai.len()..g.lords.len() {
+        g.ai.push(g.ai[g.head(k as u8).0 as usize]);
+    }
+    for k in 0..g.lords.len() {
+        let head = g.head(k as u8).0 as usize;
+        if head != k && !g.lords[k].human {
+            g.ai[k] = g.ai[head];
+        }
+        if staff.len() == k {
+            staff.push(Staff::new(k as u8, true));
+        }
+        if staff[k].school != g.ai[k] {
+            staff[k].school = g.ai[k];
+            staff[k].brain = brains::school(g.ai[k]).map(|s| (s.make)());
+        }
     }
 }

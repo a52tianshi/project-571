@@ -165,6 +165,8 @@ pub enum Cmd {
     Appoint(usize, u16, Option<u8>),
     Play(bool),
     Speed(u32),
+    /// 放复盘时跳到第几回合。
+    Seek(i32),
 }
 
 /// 一个座位的信箱。
@@ -188,7 +190,7 @@ impl Mail {
     }
 }
 
-fn photograph(g: &mut Grand, lord: Option<u8>, staff: Option<&Staff>, note: &str, engine_ms: f32) -> Shot {
+pub(crate) fn photograph(g: &mut Grand, lord: Option<u8>, staff: Option<&Staff>, note: &str, engine_ms: f32) -> Shot {
     let me = lord.map(|k| g.head(k));
     // 亲手指挥时只画看得见的敌军
     let seen: Option<HashSet<usize>> = me.map(|f| g.world.visible_foes(f).into_iter().chain(g.revealed.iter().filter(|x| x.0 == f).map(|x| x.1)).collect());
@@ -291,9 +293,9 @@ struct Room {
 
 impl Room {
     fn new(map: &Nation, seed: u64, seats: Seats, watcher: Option<Arc<Mail>>, speed: u32, playing: bool) -> Room {
-        let g = Grand::new(map, seed);
+        let mut g = Grand::new(map, seed);
         let mut staff = Vec::new();
-        enlist(&mut staff, &g);
+        enlist(&mut staff, &mut g);
         let mut r = Room { g, staff, seats, here: BTreeMap::new(), handed: HashMap::new(), watcher, notes: HashMap::new(), playing, speed };
         r.roll_call();
         r.publish(0.0);
@@ -364,51 +366,10 @@ impl Room {
             _ => {}
         }
         let Some(k) = k else { return };
-        let (g, st) = (&mut self.g, &mut self.staff[k as usize]);
-        // 只认本方现有的营，编号重复的只算一次
-        let own = |b: Vec<u16>, g: &Grand| -> Vec<u16> {
-            let live: HashSet<u16> = g.bats.iter().filter(|(_, b)| b.lord == k).map(|(&b, _)| b).collect();
-            let ask: std::collections::BTreeSet<u16> = b.into_iter().filter(|b| live.contains(b)).collect();
-            ask.into_iter().collect()
-        };
-        let note = match c {
-            Cmd::Send(b, c, r) => {
-                let b = own(b, g);
-                if !(0..g.world.cols).contains(&c) || !(0..g.world.rows).contains(&r) {
-                    "目标在地图外".into()
-                } else {
-                    let ok = st.send(g, &b, offset_to_axial(c, r));
-                    if ok == b.len() { format!("{ok} 个营出发") } else { format!("{ok} 个营出发，{} 个营走不到那里", b.len() - ok) }
-                }
-            }
-            Cmd::Halt(b) => {
-                let b = own(b, g);
-                st.halt(g, &b);
-                format!("{} 个营原地固守", b.len())
-            }
-            Cmd::Release(b) => {
-                let b = own(b, g);
-                st.release(&b);
-                format!("{} 个营交回参谋", b.len())
-            }
-            Cmd::Auto(v) => {
-                st.auto = v;
-                self.handed.insert(k, v);
-                if v { "闲着的营交给参谋".into() } else { "全部由你指挥".into() }
-            }
-            Cmd::Deploy(i, c) => match g.deploy(k, i, c) {
-                Ok(b) => format!("{}部署了{}营，编入{}", g.sites[i].name, g.bats[&b].nth, g.lords[k as usize].corps[g.bats[&b].corps as usize]),
-                Err(e) => e,
-            },
-            Cmd::Refill(v) => {
-                g.lords[k as usize].no_refill = !v;
-                if v { "嫡系回到后方会自动补充".into() } else { "嫡系不再补充，省下人力和工业造新营".into() }
-            }
-            Cmd::Reassign(i, to) => g.reassign(k, i, to).map_or_else(|e| e, |_| format!("{}的税改由{}收", g.sites[i].name, g.lords[to as usize].name)),
-            Cmd::Law(i, law) => g.set_law(k, i, law).map_or_else(|e| e, |_| format!("{}的法律改好了", g.sites[i].name)),
-            Cmd::Appoint(i, b, who) => g.appoint(k, i, b, who).map_or_else(|e| e, |n| format!("{}成了你的直属军阀，掌管{}", g.lords[n as usize].name, g.sites[i].name)),
-            Cmd::Play(_) | Cmd::Speed(_) => unreachable!(),
-        };
+        if let Cmd::Auto(v) = c {
+            self.handed.insert(k, v);
+        }
+        let note = self.staff[k as usize].obey(&mut self.g, c).unwrap_or_else(|e| e);
         self.notes.insert(k, note);
     }
 
@@ -429,7 +390,7 @@ impl Room {
         }
         let run = self.playing && self.g.world.winner.is_none();
         if run {
-            enlist(&mut self.staff, &self.g);
+            enlist(&mut self.staff, &mut self.g);
             for s in &mut self.staff {
                 s.command(&mut self.g);
             }

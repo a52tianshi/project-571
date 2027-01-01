@@ -474,7 +474,7 @@ fn ai_lords_build_a_ladder_within_the_caps() {
     }
     let mut staff = Vec::new();
     for _ in 0..DAY as i32 * 24 {
-        enlist(&mut staff, &g);
+        enlist(&mut staff, &mut g);
         let all = staff.iter_mut().filter(|s| g.head(s.me) == Faction(j as u8));
         for s in all.collect::<Vec<_>>() {
             s.command(&mut g);
