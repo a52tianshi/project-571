@@ -27,3 +27,6 @@ required-features = ["desktop"]
 [[bin]]
 name = "p571-nation"
 required-features = ["desktop"]
+
+[target."cfg(windows)".dependencies]
+mimalloc = "3.7.3"
