@@ -413,7 +413,7 @@ impl Grand {
         if !self.can_reassign(me) {
             return Err("今天已经改派过一个县了，零点以后再来".into());
         }
-        let (what, at) = (format!("派{}收{}的税", l.name, s.name), s.at);
+        let (what, at) = (if to == me { format!("自己收{}的税", s.name) } else { format!("派{}收{}的税", l.name, s.name) }, s.at);
         self.sites[i].lord = to;
         self.lords[me as usize].acted = Some(self.today());
         self.told(me, what, at);
