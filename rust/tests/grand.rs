@@ -14,10 +14,10 @@ fn town(g: &Grand, name: &str) -> usize {
     g.sites.iter().position(|s| s.name == name).unwrap()
 }
 
-/// `f` 的一个嫡系步兵连（第 1 营第 `k` 连），放在 `at`。开局没有嫡系，拿保安团的连改一个。
+/// `f` 的一个嫡系步兵连（第 `k` 连），放在 `at`。开局没有嫡系，拿保安团的连改一个。
 fn company(g: &Grand, f: Faction, k: usize, at: Axial) -> Unit {
     let u = g.world.units.iter().find(|u| u.faction == f).unwrap().clone();
-    Unit { id: format!("f{:03}-0001-{k:02}", f.0), pos: at, path: Vec::new(), ..u }
+    Unit { id: format!("f{:03}-{:04}-{k:02}", f.0, 1000 + f.0 as u16), pos: at, path: Vec::new(), ..u }
 }
 
 /// `f` 只留一个嫡系步兵连，放到 `at`。
@@ -25,6 +25,12 @@ fn lone(g: &mut Grand, f: Faction, at: Axial) {
     let u = company(g, f, 5, at);
     g.world.units.retain(|x| x.faction != f);
     g.world.units.push(u);
+}
+
+/// 军阀 `k` 添一个嫡系连在 `at`。
+fn lone_at(g: &mut Grand, k: u8, at: Axial) {
+    let fresh = game();
+    g.world.units.push(company(&fresh, Faction(k), 5, at));
 }
 
 fn pass(g: &mut Grand, ticks: i32) {
@@ -37,14 +43,14 @@ fn pass(g: &mut Grand, ticks: i32) {
 #[test]
 fn every_county_starts_as_its_own_power() {
     let g = game();
-    assert_eq!((g.sites.len(), g.powers.len()), (80, 80));
+    assert_eq!((g.sites.len(), g.lords.len()), (80, 80));
     for (i, s) in g.sites.iter().enumerate() {
         assert_eq!(s.owner, Faction(i as u8));
         assert!(g.world.units.iter().filter(|u| u.faction == s.owner).all(is_militia), "{}开局不该有嫡系", s.name);
         assert!(s.men > 0.0 && s.ind > 0.0, "{}没有资源", s.name);
     }
     assert!((g.shares().iter().sum::<f64>() - 1.0).abs() < 1e-9);
-    assert_eq!(g.powers[town(&g, "温州市区")].name, "温州");
+    assert!(g.lords[town(&g, "温州市区")].name.starts_with("温州"));
 }
 
 /// 插旗：占满 6 小时才易手，攒的人力清空；走了以后仍归他
@@ -116,7 +122,7 @@ fn militia_stays_in_its_own_county() {
     let i = town(&g, "瑞安市");
     let f = g.sites[i].owner;
     let at = g.sites[i].at;
-    let mut s = Staff::new(f, false);
+    let mut s = Staff::new(f.0, false);
     assert_eq!(s.send(&mut g, &[MILITIA + i as u16], at), 0, "保安团不听调");
     g.world.units.retain(|u| u.faction == f && is_militia(u));
     let (home, away) = (g.world.units[0].pos, *g.sites[i].zone.last().unwrap());
@@ -220,7 +226,7 @@ fn men_pile_up_to_the_cap_and_nothing_deploys_by_itself() {
     g.sites[i].pool = g.sites[i].cap() - g.sites[i].men / DAY * 1.5;
     pass(&mut g, 4);
     assert_eq!(g.sites[i].pool, g.sites[i].cap());
-    assert!(g.world.units.iter().all(is_militia) && g.powers[i].industry > 0.0);
+    assert!(g.world.units.iter().all(is_militia) && g.sites[i].tax > 0.0 && g.lords[i].industry == 0.0);
 }
 
 /// 部署：扣附近自己各县的人力和全势力工业，部队出现在县城旁边，编进指定军团
@@ -231,16 +237,17 @@ fn deploying_spends_nearby_men_and_industry() {
     let f = Faction(i as u8);
     (g.sites[j].owner, g.sites[far].owner) = (f, f);
     g.world.units.retain(|u| u.faction == f);
-    (g.sites[i].pool, g.sites[j].pool) = (400.0, 500.0);
-    let corps = g.new_corps(f);
-    assert!(g.deploy(f, i, Some(corps)).unwrap_err().contains("工业不够"));
-    g.powers[i].industry = COST_IND + 1.0;
+    (g.sites[i].pool, g.sites[j].pool) = (COST_MEN - 300.0, 500.0);
+    let corps = g.new_corps(f.0).unwrap();
+    g.lords[i].industry = 0.0;
+    assert!(g.deploy(f.0, i, Some(corps)).unwrap_err().contains("工业不够"));
+    g.lords[i].industry = COST_IND + 1.0;
     let keep = g.sites[far].pool;
-    let b = g.deploy(f, i, Some(corps)).unwrap();
+    let b = g.deploy(f.0, i, Some(corps)).unwrap();
     assert!(g.sites[i].pool == 0.0 && (g.sites[j].pool - 200.0).abs() < 1e-6, "近的先出");
     assert_eq!(g.sites[far].pool, keep, "几百里外的县不出人");
-    assert!((g.powers[i].industry - 1.0).abs() < 1e-6);
-    assert_eq!(g.powers[i].corps_of[&b], corps);
+    assert!((g.lords[i].industry - 1.0).abs() < 1e-6);
+    assert_eq!(g.bats[&b].corps, corps);
     let new: Vec<&Unit> = g.world.units.iter().filter(|u| unit_battalion(&u.id) == b).collect();
     assert_eq!(new.len(), BATTALION);
     assert!(new.iter().all(|u| hex_distance(u.pos, g.sites[i].at) < 20));
@@ -252,16 +259,16 @@ fn deploying_is_refused_when_it_should_be() {
     let mut g = game();
     let i = town(&g, "瑞安市");
     let (f, foe) = (Faction(i as u8), Faction(town(&g, "平阳县") as u8));
-    g.powers[i].industry = 1e6;
-    g.powers[foe.0 as usize].industry = 1e6;
+    g.lords[i].industry = 1e6;
+    g.lords[foe.0 as usize].industry = 1e6;
     g.sites[i].pool = g.sites[i].cap();
-    assert!(g.deploy(foe, i, Some(0)).is_err());
+    assert!(g.deploy(foe.0, i, Some(0)).is_err());
     let at = g.sites[i].at.neighbors()[0];
     lone(&mut g, foe, at);
-    assert!(g.deploy(f, i, Some(0)).unwrap_err().contains("敌军"));
+    assert!(g.deploy(f.0, i, Some(0)).unwrap_err().contains("敌军"));
     g.world.units.retain(|u| u.faction != foe);
     g.sites[i].pool = 0.0;
-    assert!(g.deploy(f, i, Some(0)).unwrap_err().contains("人力不够"));
+    assert!(g.deploy(f.0, i, Some(0)).unwrap_err().contains("人力不够"));
 }
 
 /// 参谋只替玩家行军，不替玩家部署；玩家派出去的营会到目标
@@ -271,11 +278,11 @@ fn player_orders_move_a_battalion() {
     let i = town(&g, "瑞安市");
     let f = Faction(i as u8);
     g.world.units.retain(|u| u.faction == f);
-    g.powers[i].industry = COST_IND;
+    g.lords[i].industry = COST_IND;
     g.sites[i].pool = COST_MEN;
-    assert_eq!(g.deploy(f, i, Some(0)).unwrap(), 1);
-    assert!(g.news.last().unwrap().2.contains("征兵") && g.news.last().unwrap().2.contains("700 人力"), "战报要写清花了多少");
-    let mut s = Staff::new(f, false);
+    assert_eq!(g.deploy(f.0, i, Some(0)).unwrap(), 1);
+    assert!(g.news.last().unwrap().2.contains("征兵") && g.news.last().unwrap().2.contains("1380 人力、1950 工业"), "战报要写清花了多少");
+    let mut s = Staff::new(f.0, false);
     let goal = g.sites[town(&g, "平阳县")].at;
     assert_eq!(s.send(&mut g, &[1], goal), 1);
     for _ in 0..300 {
@@ -283,5 +290,262 @@ fn player_orders_move_a_battalion() {
         g.advance();
     }
     assert!(g.world.units.iter().any(|u| unit_battalion(&u.id) == 1 && u.pos == goal));
-    assert_eq!(g.powers[i].raised, 1);
+    assert_eq!(g.lords[i].raised, 1);
+}
+
+/// 推进到下一次零点结税之后
+fn midnight(g: &mut Grand) {
+    g.advance();
+    while (g.world.tick * SECONDS_PER_TICK + BATTLE_START_HOUR * 3600) % 86_400 != 0 {
+        g.advance();
+    }
+}
+
+/// 攻占 → 税存在县里 → 改派 → 下次零点连存着的一起收；原主打回来则归原主
+#[test]
+fn tax_waits_in_the_county_until_someone_can_collect_it() {
+    let mut g = game();
+    let (i, j) = (town(&g, "瑞安市"), town(&g, "平阳县"));
+    g.world.units.clear();
+    let (me, old) = (j as u8, i as u8);
+    g.lords.iter_mut().for_each(|l| l.industry = 0.0);
+    g.sites[i].owner = Faction(me);
+    midnight(&mut g);
+    midnight(&mut g);
+    let ind = g.sites[i].ind;
+    assert_eq!((g.sites[i].lord, g.taxed(i), g.recruiter(i)), (old, None, me), "易手不换税籍，首领可以征兵");
+    assert!(g.sites[i].tax > ind && g.lords[i].industry == 0.0, "税存在县里：{}", g.sites[i].tax);
+    assert!((g.lords[j].got - g.sites[j].ind).abs() < 1e-6);
+    // 只有首领能改派，一天一个
+    assert!(g.reassign(old, i, me).is_err());
+    g.reassign(me, i, me).unwrap();
+    assert!(!g.can_reassign(me));
+    let (held, had) = (g.sites[i].tax, g.lords[j].industry);
+    midnight(&mut g);
+    assert!(g.lords[j].industry > had + held + ind * 0.9, "存着的一次发完");
+    assert!(g.can_reassign(me) && g.sites[i].tax < ind * 0.01);
+    // 存税有上限
+    g.sites[i].lord = old;
+    g.sites[i].tax = ind * 99.0;
+    midnight(&mut g);
+    assert!(g.sites[i].tax <= ind * HOLD_DAYS + 1e-6);
+}
+
+/// 提拔：拨一个县一个营；税按县里的档位逐级上缴；只有直属上级能改法，十天一次
+#[test]
+fn taxes_climb_the_ladder_by_county_law() {
+    let mut g = game();
+    let (i, j, k) = (town(&g, "瑞安市"), town(&g, "平阳县"), town(&g, "苍南县"));
+    let top = j as u8;
+    g.world.units.clear();
+    for x in [i, k] {
+        (g.sites[x].owner, g.sites[x].lord) = (Faction(top), top);
+    }
+    (g.lords[j].industry, g.sites[j].pool) = (1e6, 1e6);
+    let (a, b) = (g.deploy(top, j, Some(0)).unwrap(), g.deploy(top, j, Some(0)).unwrap());
+    assert!(g.appoint(top, i, 777, None).is_err(), "要有自己的营");
+    let mid = g.appoint(top, i, a, None).unwrap();
+    assert!(mid >= 80 && g.lords[mid as usize].up == Some(top) && g.taxed(i) == Some(mid) && g.bats[&a].lord == mid);
+    // 再下一层：把苍南和一个营给中间层，由他提拔
+    (g.sites[k].lord, g.bats.get_mut(&b).unwrap().lord) = (mid, mid);
+    let low = g.appoint(mid, k, b, None).unwrap();
+    assert_eq!((g.head(low), g.holds(mid), g.subs(top)), (Faction(top), 1, 1));
+    // 越级不行，自己也不行
+    assert!(g.set_law(top, k, 2).is_err() && g.set_law(low, k, 0).is_err() && g.set_law(top, j, 2).is_err());
+    g.set_law(mid, k, 2).unwrap();
+    assert!(g.set_law(mid, k, 0).unwrap_err().contains("10 天"));
+    g.sites.iter_mut().for_each(|s| s.tax = 0.0);
+    g.sites[k].tax = 1000.0;
+    for x in [top, mid, low] {
+        g.lords[x as usize].industry = 0.0;
+    }
+    midnight(&mut g);
+    let inc = |x: usize| g.sites[x].ind;
+    let day = (g.lords[low as usize].industry * 2.0 - 1000.0) / inc(k);
+    assert!(day > 0.0 && day <= 1.01);
+    let full = 1000.0 + day * inc(k);
+    assert!((g.lords[low as usize].industry - full * 0.5).abs() < 1e-6);
+    assert!((g.lords[mid as usize].industry - (full * 0.25 + day * inc(i) * 0.7)).abs() < 1e-6);
+    assert!((g.lords[j].industry - (full * 0.25 + day * inc(i) * 0.3 + day * inc(j))).abs() < 1e-6);
+    // 在下属的县里，征兵的是下属
+    assert!(g.deploy(top, k, Some(0)).unwrap_err().contains("征兵"));
+}
+
+/// 各级上限：县、下属、团、营
+#[test]
+fn every_level_has_a_cap() {
+    let mut g = game();
+    let j = town(&g, "平阳县");
+    let top = j as u8;
+    g.world.units.clear();
+    let more: Vec<usize> = (0..80).filter(|&x| x != j).take(MAX_SITES).collect();
+    for &x in &more {
+        g.sites[x].owner = Faction(top);
+    }
+    for &x in &more[1..] {
+        g.sites[x].lord = top;
+    }
+    assert!(g.reassign(top, more[0], top).unwrap_err().contains("4 个县"));
+    (g.lords[j].industry, g.sites[j].pool) = (1e9, 1e9);
+    for n in 0..MAX_CORPS * CORPS_SIZE {
+        let c = (n / CORPS_SIZE) as u8;
+        assert_eq!(g.corps_load(top, c), n % CORPS_SIZE);
+        let to = if n % CORPS_SIZE == 0 && c > 0 { None } else { Some(c) };
+        g.deploy(top, j, to).unwrap();
+        if n + 1 == CORPS_SIZE {
+            assert!(g.deploy(top, j, Some(0)).unwrap_err().contains("满了"));
+        }
+    }
+    assert!(g.deploy(top, j, None).unwrap_err().contains("下属"));
+    assert!(g.new_corps(top).is_err());
+    let bats: Vec<u16> = g.bats.keys().copied().collect();
+    for n in 0..MAX_SUBS {
+        let x = (0..80).find(|&x| g.taxed(x) == Some(top)).unwrap();
+        g.appoint(top, x, bats[n], None).unwrap();
+    }
+    g.sites[more[0]].lord = top;
+    assert!(g.appoint(top, more[0], bats[9], None).unwrap_err().contains("4 个"));
+}
+
+/// 没兵没县就下野；打垮他的那家请不动他，别家可以；首领垮了，下属各自独立，同格的分开
+#[test]
+fn beaten_lords_leave_office_and_their_men_split_up() {
+    let mut g = game();
+    let (i, j, far) = (town(&g, "瑞安市"), town(&g, "平阳县"), town(&g, "开化县"));
+    let (old, foe, other) = (i as u8, j as u8, far as u8);
+    g.world.units.clear();
+    let at = g.sites[i].at;
+    lone_at(&mut g, foe, at);
+    pass(&mut g, FLAG_TICKS);
+    assert!(g.sites[i].owner == Faction(foe) && g.lords[i].out && g.lords[i].beaten == Some(foe));
+    assert!(g.news.iter().any(|n| n.1 == old && n.2.contains("下野")));
+    for k in [foe, other] {
+        (g.lords[k as usize].industry, g.sites[k as usize].pool) = (1e6, 1e6);
+    }
+    let b = g.deploy(foe, j, Some(0)).unwrap();
+    assert!(g.appoint(foe, j, b, Some(old)).unwrap_err().contains("不肯"));
+    assert!(g.appoint(foe, j, b, Some(other)).unwrap_err().contains("没有在野"));
+    let b = g.deploy(other, far, Some(0)).unwrap();
+    assert_eq!(g.appoint(other, far, b, Some(old)).unwrap(), old);
+    assert!(!g.lords[i].out && g.head(old) == Faction(other));
+
+    // 首领丢光了地和兵，两个下属的兵叠在一格：各自独立、分到两格
+    let mut g = game();
+    g.world.units.clear();
+    for k in [old, foe] {
+        g.lords[k as usize].up = Some(other);
+        lone_at(&mut g, k, at);
+        g.world.units.last_mut().unwrap().faction = Faction(other);
+    }
+    for s in &mut g.sites {
+        s.owner = Faction(0);
+    }
+    pass(&mut g, 1);
+    assert!(g.lords[far].out && g.head(old) == Faction(old) && g.head(foe) == Faction(foe));
+    let u = &g.world.units;
+    assert!(u[0].faction == Faction(old) && u[1].faction == Faction(foe) && u[0].pos != u[1].pos);
+}
+
+/// 一局 AI 打下来，层级自己长出来，各级都不超限
+#[test]
+fn ai_lords_build_a_ladder_within_the_caps() {
+    let mut g = game();
+    g.world.units.clear();
+    let j = town(&g, "杭州市区");
+    for s in &mut g.sites[..30] {
+        s.owner = Faction(j as u8);
+    }
+    let mut staff = Vec::new();
+    for _ in 0..DAY as i32 * 24 {
+        enlist(&mut staff, &g);
+        let all = staff.iter_mut().filter(|s| g.head(s.me) == Faction(j as u8));
+        for s in all.collect::<Vec<_>>() {
+            s.command(&mut g);
+        }
+        g.advance();
+        // 只看内政，不判输赢
+        g.world.winner = None;
+    }
+    let me = Faction(j as u8);
+    let live: Vec<u8> = (0..g.lords.len() as u8).filter(|&k| !g.lords[k as usize].out).collect();
+    for &k in &live {
+        assert!(g.holds(k) <= MAX_SITES && g.subs(k) <= MAX_SUBS && g.battalions(k) <= MAX_CORPS * CORPS_SIZE);
+    }
+    let (own, taxed) = ((0..80).filter(|&i| g.sites[i].owner == me).count(), (0..80).filter(|&i| g.sites[i].owner == me && g.taxed(i).is_some()).count());
+    assert!(own >= 30 && taxed >= 14, "{own} 县收税 {taxed}");
+    assert!(live.iter().any(|&k| g.lords[k as usize].up.is_some_and(|u| g.lords[u as usize].up.is_some())), "该有三层");
+}
+
+/// 嫡系补充：在自己县里先补残连、再重建打光的连，按缺多少算钱；敌人在旁边、在别人县里、关了开关都不补
+#[test]
+fn own_troops_are_refilled_behind_the_lines() {
+    let mut g = game();
+    let (i, j) = (town(&g, "瑞安市"), town(&g, "平阳县"));
+    let (me, foe) = (i as u8, Faction(j as u8));
+    g.world.units.clear();
+    (g.lords[i].industry, g.sites[i].pool) = (1e5, g.sites[i].cap());
+    let b = g.deploy(me, i, Some(0)).unwrap();
+    let six = REFILL_HOURS * 3600 / SECONDS_PER_TICK;
+    let full = tpl(UnitKind::Infantry).max_strength;
+    // 打残一个步兵连，打光一个步兵连和炮兵连
+    g.world.units.retain(|u| !matches!(unit_company(&u.id), 0 | 4));
+    g.world.units[0].strength = full * 0.4;
+    g.world.rebuild_occupancy();
+    let alone = |g: &mut Grand| g.world.units.retain(|u| !is_militia(u));
+    let ready = |g: &Grand| g.world.units.iter().filter(|u| unit_battalion(&u.id) == b && u.strength == tpl(u.kind).max_strength).count();
+    let (bank, spot) = (g.lords[i].industry, g.sites[i].at);
+    // 敌人在旁边
+    lone_at(&mut g, foe.0, Axial { q: spot.q + 7, r: spot.r });
+    g.lords[i].no_refill = true;
+    pass(&mut g, six);
+    assert_eq!(ready(&g), 7);
+    g.world.units.retain(|u| u.faction != foe);
+    g.sites.iter_mut().for_each(|s| s.tax = 0.0);
+    g.lords[i].no_refill = false;
+    g.sites[i].owner = foe;
+    pass(&mut g, six);
+    alone(&mut g);
+    assert_eq!(ready(&g), 7, "别人的县里补不了");
+    g.sites[i].owner = Faction(me);
+    (g.sites[i].flag, g.sites[i].pool) = (None, g.sites[i].cap());
+    pass(&mut g, six);
+    alone(&mut g);
+    assert_eq!(ready(&g), 8);
+    let paid = bank - g.lords[i].industry + g.lords[i].got - g.lords[i].fed;
+    assert!((paid - 150.0 * 0.6).abs() < 1.0, "缺六成付六成：{paid}");
+    pass(&mut g, six * 2);
+    assert_eq!(ready(&g), BATTALION);
+    assert!(g.world.units.iter().any(|u| unit_battalion(&u.id) == b && u.kind == UnitKind::Artillery));
+    assert!((g.lords[i].refilled[0] - (90.0 + 30.0 + 150.0)).abs() < 1.0 && (g.lords[i].refilled[1] - (90.0 + 600.0 + 150.0)).abs() < 1.0, "{:?}", g.lords[i].refilled);
+}
+
+/// 补给照引擎的规则消耗，由军阀花工业补，1 点换 1 点；离自己的县太远、金库空了都补不上；保安团不花钱
+#[test]
+fn supply_costs_industry() {
+    let mut g = game();
+    let (i, far) = (town(&g, "瑞安市"), town(&g, "开化县"));
+    let me = i as u8;
+    g.world.units.retain(is_militia);
+    (g.lords[i].industry, g.sites[i].pool) = (1e5, g.sites[i].cap());
+    let b = g.deploy(me, i, Some(0)).unwrap();
+    let food = |g: &Grand| g.world.units.iter().filter(|u| unit_battalion(&u.id) == b).map(|u| u.supply).sum::<f64>();
+    let full = food(&g);
+    assert_eq!(full, 9.0 * 100.0 + 500.0);
+    g.sites.iter_mut().for_each(|s| (s.ind, s.tax) = (0.0, 0.0));
+    let bank = g.lords[i].industry;
+    pass(&mut g, 160);
+    // 十小时静止：十个连各用 10 点
+    assert!((bank - g.lords[i].industry - 100.0).abs() < 11.0 && full - food(&g) < 11.0, "花了 {}", bank - g.lords[i].industry);
+    assert!((g.lords[i].fed - (bank - g.lords[i].industry)).abs() < 1e-6);
+    g.lords[i].industry = 0.0;
+    pass(&mut g, 80);
+    assert!(full - food(&g) > 45.0 && g.lords[i].industry == 0.0, "没钱就补不上");
+    // 远在天边：有钱也送不到
+    g.lords[i].industry = 1e5;
+    let to = g.sites[far].at;
+    g.world.units.retain(|u| unit_battalion(&u.id) == b);
+    g.world.units.iter_mut().for_each(|u| u.pos = to);
+    let had = food(&g);
+    pass(&mut g, 32);
+    assert!(food(&g) < had && g.lords[i].industry == 1e5);
 }

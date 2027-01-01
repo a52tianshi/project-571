@@ -1,7 +1,7 @@
 //! 大地图战争的房间：收命令、推进、按各方视野出画面。单机时房间就在窗口程序里；联机时在服务器上，窗口用 TCP 连。
 //! 两种情况窗口拿到的都是一个 [`Mail`]：往里放 [`Cmd`]，从里取 [`Shot`]。看不见的敌军不会放进画面，联机时也就不会发出去。
 use crate::engine::*;
-use crate::grand::{unit_battalion, unit_company, Grand, Staff, FLAG_TICKS, MILITIA};
+use crate::grand::{enlist, unit_battalion, unit_company, Grand, Staff, FLAG_TICKS, MILITIA};
 use crate::nation::Nation;
 use crate::terrain::Terrain;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 pub const PORT: u16 = 5712;
 /// 对不上就不让进：两边程序版本不同，画面会解不开。
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 /// 每张照片带最近多少条战报；窗口自己把它们攒成全程记录。
 const NEWS: usize = 60;
 const MAX_ROOMS: usize = 8;
@@ -33,14 +33,18 @@ const MAX_PLAIN: u64 = 64 << 20;
 pub struct Dot {
     pub col: u16,
     pub row: u16,
-    /// 哪个势力的。
+    /// 哪个势力的（首领的编号）、哪个军阀的（保安团 = 首领）、是他的第几营。
     pub who: u8,
+    pub lord: u8,
+    pub nth: u16,
     pub gun: bool,
     pub routing: bool,
     pub marching: bool,
     pub dug: u8,
     pub strength: u8,
     pub org: u8,
+    /// 补给百分比；别的势力的看不见，是 255。
+    pub supply: u8,
     pub group: u16,
     pub no: u8,
 }
@@ -49,6 +53,15 @@ pub struct Dot {
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct Town {
     pub owner: u8,
+    /// 税籍在谁手里；在不在收（不在就存在县里）；谁能在这里征兵。
+    pub lord: u8,
+    pub taxed: bool,
+    pub recruiter: u8,
+    /// 上缴法第几档，还要几天才能改。
+    pub law: u8,
+    pub law_wait: u8,
+    /// 存在县里的税；控制方和税籍那一方看得见，别人是 -1。
+    pub held: f32,
     /// 攒了多少人力；别人的城看不见，是 -1。
     pub pool: f32,
     /// 谁在插旗、插了几成（0～1）。
@@ -57,14 +70,36 @@ pub struct Town {
     pub contested: bool,
 }
 
-/// 一个势力的公开情况。
-#[derive(Clone, Copy, Serialize, Deserialize)]
-pub struct PowerView {
+/// 一个军阀的兵和开战以来的开销。
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+pub struct Tally {
+    pub bats: u16,
+    pub raised: u32,
+    pub lost: u32,
+    /// 征兵和补充一共花了 [人力, 工业]；其中补充。
+    pub spent: [f32; 2],
+    pub refilled: [f32; 2],
+    /// 补给花掉的工业。
+    pub fed: f32,
+}
+
+/// 一个军阀的情况，顺序同军阀编号。
+#[derive(Clone, Serialize, Deserialize)]
+pub struct LordView {
+    pub name: String,
+    pub up: Option<u8>,
+    /// 他的首领。
+    pub head: u8,
+    pub out: bool,
+    /// 首领才有：控制几个县、占全图多少资源。
     pub towns: u16,
     pub share: f32,
-    pub alive: bool,
-    /// 开战以来征了几个营、损失多少个连；别人的看不见，是 None。
-    pub tally: Option<(u32, i32)>,
+    /// 直接收几个县的税。
+    pub holds: u8,
+    /// 兵和开销；别的势力的看不见，是 None。
+    pub tally: Option<Tally>,
+    /// 被谁打垮的（在野时有用）。
+    pub beaten: Option<u8>,
     /// None = AI 管着；Some = 有玩家，在不在线。
     pub player: Option<bool>,
 }
@@ -73,13 +108,17 @@ pub struct PowerView {
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Books {
     pub units: usize,
-    pub lost: i32,
-    pub raised: u32,
     pub guard_men: f64,
     pub industry: f64,
-    /// 每天产出 [人力, 工业]。
+    /// 照现在这样每天 [留下的税, 交给上级的税]。
     pub income: [f64; 2],
-    /// 各军团的名字；每个营归哪个军团；各营的目标。
+    /// 昨天补给花了多少工业。
+    pub fed: f64,
+    /// 今天还能不能改派收税人（只有首领能）。
+    pub can_reassign: bool,
+    /// 嫡系自动补充开着没有。
+    pub refill: bool,
+    /// 各团的名字；每个营归哪个团；各营的目标。
     pub corps: Vec<String>,
     pub corps_of: HashMap<u16, u8>,
     pub goals: Vec<(u16, i32, i32)>,
@@ -94,9 +133,9 @@ pub struct Shot {
     pub fights: Vec<(u16, u16)>,
     pub engine_ms: f32,
     pub over: String,
-    /// 各县、各势力，顺序同地图文件里的县。
+    /// 各县，顺序同地图文件；各军阀。
     pub towns: Vec<Town>,
-    pub powers: Vec<PowerView>,
+    pub lords: Vec<LordView>,
     pub books: Books,
     pub news: Vec<(i32, u8, String, i32, i32)>,
     pub note: String,
@@ -112,8 +151,16 @@ pub enum Cmd {
     Halt(Vec<u16>),
     Release(Vec<u16>),
     Auto(bool),
-    /// 在第几个县部署、编进第几军团（None = 新建一个）。
+    /// 在第几个县部署、编进第几团（None = 新建一个）。
     Deploy(usize, Option<u8>),
+    /// 嫡系要不要自动补充。
+    Refill(bool),
+    /// 第几个县的税改派给哪个军阀。
+    Reassign(usize, u8),
+    /// 第几个县改成第几档上缴法。
+    Law(usize, u8),
+    /// 拨出一个县和一个营，提拔新军阀（None）或者起用在野的。
+    Appoint(usize, u16, Option<u8>),
     Play(bool),
     Speed(u32),
 }
@@ -139,7 +186,8 @@ impl Mail {
     }
 }
 
-fn photograph(g: &mut Grand, me: Option<Faction>, staff: Option<&Staff>, note: &str, engine_ms: f32) -> Shot {
+fn photograph(g: &mut Grand, lord: Option<u8>, staff: Option<&Staff>, note: &str, engine_ms: f32) -> Shot {
+    let me = lord.map(|k| g.head(k));
     // 亲手指挥时只画看得见的敌军
     let seen: Option<HashSet<usize>> = me.map(|f| g.world.visible_foes(f).into_iter().chain(g.revealed.iter().filter(|x| x.0 == f).map(|x| x.1)).collect());
     let w = &g.world;
@@ -147,16 +195,20 @@ fn photograph(g: &mut Grand, me: Option<Faction>, staff: Option<&Staff>, note: &
     let show = |i: usize, u: &Unit| me.is_none_or(|f| f == u.faction) || seen.as_ref().is_some_and(|v| v.contains(&i));
     for (_, u) in w.units.iter().enumerate().filter(|(i, u)| show(*i, u)) {
         let ((c, r), t) = (axial_to_offset(u.pos), tpl(u.kind));
+        let bat = g.bats.get(&unit_battalion(&u.id)).filter(|_| unit_battalion(&u.id) < MILITIA);
         s.dots.push(Dot {
             col: c as u16,
             row: r as u16,
             who: u.faction.0,
+            lord: bat.map_or(u.faction.0, |b| b.lord),
+            nth: bat.map_or(0, |b| b.nth),
             gun: u.kind == UnitKind::Artillery,
             routing: w.is_routing(&u.id),
             marching: !u.path.is_empty(),
             dug: (u.entrench * 100 / ENTRENCH_MAX) as u8,
             strength: (u.strength / t.max_strength * 100.0).ceil() as u8,
             org: (u.morale / t.max_morale * 100.0).ceil() as u8,
+            supply: if me.is_none_or(|f| f == u.faction) { (u.supply / t.max_supply * 100.0).ceil() as u8 } else { 255 },
             group: unit_battalion(&u.id),
             no: unit_company(&u.id),
         });
@@ -164,35 +216,61 @@ fn photograph(g: &mut Grand, me: Option<Faction>, staff: Option<&Staff>, note: &
     let known: Option<HashSet<(u16, u16)>> = me.map(|_| s.dots.iter().map(|d| (d.col, d.row)).collect());
     s.fights = w.events.iter().map(|e| axial_to_offset(e.at)).map(|(c, r)| (c as u16, r as u16)).filter(|k| known.as_ref().is_none_or(|v| v.contains(k))).collect();
     let mine = |f: Faction| me.is_none_or(|m| m == f);
-    s.towns = g.sites.iter().map(|x| Town { owner: x.owner.0, pool: if mine(x.owner) { x.pool as f32 } else { -1.0 }, flag: x.flag.map(|(f, n)| (f.0, n as f32 / FLAG_TICKS as f32)), contested: x.contested }).collect();
-    let armed: HashSet<u8> = w.units.iter().map(|u| u.faction.0).collect();
-    s.powers = g.shares().iter().enumerate().map(|(k, &v)| {
-        let towns = g.sites.iter().filter(|x| x.owner.0 as usize == k).count() as u16;
-        let f = Faction(k as u8);
-        PowerView { towns, share: v as f32, alive: towns > 0 || armed.contains(&f.0), tally: mine(f).then(|| (g.power(f).raised, w.losses.get(&f).copied().unwrap_or(0))), player: None }
+    s.towns = g.sites.iter().enumerate().map(|(i, x)| {
+        let taxed = g.taxed(i).is_some();
+        let known = !taxed && (mine(x.owner) || mine(g.head(x.lord)));
+        Town {
+            owner: x.owner.0,
+            lord: x.lord,
+            taxed,
+            recruiter: g.recruiter(i),
+            law: x.law,
+            law_wait: g.law_wait(i) as u8,
+            held: if known { x.tax as f32 } else { -1.0 },
+            pool: if mine(x.owner) { x.pool as f32 } else { -1.0 },
+            flag: x.flag.map(|(f, n)| (f.0, n as f32 / FLAG_TICKS as f32)),
+            contested: x.contested,
+        }
     }).collect();
-    // 占领是公开消息；部署只告诉自己人
-    s.news = g.news.iter().rev().filter(|n| mine(n.1) || n.2.starts_with('从')).take(NEWS).map(|n| (n.0, n.1 .0, n.2.clone(), axial_to_offset(n.3).0, axial_to_offset(n.3).1)).collect();
-    if let Some(f) = me {
-        let p = g.power(f);
-        let own: HashSet<u16> = s.dots.iter().filter(|d| d.who == f.0).map(|d| d.group).collect();
-        let goals = staff.map(|st| own.into_iter().filter_map(|b| st.goal_of(b).map(axial_to_offset).map(|(c, r)| (b, c, r))).collect()).unwrap_or_default();
+    let share = g.shares();
+    s.lords = g.lords.iter().enumerate().map(|(k, l)| {
+        let (id, head) = (k as u8, g.head(k as u8));
+        LordView {
+            name: l.name.clone(),
+            up: l.up,
+            head: head.0,
+            out: l.out,
+            towns: g.sites.iter().filter(|x| x.owner.0 == id).count() as u16,
+            share: share[k] as f32,
+            holds: g.holds(id) as u8,
+            tally: mine(head).then(|| Tally { bats: g.battalions(id) as u16, raised: l.raised, lost: l.lost, spent: l.spent.map(|v| v as f32), refilled: l.refilled.map(|v| v as f32), fed: l.fed as f32 }),
+            beaten: l.beaten,
+            player: None,
+        }
+    }).collect();
+    // 占领、下野是公开消息；征兵、任免只告诉自己人
+    s.news = g.news.iter().rev().filter(|n| mine(g.head(n.1)) || n.2.starts_with('从') || n.2.ends_with("下野了")).take(NEWS).map(|n| (n.0, n.1, n.2.clone(), axial_to_offset(n.3).0, axial_to_offset(n.3).1)).collect();
+    if let Some(k) = lord {
+        let l = &g.lords[k as usize];
+        let own: HashSet<u16> = g.bats.iter().filter(|(_, b)| b.lord == k).map(|(&b, _)| b).collect();
+        let goals = staff.map(|st| own.iter().filter_map(|&b| st.goal_of(b).map(axial_to_offset).map(|(c, r)| (b, c, r))).collect()).unwrap_or_default();
         s.books = Books {
-            units: s.dots.iter().filter(|d| d.who == f.0).count(),
-            lost: w.losses.get(&f).copied().unwrap_or(0),
-            raised: p.raised,
-            guard_men: p.guard_men,
-            industry: p.industry,
-            income: g.income(f),
-            corps: p.corps.clone(),
-            corps_of: p.corps_of.clone(),
+            units: s.dots.iter().filter(|d| own.contains(&d.group)).count(),
+            guard_men: l.guard_men,
+            industry: l.industry,
+            income: g.daily()[k as usize],
+            fed: l.fed_day,
+            can_reassign: l.up.is_none() && g.can_reassign(k),
+            refill: !l.no_refill,
+            corps: l.corps.clone(),
+            corps_of: g.bats.iter().filter(|(_, b)| b.lord == k).map(|(&n, b)| (n, b.corps)).collect(),
             goals,
         };
     }
     s
 }
 
-/// 人坐的座位：势力编号 → 信箱。没人坐的由 AI 管。
+/// 人坐的座位：军阀编号 → 信箱。没人坐的由 AI 管。
 type Seats = Arc<Mutex<BTreeMap<u8, Arc<Mail>>>>;
 
 struct Room {
@@ -212,7 +290,8 @@ struct Room {
 impl Room {
     fn new(map: &Nation, seed: u64, seats: Seats, watcher: Option<Arc<Mail>>, speed: u32, playing: bool) -> Room {
         let g = Grand::new(map, seed);
-        let staff = (0..g.powers.len()).map(|k| Staff::new(Faction(k as u8), true)).collect();
+        let mut staff = Vec::new();
+        enlist(&mut staff, &g);
         let mut r = Room { g, staff, seats, here: BTreeMap::new(), handed: HashMap::new(), watcher, notes: HashMap::new(), playing, speed };
         r.roll_call();
         r.publish(0.0);
@@ -231,13 +310,14 @@ impl Room {
             if self.here.get(&k).copied().unwrap_or(false) == on {
                 continue;
             }
+            self.g.lords[k as usize].human = true;
             let st = &mut self.staff[k as usize];
             (st.auto, st.deploys) = if on { (self.handed.get(&k).copied().unwrap_or(false), false) } else { (true, true) };
             if on {
-                said.push(format!("{}由玩家指挥", self.g.powers[k as usize].name));
+                said.push(format!("{}由玩家指挥", self.g.lords[k as usize].name));
             } else {
                 self.playing = false;
-                said.push(format!("{}掉线了，先停下；接着播放就由 AI 代管", self.g.powers[k as usize].name));
+                said.push(format!("{}掉线了，先停下；接着播放就由 AI 代管", self.g.lords[k as usize].name));
             }
         }
         self.here = now;
@@ -258,17 +338,17 @@ impl Room {
         let to = seats.into_iter().map(|(k, m)| (Some(k), m)).chain(self.watcher.clone().map(|m| (None, m)));
         for (k, m) in to {
             let note = k.and_then(|k| self.notes.get(&k)).cloned().unwrap_or_default();
-            let mut s = photograph(&mut self.g, k.map(Faction), k.map(|k| &self.staff[k as usize]), &note, ms);
+            let mut s = photograph(&mut self.g, k, k.map(|k| &self.staff[k as usize]), &note, ms);
             (s.playing, s.speed) = (self.playing, self.speed);
             for (&k, &on) in &self.here {
-                s.powers[k as usize].player = Some(on);
+                s.lords[k as usize].player = Some(on);
             }
             m.put(s);
         }
     }
 
-    fn obey(&mut self, f: Option<Faction>, c: Cmd) {
-        let name = f.map_or(String::new(), |f| self.g.power(f).name.clone());
+    fn obey(&mut self, k: Option<u8>, c: Cmd) {
+        let name = k.map_or(String::new(), |k| self.g.lords[k as usize].name.clone());
         // 暂停、调速：谁都能动，会告诉大家是谁动的
         match c {
             Cmd::Play(v) => {
@@ -281,12 +361,11 @@ impl Room {
             }
             _ => {}
         }
-        let Some(f) = f else { return };
-        let k = f.0;
+        let Some(k) = k else { return };
         let (g, st) = (&mut self.g, &mut self.staff[k as usize]);
         // 只认本方现有的营，编号重复的只算一次
         let own = |b: Vec<u16>, g: &Grand| -> Vec<u16> {
-            let live: HashSet<u16> = g.world.units.iter().filter(|u| u.faction == f).map(|u| unit_battalion(&u.id)).filter(|&b| b < MILITIA).collect();
+            let live: HashSet<u16> = g.bats.iter().filter(|(_, b)| b.lord == k).map(|(&b, _)| b).collect();
             let ask: std::collections::BTreeSet<u16> = b.into_iter().filter(|b| live.contains(b)).collect();
             ask.into_iter().collect()
         };
@@ -315,13 +394,17 @@ impl Room {
                 self.handed.insert(k, v);
                 if v { "闲着的营交给参谋".into() } else { "全部由你指挥".into() }
             }
-            Cmd::Deploy(i, c) => {
-                let to = c.unwrap_or(g.power(f).corps.len().min(249) as u8);
-                match g.deploy(f, i, c) {
-                    Ok(b) => format!("{}部署了{b}营，编入{}", g.sites[i].name, g.power(f).corps[to as usize]),
-                    Err(e) => e,
-                }
+            Cmd::Deploy(i, c) => match g.deploy(k, i, c) {
+                Ok(b) => format!("{}部署了{}营，编入{}", g.sites[i].name, g.bats[&b].nth, g.lords[k as usize].corps[g.bats[&b].corps as usize]),
+                Err(e) => e,
+            },
+            Cmd::Refill(v) => {
+                g.lords[k as usize].no_refill = !v;
+                if v { "嫡系回到后方会自动补充".into() } else { "嫡系不再补充，省下人力和工业造新营".into() }
             }
+            Cmd::Reassign(i, to) => g.reassign(k, i, to).map_or_else(|e| e, |_| format!("{}的税改由{}收", g.sites[i].name, g.lords[to as usize].name)),
+            Cmd::Law(i, law) => g.set_law(k, i, law).map_or_else(|e| e, |_| format!("{}的法律改好了", g.sites[i].name)),
+            Cmd::Appoint(i, b, who) => g.appoint(k, i, b, who).map_or_else(|e| e, |n| format!("{}成了你的直属军阀，掌管{}", g.lords[n as usize].name, g.sites[i].name)),
             Cmd::Play(_) | Cmd::Speed(_) => unreachable!(),
         };
         self.notes.insert(k, note);
@@ -331,9 +414,9 @@ impl Room {
     fn turn(&mut self) -> bool {
         let t = Instant::now();
         let mut changed = self.roll_call();
-        let mut cmds: Vec<(Option<Faction>, Cmd)> = Vec::new();
+        let mut cmds: Vec<(Option<u8>, Cmd)> = Vec::new();
         for (&k, m) in self.seats.lock().unwrap().iter() {
-            cmds.extend(std::mem::take(&mut *m.cmds.lock().unwrap()).into_iter().map(|c| (Some(Faction(k)), c)));
+            cmds.extend(std::mem::take(&mut *m.cmds.lock().unwrap()).into_iter().map(|c| (Some(k), c)));
         }
         if let Some(m) = &self.watcher {
             cmds.extend(std::mem::take(&mut *m.cmds.lock().unwrap()).into_iter().map(|c| (None, c)));
@@ -344,6 +427,7 @@ impl Room {
         }
         let run = self.playing && self.g.world.winner.is_none();
         if run {
+            enlist(&mut self.staff, &self.g);
             for s in &mut self.staff {
                 s.command(&mut self.g);
             }
@@ -379,11 +463,11 @@ impl Room {
 }
 
 /// 单机：房间开在本程序里，`me` 由人指挥（None = 全是 AI，只看）。`playing` = 一开始就走。
-pub fn solo(map: &Nation, me: Option<Faction>, seed: u64, speed: u32, playing: bool) -> Arc<Mail> {
+pub fn solo(map: &Nation, me: Option<u8>, seed: u64, speed: u32, playing: bool) -> Arc<Mail> {
     let mail = Arc::new(Mail { online: AtomicBool::new(true), ..Default::default() });
     let seats = Seats::default();
-    if let Some(f) = me {
-        seats.lock().unwrap().insert(f.0, mail.clone());
+    if let Some(k) = me {
+        seats.lock().unwrap().insert(k, mail.clone());
     }
     let room = Room::new(map, seed, seats, me.is_none().then(|| mail.clone()), speed, playing);
     std::thread::spawn(move || room.run(true));
@@ -397,7 +481,7 @@ struct Hello {
     version: u32,
     /// 房间暗号：两个人填一样的就进同一局。
     room: String,
-    /// 要指挥哪个势力（县的序号）。
+    /// 要当哪个县的军阀（县的序号）。
     power: u8,
     /// 地图指纹：两边地图不同就不让进。
     map: u64,
@@ -556,9 +640,9 @@ fn dial(addr: &str, h: &Hello) -> io::Result<TcpStream> {
 }
 
 /// 连上服务器的房间，等到第一张画面。之后掉线会自动重连，座位给你留着。
-pub fn join(map: &Nation, addr: &str, room: &str, me: Faction) -> io::Result<Arc<Mail>> {
+pub fn join(map: &Nation, addr: &str, room: &str, me: u8) -> io::Result<Arc<Mail>> {
     let addr = if addr.contains(':') { addr.to_string() } else { format!("{addr}:{PORT}") };
-    let hello = Hello { version: VERSION, room: room.into(), power: me.0, map: fingerprint(map) };
+    let hello = Hello { version: VERSION, room: room.into(), power: me, map: fingerprint(map) };
     let mut s = dial(&addr, &hello)?;
     let mail = Arc::new(Mail::default());
     mail.put(read_msg(&mut s, MAX_OUT)?);

@@ -2693,8 +2693,8 @@ impl World {
     /// 运输队不消耗，但掉了兵力载重就变小，装不下的货当场丢掉。
     fn apply_supply(&mut self, before: &[f64], fired: &[bool], melee: &[bool]) {
         let hours = SECONDS_PER_TICK as f64 / 3600.0;
-        // 全国地图还没做补给线：不扣
-        if self.terrain.is_wide() {
+        // 全国地图还没做补给线：不扣；浙江战争（many）照扣，由战争层花工业补
+        if self.terrain.is_wide() && !self.many {
             return;
         }
         for (i, u) in self.units.iter_mut().enumerate() {
@@ -2723,6 +2723,9 @@ impl World {
                     self.units[i].supply = tpl(self.units[i].kind).max_supply;
                 }
             }
+        }
+        if self.many {
+            return;
         }
         // 大本营是无限仓库：站在己方大本营或紧挨着的格子里，直接补满
         // （有专门补给点的战役改认自己的补给点）
