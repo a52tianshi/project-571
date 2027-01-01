@@ -332,6 +332,24 @@ impl Grand {
         self.taxed(i).unwrap_or(self.sites[i].owner.0)
     }
 
+    /// 每个军阀的兵力：[直辖嫡系, 各级下属的嫡系, 保安团]，每项是（连数，人数）。
+    /// 保安团算在本县征兵的军阀头上，再逐级算给他的上级；首领的就是全势力的。
+    pub fn forces(&self) -> Vec<[(u32, f64); 3]> {
+        let mut v = vec![[(0, 0.0); 3]; self.lords.len()];
+        for u in self.world.units.iter().filter(|u| u.strength > 0.0) {
+            let (b, men) = (unit_battalion(&u.id), u.strength / tpl(u.kind).max_strength * cost(u.kind)[0]);
+            let guard = b >= MILITIA;
+            let who = if guard { Some(self.recruiter((b - MILITIA) as usize)) } else { self.bats.get(&b).map(|x| x.lord) };
+            let mut at = who.map(|k| (k, if guard { 2 } else { 0 }));
+            while let Some((k, n)) = at {
+                let x = &mut v[k as usize][n];
+                (x.0, x.1) = (x.0 + 1, x.1 + men);
+                at = self.lords[k as usize].up.map(|up| (up, n.max(1)));
+            }
+        }
+        v
+    }
+
     /// 直属几个县、几个下属军阀、几个嫡系营。
     pub fn holds(&self, k: u8) -> usize {
         (0..self.sites.len()).filter(|&i| self.taxed(i) == Some(k)).count()

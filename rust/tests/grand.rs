@@ -593,6 +593,11 @@ fn titles_follow_the_battalions_he_has_led() {
     let b = *g.bats.keys().next().unwrap();
     let sub = g.appoint(me, j, b, None).unwrap() as usize;
     assert!(g.lords[sub].name.starts_with("平阳团长") && g.lords[i].name.contains("旅长"));
+    // 兵力分三笔：直辖 4 营、下属 1 营、两个县的保安团；下属那边只算他自己的
+    let f = g.forces();
+    assert_eq!(f[i].map(|x| x.0), [40, 10, 24]);
+    assert_eq!(f[sub].map(|x| x.0), [10, 0, 12]);
+    assert!((f[i][0].1 - 4.0 * COST_MEN).abs() < 1.0 && (f[i][2].1 - 24.0 * 150.0).abs() < 1.0);
     g.world.units.retain(is_militia);
     g.advance();
     assert_eq!(g.lords[i].name, format!("瑞安旅长{who}"), "打输了不降");

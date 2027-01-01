@@ -556,6 +556,9 @@ impl App {
                     let Tally { bats, raised, lost, .. } = l.tally.unwrap_or_default();
                     let boss = l.up.map_or("首领".into(), |u| format!("上级是{}", self.name(u)));
                     ui.colored_label(GOLD, format!("{}（你，{boss}）：势力 {:.1}% 资源 · 直接收税 {} / {MAX_SITES} 县 · 下属军阀 {} / {MAX_SUBS} · 嫡系 {bats} / {} 营 {} 连（征过 {raised} 营，损失 {lost} 连）", l.name, s.lords[l.head as usize].share * 100.0, l.holds, s.lords.iter().filter(|x| x.up == Some(k)).count(), MAX_CORPS * CORPS_SIZE, b.units));
+                    if let Some(t) = &l.tally {
+                        ui.colored_label(GOLD, Self::force(t));
+                    }
                     ui.colored_label(GOLD, format!("金库：工业 {:.0}（够 {:.0} 个营），每天零点结税，约 +{:.0}{}", b.industry, (b.industry / COST_IND).floor(), b.income[0], if b.income[1] > 0.0 { format!("，另上缴 {:.0}", b.income[1]) } else { String::new() }));
                     ui.weak(format!("昨天补给花了 {:.0} 工业。嫡系离自己这边的县城 {} 公里以内才有补给；补给不到一半，攻击就打折。", b.fed, SUPPLY_RANGE / 2));
                     let idle = s.towns.iter().filter(|t| Some(t.owner) == self.me && !t.taxed).count();
@@ -748,12 +751,19 @@ impl App {
         }
     }
 
+    /// 兵力一行字：合计 = 直辖 + 下属 + 保安团。
+    fn force(t: &Tally) -> String {
+        let (n, men) = t.force.iter().fold((0, 0.0), |a, x| (a.0 + x.0, a.1 + x.1));
+        let part = |name: &str, x: (u32, f32)| format!("{name} {} 连 {:.0} 人", x.0, x.1);
+        format!("总兵力 {n} 连 {men:.0} 人：{} · {} · {}", part("直辖", t.force[0]), part("下属", t.force[1]), part("保安团", t.force[2]))
+    }
+
     /// 军阀表：点中的县属于谁，就列谁那一家的上下级；没点就列自己家（观战时列最大的一家）。
     fn family(&mut self, ctx: &egui::Context, s: &Shot) {
         let big = (0..s.lords.len()).max_by(|&a, &b| s.lords[a].share.total_cmp(&s.lords[b].share)).unwrap_or(0) as u8;
         let head = self.site.map(|i| s.towns[i].owner).or(self.side()).unwrap_or(big);
         let (mut open, mut go) = (self.tree, None);
-        egui::Window::new("军阀").open(&mut open).default_pos(Pos2::new(12.0, 480.0)).default_size(Vec2::new(470.0, 380.0)).show(ctx, |ui| {
+        egui::Window::new("军阀").open(&mut open).default_pos(Pos2::new(12.0, 480.0)).default_size(Vec2::new(580.0, 380.0)).show(ctx, |ui| {
             let n = s.lords.iter().filter(|l| l.head == head && !l.out).count();
             ui.strong(format!("{}一家：{n} 个军阀，控制 {} 县，占 {:.0}% 资源", self.name(head), s.lords[head as usize].towns, s.lords[head as usize].share * 100.0));
             ui.weak(format!("每人最多直接收 {MAX_SITES} 个县的税、带 {MAX_SUBS} 个下属军阀、{} 个嫡系营。点县名跳过去。", MAX_CORPS * CORPS_SIZE));
@@ -774,6 +784,10 @@ impl App {
                                 go = Some(i);
                             }
                         }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add_space(deep as f32 * 22.0);
+                        ui.label(l.tally.as_ref().map_or("兵力不明".into(), Self::force));
                     });
                     todo.extend((0..s.lords.len() as u8).rev().filter(|&x| s.lords[x as usize].up == Some(k)).map(|x| (x, deep + 1)));
                 }

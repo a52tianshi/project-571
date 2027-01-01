@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 pub const PORT: u16 = 5712;
 /// 对不上就不让进：两边程序版本不同，画面会解不开。
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 /// 每张照片带最近多少条战报；窗口自己把它们攒成全程记录。
 const NEWS: usize = 60;
 const MAX_ROOMS: usize = 8;
@@ -81,6 +81,8 @@ pub struct Tally {
     pub refilled: [f32; 2],
     /// 补给花掉的工业。
     pub fed: f32,
+    /// [直辖, 下属, 保安团] 的（连数，人数）。
+    pub force: [(u32, f32); 3],
 }
 
 /// 一个军阀的情况，顺序同军阀编号。
@@ -232,7 +234,7 @@ fn photograph(g: &mut Grand, lord: Option<u8>, staff: Option<&Staff>, note: &str
             contested: x.contested,
         }
     }).collect();
-    let share = g.shares();
+    let (share, force) = (g.shares(), g.forces());
     s.lords = g.lords.iter().enumerate().map(|(k, l)| {
         let (id, head) = (k as u8, g.head(k as u8));
         LordView {
@@ -243,7 +245,7 @@ fn photograph(g: &mut Grand, lord: Option<u8>, staff: Option<&Staff>, note: &str
             towns: g.sites.iter().filter(|x| x.owner.0 == id).count() as u16,
             share: share[k] as f32,
             holds: g.holds(id) as u8,
-            tally: mine(head).then(|| Tally { bats: g.battalions(id) as u16, raised: l.raised, lost: l.lost, spent: l.spent.map(|v| v as f32), refilled: l.refilled.map(|v| v as f32), fed: l.fed as f32 }),
+            tally: mine(head).then(|| Tally { bats: g.battalions(id) as u16, raised: l.raised, lost: l.lost, spent: l.spent.map(|v| v as f32), refilled: l.refilled.map(|v| v as f32), fed: l.fed as f32, force: force[k].map(|x| (x.0, x.1 as f32)) }),
             beaten: l.beaten,
             player: None,
         }

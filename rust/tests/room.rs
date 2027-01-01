@@ -40,6 +40,7 @@ fn players_share_one_game_over_tcp() {
     let s = shot(&a);
     assert!(s.books.units == 0 && s.dots.iter().filter(|d| d.who == wz).count() >= 12, "开局只有保安团");
     assert!(s.lords[wz as usize].tally.is_some() && s.lords[hz as usize].tally.is_none());
+    assert_eq!(s.lords[wz as usize].tally.unwrap().force.map(|x| x.0), [0, 0, 12]);
     a.send(Cmd::Reassign(wz as usize, hz));
     until("命令有回话", || shot(&a).books.can_reassign && shot(&a).note.contains("不在你这边"));
     assert_eq!(s.dots.iter().filter(|d| d.who == hz).count(), 0);
