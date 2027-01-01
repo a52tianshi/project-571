@@ -5,7 +5,6 @@ use crate::court::{Job, Reply};
 
 /// 态度到这个分就答应归顺。
 const AGREE: f64 = 45.0;
-fn agree() -> f64 { std::env::var("AGREE").ok().and_then(|x| x.parse().ok()).unwrap_or(AGREE) }
 /// 被人打上门，多这么多分。
 const PRESSED: f64 = 20.0;
 /// 离得比这还远就不谈（格）：他护不住我，也吓不着我。
@@ -49,11 +48,11 @@ impl View<'_> {
         let men: f64 = self.bats.iter().map(|b| b.men).sum();
         let pressed = (0..self.towns.len()).any(|i| self.ours(i) && (self.towns[i].flag.is_some() || self.foes_near(self.towns[i].at, 16) > self.towns[i].guard * 0.5));
         let x = self.terms(from, self.me, gift) - men * 0.4 + if pressed { PRESSED } else { 0.0 };
-        if x >= agree() {
+        if x >= AGREE {
             Ok(x)
-        } else if men * 0.4 > 8.0 && x + men * 0.4 >= agree() {
+        } else if men * 0.4 > 8.0 && x + men * 0.4 >= AGREE {
             Err("手里有兵，不急着投靠")
-        } else if x + 10.0 - gift_worth(gift) >= agree() {
+        } else if x + 10.0 - gift_worth(gift) >= AGREE {
             Err("礼太轻")
         } else {
             Err("你还不够强")
@@ -77,7 +76,7 @@ impl View<'_> {
             .filter_map(|k| {
                 let gap = self.gap(self.me, k);
                 // 送得越少越好，猜他手里有一个营
-                let gift = (0..=spare as i32).map(|n| n as f64 * COST_IND).find(|&g| self.terms(self.me, k, g) - 4.0 + if hurt(k) { PRESSED } else { 0.0 } >= agree())?;
+                let gift = (0..=spare as i32).map(|n| n as f64 * COST_IND).find(|&g| self.terms(self.me, k, g) - 4.0 + if hurt(k) { PRESSED } else { 0.0 } >= AGREE)?;
                 (gap <= REACH).then(|| (share(k) / (gap as f64 + 40.0), k, gift))
             })
             .max_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
