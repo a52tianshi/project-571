@@ -56,7 +56,7 @@ pub const MILITIA_HOURS: i32 = 6;
 /// 保安团不满编时，先分走本县每天人力的这么多。
 pub const GUARD_SHARE: f64 = 0.5;
 /// 营号从这里起是保安团：9000 + 第几个县。
-pub const MILITIA: u16 = 9000;
+pub const MILITIA: u16 = 30000;
 /// 占住市中心、兵力是残敌这么多倍时，残敌的位置藏不住。
 pub const REVEAL: usize = 5;
 /// 插旗要多少小时：控制区里只有自己的战斗部队，连续占住才易手。
@@ -68,7 +68,7 @@ pub const MAX_SUBS: usize = 4;
 pub const MAX_CORPS: usize = 4;
 pub const CORPS_SIZE: usize = 4;
 /// 全局最多多少个军阀（引擎的编号上限）。
-pub const MAX_LORDS: usize = 512;
+pub const MAX_LORDS: usize = Faction::MOST;
 /// 下属打下来的县，几天里归他自己处置。
 pub const PRIZE_DAYS: i32 = 3;
 /// 税率 1～100：收税的军阀把税的百分之几交给直属上级，上级再按同样的税率往上交。开局的税率。
@@ -212,6 +212,11 @@ pub struct Bat {
 }
 
 pub struct Grand {
+    /// 各势力的部队名册和它是什么时候记的，见 `team`。
+    roster: std::sync::Mutex<(Option<(i32, usize, u32)>, Vec<Vec<usize>>)>,
+    stirred: u32,
+    /// 每个县 `NIGH` 格以内还有哪些县（不含自己），从小到大。城不会动，开局算一次。
+    pub(crate) nigh: std::sync::Arc<Vec<Vec<u16>>>,
     pub world: World,
     pub sites: Vec<Site>,
     pub lords: Vec<Lord>,
@@ -220,6 +225,8 @@ pub struct Grand {
     next: u16,
     /// 顶替过几个在野的位子，给新人起名用。
     reborn: usize,
+    /// 哪张图（`Nation::spec`），存进复盘用。
+    pub(crate) map: String,
     seed: u64,
     /// 各县的简称，给新军阀起名用。
     homes: Vec<String>,
@@ -268,16 +275,16 @@ fn lord_name(k: usize, seed: u64) -> String {
 
 /// 部队编号 `f012-0003-07` = 第 12 个军阀建的、全局第 3 营、第 8 连。
 pub fn unit_battalion(id: &str) -> u16 {
-    id[5..9].parse().unwrap_or(0)
+    id.split('-').nth(1).and_then(|x| x.parse().ok()).unwrap_or(0)
 }
 
 /// 建这个营的军阀。
 fn unit_founder(id: &str) -> u16 {
-    id[1..4].parse().unwrap_or(0)
+    id[1..].split('-').next().and_then(|x| x.parse().ok()).unwrap_or(0)
 }
 
 pub fn unit_company(id: &str) -> u8 {
-    id[10..].parse().unwrap_or(0)
+    id.split('-').nth(2).and_then(|x| x.parse().ok()).unwrap_or(0)
 }
 
 fn company(f: Faction, name: &str, g: u16, nth: u16, k: usize, guns: usize, pos: Axial) -> Unit {
@@ -342,6 +349,7 @@ impl Grand {
                 won: None,
             })
             .collect();
+        let nigh = sites.iter().map(|a| (0..sites.len()).filter(|&j| (1..=brains::NIGH).contains(&hex_distance(a.at, sites[j].at))).map(|j| j as u16).collect()).collect();
         let total = [sites.iter().map(|s| s.men).sum(), sites.iter().map(|s| s.ind).sum()];
         let homes: Vec<String> = (0..sites.len()).map(|i| map.power_name(i)).collect();
         let lords = (0..homes.len()).map(|i| Lord { person: lord_name(i, seed), home: i, corps: vec!["第1团".into()], trust: 100.0, ..Default::default() }).collect();
@@ -350,7 +358,7 @@ impl Grand {
         world.ai_external = true;
         world.many = true;
         let zones = sites.iter().enumerate().flat_map(|(i, s)| s.zone.iter().map(move |&c| (c, i))).collect();
-        let mut g = Grand { world, sites, lords, bats: BTreeMap::new(), next: 1, reborn: 0, seed, homes, news: Vec::new(), total, zones, revealed: Vec::new(), offers: Vec::new(), snubs: HashMap::new(), joined: Vec::new(), past: Default::default(), lineup: Vec::new(), ai: Vec::new() };
+        let mut g = Grand { roster: Default::default(), stirred: 0, nigh: std::sync::Arc::new(nigh), world, sites, lords, bats: BTreeMap::new(), next: 1, reborn: 0, map: map.spec.clone(), seed, homes, news: Vec::new(), total, zones, revealed: Vec::new(), offers: Vec::new(), snubs: HashMap::new(), joined: Vec::new(), past: Default::default(), lineup: Vec::new(), ai: Vec::new() };
         g.titles();
         // 开局只有保安团；军阀的嫡系部队要自己攒人力、工业去造
         for i in 0..g.sites.len() {
@@ -424,6 +432,21 @@ impl Grand {
 
     pub fn subs(&self, k: u16) -> usize {
         self.lords.iter().filter(|l| l.up == Some(k)).count()
+    }
+
+    /// 势力 `f` 有哪些部队，从小到大。名册一回合记一次；中途征了兵、换了旗（`stir`）就重记。
+    pub(crate) fn team(&self, f: Faction) -> Vec<usize> {
+        let key = (self.world.tick, self.world.units.len(), self.stirred);
+        let mut r = self.roster.lock().unwrap();
+        if r.0 != Some(key) {
+            r.1.iter_mut().for_each(Vec::clear);
+            r.1.resize(self.lords.len(), Vec::new());
+            for (i, u) in self.world.units.iter().enumerate() {
+                r.1[u.faction.0 as usize].push(i);
+            }
+            r.0 = Some(key);
+        }
+        r.1[f.0 as usize].clone()
     }
 
     pub fn battalions(&self, k: u16) -> usize {
@@ -695,15 +718,15 @@ impl Grand {
             }
         }
         self.bats.retain(|_, x| x.left > 0);
-        let mut live = Sides::default();
+        let mut live = vec![false; self.lords.len()];
         for b in self.bats.values() {
-            live.add(Faction(b.lord));
+            live[b.lord as usize] = true;
         }
         for i in 0..self.sites.len() {
-            live.add(self.sites[i].owner);
-            live.add(Faction(self.recruiter(i)));
+            live[self.sites[i].owner.0 as usize] = true;
+            live[self.recruiter(i) as usize] = true;
         }
-        let gone: Vec<u16> = (0..self.lords.len() as u16).filter(|&k| !live.has(Faction(k)) && !self.lords[k as usize].out).collect();
+        let gone: Vec<u16> = (0..self.lords.len() as u16).filter(|&k| !live[k as usize] && !self.lords[k as usize].out).collect();
         let mut split = false;
         for k in gone {
             let l = &mut self.lords[k as usize];
@@ -756,6 +779,8 @@ impl Grand {
 
     /// 换了首领的部队改旗号；和别家挤在一格的，退到最近的空格。
     pub(crate) fn regroup(&mut self) {
+        self.stirred += 1;
+        self.world.occ.calm(false);
         let heads: Vec<Faction> = (0..self.lords.len() as u16).map(|k| self.head(k)).collect();
         let mut on: HashMap<Axial, Faction> = HashMap::new();
         let mut moved = Vec::new();
@@ -1093,7 +1118,14 @@ impl Grand {
     }
 
     /// 推进一回合：打仗 → 插旗 → 点兵 → 产出、零点结税 → 判胜负。
+    /// 轮到各家下令之前叫一次：从现在到 `advance`，部队只会因为征兵、换旗变，占位表不用反复核对。
+    pub fn settle_down(&mut self) {
+        self.world.rebuild_occupancy();
+        self.world.occ.calm(true);
+    }
+
     pub fn advance(&mut self) {
+        self.world.occ.calm(false);
         if self.world.winner.is_some() {
             return;
         }
@@ -1135,7 +1167,7 @@ impl Grand {
         #[derive(Default)]
         struct Here {
             count: BTreeMap<Faction, usize>,
-            center: Sides,
+            center: Vec<Faction>,
             units: Vec<usize>,
             /// 各军阀的嫡系有多少兵力在里面。
             whose: BTreeMap<u16, f64>,
@@ -1146,7 +1178,7 @@ impl Grand {
             let h = on.entry(i).or_default();
             *h.count.entry(u.faction).or_default() += 1;
             if hex_distance(u.pos, self.sites[i].at) <= CENTER {
-                h.center.add(u.faction);
+                h.center.push(u.faction);
             }
             h.units.push(x);
             if let Some(b) = self.bats.get(&unit_battalion(&u.id)) {
@@ -1160,14 +1192,14 @@ impl Grand {
             let strangers: Vec<Faction> = h.count.keys().copied().filter(|&f| f != s.owner).collect();
             s.invaded = !strangers.is_empty();
             s.contested = s.invaded && h.count.len() > 1;
-            for (&f, &n) in h.count.iter().filter(|(f, _)| h.center.has(**f)) {
+            for (&f, &n) in h.count.iter().filter(|(f, _)| h.center.contains(f)) {
                 if n >= REVEAL * (h.units.len() - n) {
                     self.revealed.extend(h.units.iter().filter(|&&x| self.world.units[x].faction != f).map(|&x| (f, x)));
                 }
             }
             if strangers.is_empty() {
                 s.flag = s.flag.map(|(f, n)| (f, n - 1)).filter(|x| x.1 > 0);
-            } else if !s.contested && h.center.has(strangers[0]) {
+            } else if !s.contested && h.center.contains(&strangers[0]) {
                 let f = strangers[0];
                 let n = s.flag.filter(|x| x.0 == f).map_or(0, |x| x.1) + 1;
                 s.flag = Some((f, n));
@@ -1344,7 +1376,11 @@ impl Staff {
     fn groups(&self, g: &Grand) -> BTreeMap<u16, Group> {
         let (w, f) = (&g.world, g.head(self.me));
         let mut out: BTreeMap<u16, Group> = BTreeMap::new();
-        for (i, u) in w.units.iter().enumerate().filter(|(_, u)| u.faction == f && u.strength > 0.0 && !is_militia(u)) {
+        for i in g.team(f) {
+            let u = &w.units[i];
+            if u.strength <= 0.0 || is_militia(u) {
+                continue;
+            }
             let b = unit_battalion(&u.id);
             if g.bats.get(&b).is_none_or(|x| x.lord != self.me) {
                 continue;

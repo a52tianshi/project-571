@@ -17,5 +17,7 @@ pub mod brains;
 pub mod chronicle;
 pub mod room;
 pub mod nation;
+pub mod region;
+pub mod tape;
 // 内置 AI 搬进了 ai/ 目录；保留原来的路径，外部代码和示例照常用 `project571_rs::encircle` 等
 pub use ai::{encircle, recon};

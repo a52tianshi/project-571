@@ -144,7 +144,9 @@ impl Gemini {
             }
         }
         for (i, t) in v.towns.iter().enumerate() {
-            if !foe_towns.is_empty() {
+            if !v.ours(i) {
+                front_dist[i] = 0;
+            } else if !foe_towns.is_empty() {
                 front_dist[i] = foe_towns
                     .iter()
                     .map(|&j| hex_distance(t.at, v.towns[j].at))

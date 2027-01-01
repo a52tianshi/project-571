@@ -3,6 +3,7 @@
 //! 先画到自己的贴图上（要深度、要抗锯齿），再整张贴回 egui。坐标：x = 列，y = 行 × ROW（往南为正），z 往上，单位都是一格（500 米）。
 
 use super::*;
+use project571_rs::region;
 use eframe::egui_wgpu::{self, CallbackResources, CallbackTrait, ScreenDescriptor};
 use eframe::wgpu;
 use std::io::Read;
@@ -13,6 +14,8 @@ const FOV: f32 = 38.0;
 const NEAR: f32 = 0.5;
 /// 一块地形每边几个格子（外面再包一圈裙边挡缝）。
 const PATCH: usize = 64;
+/// 染色表一行多长：县的编号 + 1，留够 `Faction::MOST` 个县。
+pub const DYES: usize = 4096;
 const MIPS: u32 = 7;
 
 pub struct Relief {
@@ -23,13 +26,74 @@ pub struct Relief {
     /// 海拔（米）、地表类别、县号 + 1。
     z: Vec<i16>,
     cover: Vec<u8>,
-    county: Vec<u8>,
+    county: Vec<u16>,
     /// 32 像素一格的平均海拔：镜头跟着它起伏，不颠簸。
     calm: (usize, Vec<f32>),
 }
 
 impl Relief {
-    /// 读 scripts/nation/relief.py 做的文件；没有就没有 3D。
+    /// 一张图的细地形；没有文件就没有 3D。
+    pub fn of(map: &Nation) -> Option<Relief> {
+        if map.spec.ends_with(".map") { Relief::load(&map.spec.replace(".map", ".relief")) } else { Relief::join(map) }
+    }
+
+    /// 按行做差、高低字节分开存的海拔。
+    fn heights(d: &[u8], w: usize, n: usize) -> Vec<i16> {
+        let mut z = vec![0i16; n];
+        for (r, row) in z.chunks_mut(w).enumerate() {
+            let mut v = 0i16;
+            for (c, x) in row.iter_mut().enumerate() {
+                let i = r * w + c;
+                v = v.wrapping_add(i16::from_le_bytes([d[i], d[n + i]]));
+                *x = v;
+            }
+        }
+        z
+    }
+
+    /// 拼出来的图：把各地区的细地形贴到一起。太大就隔几个像素取一个，显卡的贴图边长有上限。
+    fn join(map: &Nation) -> Option<Relief> {
+        const K: i32 = 3;
+        let (c, r) = (map.terrain.cols, map.terrain.rows);
+        let down = |row: i32| (row as f32 * ROW * K as f32).round() as i32;
+        let (x0, y0) = (map.corner.0 * K, down(map.corner.1));
+        let (fw, fh) = (c * K, down(r));
+        let skip = (fw.max(fh) + 8191) / 8192;
+        let (w, h) = ((fw / skip) as usize, (fh / skip) as usize);
+        let (mut z, mut cover, mut county) = (vec![0i16; w * h], vec![0u8; w * h], vec![0u16; w * h]);
+        let mut first = 0u16;
+        for a in region::choose(&map.spec).ok()? {
+            let ([dx, dy, pw, ph], d) = region::open(&a.id, "relief", b"RGF1").ok()?;
+            let (pw, n) = (pw as usize, pw as usize * ph as usize);
+            if d.len() != 5 * n {
+                return None;
+            }
+            let p = Relief::heights(&d, pw, n);
+            for y in 0..h {
+                let sy = y as i32 * skip + y0 - dy;
+                if !(0..ph).contains(&sy) {
+                    continue;
+                }
+                for x in 0..w {
+                    let sx = x as i32 * skip + x0 - dx;
+                    if !(0..pw as i32).contains(&sx) {
+                        continue;
+                    }
+                    let (i, to) = (sy as usize * pw + sx as usize, y * w + x);
+                    let who = u16::from_le_bytes([d[3 * n + i], d[4 * n + i]]);
+                    // 自己的地说了算，边上那一圈只填空白
+                    if who > 0 || cover[to] == 0 && d[2 * n + i] > 0 {
+                        (z[to], cover[to]) = (p[i], d[2 * n + i]);
+                        county[to] = if who > 0 { who + first } else { 0 };
+                    }
+                }
+            }
+            first += a.counties as u16;
+        }
+        Some(Relief::made(w, h, K as f32 / skip as f32, z, cover, county))
+    }
+
+    /// 读 scripts/nation/relief.py 做的文件。
     pub fn load(path: &str) -> Option<Relief> {
         let exe = std::env::current_exe().unwrap_or_default();
         let near = exe.ancestors().skip(1).take(3).map(|d| d.join(path));
@@ -43,15 +107,10 @@ impl Relief {
             return None;
         }
         let d = &b[12..];
-        let mut z = vec![0i16; n];
-        for (r, row) in z.chunks_mut(w).enumerate() {
-            let mut v = 0i16;
-            for (c, x) in row.iter_mut().enumerate() {
-                let i = r * w + c;
-                v = v.wrapping_add(i16::from_le_bytes([d[i], d[n + i]]));
-                *x = v;
-            }
-        }
+        Some(Relief::made(w, h, k as f32, Relief::heights(d, w, n), d[2 * n..3 * n].to_vec(), d[3 * n..].iter().map(|&x| x as u16).collect()))
+    }
+
+    fn made(w: usize, h: usize, k: f32, z: Vec<i16>, cover: Vec<u8>, county: Vec<u16>) -> Relief {
         let cw = w.div_ceil(32);
         let calm = (0..cw * h.div_ceil(32)).map(|i| {
             let (mut sum, mut m) = (0.0, 0.0);
@@ -62,7 +121,7 @@ impl Relief {
             }
             sum / m
         }).collect();
-        Some(Relief { w, h, k: k as f32, z, cover: d[2 * n..3 * n].to_vec(), county: d[3 * n..].to_vec(), calm: (cw, calm) })
+        Relief { w, h, k, z, cover, county, calm: (cw, calm) }
     }
 
     fn mix(w: usize, h: usize, x: f32, y: f32, at: impl Fn(usize) -> f32) -> f32 {
@@ -170,7 +229,7 @@ impl Lens {
 pub struct Scene {
     pub land: Arc<Relief>,
     pub lens: Lens,
-    /// 各县（编号 + 1）：[红、绿、蓝、多浓]、[势力、军阀]（各两个字节），都是 256 个；0 = 省外和海。
+    /// 各县（编号 + 1）：[红、绿、蓝、多浓]、[势力、军阀]（各两个字节），都是 `DYES` 个；0 = 省外和海。
     pub dye: Arc<Vec<[u8; 4]>>,
     /// 秒；白天 1、黑夜 0。
     pub time: f32,
@@ -226,7 +285,7 @@ fn halve<T: Copy, const N: usize>(w: usize, h: usize, v: &[[T; N]], f: impl Fn([
 }
 
 fn bytes<T: Copy, const N: usize>(v: &[[T; N]]) -> &[u8] {
-    // 只用在 u8、f32、u32 的数组上，没有空隙
+    // 只用在 u8、u16、f32、u32 的数组上，没有空隙
     unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
 }
 
@@ -319,8 +378,8 @@ impl Gpu {
         let color = upload(device, queue, TextureFormat::Rgba8Unorm, r.w, r.h, color, MIPS, avg);
         let form = upload(device, queue, TextureFormat::Rgba8Unorm, r.w, r.h, form, MIPS, avg);
         let tall = upload(device, queue, TextureFormat::R32Float, r.w, r.h, r.z.iter().map(|&z| [z.max(0) as f32 * LIFT / 500.0]).collect(), MIPS, |q: [f32; 4]| q.iter().sum::<f32>() / 4.0);
-        let county = upload(device, queue, TextureFormat::R8Uint, r.w, r.h, r.county.iter().map(|&c| [c]).collect(), 1, |q: [u8; 4]| q[0]);
-        let dye = upload(device, queue, TextureFormat::Rgba8Uint, 256, 2, s.dye.to_vec(), 1, |q: [u8; 4]| q[0]);
+        let county = upload(device, queue, TextureFormat::R16Uint, r.w, r.h, r.county.iter().map(|&c| [c]).collect(), 1, |q: [u16; 4]| q[0]);
+        let dye = upload(device, queue, TextureFormat::Rgba8Uint, DYES, 2, s.dye.to_vec(), 1, |q: [u8; 4]| q[0]);
         let buffer = |size: usize, usage| device.create_buffer(&BufferDescriptor { label: Some("relief"), size: size as u64, usage: usage | BufferUsages::COPY_DST, mapped_at_creation: false });
         let uniform = buffer(8 * 16, BufferUsages::UNIFORM);
         let patches = buffer(MOST * 16, BufferUsages::VERTEX);
@@ -474,8 +533,8 @@ impl CallbackTrait for Scene {
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo { texture: &g.dye, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
                 bytes(&self.dye),
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(1024), rows_per_image: Some(2) },
-                wgpu::Extent3d { width: 256, height: 2, depth_or_array_layers: 1 },
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(DYES as u32 * 4), rows_per_image: Some(2) },
+                wgpu::Extent3d { width: DYES as u32, height: 2, depth_or_array_layers: 1 },
             );
             g.last = self.dye.clone();
         }

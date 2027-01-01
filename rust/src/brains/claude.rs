@@ -49,8 +49,12 @@ impl Claude {
         (0..v.towns.len())
             .filter(|&i| !v.ours(i) && self.avoid.get(&i).is_none_or(|&d| v.day > d) && self.strikes.iter().all(|s| s.town != i))
             .filter_map(|i| {
-                let (t, need) = (&v.towns[i], Self::need(v, i));
-                let mut near: Vec<&Bat> = fit.iter().copied().filter(|b| v.hop(b, i) == Some(i)).collect();
+                let t = &v.towns[i];
+                let mut near: Vec<&Bat> = fit.iter().copied().filter(|b| hex_distance(b.at, t.at) <= FAR && v.hop(b, i) == Some(i)).collect();
+                if near.is_empty() {
+                    return None;
+                }
+                let need = Self::need(v, i);
                 near.sort_by_key(|b| (hex_distance(b.at, t.at), b.id));
                 let (mut sum, mut take, mut far) = (0.0, Vec::new(), 0);
                 for b in near {

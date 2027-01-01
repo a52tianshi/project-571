@@ -1,6 +1,6 @@
 //! 大地图用的分块存储：全图按格子序号每 64 格一块，没碰过的块不占内存，读出来是默认值。
 //! 全国地图（约 9000 万格）上只有千分之一的格子有部队，整张表铺开会吃掉几十 GB。
-use crate::engine::{offset_to_axial, Axial, Faction, Sides};
+use crate::engine::{offset_to_axial, Axial, Faction};
 use serde::ser::{Serialize, SerializeSeq, Serializer};
 
 const BITS: usize = 6;
@@ -181,22 +181,43 @@ pub struct Occupancy {
     side: Vec<Faction>,
     touched: Vec<u32>,
     block_cols: i32,
-    /// 每个粗格里有哪些势力（位图）。
-    blocks: Vec<Sides>,
+    /// 每个粗格里有哪些势力：一般只有一两个，记短名单，势力再多也不占地方。
+    blocks: Vec<Vec<Faction>>,
+    /// 每个粗格里有哪些部队。
+    inside: Vec<Vec<u32>>,
+    /// 上次重排时每个部队在哪一格、是不是战斗部队；每一方各有哪些部队。
+    laid: Vec<(i32, bool)>,
+    teams: Vec<Vec<u32>>,
+    calm: bool,
 }
 
 impl Occupancy {
-    /// 按 (格子, 哪一方) 重排；格子为负的（阵亡、越界）不进表。
-    pub fn rebuild(&mut self, cols: i32, rows: i32, units: impl DoubleEndedIterator<Item = (i32, Faction)> + ExactSizeIterator) {
+    /// 按 (格子, 哪一方, 是不是战斗部队) 重排；格子为负的（阵亡、越界）不进表。和上次一模一样就不动，返回 false。
+    pub fn rebuild(&mut self, cols: i32, rows: i32, units: impl DoubleEndedIterator<Item = (i32, Faction, bool)> + ExactSizeIterator + Clone) -> bool {
         let n = cols as usize * rows as usize;
+        if self.cells.len() == n && self.laid.len() == units.len() && units.clone().zip(self.laid.iter().zip(&self.side)).all(|((c, f, x), (l, s))| (c, x) == *l && f == *s) {
+            return false;
+        }
+        self.laid.clear();
+        self.laid.extend(units.clone().map(|(c, _, x)| (c, x)));
+        self.teams.iter_mut().for_each(Vec::clear);
+        for (i, (_, f, _)) in units.clone().enumerate() {
+            if self.teams.len() <= f.0 as usize {
+                self.teams.resize(f.0 as usize + 1, Vec::new());
+            }
+            self.teams[f.0 as usize].push(i as u32);
+        }
         if self.cells.len() != n || self.cells.used() > 4 * units.len() + 1024 {
             self.cells = Paged::new(n);
             self.block_cols = cols / BLOCK + 1;
-            self.blocks = vec![Sides::default(); (self.block_cols * (rows / BLOCK + 1)) as usize];
+            self.blocks = vec![Vec::new(); (self.block_cols * (rows / BLOCK + 1)) as usize];
+            self.inside = vec![Vec::new(); self.blocks.len()];
         } else {
             for &c in &self.touched {
                 *self.cells.get_mut(c as usize) = Cell::default();
-                self.blocks[((c as i32 / cols / BLOCK) * self.block_cols + c as i32 % cols / BLOCK) as usize] = Sides::default();
+                let b = ((c as i32 / cols / BLOCK) * self.block_cols + c as i32 % cols / BLOCK) as usize;
+                self.blocks[b].clear();
+                self.inside[b].clear();
             }
         }
         self.touched.clear();
@@ -204,7 +225,7 @@ impl Occupancy {
         self.next.resize(units.len(), 0);
         self.side.clear();
         self.side.resize(units.len(), Faction::Blue);
-        for (i, (c, f)) in units.enumerate().rev() {
+        for (i, (c, f, _)) in units.enumerate().rev() {
             self.side[i] = f;
             if c < 0 {
                 continue;
@@ -216,8 +237,50 @@ impl Occupancy {
             cell.count += 1;
             self.next[i] = cell.head;
             cell.head = i as u32 + 1;
-            self.blocks[((c / cols / BLOCK) * self.block_cols + c % cols / BLOCK) as usize].add(f);
+            let b = ((c / cols / BLOCK) * self.block_cols + c % cols / BLOCK) as usize;
+            self.inside[b].push(i as u32);
+            let here = &mut self.blocks[b];
+            if !here.contains(&f) {
+                here.push(f);
+            }
         }
+        true
+    }
+
+    /// `f` 一方有哪些部队（阵亡的也算），从小到大。
+    pub fn team(&self, f: Faction) -> &[u32] {
+        self.teams.get(f.0 as usize).map_or(&[], |v| v)
+    }
+
+    /// `f` 的部队周围一个粗格以内的敌人，从小到大。`cols` = 地图宽。
+    pub fn close_foes(&self, f: Faction, cols: i32) -> Vec<usize> {
+        let rows = self.blocks.len() as i32 / self.block_cols.max(1);
+        let mut near: Vec<i32> = self.team(f).iter().map(|&i| self.laid[i as usize].0).filter(|&c| c >= 0).map(|c| (c / cols / BLOCK) * self.block_cols + c % cols / BLOCK).collect();
+        near.sort_unstable();
+        near.dedup();
+        let mut all: Vec<usize> = near.iter().flat_map(|&b| {
+            let (x, y) = (b % self.block_cols, b / self.block_cols);
+            ((y - 1).max(0)..=(y + 1).min(rows - 1)).flat_map(move |y| ((x - 1).max(0)..=(x + 1).min(self.block_cols - 1)).map(move |x| (y * self.block_cols + x) as usize))
+        }).collect();
+        all.sort_unstable();
+        all.dedup();
+        let mut out: Vec<usize> = all.into_iter().flat_map(|b| &self.inside[b]).map(|&i| i as usize).filter(|&i| self.side[i] != f).collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// 上次重排时一共几个部队。
+    pub fn known(&self) -> usize {
+        self.laid.len()
+    }
+
+    /// 把占位表标成“没动过”或“可能动过”，见 `World::rebuild_occupancy`。
+    pub fn calm(&mut self, v: bool) {
+        self.calm = v;
+    }
+
+    pub fn is_calm(&self) -> bool {
+        self.calm
     }
 
     pub fn ready(&self) -> bool {
@@ -254,24 +317,21 @@ impl Occupancy {
         self.all(c).filter(move |&i| self.side[i] != f)
     }
 
-    /// (列, 行) 周围一个粗格以内有哪些势力：没有要找的就不用一圈圈找了。
-    fn around(&self, col: i32, row: i32) -> Sides {
+    /// (列, 行) 周围一个粗格以内有没有这样的势力：没有就不用一圈圈找了。
+    fn around(&self, col: i32, row: i32, want: impl Fn(Faction) -> bool) -> bool {
         let rows = self.blocks.len() as i32 / self.block_cols.max(1);
         let (x, y) = (col / BLOCK, row / BLOCK);
-        let mut m = Sides::default();
-        for y in (y - 1).max(0)..=(y + 1).min(rows - 1) {
-            for x in (x - 1).max(0)..=(x + 1).min(self.block_cols - 1) {
-                m.join(&self.blocks[(y * self.block_cols + x) as usize]);
-            }
-        }
-        m
+        ((y - 1).max(0)..=(y + 1).min(rows - 1)).any(|y| {
+            let at = |x: i32| (y * self.block_cols + x) as usize;
+            self.blocks[at((x - 1).max(0))..=at((x + 1).min(self.block_cols - 1))].iter().flatten().any(|&f| want(f))
+        })
     }
 
     pub fn near(&self, col: i32, row: i32, f: Faction) -> bool {
-        self.around(col, row).has(f)
+        self.around(col, row, |x| x == f)
     }
 
     pub fn foe_near(&self, col: i32, row: i32, f: Faction) -> bool {
-        self.around(col, row).beyond(f)
+        self.around(col, row, |x| x != f)
     }
 }

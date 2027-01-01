@@ -117,7 +117,7 @@ impl Faction {
     pub const Blue: Faction = Faction(0);
     pub const Red: Faction = Faction(1);
     /// 占位表用位图（`Sides`）记「这一片有谁」，位数就是这么多。
-    pub const MOST: usize = 512;
+    pub const MOST: usize = 4096;
 
     /// 两方对局里的对手。势力多于两个时没有「唯一的对手」，别用。
     pub fn enemy(self) -> Faction {
@@ -138,42 +138,6 @@ impl Faction {
             Faction::Red => "红方".into(),
             Faction(n) => format!("{n} 号势力"),
         }
-    }
-}
-
-/// 一批势力（位图）。
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub struct Sides([u64; Faction::MOST / 64]);
-
-impl Sides {
-    #[inline]
-    pub fn add(&mut self, f: Faction) {
-        self.0[f.0 as usize / 64] |= 1 << (f.0 % 64);
-    }
-
-    #[inline]
-    pub fn has(&self, f: Faction) -> bool {
-        self.0[f.0 as usize / 64] >> (f.0 % 64) & 1 == 1
-    }
-
-    #[inline]
-    pub fn join(&mut self, o: &Sides) {
-        self.0.iter_mut().zip(o.0).for_each(|(a, b)| *a |= b);
-    }
-
-    pub fn len(&self) -> u32 {
-        self.0.iter().map(|x| x.count_ones()).sum()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        *self == Sides::default()
-    }
-
-    /// 除了 `f` 还有没有别人。
-    #[inline]
-    pub fn beyond(&self, f: Faction) -> bool {
-        let own = f.0 as usize / 64;
-        self.0.iter().enumerate().any(|(i, &x)| if i == own { x & !(1 << (f.0 % 64)) != 0 } else { x != 0 })
     }
 }
 
@@ -962,23 +926,32 @@ fn spread<T: Sync, R: Send>(work: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
 
 /// 敌军战斗单位的位置快照。
 struct FoeDistance {
-    at: Paged<bool>,
+    f: Faction,
+    at: std::rc::Rc<Paged<Who>>,
     cols: i32,
     rows: i32,
     rings: Vec<Vec<Axial>>,
 }
 
+/// 一格里站着谁的战斗部队：第一家的编号 + 1（0 = 没人）、还有没有别家。
+type Who = (u16, bool);
+
 impl FoeDistance {
+    fn foe(&self, c: i32) -> bool {
+        let (who, more) = *self.at.get(c as usize);
+        more || who > 0 && who != self.f.0 + 1
+    }
+
     /// 第 `c` 格离最近的敌军几格；超出关心的范围就返回范围 + 1。
     fn get(&self, c: i32) -> i32 {
-        if *self.at.get(c as usize) {
+        if self.foe(c) {
             return 0;
         }
         let p = offset_to_axial(c % self.cols, c / self.cols);
         let near = self.rings.iter().position(|ring| {
             ring.iter().any(|o| {
                 let k = grid_cell(Axial { q: p.q + o.q, r: p.r + o.r }, self.cols, self.rows);
-                k >= 0 && *self.at.get(k as usize)
+                k >= 0 && self.foe(k)
             })
         });
         near.unwrap_or(self.rings.len()) as i32 + 1
@@ -1081,7 +1054,7 @@ pub struct World {
     pub pending: Vec<(i32, Unit)>,
 
     /// 谁站在哪一格（`rebuild_occupancy` 时重排）。
-    occ: Occupancy,
+    pub(crate) occ: Occupancy,
     scratch: PathScratch,
     /// 多线程寻路时每个线程一份草稿。
     scratch_pool: Vec<PathScratch>,
@@ -1459,8 +1432,14 @@ impl World {
     }
 
     pub fn rebuild_occupancy(&mut self) {
+        // 各家轮流下令的时候谁也没动，不必每次都核对一遍；征了兵（个数变了）照样重排
+        if self.occ.is_calm() && self.occ.known() == self.units.len() {
+            return;
+        }
         let (cols, rows) = (self.cols, self.rows);
-        self.occ.rebuild(cols, rows, self.units.iter().map(|u| (if u.strength > 0.0 { grid_cell(u.pos, cols, rows) } else { -1 }, u.faction)));
+        if !self.occ.rebuild(cols, rows, self.units.iter().map(|u| (if u.strength > 0.0 { grid_cell(u.pos, cols, rows) } else { -1 }, u.faction, is_combat(u.kind)))) {
+            return;
+        }
         for i in 0..self.units.len() {
             if self.units[i].strength <= 0.0 {
                 self.units[i].attack_penalty = 1.0;
@@ -2131,8 +2110,11 @@ impl World {
     pub fn apply_orders(&mut self, faction: Faction, orders: &[Order]) -> Vec<String> {
         self.rebuild_occupancy();
         let mut rejected = Vec::new();
-        let index: std::collections::HashMap<String, usize> =
-            self.units.iter().enumerate().map(|(i, u)| (u.id.clone(), i)).collect();
+        // 一般只查自己的部队；编号找不到、或者运输队要送货时才翻全图
+        let mut index: HashMap<String, usize> = self.occ.team(faction).iter().map(|&i| (self.units[i as usize].id.clone(), i as usize)).collect();
+        if orders.iter().any(|o| o.deliver.is_some() || !index.contains_key(&o.unit)) {
+            index = self.units.iter().enumerate().map(|(i, u)| (u.id.clone(), i)).collect();
+        }
         for o in orders {
             let Some(&i) = index.get(&o.unit) else {
                 rejected.push(format!("{}：部队不存在或已覆没", o.unit));
@@ -2261,6 +2243,7 @@ impl World {
 
     /// 只推进、不生成快照；连续推进多回合时只需在最后取一次快照。
     pub fn advance(&mut self) {
+        self.occ.calm(false);
         if self.winner.is_some() {
             return;
         }
@@ -2334,14 +2317,24 @@ impl World {
 
     /// 现在 `f` 的敌军战斗单位都站在哪些格，用来问「离最近的敌军几格」。用引擎全知信息，不看迷雾。
     fn enemy_distance_map(&self, f: Faction) -> FoeDistance {
-        let mut at = Paged::new(self.tiles.len());
-        for u in self.units.iter().filter(|u| u.strength > 0.0 && u.faction != f && is_combat(u.kind)) {
+        self.distance_from(f, &std::rc::Rc::new(self.standing()))
+    }
+
+    /// 每格站着谁的战斗部队。几方都要问距离时只做一张，大家共用。
+    fn standing(&self) -> Paged<Who> {
+        let mut at: Paged<Who> = Paged::new(self.tiles.len());
+        for u in self.units.iter().filter(|u| u.strength > 0.0 && is_combat(u.kind)) {
             let c = grid_cell(u.pos, self.cols, self.rows);
             if c >= 0 {
-                *at.get_mut(c as usize) = true;
+                let (w, me) = (at.get_mut(c as usize), u.faction.0 + 1);
+                *w = if w.0 == 0 { (me, false) } else { (w.0, w.1 || w.0 != me) };
             }
         }
-        FoeDistance { at, cols: self.cols, rows: self.rows, rings: hex_rings(ROUT_SAFE.max(TRANSPORT_FLEE_RANGE)) }
+        at
+    }
+
+    fn distance_from(&self, f: Faction, at: &std::rc::Rc<Paged<Who>>) -> FoeDistance {
+        FoeDistance { f, at: at.clone(), cols: self.cols, rows: self.rows, rings: hex_rings(ROUT_SAFE.max(TRANSPORT_FLEE_RANGE)) }
     }
 
     /// 溃退的撤退路线（不含起点）：广度优先，不进敌占格、不进挨着敌军的格（第一步除外），
@@ -2425,6 +2418,7 @@ impl World {
     fn start_routs(&mut self) -> Vec<String> {
         let mut out = Vec::new();
         let mut dists: HashMap<Faction, FoeDistance> = HashMap::new();
+        let mut at = None;
         let mut far = Vec::new();
         for i in 0..self.units.len() {
             let u = &self.units[i];
@@ -2435,7 +2429,7 @@ impl World {
             self.routing.insert(u.id.clone());
             self.routs[side] += 1;
             self.rout_strength_sum[side] += u.strength;
-            let d = dists.remove(&f).unwrap_or_else(|| self.enemy_distance_map(f));
+            let d = dists.remove(&f).unwrap_or_else(|| self.distance_from(f, at.get_or_insert_with(|| std::rc::Rc::new(self.standing()))));
             out.extend(self.set_rout_path(i, &d, &mut far));
             dists.insert(f, d);
         }
@@ -2449,8 +2443,9 @@ impl World {
             return Vec::new();
         }
         let mut dists: HashMap<Faction, FoeDistance> = HashMap::new();
+        let at = std::rc::Rc::new(self.standing());
         for u in self.units.iter().filter(|u| self.routing.contains(&u.id)) {
-            dists.entry(u.faction).or_insert_with(|| self.enemy_distance_map(u.faction));
+            dists.entry(u.faction).or_insert_with(|| self.distance_from(u.faction, &at));
         }
         let mut out = Vec::new();
         let mut far = Vec::new();
@@ -2872,8 +2867,13 @@ impl World {
     /// `f` 一方现在看得见的敌军战斗单位（下标）。大地图的 AI 和玩家画面用。
     pub fn visible_foes(&mut self, f: Faction) -> Vec<usize> {
         self.rebuild_occupancy();
-        let seen = self.spotted(f, &hex_rings(self.vision()));
-        self.units.iter().enumerate().filter(|(_, u)| u.faction != f && u.strength > 0.0 && is_combat(u.kind) && self.tile_idx(u.pos).is_some_and(|k| *seen.get(k))).map(|(i, _)| i).collect()
+        let near: Vec<(usize, usize)> = self.occ.close_foes(f, self.cols).into_iter().filter(|&i| is_combat(self.units[i].kind)).filter_map(|i| Some((i, self.tile_idx(self.units[i].pos)?))).collect();
+        let mut at: Vec<usize> = near.iter().map(|x| x.1).collect();
+        at.sort_unstable();
+        at.dedup();
+        let rings = hex_rings(self.vision());
+        let seen = spread(&at, |&k| self.seen_from_rings(f, self.tiles.pos(k), &rings));
+        near.into_iter().filter(|(_, k)| seen[at.binary_search(k).unwrap()]).map(|x| x.0).collect()
     }
 
     /// `f` 一方看得见的敌军战斗单位都在哪些格（`rings` = 视野内的各圈）。用占位表。
@@ -3612,18 +3612,24 @@ impl World {
             }
         }
 
-        // 每格都有哪些势力要进：(战斗部队, 运输队)
-        let mut claim: HashMap<i32, (Sides, Sides)> = HashMap::with_capacity(moves.len());
+        // 每格有哪些势力要进，战斗部队和运输队分开记：第一家是谁、还有没有别家
+        type Want = Option<(Faction, bool)>;
+        let mut claim: HashMap<i32, (Want, Want)> = HashMap::with_capacity(moves.len());
         for &(i, _, cell) in &moves {
             let (e, f) = (claim.entry(cell).or_default(), self.units[i].faction);
-            if is_combat(self.units[i].kind) { e.0.add(f) } else { e.1.add(f) }
+            let w = if is_combat(self.units[i].kind) { &mut e.0 } else { &mut e.1 };
+            *w = Some(w.map_or((f, false), |(a, more)| (a, more || a != f)));
         }
         let mut moved = Vec::with_capacity(moves.len());
         for (i, next, cell) in moves {
             let faction = self.units[i].faction;
             // 和敌方战斗部队争一格时，运输队只有让的份
             let (fight, carts) = claim[&cell];
-            let clash = if is_combat(self.units[i].kind) { fight.len() > 1 } else { fight.beyond(faction) || carts.beyond(faction) };
+            let clash = if is_combat(self.units[i].kind) {
+                fight.is_some_and(|w| w.1)
+            } else {
+                [fight, carts].into_iter().flatten().any(|(a, more)| more || a != faction)
+            };
             if clash {
                 self.units[i].move_progress = (self.units[i].move_required - self.current_speed(i)).max(0);
                 continue;

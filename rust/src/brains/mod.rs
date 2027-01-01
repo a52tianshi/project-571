@@ -22,6 +22,8 @@ use std::collections::{HashMap, HashSet};
 pub const EVERY: i32 = 16;
 /// 派往县城的路线最远多少格（约 65 公里）；更远的要一站一站走，见 [`View::hop`]。
 pub const FAR: i32 = 130;
+/// `View::nigh` 里算“邻县”的距离。
+pub const NIGH: i32 = 65;
 
 pub trait Brain: Send {
     /// 看局势，下命令。命令按先后执行；办不到的会跳过，原因下次写在 `View::refused` 里。
@@ -177,6 +179,9 @@ pub struct View<'a> {
     pub me: u16,
     pub head: u16,
     pub towns: Vec<Town>,
+    /// 各势力占着哪些县；每个县 `NIGH` 格以内的邻县。都从小到大。
+    pub seats: Vec<Vec<usize>>,
+    pub nigh: std::sync::Arc<Vec<Vec<u16>>>,
     pub lords: Vec<Power>,
     /// 归自己调动的嫡系营；正在给上级办差的不在里面，只记个数 `away`。
     pub bats: Vec<Bat>,
@@ -256,8 +261,8 @@ impl View<'_> {
             return (!self.dead.contains(&(b.near, to))).then_some(to);
         }
         let from = self.towns[b.near].at;
-        (0..self.towns.len())
-            .filter(|&k| k != b.near && self.ours(k) && hex_distance(self.towns[k].at, from) <= FAR && !self.dead.contains(&(b.near, k)))
+        self.seats[self.head as usize].iter().copied()
+            .filter(|&k| k != b.near && hex_distance(self.towns[k].at, from) <= FAR && !self.dead.contains(&(b.near, k)))
             .filter(|&k| hex_distance(self.towns[k].at, goal) < hex_distance(from, goal) - 10)
             .min_by_key(|&k| (hex_distance(self.towns[k].at, goal), k))
     }
@@ -359,10 +364,16 @@ pub(crate) fn look<'a>(g: &mut Grand, me: u16, goals: &HashMap<u16, Axial>, duty
     let foes = seen.into_iter().map(|i| &g.world.units[i]).map(|u| Foe { who: u.faction.0, at: u.pos, gun: u.kind == UnitKind::Artillery, militia: is_militia(u), men: full(u) }).collect();
     // 自己这边的各营和保安团
     let mut groups: std::collections::BTreeMap<u16, Vec<usize>> = Default::default();
-    for (i, u) in g.world.units.iter().enumerate().filter(|(_, u)| u.faction == f && u.strength > 0.0) {
+    for i in g.team(f) {
+        let u = &g.world.units[i];
+        if u.strength <= 0.0 {
+            continue;
+        }
         groups.entry(unit_battalion(&u.id)).or_default().push(i);
     }
     let all: f64 = g.total[0];
+    let mut seats = vec![Vec::new(); g.lords.len()];
+    g.sites.iter().enumerate().for_each(|(i, s)| seats[s.owner.0 as usize].push(i));
     let (share, direct, tick) = (g.shares(), g.direct(), g.world.tick);
     let mut v = View {
         tick,
@@ -396,8 +407,10 @@ pub(crate) fn look<'a>(g: &mut Grand, me: u16, goals: &HashMap<u16, Axial>, duty
         }).collect(),
         lords: (0..g.lords.len()).map(|k| {
             let (l, head) = (&g.lords[k], g.head(k as u16));
-            Power { head: head.0, up: l.up, out: l.out, towns: g.sites.iter().filter(|s| s.owner.0 as usize == k).count(), share: share[k], direct: direct[k], holds: 0, subs: 0, bats: (head == f).then(|| g.battalions(k as u16)), chest: (head == f).then_some(l.industry), job: l.task.as_ref().filter(|_| head == f).map(|t| t.job), grudge: (k as u16 == me || l.up == Some(me) || l.up.is_some() && l.up == g.lords[me as usize].up).then_some(l.grudge), plea: l.plea.is_some() && l.up == Some(me) || k as u16 == me && l.plea.is_some(), eased: if l.up == Some(me) { l.eased } else { 0.0 }, sulky: l.beaten.is_some_and(|x| g.head(x) == f), may_plead: l.plea.is_none() && l.pleaded.is_none_or(|t| tick - t >= LAW_DAYS * DAY as i32), trust: l.trust, settled: g.loyal(k as u16) > 0, human: l.human }
+            Power { head: head.0, up: l.up, out: l.out, towns: seats[k].len(), share: share[k], direct: direct[k], holds: 0, subs: 0, bats: (head == f).then(|| g.battalions(k as u16)), chest: (head == f).then_some(l.industry), job: l.task.as_ref().filter(|_| head == f).map(|t| t.job), grudge: (k as u16 == me || l.up == Some(me) || l.up.is_some() && l.up == g.lords[me as usize].up).then_some(l.grudge), plea: l.plea.is_some() && l.up == Some(me) || k as u16 == me && l.plea.is_some(), eased: if l.up == Some(me) { l.eased } else { 0.0 }, sulky: l.beaten.is_some_and(|x| g.head(x) == f), may_plead: l.plea.is_none() && l.pleaded.is_none_or(|t| tick - t >= LAW_DAYS * DAY as i32), trust: l.trust, settled: g.loyal(k as u16) > 0, human: l.human }
         }).collect(),
+        seats,
+        nigh: g.nigh.clone(),
         bats: Vec::new(),
         away: 0,
         allies: Vec::new(),

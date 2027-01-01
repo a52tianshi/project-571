@@ -12,8 +12,11 @@ use project571_rs::grand::{men_cap, price, BATTALION, BATTERY, INDUSTRY, LAW, PR
 use project571_rs::revolt::LAW_STEP;
 use project571_rs::room::{self, Cmd, Dot, LordView, Mail, Shot, Tally};
 use project571_rs::nation::{war_name, Nation, WAR_MAPS};
+use project571_rs::region::{self, Region};
+use project571_rs::tape::Tape;
 use project571_rs::terrain::Terrain;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -146,6 +149,8 @@ struct App {
     only_raise: bool,
     /// 还在挑县；联机时填的服务器和暗号。
     choosing: bool,
+    /// 能勾选的地区，勾了没有。
+    regions: Vec<(Region, bool)>,
     server: String,
     seed: u64,
     speed: u32,
@@ -194,17 +199,18 @@ fn ground_color(t: &Terrain, c: i32, r: i32, step: i32) -> Color32 {
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, mut o: Opts) -> App {
         fonts(&cc.egui_ctx);
-        // 复盘是在哪张图上打的，看有几个县；给文件夹也行
-        let shots = o.replay.as_ref().map(|p| {
+        // 复盘是在哪张图上打的：老复盘没写，看有几个县。给文件夹也行
+        let mut tape = o.replay.as_ref().map(|p| {
             let p = std::path::Path::new(p);
             let file = if p.is_dir() { p.join("回放.p571w") } else { p.to_path_buf() };
-            project571_rs::chronicle::load(&file).unwrap_or_else(|e| {
+            Tape::open(&file).unwrap_or_else(|e| {
                 eprintln!("读不了 {}：{e}", file.display());
                 std::process::exit(1)
             })
         });
-        if let Some(m) = shots.as_ref().and_then(|s| WAR_MAPS.iter().find(|m| m.1 == s[0].towns.len())) {
-            o.map = m.2.into();
+        if let Some(s) = tape.as_mut().and_then(|t| t.at(t.span().0).ok()) {
+            let old = WAR_MAPS.iter().find(|m| m.1 == s.towns.len()).map(|m| m.2.to_string());
+            o.map = Some(s.map.clone()).filter(|m| !m.is_empty()).or(old).unwrap_or(o.map);
         }
         let map = Arc::new(Nation::load_war(&o.map).unwrap_or_else(|e| {
             eprintln!("读不了 {}：{e}\n先运行 scripts/nation/pack.py 生成地图，并在 rust 目录下启动。", o.map);
@@ -218,28 +224,31 @@ impl App {
             })
         });
         let (near, edges) = (counties(&map), edges(&map));
-        let land3 = cc.wgpu_render_state.is_some().then(|| relief::Relief::load(&o.map.replace(".map", ".relief"))).flatten().map(Arc::new);
+        let land3 = cc.wgpu_render_state.is_some().then(|| relief::Relief::of(&map)).flatten().map(Arc::new);
         let deep = land3.is_some() && !o.flat;
         let look = find(&o.at).or(who).map(|i| &map.extra.counties[i]);
         let at = look.map_or(Vec2::new(map.terrain.cols as f32 / 2.0, map.terrain.rows as f32 * ROW / 2.0), |c| Vec2::new(c.1 as f32, c.2 as f32 * ROW));
         let mut past = BTreeMap::new();
         let record = (o.watch && o.replay.is_none()).then(|| new_record(&map, o.seed));
         let mut reel = None;
-        let mail = match shots {
-            Some(shots) => {
-                for s in &shots {
-                    keep_past(&mut past, s);
+        let mail = match tape {
+            Some(mut tape) => {
+                for (t, v) in std::mem::take(&mut tape.shares) {
+                    past.entry(t / DAY as i32).or_insert(v);
                 }
                 if let Some((script, out)) = &o.reel {
-                    reel = Some(film::Film::new(&map, script, out, shots.clone()));
+                    let file = Path::new(o.replay.as_ref().unwrap());
+                    let file = if file.is_dir() { file.join("回放.p571w") } else { file.to_path_buf() };
+                    reel = Some(film::Film::new(&map, script, out, project571_rs::chronicle::load(&file).expect("读录像")));
                 }
-                room::replay(shots, o.speed.max(200), true)
+                room::replay(tape, o.speed.max(200), true)
             }
             None => room::solo(&map, None, o.seed, o.speed, o.watch, record.clone()),
         };
         let zoom = if o.zoom > 0.0 { o.zoom } else { 1.0 };
         let home = (o.zoom <= 0.0 && look.is_none()).then_some((at, zoom));
-        let mut app = App { reel, clock: None, drift: HashMap::new(), land3, deep, yaw: o.yaw.to_radians(), pitch: o.pitch.to_radians(), lens: None, dyes: Default::default(), day: 1.0, format: cc.wgpu_render_state.as_ref().map(|r| r.target_format), home, edges, zoom, map, mail, error: None, online: false, room: o.room, at, blocks: HashMap::new(), frame: 0, picked: None, me: None, names: Vec::new(), diary: Vec::new(), seen: HashSet::new(), report: o.report, tree: o.tree, ranks: o.ranks, by: match o.by.as_str() { "军阀" => By::Lord, "流派" => By::School, _ => By::Power }, most: 10, past, dye: o.dye, film: o.replay.is_some(), record, works: Vec::new(), saved: None, only_raise: false, choosing: o.replay.is_none() && !o.watch && who.is_none(), server: o.join.unwrap_or_default(), seed: o.seed, speed: o.speed, auto: false, chosen: HashSet::new(), boxing: None, site: None, corps: Some(0), near, land: None, shot: o.shot, began: Instant::now(), ms: 16.0 };
+        let regions = region::catalogue().into_iter().map(|r| { let on = map.spec.split('+').any(|x| x == r.id); (r, on) }).collect();
+        let mut app = App { regions, reel, clock: None, drift: HashMap::new(), land3, deep, yaw: o.yaw.to_radians(), pitch: o.pitch.to_radians(), lens: None, dyes: Default::default(), day: 1.0, format: cc.wgpu_render_state.as_ref().map(|r| r.target_format), home, edges, zoom, map, mail, error: None, online: false, room: o.room, at, blocks: HashMap::new(), frame: 0, picked: None, me: None, names: Vec::new(), diary: Vec::new(), seen: HashSet::new(), report: o.report, tree: o.tree, ranks: o.ranks, by: match o.by.as_str() { "军阀" => By::Lord, "流派" => By::School, _ => By::Power }, most: 10, past, dye: o.dye, film: o.replay.is_some(), record, works: Vec::new(), saved: None, only_raise: false, choosing: o.replay.is_none() && !o.watch && who.is_none(), server: o.join.unwrap_or_default(), seed: o.seed, speed: o.speed, auto: false, chosen: HashSet::new(), boxing: None, site: None, corps: Some(0), near, land: None, shot: o.shot, began: Instant::now(), ms: 16.0 };
         if let Some(k) = who {
             app.start(k);
         }
@@ -313,18 +322,21 @@ impl App {
         let half = rect.size() / 2.0 / self.zoom;
         let (x0, x1) = ((self.at.x - half.x) as i32 / 64 - 1, (self.at.x + half.x) as i32 / 64 + 1);
         let (y0, y1) = (((self.at.y - half.y) / ROW) as i32 / 64 - 1, ((self.at.y + half.y) / ROW) as i32 / 64 + 1);
-        let grow = self.zoom.sqrt().clamp(0.9, 2.2);
+        let grow = self.zoom.sqrt().clamp(0.45, 2.2);
         let kinds = [(0.7 * grow, Color32::from_black_alpha(70)), (1.5 * grow, Color32::from_rgba_unmultiplied(255, 250, 235, 190)), (3.0 * grow, Color32::from_rgb(28, 24, 22))];
         let lord = |i: u16| s.towns.get(i as usize).map(|t| (t.owner, t.taxed.then_some(t.lord)));
         let mut mesh = [Mesh::default(), Mesh::default(), Mesh::default()];
-        for (_, v) in (y0..=y1).flat_map(|y| (x0..=x1).map(move |x| (x, y))).filter_map(|k| self.edges.get_key_value(&k)) {
-            for &(c, r, k, a, b) in v {
+        let shown: Vec<&Vec<Edge>> = (y0..=y1).flat_map(|y| (x0..=x1).map(move |x| (x, y))).filter_map(|k| self.edges.get(&k)).collect();
+        // 缩得很小时一条边不到一个像素，隔几条画一条；一次最多画十五万条，再多显卡装不下
+        let skip = ((0.8 / self.zoom) as usize).max(shown.iter().map(|v| v.len()).sum::<usize>() / 150_000).max(1);
+        for v in shown {
+            for &(c, r, k, a, b) in v.iter().step_by(skip) {
                 let (Some(a), Some(b)) = (lord(a), lord(b)) else { continue };
                 let n = if a.0 != b.0 { 2 } else if a.1 != b.1 { 1 } else { 0 };
                 let (p, m, w) = (self.center(rect, c as i32, r as i32), &mut mesh[n], kinds[n].0 / 2.0);
                 let corner = |k: f32| p + Vec2::angled((k * 60.0 + 30.0).to_radians()) * 0.5774 * self.zoom;
                 let (u, v) = (corner(k as f32 - 1.0), corner(k as f32));
-                let along = (v - u).normalized() * w * 0.6;
+                let along = (v - u).normalized() * w * if skip > 1 { 1.0 } else { 0.6 };
                 let side = along.rot90().normalized() * w;
                 let i = m.vertices.len() as u32;
                 for q in [u - along - side, u - along + side, v + along + side, v + along - side] {
@@ -400,13 +412,13 @@ impl App {
 
     /// 势力色、深浅、归谁，交给着色器。
     fn dye_up(&mut self, s: &Shot) {
-        let mut v = vec![[0u8; 4]; 512];
-        for (i, t) in s.towns.iter().enumerate().take(255) {
+        let mut v = vec![[0u8; 4]; 2 * relief::DYES];
+        for (i, t) in s.towns.iter().enumerate().take(relief::DYES - 1) {
             let c = if self.dye { school_color(self.school_no(s, t.owner)) } else { power_color(t.owner) };
             let deep = if !t.taxed { 0.30 } else if t.lord == t.owner || t.rate == FULL { 0.66 } else { 0.36 + 0.24 * t.rate as f32 / 100.0 };
             v[i + 1] = [c.r(), c.g(), c.b(), (deep * 255.0) as u8];
             let ([a, b], [c, d]) = (t.owner.to_le_bytes(), if t.taxed { t.lord } else { u16::MAX }.to_le_bytes());
-            v[257 + i] = [a, b, c, d];
+            v[relief::DYES + 1 + i] = [a, b, c, d];
         }
         if *self.dyes != v {
             self.dyes = Arc::new(v);
@@ -592,12 +604,22 @@ impl App {
         let mut order: Vec<usize> = (0..towns.len()).filter(|&i| rect.expand(40.0).contains(self.center(rect, towns[i].1, towns[i].2))).collect();
         order.sort_by(|&a, &b| towns[b].3.total_cmp(&towns[a].3));
         let mut used: Vec<Rect> = Vec::new();
+        // 全国图上县城挤成一团：大的先画，挤不下的只点个小点
+        let (crowd, mut taken) = (self.zoom < 0.5, HashSet::new());
         let grow = (self.zoom * 1.5).clamp(0.7, 1.6);
         for i in order {
             let (t, c) = (&s.towns[i], &towns[i]);
             let at = self.center(rect, c.1, c.2);
             let size = ((c.3 as f32).sqrt() * 0.42 * grow).clamp(3.0, 10.0);
             let edge = if self.site == Some(i) { Stroke::new(3.0, GOLD) } else { Stroke::new(1.2, Color32::WHITE) };
+            if crowd && self.site != Some(i) && self.side() != Some(t.owner) {
+                let cell = ((at.x / 15.0) as i32, (at.y / 15.0) as i32);
+                if (-1..=1).any(|x| (-1..=1).any(|y| taken.contains(&(cell.0 + x, cell.1 + y)))) {
+                    p.circle_filled(at, 1.6, power_color(t.owner));
+                    continue;
+                }
+                taken.insert(cell);
+            }
             p.circle(at, size, power_color(t.owner), edge);
             let bar = |y: f32, full: f32, color: Color32| {
                 let b = Rect::from_min_size(at + Vec2::new(-11.0, size + y), Vec2::new(22.0, 4.0));
@@ -749,8 +771,8 @@ impl App {
                     if ui.button(if on { "暂停" } else { "播放" }).clicked() {
                         self.send(Cmd::Play(!on));
                     }
-                    for v in if self.film { [100, 200, 800, 3200] } else { [2, 5, 10, 60] } {
-                        if ui.selectable_label(s.speed == v, if v == 60 { "最快".into() } else if self.film { format!("{:.1} 天/秒", v as f64 / DAY) } else { format!("{v} 回合/秒") }).clicked() {
+                    for v in if self.film { vec![5, 30, 100, 200, 800, 3200] } else { vec![2, 5, 10, 60] } {
+                        if ui.selectable_label(s.speed == v, if v == 60 { "最快".into() } else if self.film && v >= 100 { format!("{:.1} 天/秒", v as f64 / DAY) } else { format!("{v} 回合/秒") }).clicked() {
                             self.send(Cmd::Speed(v));
                         }
                     }
@@ -1529,21 +1551,69 @@ impl App {
         e.works.iter().find(|w| w.0 == c.4).map_or(0.0, |w| w.3) * INDUSTRY * c.3 / all
     }
 
+    /// 换图要重新读地形，另开一个窗口最省事。
+    fn reopen(&mut self, ctx: &egui::Context, map: &str) {
+        match std::env::current_exe().and_then(|p| std::process::Command::new(p).args(["--map", map]).spawn()) {
+            Ok(_) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Err(e) => self.error = Some(format!("打不开另一张图：{e}")),
+        }
+    }
+
+    /// 勾几个地区，拼成一张图。
+    fn pick_regions(&mut self, ui: &mut egui::Ui) {
+        if self.regions.is_empty() {
+            return;
+        }
+        let mut open = false;
+        egui::CollapsingHeader::new("自己勾选地区拼一张图").default_open(!self.map.spec.ends_with(".map")).show(ui, |ui| {
+            let mut groups: Vec<String> = Vec::new();
+            for (r, _) in &self.regions {
+                if !groups.contains(&r.group) {
+                    groups.push(r.group.clone());
+                }
+            }
+            for g in groups {
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak(&g);
+                    for (r, on) in self.regions.iter_mut().filter(|(r, _)| r.group == g) {
+                        ui.checkbox(on, format!("{} {}", r.name, r.counties));
+                    }
+                });
+            }
+            let n: usize = self.regions.iter().filter(|x| x.1).map(|x| x.0.counties).sum();
+            let most = project571_rs::engine::Faction::MOST;
+            ui.horizontal(|ui| {
+                ui.label(format!("共 {n} 个县，最多 {most} 个"));
+                open = ui.add_enabled((1..=most).contains(&n), egui::Button::new("打开这张图")).clicked();
+                if ui.button("全国").on_hover_text("大陆和港澳，不含可选的几块").clicked() {
+                    self.regions.iter_mut().for_each(|x| x.1 = x.0.group != "可选");
+                }
+                if ui.button("全不选").clicked() {
+                    self.regions.iter_mut().for_each(|x| x.1 = false);
+                }
+            });
+        });
+        if open {
+            let v: Vec<Region> = self.regions.iter().filter(|x| x.1).map(|x| x.0.clone()).collect();
+            self.reopen(ui.ctx(), &region::spec(&v));
+        }
+    }
+
     /// 开局挑县。
     fn choose(&mut self, ui: &mut egui::Ui, s: &Shot) {
         ui.strong(format!("挑一个县开局。全图 {} 个县，每个都有一个独立军阀，其余的由 AI 指挥。", s.towns.len()));
         ui.horizontal(|ui| {
             ui.label("地图");
-            for (name, n, file) in WAR_MAPS {
-                // 换图要重新读地形，另开一个窗口最省事
-                if ui.selectable_label(n == s.towns.len(), format!("{name}（{n} 个县）")).clicked() && n != s.towns.len() {
-                    match std::env::current_exe().and_then(|p| std::process::Command::new(p).args(["--map", file]).spawn()) {
-                        Ok(_) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
-                        Err(e) => self.error = Some(format!("打不开另一张图：{e}")),
-                    }
+            // 全国图要有地区文件才能拼
+            let whole = !self.regions.is_empty();
+            for (name, n, file) in WAR_MAPS.into_iter().filter(|m| whole || m.2.ends_with(".map")) {
+                let here = self.map.spec == file || !file.ends_with(".map") && s.towns.len() == n;
+                if ui.selectable_label(here, format!("{name}（{n} 个县）")).clicked() && !here {
+                    self.reopen(ui.ctx(), file);
                 }
             }
         });
+        self.pick_regions(ui);
         ui.horizontal(|ui| {
             ui.label("联机（不填就是单机）：服务器");
             ui.add(egui::TextEdit::singleline(&mut self.server).desired_width(150.0).hint_text("地址"));
@@ -1581,6 +1651,10 @@ impl eframe::App for App {
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         if self.home.take() == Some((self.at, self.zoom)) {
             (self.at, self.zoom) = fit(&self.map.terrain, rect.size());
+            if self.deep {
+                // 斜着看，近处的南边更占地方，留点余量
+                self.zoom *= 0.88;
+            }
             self.home = Some((self.at, self.zoom));
         }
         // 等着截图的时候不听鼠标

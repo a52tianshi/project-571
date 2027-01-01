@@ -23,7 +23,7 @@ pub(super) fn gift_worth(gift: f64) -> f64 {
 
 impl View<'_> {
     fn of(&self, head: u16) -> impl Iterator<Item = &Town> {
-        self.towns.iter().filter(move |t| t.owner == head)
+        self.seats.get(head as usize).into_iter().flatten().map(|&i| &self.towns[i])
     }
 
     /// 两家的地盘最近隔多少格。
@@ -70,7 +70,7 @@ impl View<'_> {
         let spare = ((self.industry - COST_IND - LARDER * self.bats.len() as f64) / COST_IND).floor().clamp(0.0, 2.0);
         let share = |k: u16| self.lords[k as usize].share;
         // 他的县有人插旗，或者我的兵正开过去
-        let hurt = |k: u16| (0..self.towns.len()).any(|i| self.towns[i].owner == k && (self.towns[i].flag.is_some() || !self.going(i).is_empty()));
+        let hurt = |k: u16| self.seats[k as usize].iter().any(|&i| (self.towns[i].flag.is_some() || !self.going(i).is_empty()));
         let best = (0..self.lords.len() as u16)
             .filter(|&k| {
                 let l = &self.lords[k as usize];
@@ -78,9 +78,12 @@ impl View<'_> {
             })
             .filter_map(|k| {
                 let gap = self.gap(self.me, k);
+                if gap > REACH {
+                    return None;
+                }
                 // 送得越少越好，猜他手里有一个营
                 let gift = (0..=spare as i32).map(|n| n as f64 * COST_IND).find(|&g| self.terms(self.me, k, g) - 4.0 + if hurt(k) { PRESSED } else { 0.0 } >= AGREE)?;
-                (gap <= REACH).then(|| (share(k) / (gap as f64 + 40.0), k, gift))
+                Some((share(k) / (gap as f64 + 40.0), k, gift))
             })
             .max_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
         // 顺便看看别家有没有税重的下属可以挖

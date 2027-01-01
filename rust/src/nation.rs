@@ -38,22 +38,34 @@ pub struct Nation {
     pub extra: Extra,
     /// 大地图战争：每个县城占哪些格，第一格是中心。只有 `load_war` 读的图才有。
     pub towns: Vec<Vec<Axial>>,
+    /// 怎么读到这张图：文件名，或者拼起来的地区 `33+36`（见 `region`）。存进复盘，下次照着读。
+    pub spec: String,
+    /// 拼出来的图，左上角在全局格网的哪里。
+    pub corner: (i32, i32),
+}
+
+/// 数据文件在哪：先在当前目录找，再到程序旁边找（target/release 往上两层就是 rust 目录）。
+pub fn find(path: &str) -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let near = exe.ancestors().skip(1).take(3).map(|d| d.join(path));
+    std::iter::once(std::path::PathBuf::from(path)).chain(near).find(|p| p.exists())
 }
 
 pub const MAP_FILE: &str = "data/china.map";
 
 /// 能打大地图战争的图：叫什么、几个县、文件。第一张是默认的。浙江那张原样嵌在三省图里。
-pub const WAR_MAPS: [(&str, usize, &str); 2] = [("浙赣闽战争", 244, "data/three.map"), ("浙江战争", 80, "data/zhejiang.map")];
+pub const WAR_MAPS: [(&str, usize, &str); 3] = [("浙赣闽战争", 244, "data/three.map"), ("浙江战争", 80, "data/zhejiang.map"), ("全国战争", 2518, "全国")];
 
-/// `n` 个县的图叫什么。
+/// `n` 个县的图叫什么；勾选拼出来的都叫大地图战争。
 pub fn war_name(n: usize) -> &'static str {
     WAR_MAPS.iter().find(|m| m.1 == n).map_or("大地图战争", |m| m.0)
 }
 
 impl Nation {
     /// 大地图战争用的地图：县城铺成城区（真实建成区），水面可以坐船。
+    /// `path` 是地图文件，或者用 + 连起来的地区，例如 `浙江+江西`。
     pub fn load_war(path: &str) -> std::io::Result<Nation> {
-        let mut n = Self::load(path)?;
+        let mut n = if path.ends_with(".map") { Self::load(path)? } else { crate::region::compose(&crate::region::choose(path)?)? };
         if n.extra.counties.is_empty() || n.extra.counties.len() > Faction::MOST {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("这张图有 {} 个县，大地图战争只支持 1～{} 个", n.extra.counties.len(), Faction::MOST)));
         }
@@ -104,11 +116,10 @@ impl Nation {
         t.ground_map().iter().enumerate().map(|(i, g)| if matches!(*g, WATER | OUTSIDE) { u16::MAX } else { near(i) }).collect()
     }
 
-    /// 读地图。相对路径先在当前目录找，再到程序旁边找（target/release 往上两层就是 rust 目录）。
+    /// 读地图文件，找法见 `find`。
     pub fn load(path: &str) -> std::io::Result<Nation> {
-        let exe = std::env::current_exe().unwrap_or_default();
-        let near = exe.ancestors().skip(1).take(3).map(|d| d.join(path));
-        let path = std::iter::once(std::path::PathBuf::from(path)).chain(near).find(|p| p.exists()).unwrap_or_else(|| path.into());
+        let spec = path.to_string();
+        let path = find(path).unwrap_or_else(|| path.into());
         let bad = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, m.to_string());
         let mut z = flate2::read::GzDecoder::new(std::io::BufReader::new(std::fs::File::open(path)?));
         let mut head = [0u8; 8];
@@ -133,7 +144,7 @@ impl Nation {
         }
         let at = |name: &str| extra.cities.iter().find(|c| c.0 == name).map(|c| offset_to_axial(c.1, c.2)).ok_or_else(|| bad("缺少城市"));
         let hq = [at(&extra.hq[0])?, at(&extra.hq[1])?];
-        Ok(Nation { terrain: Terrain::wide(cols, rows, h, ground, hq), extra, towns: Vec::new() })
+        Ok(Nation { terrain: Terrain::wide(cols, rows, h, ground, hq), extra, towns: Vec::new(), spec, corner: (0, 0) })
     }
 
     fn city(&self, name: &str) -> (f64, f64) {

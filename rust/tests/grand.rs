@@ -672,13 +672,13 @@ fn zhejiang_sits_unchanged_in_three_provinces() {
     assert!(same > 600_000, "{same}");
 }
 
-/// 势力编号超过 255 也分得清敌我
+/// 势力和部队的编号都能过千（全国两千多个县）
 #[test]
-fn faction_numbers_go_past_one_byte() {
-    let (a, b) = (Faction(3), Faction(3 + 256));
-    let mut s = Sides::default();
-    s.add(b);
-    assert!(s.has(b) && !s.has(a) && s.beyond(a) && !s.beyond(b));
-    s.add(a);
-    assert_eq!(s.len(), 2);
+fn ids_go_past_three_digits() {
+    for k in [7, 300, 2519] {
+        let id = format!("f{k:03}-{}-04", MILITIA + k);
+        assert_eq!((unit_battalion(&id), unit_company(&id)), (MILITIA + k, 4));
+        let f: Faction = serde_json::from_str(&serde_json::to_string(&Faction(k)).unwrap()).unwrap();
+        assert_eq!(f, Faction(k));
+    }
 }

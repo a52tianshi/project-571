@@ -2,6 +2,7 @@
 //! 两种情况窗口拿到的都是一个 [`Mail`]：往里放 [`Cmd`]，从里取 [`Shot`]。看不见的敌军不会放进画面，联机时也就不会发出去。
 use crate::court::{Job, Offer, Task};
 use crate::engine::*;
+use crate::tape::Tape;
 use crate::grand::{enlist, unit_battalion, unit_company, Grand, Staff, FLAG_TICKS, MILITIA};
 use crate::chronicle::Chronicle;
 use crate::nation::Nation;
@@ -17,7 +18,7 @@ use std::time::{Duration, Instant};
 
 pub const PORT: u16 = 5712;
 /// 对不上就不让进：两边程序版本不同，画面会解不开。
-pub const VERSION: u32 = 13;
+pub const VERSION: u32 = 14;
 /// 每张照片带最近多少条战报；窗口自己把它们攒成全程记录。
 const NEWS: usize = 60;
 const MAX_ROOMS: usize = 8;
@@ -187,6 +188,9 @@ pub struct Shot {
     /// 放复盘时：从第几回合到第几回合。
     #[serde(default)]
     pub span: Option<(i32, i32)>,
+    /// 在哪张图上打的（`Nation::spec`）；老复盘没有。
+    #[serde(default)]
+    pub map: String,
 }
 
 /// 玩家在窗口里下的命令，交给房间执行。
@@ -248,17 +252,13 @@ impl Mail {
     }
 }
 
-pub(crate) fn photograph(g: &mut Grand, lord: Option<u16>, staff: Option<&Staff>, note: &str, engine_ms: f32) -> Shot {
-    let me = lord.map(|k| g.head(k));
-    // 亲手指挥时只画看得见的敌军
-    let seen: Option<HashSet<usize>> = me.map(|f| g.world.visible_foes(f).into_iter().chain(g.revealed.iter().filter(|x| x.0 == f).map(|x| x.1)).collect());
-    let w = &g.world;
-    let mut s = Shot { tick: w.tick, engine_ms, over: w.win_reason.clone(), note: note.into(), ..Default::default() };
-    let show = |i: usize, u: &Unit| me.is_none_or(|f| f == u.faction) || seen.as_ref().is_some_and(|v| v.contains(&i));
+/// 看得见的兵牌。`show(第几个, 部队)` 决定画不画；`me` = 从哪一方看，别家的补给看不见。
+pub(crate) fn dots(g: &Grand, show: impl Fn(usize, &Unit) -> bool, me: Option<Faction>) -> Vec<Dot> {
+    let (w, mut out) = (&g.world, Vec::with_capacity(g.world.units.len()));
     for (_, u) in w.units.iter().enumerate().filter(|(i, u)| show(*i, u)) {
         let ((c, r), t) = (axial_to_offset(u.pos), tpl(u.kind));
         let bat = g.bats.get(&unit_battalion(&u.id)).filter(|_| unit_battalion(&u.id) < MILITIA);
-        s.dots.push(Dot {
+        out.push(Dot {
             col: c as u16,
             row: r as u16,
             who: u.faction.0,
@@ -275,28 +275,52 @@ pub(crate) fn photograph(g: &mut Grand, lord: Option<u16>, staff: Option<&Staff>
             no: unit_company(&u.id),
         });
     }
+    out
+}
+
+/// 第 `i` 个县现在的样子。
+pub(crate) fn town(g: &Grand, i: usize, me: Option<Faction>) -> Town {
+    let (x, mine) = (&g.sites[i], |f: Faction| me.is_none_or(|m| m == f));
+    let taxed = g.taxed(i).is_some();
+    let known = !taxed && (mine(x.owner) || mine(g.head(x.lord)));
+    Town {
+        owner: x.owner.0,
+        lord: x.lord,
+        taxed,
+        prize: g.prize(i).filter(|_| mine(x.owner)),
+        recruiter: g.recruiter(i),
+        rate: x.law,
+        law: 0,
+        law_wait: g.law_wait(i) as u8,
+        held: if known { x.tax as f32 } else { -1.0 },
+        pool: if mine(x.owner) { x.pool as f32 } else { -1.0 },
+        flag: x.flag.map(|(f, n)| (f.0, n as f32 / FLAG_TICKS as f32)),
+        contested: x.contested,
+    }
+}
+
+pub(crate) fn photograph(g: &mut Grand, lord: Option<u16>, staff: Option<&Staff>, note: &str, engine_ms: f32) -> Shot {
+    let me = lord.map(|k| g.head(k));
+    // 亲手指挥时只画看得见的敌军
+    let seen: Option<HashSet<usize>> = me.map(|f| g.world.visible_foes(f).into_iter().chain(g.revealed.iter().filter(|x| x.0 == f).map(|x| x.1)).collect());
+    let w = &g.world;
+    let mut s = Shot { tick: w.tick, engine_ms, over: w.win_reason.clone(), note: note.into(), map: g.map.clone(), ..Default::default() };
+    let show = |i: usize, u: &Unit| me.is_none_or(|f| f == u.faction) || seen.as_ref().is_some_and(|v| v.contains(&i));
+    s.dots = dots(g, show, me);
     let known: Option<HashSet<(u16, u16)>> = me.map(|_| s.dots.iter().map(|d| (d.col, d.row)).collect());
     s.fights = w.events.iter().map(|e| axial_to_offset(e.at)).map(|(c, r)| (c as u16, r as u16)).filter(|k| known.as_ref().is_none_or(|v| v.contains(k))).collect();
     let mine = |f: Faction| me.is_none_or(|m| m == f);
-    s.towns = g.sites.iter().enumerate().map(|(i, x)| {
-        let taxed = g.taxed(i).is_some();
-        let known = !taxed && (mine(x.owner) || mine(g.head(x.lord)));
-        Town {
-            owner: x.owner.0,
-            lord: x.lord,
-            taxed,
-            prize: g.prize(i).filter(|_| mine(x.owner)),
-            recruiter: g.recruiter(i),
-            rate: x.law,
-            law: 0,
-            law_wait: g.law_wait(i) as u8,
-            held: if known { x.tax as f32 } else { -1.0 },
-            pool: if mine(x.owner) { x.pool as f32 } else { -1.0 },
-            flag: x.flag.map(|(f, n)| (f.0, n as f32 / FLAG_TICKS as f32)),
-            contested: x.contested,
-        }
-    }).collect();
+    s.towns = (0..g.sites.len()).map(|i| town(g, i, me)).collect();
     let (share, direct, force, income) = (g.shares(), g.direct(), g.forces(), g.daily());
+    // 每家几个县、收几个县的税、几个营，一次数完
+    let mut n = vec![[0u16; 3]; g.lords.len()];
+    for (i, x) in g.sites.iter().enumerate() {
+        n[x.owner.0 as usize][0] += 1;
+        if let Some(k) = g.taxed(i) {
+            n[k as usize][1] += 1;
+        }
+    }
+    g.bats.values().for_each(|b| n[b.lord as usize][2] += 1);
     // 怨气只有本人和直属上级知道；观战都看得见
     let close = |k: usize| lord.is_none_or(|m| m as usize == k || g.lords[k].up == Some(m));
     s.lords = g.lords.iter().enumerate().map(|(k, l)| {
@@ -306,11 +330,11 @@ pub(crate) fn photograph(g: &mut Grand, lord: Option<u16>, staff: Option<&Staff>
             up: l.up,
             head: head.0,
             out: l.out,
-            towns: g.sites.iter().filter(|x| x.owner.0 == id).count() as u16,
+            towns: n[k][0],
             share: share[k] as f32,
             direct: direct[k] as f32,
-            holds: g.holds(id) as u8,
-            tally: mine(head).then(|| Tally { bats: g.battalions(id) as u16, raised: l.raised, lost: l.lost, spent: l.spent.map(|v| v as f32), refilled: l.refilled.map(|v| v as f32), fed: l.fed as f32, chest: l.industry as f32, income: income[k][0] as f32, force: force[k].map(|x| (x.0, x.1 as f32)) }),
+            holds: n[k][1] as u8,
+            tally: mine(head).then(|| Tally { bats: n[k][2], raised: l.raised, lost: l.lost, spent: l.spent.map(|v| v as f32), refilled: l.refilled.map(|v| v as f32), fed: l.fed as f32, chest: l.industry as f32, income: income[k][0] as f32, force: force[k].map(|x| (x.0, x.1 as f32)) }),
             beaten: l.beaten,
             ai: g.ai.get(k).map_or(String::new(), |a| crate::brains::title(a).into()),
             player: None,
@@ -468,6 +492,7 @@ impl Room {
         let run = self.playing && self.g.world.winner.is_none();
         if run {
             enlist(&mut self.staff, &mut self.g);
+            self.g.settle_down();
             for s in &mut self.staff {
                 s.command(&mut self.g);
             }
@@ -543,29 +568,22 @@ pub fn solo(map: &Nation, me: Option<u16>, seed: u64, speed: u32, playing: bool,
     mail
 }
 
-/// 放复盘：只认播放、暂停、调速、跳转。`shots` 按回合排好，至少一张。
-pub fn replay(mut shots: Vec<Shot>, speed: u32, playing: bool) -> Arc<Mail> {
+/// 放复盘：只认播放、暂停、调速、跳转。
+pub fn replay(mut tape: Tape, speed: u32, playing: bool) -> Arc<Mail> {
     let mail = Arc::new(Mail { online: AtomicBool::new(true), ..Default::default() });
-    let span = (shots[0].tick, shots[shots.len() - 1].tick);
-    shots.iter_mut().for_each(|s| s.span = Some(span));
+    let span = tape.span();
     let m = mail.clone();
-    let show = move |shots: &[Shot], from: usize, i: usize, playing: bool, speed: u32| {
-        let mut s = shots[i].clone();
-        (s.playing, s.speed) = (playing, speed);
-        // 跳过去的几张里的消息也补上
-        for x in shots[from.min(i)..i].iter().rev().take(200) {
-            for n in &x.news {
-                if !s.news.contains(n) {
-                    s.news.push(n.clone());
-                }
-            }
+    let mut show = move |tick: i32, playing: bool, speed: u32| match tape.at(tick) {
+        Ok(mut s) => {
+            (s.span, s.playing, s.speed) = (Some(span), playing, speed);
+            m.put(s);
         }
-        m.put(s);
+        Err(e) => eprintln!("第 {tick} 回合放不出来：{e}"),
     };
-    show(&shots, 0, 0, playing, speed);
+    show(span.0, playing, speed);
     let m = mail.clone();
     std::thread::spawn(move || {
-        let (mut at, mut now, mut playing, mut speed, mut last) = (span.0 as f64, 0, playing, speed, Instant::now());
+        let (mut at, mut now, mut playing, mut speed, mut last) = (span.0 as f64, span.0, playing, speed, Instant::now());
         while Arc::strong_count(&m) > 2 {
             let cmds = std::mem::take(&mut *m.cmds.lock().unwrap());
             let changed = !cmds.is_empty();
@@ -587,9 +605,9 @@ pub fn replay(mut shots: Vec<Shot>, speed: u32, playing: bool) -> Arc<Mail> {
                 playing = at < span.1 as f64;
             }
             last = Instant::now();
-            let i = shots.partition_point(|s| s.tick as f64 <= at).saturating_sub(1);
+            let i = at as i32;
             if changed || i != now || !playing && m.shot.lock().unwrap().playing {
-                show(&shots, now, i, playing, speed);
+                show(i, playing, speed);
                 now = i;
             }
             std::thread::sleep(Duration::from_millis(25));

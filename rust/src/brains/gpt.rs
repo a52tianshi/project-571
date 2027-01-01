@@ -46,7 +46,8 @@ impl Steward {
     fn survey(v: &View) -> Vec<Local> {
         v.towns
             .iter()
-            .map(|t| {
+            .enumerate()
+            .map(|(i, t)| {
                 let mut local = Local {
                     supply: 999,
                     ..Local::default()
@@ -69,14 +70,11 @@ impl Steward {
                         local.ally += a.men;
                     }
                 }
-                for other in &v.towns {
-                    let d = hex_distance(t.at, other.at);
-                    if other.owner == v.head {
-                        local.supply = local.supply.min(d);
-                    } else if (1..=65).contains(&d) {
-                        local.border += 1.0;
-                    }
+                for &j in &v.seats[v.head as usize] {
+                    local.supply = local.supply.min(hex_distance(t.at, v.towns[j].at));
                 }
+                // 65 格以内别家的县
+                local.border += v.nigh[i].iter().filter(|&&j| v.towns[j as usize].owner != v.head).count() as f64;
                 local
             })
             .collect()

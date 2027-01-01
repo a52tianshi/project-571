@@ -1,5 +1,5 @@
 //! 大地图战争的复盘档案。一局一个文件夹：
-//! - `回放.p571w`：每 [`FRAME`] 回合一张全图快照，窗口用 `--replay` 放；
+//! - `回放.p571w`：每一回合都有的录像（格式见 `tape`），窗口用 `--replay` 放；
 //! - `每日.csv`：每天每个势力的县、资源、兵力、钱；
 //! - `攻城.csv`：每一次攻城，谁打谁、各有多少连、打了多久、成没成；
 //! - `决策.jsonl`：AI 下过的每条命令、没办成的原因；
@@ -8,16 +8,20 @@ use crate::brains;
 use crate::engine::*;
 use crate::revolt::How;
 use crate::grand::*;
-use crate::room::{photograph, Cmd, Dot, Shot};
+use crate::room::{Cmd, Shot};
+use crate::tape;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
-/// 隔多少回合存一张快照（32 回合 = 2 小时）。
+/// 隔多少回合存一张完整的照片（32 回合 = 2 小时）；中间每回合只记变化。
 pub const FRAME: i32 = 32;
-const MAGIC: &[u8; 8] = b"p571war2";
+/// 两个老格式。
+const MAGIC_3: &[u8; 8] = b"p571war3";
+/// 保安团编号从 9000 起的格式。
+const MAGIC_2: &[u8; 8] = b"p571war2";
 /// 势力不超过 256 家时的老格式，编号只有一个字节。
 const MAGIC_1: &[u8; 8] = b"p571war1";
 
@@ -39,8 +43,7 @@ pub struct Chronicle {
     dir: PathBuf,
     seed: u64,
     frames: BufWriter<File>,
-    /// 还没写进文件的快照（攒够一天一起压）。
-    held: Vec<Shot>,
+    tape: tape::Recorder,
     decisions: BufWriter<File>,
     days: String,
     sieges: Vec<Siege>,
@@ -64,7 +67,9 @@ impl Chronicle {
     pub fn new(dir: &Path, g: &mut Grand, seed: u64) -> io::Result<Chronicle> {
         std::fs::create_dir_all(dir)?;
         let mut frames = BufWriter::new(File::create(dir.join("回放.p571w"))?);
-        frames.write_all(MAGIC)?;
+        frames.write_all(tape::MAGIC)?;
+        let mut tape = tape::Recorder::default();
+        tape.step(g, true)?;
         let mut began = BTreeMap::new();
         for &a in &g.ai {
             *began.entry(a).or_default() += 1;
@@ -73,7 +78,7 @@ impl Chronicle {
             dir: dir.into(),
             seed,
             frames,
-            held: vec![photograph(g, None, None, "", 0.0)],
+            tape,
             decisions: BufWriter::new(File::create(dir.join("决策.jsonl"))?),
             days: "天,编号,势力,AI,县,资源占比,直辖占比,军阀数,嫡系营,嫡系人数,保安团人数,首领金库,首领日收入,累计征兵营,累计损失连\n".into(),
             sieges: Vec::new(),
@@ -123,8 +128,8 @@ impl Chronicle {
             self.watch(g);
         }
         let over = g.world.winner.is_some();
-        if t % FRAME == 0 || over {
-            self.held.push(photograph(g, None, None, "", 0.0));
+        if let Some(b) = self.tape.step(g, over)? {
+            self.frames.write_all(&b)?;
         }
         if t % DAY as i32 == 0 || over {
             self.daily(g);
@@ -171,13 +176,8 @@ impl Chronicle {
         }
     }
 
-    /// 把攒着的快照压成一块写出去，文本也重写一遍：中途关掉最多丢一天。
+    /// 写到一半的都落盘，文本也重写一遍：中途关掉最多丢一天。
     fn flush(&mut self) -> io::Result<()> {
-        if !self.held.is_empty() {
-            let b = pack(&std::mem::take(&mut self.held))?;
-            self.frames.write_all(&(b.len() as u32).to_le_bytes())?;
-            self.frames.write_all(&b)?;
-        }
         self.frames.flush()?;
         self.decisions.flush()?;
         std::fs::write(self.dir.join("每日.csv"), &self.days)
@@ -196,6 +196,9 @@ impl Chronicle {
 
     /// 写攻城表和总结；打到一半也能写。
     pub fn report(&mut self, g: &Grand) -> io::Result<()> {
+        if let Some(b) = self.tape.finish()? {
+            self.frames.write_all(&b)?;
+        }
         self.flush()?;
         let (who, ai) = (|k: u16| g.lords[k as usize].name.as_str(), |k: u16| g.ai[k as usize]);
         let mut t = String::from("开始天,历时小时,县,守方,守方AI,守方最多连,攻方,攻方AI,攻方最多连,结果,得手的,得手的AI\n");
@@ -311,78 +314,65 @@ fn told(g: &Grand, c: &Cmd) -> String {
     }
 }
 
-/// 一个兵牌几个字节；老格式没有最后两个（势力、军阀编号的高位）。
-const DOT: usize = 20;
-
-fn pack(shots: &[Shot]) -> io::Result<Vec<u8>> {
-    let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    z.write_all(&(shots.len() as u32).to_le_bytes())?;
-    for s in shots {
-        let dots = &s.dots;
-        // 兵牌单独存成定长的，一列一列放，压得更小
-        let bare = Shot { dots: Vec::new(), ..s.clone() };
-        let j = serde_json::to_vec(&bare)?;
-        z.write_all(&(j.len() as u32).to_le_bytes())?;
-        z.write_all(&j)?;
-        z.write_all(&(dots.len() as u32).to_le_bytes())?;
-        let rows: Vec<[u8; DOT]> = dots.iter().map(|d| {
-            let (c, r, n, g) = (d.col.to_le_bytes(), d.row.to_le_bytes(), d.nth.to_le_bytes(), d.group.to_le_bytes());
-            [c[0], c[1], r[0], r[1], d.who as u8, d.lord as u8, n[0], n[1], d.gun as u8, d.routing as u8, d.marching as u8, d.dug, d.strength, d.org, d.supply, g[0], g[1], d.no, (d.who >> 8) as u8, (d.lord >> 8) as u8]
-        }).collect();
-        for k in 0..DOT {
-            z.write_all(&rows.iter().map(|r| r[k]).collect::<Vec<u8>>())?;
-        }
-    }
-    z.finish()
+/// 写一张完整的照片。兵牌单独存成定长的。
+pub(crate) fn write_shot(z: &mut impl Write, s: &Shot) -> io::Result<()> {
+    let j = serde_json::to_vec(&Shot { dots: Vec::new(), ..s.clone() })?;
+    z.write_all(&(j.len() as u32).to_le_bytes())?;
+    z.write_all(&j)?;
+    tape::write_rows(z, &s.dots.iter().map(tape::row).collect::<Vec<_>>())
 }
 
-fn unpack(b: &[u8], dot: usize) -> io::Result<Vec<Shot>> {
-    let mut z = BufReader::new(flate2::read::GzDecoder::new(b).take(1 << 30));
+/// 读一张照片。`dot` = 一个兵牌几个字节：最老的格式少最后两个（势力、军阀编号的高位）。
+pub(crate) fn read_shot(z: &mut impl Read, dot: usize) -> io::Result<Shot> {
     let mut word = [0; 4];
-    let bad = |e: &str| io::Error::new(io::ErrorKind::InvalidData, e.to_string());
     z.read_exact(&mut word)?;
-    let n = u32::from_le_bytes(word);
-    let mut out = Vec::new();
-    for _ in 0..n {
-        z.read_exact(&mut word)?;
-        let mut j = Vec::new();
-        (&mut z).take(u32::from_le_bytes(word) as u64).read_to_end(&mut j)?;
-        let mut s: Shot = serde_json::from_slice(&j).map_err(|e| bad(&e.to_string()))?;
-        for t in s.towns.iter_mut().filter(|t| t.rate == 0) {
-            t.rate = [10, 30, 50, 1][t.law.min(3) as usize];
-        }
-        z.read_exact(&mut word)?;
-        let m = u32::from_le_bytes(word) as usize;
-        let mut v = Vec::new();
-        (&mut z).take((m * dot) as u64).read_to_end(&mut v)?;
-        if v.len() != m * dot {
-            return Err(bad("快照不完整"));
-        }
-        let at = |k: usize, i: usize| v[k * m + i];
-        let wide = |k: usize, high: usize, i: usize| u16::from_le_bytes([at(k, i), if high < dot { at(high, i) } else { 0 }]);
-        let two = |k: usize, i: usize| u16::from_le_bytes([at(k, i), at(k + 1, i)]);
-        s.dots = (0..m).map(|i| Dot { col: two(0, i), row: two(2, i), who: wide(4, 18, i), lord: wide(5, 19, i), nth: two(6, i), gun: at(8, i) > 0, routing: at(9, i) > 0, marching: at(10, i) > 0, dug: at(11, i), strength: at(12, i), org: at(13, i), supply: at(14, i), group: two(15, i), no: at(17, i) }).collect();
-        out.push(s);
+    let mut j = Vec::new();
+    z.by_ref().take(u32::from_le_bytes(word) as u64).read_to_end(&mut j)?;
+    let mut s: Shot = serde_json::from_slice(&j).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    for t in s.towns.iter_mut().filter(|t| t.rate == 0) {
+        t.rate = [10, 30, 50, 1][t.law.min(3) as usize];
     }
-    Ok(out)
+    z.read_exact(&mut word)?;
+    let m = u32::from_le_bytes(word) as usize;
+    let mut v = Vec::new();
+    z.by_ref().take((m * dot) as u64).read_to_end(&mut v)?;
+    if v.len() != m * dot {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "快照不完整"));
+    }
+    s.dots = (0..m).map(|i| tape::dot(&std::array::from_fn(|k| if k < dot { v[k * m + i] } else { 0 }))).collect();
+    Ok(s)
 }
 
-/// 读回放：全部快照，按回合排好。文件尾巴不完整就读到最后一块完整的。
-pub fn load(path: &Path) -> io::Result<Vec<Shot>> {
-    let b = std::fs::read(path)?;
-    let old = b.starts_with(MAGIC_1);
-    let mut at = b.strip_prefix(if old { MAGIC_1 } else { MAGIC }).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "不是大地图战争的回放文件"))?;
+/// 每 [`FRAME`] 回合只有一张照片的老录像。文件尾巴不完整就读到最后一块完整的。
+pub(crate) fn load_old(b: &[u8]) -> io::Result<Vec<Shot>> {
+    let (old, low) = (b.starts_with(MAGIC_1), !b.starts_with(MAGIC_3));
+    let mut at = b.strip_prefix(if old { MAGIC_1 } else if low { MAGIC_2 } else { MAGIC_3 }).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "不是大地图战争的回放文件"))?;
     let mut out = Vec::new();
     while at.len() >= 4 {
         let n = u32::from_le_bytes(at[..4].try_into().unwrap()) as usize;
         let Some(x) = at.get(4..4 + n) else { break };
-        out.extend(unpack(x, if old { DOT - 2 } else { DOT })?);
+        let mut z = BufReader::new(flate2::read::GzDecoder::new(x).take(1 << 30));
+        let mut count = [0; 4];
+        z.read_exact(&mut count)?;
+        for _ in 0..u32::from_le_bytes(count) {
+            out.push(read_shot(&mut z, if old { tape::DOT - 2 } else { tape::DOT })?);
+        }
         at = &at[4 + n..];
+    }
+    if low {
+        for d in out.iter_mut().flat_map(|s: &mut Shot| &mut s.dots).filter(|d| d.group >= 9000) {
+            d.group += MILITIA - 9000;
+        }
     }
     if out.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "回放是空的"));
     }
     Ok(out)
+}
+
+/// 读录像里那些完整的照片，按回合排好。要看每一回合用 [`tape::Tape`]。
+pub fn load(path: &Path) -> io::Result<Vec<Shot>> {
+    tape::Tape::open(path)?.stills()
 }
 
 /// 跑一整局 AI 对打。`days` 到了还没分胜负就停。`dir` 给了就存复盘。
@@ -394,6 +384,7 @@ pub fn play(map: &crate::nation::Nation, seed: u64, days: f64, lineup: &[&'stati
     let mut c = dir.map(|d| Chronicle::new(d, &mut g, seed)).transpose()?;
     while g.world.winner.is_none() && (g.world.tick as f64) < days * DAY {
         enlist(&mut staff, &mut g);
+        g.settle_down();
         for s in &mut staff {
             s.command(&mut g);
         }
