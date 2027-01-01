@@ -895,39 +895,23 @@ impl PathScratch {
 // ---------------------------------------------------------------- 世界
 
 /// 把一批互不相干的计算分到几个线程上，结果按原来的次序排好（和一个个算完全一样）。活少就不开线程。
-fn spread<T: Sync, R: Send>(work: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    const ENOUGH: usize = 2000;
-    let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
-    if work.len() < ENOUGH || cores == 1 {
+fn spread<T: Sync, R: Send>(work: &[T], f: impl Fn(&T) -> R + Sync + Send) -> Vec<R> {
+    spread_if(2000, work, f)
+}
+
+/// 活够 `enough` 件才分给几个核；结果按原来的次序排好，和用几个核无关。
+pub(crate) fn spread_if<T: Sync, R: Send>(enough: usize, work: &[T], f: impl Fn(&T) -> R + Sync + Send) -> Vec<R> {
+    use rayon::prelude::*;
+    if work.len() < enough.max(2) {
         return work.iter().map(f).collect();
     }
-    // 每个线程多分几小块轮着拿，免得打得凶的地方全落在一个线程上
-    let size = work.len().div_ceil(cores * 8);
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let (f, next) = (&f, &next);
-    std::thread::scope(|sc| {
-        let hands: Vec<_> = (0..cores)
-            .map(|_| {
-                sc.spawn(move || {
-                    let mut out = Vec::new();
-                    loop {
-                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(part) = work.chunks(size).nth(k) else { return out };
-                        out.push((k, part.iter().map(f).collect::<Vec<R>>()));
-                    }
-                })
-            })
-            .collect();
-        let mut parts: Vec<(usize, Vec<R>)> = hands.into_iter().flat_map(|h| h.join().expect("计算线程")).collect();
-        parts.sort_by_key(|p| p.0);
-        parts.into_iter().flat_map(|p| p.1).collect()
-    })
+    work.par_iter().with_min_len((enough / 16).max(1)).map(f).collect()
 }
 
 /// 敌军战斗单位的位置快照。
 struct FoeDistance {
     f: Faction,
-    at: std::rc::Rc<Paged<Who>>,
+    at: std::sync::Arc<Paged<Who>>,
     cols: i32,
     rows: i32,
     rings: Vec<Vec<Axial>>,
@@ -2317,7 +2301,7 @@ impl World {
 
     /// 现在 `f` 的敌军战斗单位都站在哪些格，用来问「离最近的敌军几格」。用引擎全知信息，不看迷雾。
     fn enemy_distance_map(&self, f: Faction) -> FoeDistance {
-        self.distance_from(f, &std::rc::Rc::new(self.standing()))
+        self.distance_from(f, &std::sync::Arc::new(self.standing()))
     }
 
     /// 每格站着谁的战斗部队。几方都要问距离时只做一张，大家共用。
@@ -2333,7 +2317,7 @@ impl World {
         at
     }
 
-    fn distance_from(&self, f: Faction, at: &std::rc::Rc<Paged<Who>>) -> FoeDistance {
+    fn distance_from(&self, f: Faction, at: &std::sync::Arc<Paged<Who>>) -> FoeDistance {
         FoeDistance { f, at: at.clone(), cols: self.cols, rows: self.rows, rings: hex_rings(ROUT_SAFE.max(TRANSPORT_FLEE_RANGE)) }
     }
 
@@ -2394,8 +2378,9 @@ impl World {
     }
 
     /// 给溃退的连设撤退路线；被围就投降（返回投降的连）。要长途寻路回家的记进 `far`，攒一批一起算。
-    fn set_rout_path(&mut self, i: usize, dist: &FoeDistance, far: &mut Vec<(usize, Axial)>) -> Option<String> {
-        let Some(escape) = self.rout_path(i, dist) else { return Some(self.give_up(i)) };
+    /// `escape` 是 `rout_path` 找好的退路。
+    fn set_rout_path(&mut self, i: usize, escape: Option<Vec<Axial>>, far: &mut Vec<(usize, Axial)>) -> Option<String> {
+        let Some(escape) = escape else { return Some(self.give_up(i)) };
         self.units[i].bombard_target = None;
         // 有退路就一直往己方大本营跑（撤到安全处也不停）：先按退路脱离接触，脱离后直奔大本营
         if !escape.is_empty() {
@@ -2429,8 +2414,9 @@ impl World {
             self.routing.insert(u.id.clone());
             self.routs[side] += 1;
             self.rout_strength_sum[side] += u.strength;
-            let d = dists.remove(&f).unwrap_or_else(|| self.distance_from(f, at.get_or_insert_with(|| std::rc::Rc::new(self.standing()))));
-            out.extend(self.set_rout_path(i, &d, &mut far));
+            let d = dists.remove(&f).unwrap_or_else(|| self.distance_from(f, at.get_or_insert_with(|| std::sync::Arc::new(self.standing()))));
+            let escape = self.rout_path(i, &d);
+            out.extend(self.set_rout_path(i, escape, &mut far));
             dists.insert(f, d);
         }
         self.route_all(&far);
@@ -2443,16 +2429,16 @@ impl World {
             return Vec::new();
         }
         let mut dists: HashMap<Faction, FoeDistance> = HashMap::new();
-        let at = std::rc::Rc::new(self.standing());
+        let at = std::sync::Arc::new(self.standing());
         for u in self.units.iter().filter(|u| self.routing.contains(&u.id)) {
             dists.entry(u.faction).or_insert_with(|| self.distance_from(u.faction, &at));
         }
         let mut out = Vec::new();
         let mut far = Vec::new();
-        for i in 0..self.units.len() {
-            if self.units[i].strength <= 0.0 || !self.routing.contains(&self.units[i].id) {
-                continue;
-            }
+        let who: Vec<usize> = (0..self.units.len()).filter(|&i| self.units[i].strength > 0.0 && self.routing.contains(&self.units[i].id)).collect();
+        // 退路只看回合开头敌军站在哪，各连互不影响，分给几个核找
+        let ways = spread_if(64, &who, |&i| self.rout_path(i, &dists[&self.units[i].faction]));
+        for (i, way) in who.into_iter().zip(ways) {
             let d = &dists[&self.units[i].faction];
             let c = grid_cell(self.units[i].pos, self.cols, self.rows);
             if self.units[i].morale >= org_max(self.units[i].kind) * ORG_RALLY_FRAC && c >= 0 && d.get(c) > ROUT_SAFE {
@@ -2464,7 +2450,7 @@ impl World {
                 u.move_required = 0;
                 continue;
             }
-            out.extend(self.set_rout_path(i, d, &mut far));
+            out.extend(self.set_rout_path(i, way, &mut far));
         }
         self.route_all(&far);
         out
@@ -2790,7 +2776,7 @@ impl World {
             u.still = if u.path.is_empty() { (u.still + 1).min(1_000_000) } else { 0 };
         }
         // 有部队停着的格子 → (哪一方, 下令挖的那面)；按格子序号排，结果和部队次序无关
-        let mut digging: BTreeMap<usize, (Faction, Option<usize>)> = BTreeMap::new();
+        let mut stopped: Vec<(usize, Faction, Option<usize>)> = Vec::new();
         let mut orders = std::mem::take(&mut self.dig_face);
         orders.retain(|id, _| !self.routing.contains(id));
         let mut keep = std::collections::HashMap::with_capacity(orders.len());
@@ -2798,19 +2784,27 @@ impl World {
             let Some(ti) = self.tile_idx(u.pos) else { continue };
             let face = orders.remove_entry(&u.id).filter(|(_, (at, _))| *at == u.pos);
             if u.path.is_empty() && !self.afloat(u.pos) {
-                let e = digging.entry(ti).or_insert((u.faction, None));
-                e.0 = u.faction;
-                if let Some((_, (_, d))) = face {
-                    let dug = self.tiles.dug(ti);
-                    e.1 = Some(e.1.map_or(d, |o: usize| if (dug[d], d) < (dug[o], o) { d } else { o }));
-                }
+                stopped.push((ti, u.faction, face.as_ref().map(|x| x.1.1)));
             }
             keep.extend(face);
         }
         self.dig_face = keep;
+        stopped.sort_by_key(|x| x.0);
+        let mut digging: Vec<(usize, (Faction, Option<usize>))> = Vec::with_capacity(stopped.len());
+        for (ti, f, face) in stopped {
+            if digging.last().is_none_or(|x| x.0 != ti) {
+                digging.push((ti, (f, None)));
+            }
+            let e = &mut digging.last_mut().unwrap().1;
+            e.0 = f;
+            if let Some(d) = face {
+                let dug = self.tiles.dug(ti);
+                e.1 = Some(e.1.map_or(d, |o| if (dug[d], d) < (dug[o], o) { d } else { o }));
+            }
+        }
         let rings = hex_rings(self.vision());
         // 己方看得见的敌军战斗单位在哪些格：每方每回合只算一次，没人要自动选朝向就不算
-        let who: std::collections::BTreeSet<Faction> = digging.values().filter(|d| d.1.is_none() && !self.many).map(|d| d.0).collect();
+        let who: std::collections::BTreeSet<Faction> = digging.iter().map(|x| &x.1).filter(|d| d.1.is_none() && !self.many).map(|d| d.0).collect();
         let foes: HashMap<Faction, Paged<bool>> = who.into_iter().map(|f| (f, self.spotted(f, &rings))).collect();
         // 大地图势力多、地方大，给每家建一张全图的表太慢：敌军按 16 格一块分好，只查附近几块
         let mut blocks: HashMap<(i32, i32), Vec<(Axial, Faction)>> = HashMap::new();
@@ -2824,12 +2818,18 @@ impl World {
         }
         let (range, near) = (self.vision(), self.vision() / 16 + 1);
         // 每格只看本回合的局面，互不影响，可以分给几个线程算
-        let work: Vec<(usize, (Faction, Option<usize>))> = digging.into_iter().collect();
-        spread(&work, |&(ti, (f, ordered))| {
+        spread(&digging, |&(ti, (f, ordered))| {
             if let Some(d) = ordered {
                 return Some((ti, d, f));
             }
             let pos = self.tiles.pos(ti);
+            if self.many {
+                // 附近没有别家的人就不用找了，绝大多数守军都是这样
+                let (col, row) = axial_to_offset(pos);
+                if !self.occ.foe_near(col, row, f) {
+                    return None;
+                }
+            }
             let dug = self.tiles.dug(ti);
             if self.many {
                 let (a, b) = (pos.q >> 4, pos.r >> 4);
@@ -3043,15 +3043,17 @@ impl World {
         let mut groups: BTreeMap<String, Group> = BTreeMap::new();
         let (rings, gun_rings) = (hex_rings(self.vision()), hex_rings(ARTILLERY.range));
 
-        for i in 0..self.units.len() {
+        // 每个连打谁只看这一刻的局面，互不影响，分给几个核找；下面再按次序记账
+        let aim = |i: usize| -> Option<(Option<Axial>, bool)> {
             // 溃退中的连不开火
             if self.units[i].strength <= 0.0 || self.routing.contains(&self.units[i].id) {
-                continue;
+                return None;
             }
             let t = tpl(self.units[i].kind);
             if t.range < 2 || self.afloat(self.units[i].pos) {
-                continue;
+                return None;
             }
+            let mut lost = false;
             let (upos, ufaction) = (self.units[i].pos, self.units[i].faction);
             let is_inf = self.units[i].kind != UnitKind::Artillery;
             let mut target_pos: Option<Axial> = None;
@@ -3062,7 +3064,7 @@ impl World {
                 if d >= 2 && d <= t.range && self.foe_at(bt, ufaction) && self.can_spot(i, bt) {
                     target_pos = Some(bt);
                 } else {
-                    self.units[i].bombard_target = None;
+                    lost = true;
                 }
             }
             if !is_inf && target_pos.is_none() && self.units[i].path.is_empty() {
@@ -3079,7 +3081,17 @@ impl World {
                     });
                 }
             }
+            Some((target_pos, lost))
+        };
+        let all: Vec<usize> = (0..self.units.len()).collect();
+        let aims = spread(&all, |&i| aim(i));
+        for (i, aimed) in aims.into_iter().enumerate() {
+            let Some((target_pos, lost)) = aimed else { continue };
+            if lost {
+                self.units[i].bombard_target = None;
+            }
             let Some(tp) = target_pos else { continue };
+            let (ufaction, is_inf) = (self.units[i].faction, self.units[i].kind != UnitKind::Artillery);
             if !is_inf {
                 engaged[i] = true;
             }

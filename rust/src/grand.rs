@@ -275,7 +275,17 @@ fn lord_name(k: usize, seed: u64) -> String {
 
 /// 部队编号 `f012-0003-07` = 第 12 个军阀建的、全局第 3 营、第 8 连。
 pub fn unit_battalion(id: &str) -> u16 {
-    id.split('-').nth(1).and_then(|x| x.parse().ok()).unwrap_or(0)
+    // 每回合要问几十万次，直接数字节
+    let mut n = 0u32;
+    let mut digits = 0;
+    for c in id.bytes().skip_while(|&c| c != b'-').skip(1).take_while(|&c| c != b'-') {
+        if !c.is_ascii_digit() || digits == 5 {
+            return 0;
+        }
+        n = n * 10 + (c - b'0') as u32;
+        digits += 1;
+    }
+    u16::try_from(n).unwrap_or(0)
 }
 
 /// 建这个营的军阀。
@@ -487,13 +497,17 @@ impl Grand {
 
     /// 零点结税：能收的连同存着的一次收走，逐级上缴；收不走的存在县里。
     fn settle(&mut self) {
+        let mut first: HashMap<u16, Axial> = HashMap::new();
+        for u in &self.world.units {
+            first.entry(unit_battalion(&u.id)).or_insert(u.pos);
+        }
         for k in 0..self.lords.len() {
             let l = &mut self.lords[k];
             (l.got, l.gave) = (0.0, 0.0);
             l.fed_day = std::mem::take(&mut l.fed_now);
             let [men, ind] = std::mem::take(&mut l.refill_day);
             if men > 0.0 {
-                let at = self.bats.iter().find(|(_, b)| b.lord as usize == k).and_then(|(&n, _)| self.world.units.iter().find(|u| unit_battalion(&u.id) == n)).map_or(self.sites[0].at, |u| u.pos);
+                let at = self.bats.iter().find(|(_, b)| b.lord as usize == k).and_then(|(n, _)| first.get(n).copied()).unwrap_or(self.sites[0].at);
                 self.told(k as u16, format!("昨天征兵补充老部队：用 {men:.0} 人力、{ind:.0} 工业"), at);
             }
         }
@@ -881,6 +895,8 @@ impl Grand {
         }
         let full = tpl(UnitKind::Infantry).max_strength;
         let per = cost(UnitKind::Infantry)[0] / full;
+        // 收拢只改路线，不挪人，占位表核对一次就够
+        self.settle_down();
         for i in due {
             let mine = team.remove(&i).unwrap_or_default();
             let f = self.sites[i].owner;
@@ -891,7 +907,9 @@ impl Grand {
                     back.push(Order { unit: u.id.clone(), move_to: Some(post), ..Default::default() });
                 }
             }
-            self.world.apply_orders(f, &back);
+            if !back.is_empty() {
+                self.world.apply_orders(f, &back);
+            }
             // 满编了，留的人力用不着，还给征兵
             let lack = MILITIA_SIZE as f64 - mine.iter().map(|m| self.world.units[m.1].strength / full).sum::<f64>();
             // 残连补人有伤兵归队，从零重建的连没有
@@ -924,6 +942,7 @@ impl Grand {
                 _ => {}
             }
         }
+        self.world.occ.calm(false);
     }
 
     /// `k` 在第 `i` 个县放一个营，编进他的第 `c` 团。只管放人，不算账。
@@ -1008,8 +1027,18 @@ impl Grand {
     fn refill(&mut self) {
         let (tick, every) = (self.world.tick, REFILL_HOURS * 3600 / SECONDS_PER_TICK);
         let due: Vec<(u16, Bat)> = self.bats.iter().filter(|(b, x)| (tick + **b as i32 * 7) % every == 0 && !self.lords[x.lord as usize].no_refill).map(|(&b, &x)| (b, x)).collect();
+        if due.is_empty() {
+            return;
+        }
+        // 各营有哪些连，翻一遍记下来（补充只动自己营，新连都加在最后）
+        let mut teams: HashMap<u16, Vec<usize>> = due.iter().map(|d| (d.0, Vec::new())).collect();
+        for (n, u) in self.world.units.iter().enumerate().filter(|(_, u)| u.strength > 0.0) {
+            if let Some(t) = teams.get_mut(&unit_battalion(&u.id)) {
+                t.push(n);
+            }
+        }
         for (b, x) in due {
-            let team: Vec<usize> = (0..self.world.units.len()).filter(|&n| unit_battalion(&self.world.units[n].id) == b && self.world.units[n].strength > 0.0).collect();
+            let team = teams.remove(&b).unwrap_or_default();
             let Some(&first) = team.first() else { continue };
             let (f, n) = (self.world.units[first].faction, team.len() as i32);
             let sum = team.iter().fold((0, 0), |a, &n| (a.0 + self.world.units[n].pos.q, a.1 + self.world.units[n].pos.r));
@@ -1134,9 +1163,9 @@ impl Grand {
         self.refill();
         self.world.advance();
         // 保安团不离开本县：溃逃跑出县界的就散了
-        let gone: HashSet<String> = self.world.units.iter().filter(|u| is_militia(u) && !self.inside((unit_battalion(&u.id) - MILITIA) as usize, u.pos)).map(|u| u.id.clone()).collect();
-        if !gone.is_empty() {
-            self.world.units.retain(|u| !gone.contains(&u.id));
+        let mut stay = spread_if(2000, &self.world.units, |u| !is_militia(u) || self.inside((unit_battalion(&u.id) - MILITIA) as usize, u.pos)).into_iter();
+        if stay.as_slice().contains(&false) {
+            self.world.units.retain(|_| stay.next().unwrap());
             self.world.rebuild_occupancy();
         }
         self.plant_flags();
@@ -1173,8 +1202,9 @@ impl Grand {
             whose: BTreeMap<u16, f64>,
         }
         let mut on: BTreeMap<usize, Here> = BTreeMap::new();
-        for (x, u) in self.world.units.iter().enumerate().filter(|(_, u)| u.strength > 0.0 && is_combat(u.kind)) {
-            let Some(&i) = self.zones.get(&u.pos).filter(|_| !self.world.is_routing(&u.id)) else { continue };
+        let town = spread_if(2000, &self.world.units, |u| self.zones.get(&u.pos).filter(|_| u.strength > 0.0 && is_combat(u.kind) && !self.world.is_routing(&u.id)).copied());
+        for ((x, u), i) in self.world.units.iter().enumerate().zip(town) {
+            let Some(i) = i else { continue };
             let h = on.entry(i).or_default();
             *h.count.entry(u.faction).or_default() += 1;
             if hex_distance(u.pos, self.sites[i].at) <= CENTER {

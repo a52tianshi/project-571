@@ -70,7 +70,7 @@ impl View<'_> {
         let spare = ((self.industry - COST_IND - LARDER * self.bats.len() as f64) / COST_IND).floor().clamp(0.0, 2.0);
         let share = |k: u16| self.lords[k as usize].share;
         // 他的县有人插旗，或者我的兵正开过去
-        let hurt = |k: u16| self.seats[k as usize].iter().any(|&i| (self.towns[i].flag.is_some() || !self.going(i).is_empty()));
+        let hurt = |k: u16| self.seats[k as usize].iter().any(|&i| self.towns[i].flag.is_some() || !self.going(i).is_empty());
         let best = (0..self.lords.len() as u16)
             .filter(|&k| {
                 let l = &self.lords[k as usize];
