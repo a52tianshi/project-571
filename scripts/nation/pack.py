@@ -1,4 +1,5 @@
 """全国地图（500 米一格）→ rust/data/china.map（gzip，不进 git）
+顺序：pack.py → relief.py（对齐海岸和大湖、做 3D 细地形）→ border.py（县界）。
 用法：python3 -I pack.py <china|zhejiang> <瓦片目录：terrarium x_y.png，全国用 8 级、浙江用 10 级> <Natural Earth geojson 目录> <输出文件> <预览图，不要写 -> [numpy、PIL 所在目录]
 文件内容（gzip 之后）：列 u32、行 u32、每格海拔（10 米一档，2540 米以上封顶）、每格地面、
   再跟一段 JSON：城市 [名字, 列, 行]、人力点 [县名, 列, 行, 人口（万）, 地级市]、工业点 [地级市, 列, 行, GDP（亿元）]、大河和铁路折线（格子坐标）。

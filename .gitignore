@@ -21,3 +21,4 @@ frontend/node_modules/
 # 全国地图（39 MB，用 scripts/nation/pack.py 生成）
 rust/data/*
 !rust/data/zhejiang.map
+!rust/data/zhejiang.relief

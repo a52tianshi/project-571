@@ -1,6 +1,9 @@
 //! 浙江战争（500 米一格）：每个县城开局有一个独立军阀。占城插旗、攒人力和工业，攒够了手动部署新的营。半实时，可暂停、可调速。
-//! 用法：cargo run --release --bin p571-nation -- [--as 县名 | --watch | --replay 复盘文件夹] [--ranks 势力/军阀/流派] [--dye 按流派上色] [--report 一开始就打开战报] [--tree 一开始就打开军阀表] [--speed 每秒几回合] [--seed 种子] [--join 服务器地址 --room 暗号] [--at 县名] [--zoom 每格几像素] [--shot 文件.ppm 第几秒] [--map 地图文件]
+//! 用法：cargo run --release --bin p571-nation -- [--as 县名 | --watch | --replay 复盘文件夹] [--ranks 势力/军阀/流派] [--dye 按流派上色] [--report 一开始就打开战报] [--tree 一开始就打开军阀表] [--speed 每秒几回合] [--seed 种子] [--join 服务器地址 --room 暗号] [--at 县名] [--zoom 每格几像素] [--flat 平面图] [--yaw 朝向] [--pitch 俯角] [--shot 文件.ppm 第几秒] [--film 分镜.txt 输出.mp4] [--map 地图文件]
 //! 不写 --as 就先在地图上挑一个县。
+mod film;
+mod relief;
+
 use eframe::egui::{self, epaint::Mesh, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2};
 use project571_rs::campaign::{CITY, OUTSIDE, WATER};
 use project571_rs::engine::*;
@@ -92,6 +95,20 @@ fn new_record(seed: u64) -> std::path::PathBuf {
 }
 
 struct App {
+    /// 3D：细地形、开着没有、朝向和俯仰（弧度）、这一帧的镜头、各县的颜色。
+    land3: Option<Arc<relief::Relief>>,
+    deep: bool,
+    yaw: f32,
+    pitch: f32,
+    lens: Option<relief::Lens>,
+    dyes: Arc<Vec<[u8; 4]>>,
+    /// 白天 1、黑夜 0；慢慢变。
+    day: f32,
+    format: Option<eframe::wgpu::TextureFormat>,
+    /// 拍片：胶片、片里的时刻、各连离自己格子多远。
+    reel: Option<film::Film>,
+    clock: Option<f32>,
+    drift: HashMap<(u8, u16, u8), Vec2>,
     map: Arc<Nation>,
     mail: Arc<Mail>,
     /// 屏幕中心对着哪（列、行 × ROW），每格几像素。
@@ -189,10 +206,13 @@ impl App {
             })
         });
         let (near, edges) = (counties(&map), edges(&map));
+        let land3 = (o.map.ends_with("zhejiang.map") && cc.wgpu_render_state.is_some()).then(|| relief::Relief::load(&o.map.replace(".map", ".relief"))).flatten().map(Arc::new);
+        let deep = land3.is_some() && !o.flat;
         let look = find(&o.at).or(who).map(|i| &map.extra.counties[i]);
         let at = look.map_or(Vec2::new(map.terrain.cols as f32 / 2.0, map.terrain.rows as f32 * ROW / 2.0), |c| Vec2::new(c.1 as f32, c.2 as f32 * ROW));
         let mut past = BTreeMap::new();
         let record = (o.watch && o.replay.is_none()).then(|| new_record(o.seed));
+        let mut reel = None;
         let mail = match &o.replay {
             Some(p) => {
                 // 给文件夹也行
@@ -205,13 +225,16 @@ impl App {
                 for s in &shots {
                     keep_past(&mut past, s);
                 }
+                if let Some((script, out)) = &o.reel {
+                    reel = Some(film::Film::new(&map, script, out, shots.clone()));
+                }
                 room::replay(shots, o.speed.max(200), true)
             }
             None => room::solo(&map, None, o.seed, o.speed, o.watch, record.clone()),
         };
         let zoom = if o.zoom > 0.0 { o.zoom } else { 1.0 };
         let home = (o.zoom <= 0.0 && look.is_none()).then_some((at, zoom));
-        let mut app = App { home, edges, zoom, map, mail, error: None, online: false, room: o.room, at, blocks: HashMap::new(), frame: 0, picked: None, me: None, names: Vec::new(), diary: Vec::new(), seen: HashSet::new(), report: o.report, tree: o.tree, ranks: o.ranks, by: match o.by.as_str() { "军阀" => By::Lord, "流派" => By::School, _ => By::Power }, most: 10, past, dye: o.dye, film: o.replay.is_some(), record, works: Vec::new(), saved: None, only_raise: false, choosing: o.replay.is_none() && !o.watch && who.is_none(), server: o.join.unwrap_or_default(), seed: o.seed, speed: o.speed, auto: false, chosen: HashSet::new(), boxing: None, site: None, corps: Some(0), near, land: None, shot: o.shot, began: Instant::now(), ms: 16.0 };
+        let mut app = App { reel, clock: None, drift: HashMap::new(), land3, deep, yaw: o.yaw.to_radians(), pitch: o.pitch.to_radians(), lens: None, dyes: Default::default(), day: 1.0, format: cc.wgpu_render_state.as_ref().map(|r| r.target_format), home, edges, zoom, map, mail, error: None, online: false, room: o.room, at, blocks: HashMap::new(), frame: 0, picked: None, me: None, names: Vec::new(), diary: Vec::new(), seen: HashSet::new(), report: o.report, tree: o.tree, ranks: o.ranks, by: match o.by.as_str() { "军阀" => By::Lord, "流派" => By::School, _ => By::Power }, most: 10, past, dye: o.dye, film: o.replay.is_some(), record, works: Vec::new(), saved: None, only_raise: false, choosing: o.replay.is_none() && !o.watch && who.is_none(), server: o.join.unwrap_or_default(), seed: o.seed, speed: o.speed, auto: false, chosen: HashSet::new(), boxing: None, site: None, corps: Some(0), near, land: None, shot: o.shot, began: Instant::now(), ms: 16.0 };
         if let Some(k) = who {
             app.start(k);
         }
@@ -355,7 +378,32 @@ impl App {
 
     /// (列、行) → 屏幕。
     fn screen(&self, rect: Rect, c: f32, r: f32) -> Pos2 {
+        if let (Some(l), Some(g)) = (&self.lens, &self.land3) {
+            return l.see([c, r * ROW, g.alt(c, r * ROW)]);
+        }
         rect.center() + (Vec2::new(c, r * ROW) - self.at) * self.zoom
+    }
+
+    /// 屏幕 → 地图上哪（列、行 × ROW）。
+    fn ground(&self, rect: Rect, m: Pos2) -> Vec2 {
+        match (&self.lens, &self.land3) {
+            (Some(l), Some(g)) => l.pick(g, m),
+            _ => (m - rect.center()) / self.zoom + self.at,
+        }
+    }
+
+    /// 势力色、深浅、归谁，交给着色器。
+    fn dye_up(&mut self, s: &Shot) {
+        let mut v = vec![[0u8; 4]; 512];
+        for (i, t) in s.towns.iter().enumerate().take(255) {
+            let c = if self.dye { school_color(self.school_no(s, t.owner)) } else { power_color(t.owner) };
+            let deep = if !t.taxed { 0.30 } else if t.lord == t.owner || t.rate == FULL { 0.66 } else { 0.36 + 0.24 * t.rate as f32 / 100.0 };
+            v[i + 1] = [c.r(), c.g(), c.b(), (deep * 255.0) as u8];
+            v[257 + i] = [t.owner, if t.taxed { t.lord } else { 255 }, 0, 0];
+        }
+        if *self.dyes != v {
+            self.dyes = Arc::new(v);
+        }
     }
 
     /// 一格中心在屏幕上的位置。
@@ -401,12 +449,60 @@ impl App {
         }
     }
 
+    /// 地图和上面的一切，不含面板。
+    fn world(&mut self, ui: &egui::Ui, rect: Rect, s: &Shot, flags: &[(u16, u8, Rect, usize, bool, bool)]) {
+        ui.painter().rect_filled(rect, 0.0, Color32::from_rgb(40, 43, 41));
+        if let (Some(lens), Some(land), Some(format)) = (self.lens, self.land3.clone(), self.format) {
+            self.dye_up(s);
+            let scene = relief::Scene { land, lens, dye: self.dyes.clone(), time: self.clock.unwrap_or_else(|| self.began.elapsed().as_secs_f32()), day: self.day, ppp: ui.ctx().pixels_per_point(), format };
+            relief::draw(ui, rect, scene);
+        } else {
+            if self.zoom >= HEX_ZOOM {
+                self.hexes(ui, rect);
+            } else {
+                self.base(ui, rect);
+            }
+            self.territory(ui, rect, s);
+            self.borders(ui, rect, s);
+        }
+        self.lines(ui, rect);
+        let close = self.zoom >= CARD_ZOOM;
+        if close {
+            self.cities(ui, rect, s);
+        }
+        self.units(ui, rect, s);
+        if !close {
+            self.cities(ui, rect, s);
+        }
+        self.draw_flags(ui, flags);
+    }
+
+    /// 一个连的牌子画在哪、多大：平面图就在格子中间；3D 里立在地上，近大远小。
+    fn stand(&self, rect: Rect, d: &Dot) -> (Pos2, f32) {
+        let (c, r) = (d.col as i32, d.row as i32);
+        let go = self.drift.get(&(d.lord, d.group, d.no)).copied().unwrap_or_default();
+        let at = if go == Vec2::ZERO { self.center(rect, c, r) } else { self.screen(rect, c as f32 + 0.5 + 0.5 * (r & 1) as f32 + go.x, r as f32 + 0.5 + go.y / ROW) };
+        match (&self.lens, &self.land3) {
+            (Some(l), Some(g)) if self.zoom >= CARD_ZOOM => {
+                let (x, y) = (c as f32 + 0.5 + 0.5 * (r & 1) as f32 + go.x, (r as f32 + 0.5) * ROW + go.y);
+                let z = self.zoom * l.scale([x, y, g.alt(x, y)]).clamp(0.35, 2.2);
+                (at - Vec2::new(0.0, z * 0.45), z)
+            }
+            _ => (at, self.zoom),
+        }
+    }
+
     fn units(&self, ui: &egui::Ui, rect: Rect, s: &Shot) {
         let view = rect.expand(self.zoom);
         let p = ui.painter();
         let mut mesh = Mesh::default();
-        for d in &s.dots {
-            let at = self.center(rect, d.col as i32, d.row as i32);
+        // 3D 里近的压住远的
+        let mut dots: Vec<(&Dot, Pos2, f32)> = s.dots.iter().map(|d| { let (at, z) = self.stand(rect, d); (d, at, z) }).collect();
+        if self.lens.is_some() && self.zoom >= CARD_ZOOM {
+            dots.retain(|d| view.contains(d.1));
+            dots.sort_by(|a, b| a.1.y.total_cmp(&b.1.y));
+        }
+        for &(d, at, z) in &dots {
             if !view.contains(at) {
                 continue;
             }
@@ -417,7 +513,12 @@ impl App {
                 mesh.add_colored_rect(Rect::from_center_size(at, Vec2::splat(size)), c);
                 continue;
             }
-            let z = self.zoom;
+            if self.lens.is_some() {
+                // 牌子插在一根短杆上，杆脚就是它站的格子
+                let foot = at + Vec2::new(0.0, z * 0.45);
+                mesh.add_colored_rect(Rect::from_center_size(foot, Vec2::new(z * 0.34, z * 0.12)), Color32::from_black_alpha(90));
+                mesh.add_colored_rect(Rect::from_two_pos(at - Vec2::new(z * 0.025, 0.0), foot + Vec2::new(z * 0.025, 0.0)), Color32::from_rgb(70, 56, 44));
+            }
             let card = Rect::from_center_size(at, Vec2::new(z * 0.78, z * 0.52));
             let c = if d.routing { Color32::from_rgb(235, 235, 235) } else { power_color(d.who) };
             mesh.add_colored_rect(card.expand(0.06 * z), Color32::from_black_alpha(if d.dug > 0 { 90 + d.dug } else { 60 }));
@@ -436,18 +537,16 @@ impl App {
         }
         p.add(mesh);
         // 保安团：牌子上画一面盾
-        for d in s.dots.iter().filter(|d| d.group >= MILITIA) {
-            let at = self.center(rect, d.col as i32, d.row as i32);
+        for &(_, at, z) in dots.iter().filter(|d| d.0.group >= MILITIA) {
             if view.contains(at) {
-                shield(p, at - Vec2::new(0.0, self.zoom * 0.05), self.zoom * 0.17, Color32::WHITE, Stroke::new(1.0, power_color(d.who)));
+                shield(p, at - Vec2::new(0.0, z * 0.05), z * 0.17, Color32::WHITE, Stroke::new(1.0, Color32::from_black_alpha(120)));
             }
         }
         if self.zoom >= 16.0 {
-            for d in s.dots.iter().filter(|d| d.group < MILITIA) {
-                let at = self.center(rect, d.col as i32, d.row as i32);
+            for &(d, at, z) in dots.iter().filter(|d| d.0.group < MILITIA) {
                 if view.contains(at) {
                     let c = if d.routing { power_color(d.who) } else { Color32::WHITE };
-                    let (z, up) = (self.zoom, Vec2::new(0.0, -0.06 * self.zoom));
+                    let up = Vec2::new(0.0, -0.06 * z);
                     if d.gun {
                         p.circle_filled(at + up, z * 0.09, c);
                     } else {
@@ -517,7 +616,14 @@ impl App {
             }
             let label = if self.zoom >= 1.6 { format!("{} {:.0}万", c.0, c.3) } else { c.0.clone() };
             let g = p.layout_no_wrap(label, FontId::proportional(13.0), Color32::WHITE);
-            let spot = Rect::from_min_size(at + Vec2::new(size + 4.0, -g.size().y / 2.0), g.size());
+            let spot = if self.lens.is_some() && self.zoom >= CARD_ZOOM {
+                // 城里站满了部队，名字挑高
+                let top = at - Vec2::new(0.0, self.zoom * 3.4);
+                p.line_segment([at, top], Stroke::new(1.5, Color32::from_white_alpha(170)));
+                Rect::from_center_size(top - Vec2::new(0.0, g.size().y / 2.0), g.size())
+            } else {
+                Rect::from_min_size(at + Vec2::new(size + 4.0, -g.size().y / 2.0), g.size())
+            };
             if used.iter().all(|u| !u.intersects(spot)) {
                 p.galley_with_override_text_color(spot.min + Vec2::splat(1.0), g.clone(), Color32::from_black_alpha(210));
                 p.galley(spot.min, g, Color32::WHITE);
@@ -540,7 +646,9 @@ impl App {
         }
         // 部署范围：点中自己的县时，画出能抽人力的一圈
         if let Some(c) = self.site.filter(|&i| self.me == Some(s.towns[i].recruiter)).map(|i| &towns[i]) {
-            p.circle_stroke(self.center(rect, c.1, c.2), LEVY as f32 * self.zoom, Stroke::new(1.5, GOLD.gamma_multiply(0.6)));
+            let (x, y) = (c.1 as f32 + 0.5 + 0.5 * (c.2 & 1) as f32, c.2 as f32 + 0.5);
+            let ring: Vec<Pos2> = (0..=96).map(|i| { let a = i as f32 * std::f32::consts::TAU / 96.0; self.screen(rect, x + LEVY as f32 * a.cos(), y + LEVY as f32 * a.sin() / ROW) }).collect();
+            p.add(egui::Shape::line(ring, Stroke::new(1.5, GOLD.gamma_multiply(0.6))));
         }
     }
 
@@ -558,7 +666,7 @@ impl App {
         let mut sum: std::collections::BTreeMap<(u8, u16), (Vec2, usize, usize, bool)> = Default::default();
         for d in s.dots.iter().filter(|d| d.group < MILITIA || self.zoom >= 2.4) {
             let e = sum.entry((d.who, d.group)).or_default();
-            *e = (e.0 + self.center(rect, d.col as i32, d.row as i32).to_vec2(), e.1 + 1, e.2 + d.routing as usize, self.mine(d));
+            *e = (e.0 + self.stand(rect, d).0.to_vec2(), e.1 + 1, e.2 + d.routing as usize, self.mine(d));
         }
         let mut used: HashMap<(i32, i32), Vec<Rect>> = HashMap::new();
         let mut out = Vec::new();
@@ -606,9 +714,9 @@ impl App {
         let (p, gold) = (ui.painter(), GOLD);
         let mut mid: HashMap<u16, (Vec2, f32)> = HashMap::new();
         for d in s.dots.iter().filter(|d| self.chosen.contains(&d.group)) {
-            let at = self.center(rect, d.col as i32, d.row as i32);
+            let (at, z) = self.stand(rect, d);
             if self.zoom >= CARD_ZOOM {
-            p.rect_stroke(Rect::from_center_size(at, Vec2::new(0.9, 0.66) * self.zoom.max(4.0)), 0.0, Stroke::new(1.4, gold), egui::StrokeKind::Outside);
+                p.rect_stroke(Rect::from_center_size(at, Vec2::new(0.9, 0.66) * z.max(4.0)), 0.0, Stroke::new(1.4, gold), egui::StrokeKind::Outside);
             }
             let e = mid.entry(d.group).or_default();
             *e = (e.0 + at.to_vec2(), e.1 + 1.0);
@@ -650,6 +758,9 @@ impl App {
                     }
                     if !self.choosing && ui.selectable_label(self.ranks, "排名").clicked() {
                         self.ranks = !self.ranks;
+                    }
+                    if self.land3.is_some() && ui.selectable_label(self.deep, "3D").on_hover_text("V 切换；右键拖动或 Q、E 转向，R 转回来").clicked() {
+                        self.deep = !self.deep;
                     }
                     if ui.small_button("全图").clicked() {
                         self.home = Some((self.at, self.zoom));
@@ -1441,6 +1552,9 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.frame += 1;
+        if self.reel.is_some() {
+            return self.roll(ui);
+        }
         self.ms = self.ms * 0.95 + ui.input(|i| i.unstable_dt) * 1e3 * 0.05;
         let s = self.mail.shot.lock().unwrap().clone();
         // 画面在别的线程里更新，每秒至少看 30 次
@@ -1461,7 +1575,21 @@ impl eframe::App for App {
             self.boxing = ui.input(|i| i.pointer.press_origin());
         }
         if self.boxing.is_none() && free {
-            self.at -= resp.drag_delta() / self.zoom;
+            let now = resp.interact_pointer_pos().unwrap_or(rect.center());
+            match (&self.lens, &self.land3) {
+                (Some(l), Some(g)) => {
+                    if resp.dragged_by(egui::PointerButton::Secondary) || resp.dragged_by(egui::PointerButton::Middle) {
+                        self.yaw -= resp.drag_delta().x * 0.005;
+                        self.pitch = (self.pitch + resp.drag_delta().y * 0.004).clamp(0.30, 1.50);
+                    } else if resp.dragged() {
+                        let z = g.alt(self.at.x, self.at.y);
+                        if let (Some(a), Some(b)) = (l.slide(now - resp.drag_delta(), z), l.slide(now, z)) {
+                            self.at += a - b;
+                        }
+                    }
+                }
+                _ => self.at -= resp.drag_delta() / self.zoom,
+            }
         }
         if let Some(a) = self.boxing.filter(|_| ui.input(|i| i.pointer.any_released())) {
             let zone = Rect::from_two_pos(a, mouse.unwrap_or(a));
@@ -1471,6 +1599,14 @@ impl eframe::App for App {
         let (space, hold, back) = ui.input(|i| (i.key_pressed(egui::Key::Space), i.key_pressed(egui::Key::H), i.key_pressed(egui::Key::Y)));
         // 正在输入框里打字时，空格和字母不当快捷键
         let typing = ui.ctx().memory(|m| m.focused().is_some());
+        if !typing && self.land3.is_some() {
+            let (flip, l, r, reset) = ui.input(|i| (i.key_pressed(egui::Key::V), i.key_down(egui::Key::Q), i.key_down(egui::Key::E), i.key_pressed(egui::Key::R)));
+            self.deep ^= flip;
+            self.yaw += (l as i32 - r as i32) as f32 * 0.025;
+            if reset {
+                (self.yaw, self.pitch) = (0.0, TILT.to_radians());
+            }
+        }
         let (space, hold, back) = (space && !typing && !self.choosing, hold && !typing, back && !typing);
         if space {
             self.send(Cmd::Play(!s.playing));
@@ -1487,22 +1623,24 @@ impl eframe::App for App {
             if let Some(m) = resp.interact_pointer_pos().filter(|_| resp.secondary_clicked()) {
                 // 点在县城附近就直接进城
                 let near = self.town_at(rect, m).map(|i| axial_to_offset(self.map.towns[i][0]));
-                let v = (m - rect.center()) / self.zoom + self.at;
+                let v = self.ground(rect, m);
                 let row = (v.y / ROW) as i32;
                 let (c, r) = near.map_or(((v.x - 0.5 * (row & 1) as f32) as i32, row), |n| n);
                 self.send(Cmd::Send(chosen, c, r));
             }
         }
         if free && resp.hovered() && (wheel != 0.0 || pinch != 1.0) {
-            let m = mouse.unwrap_or(rect.center()) - rect.center();
-            let before = self.at + m / self.zoom;
-            self.zoom = (self.zoom * (wheel * 0.004).exp() * pinch).clamp(0.05, 60.0);
-            self.at = before - m / self.zoom;
+            let m = mouse.unwrap_or(rect.center());
+            let (old, before) = (self.zoom, self.ground(rect, m));
+            self.zoom = (self.zoom * (wheel * 0.004).exp() * pinch).clamp(if self.lens.is_some() { 0.5 } else { 0.05 }, 60.0);
+            // 鼠标指着的地方不动
+            self.at = before + (self.at - before) * (old / self.zoom);
         }
         self.at = self.at.clamp(Vec2::ZERO, Vec2::new(self.map.terrain.cols as f32, self.map.terrain.rows as f32 * ROW));
+        self.lens = self.land3.as_ref().filter(|_| self.deep).map(|g| relief::Lens::new(g, rect, self.at, self.zoom, self.yaw, self.pitch));
         let flags = self.flags(rect, &s);
         if let Some(m) = resp.interact_pointer_pos().filter(|_| resp.clicked()) {
-            let near = |d: &&Dot| self.center(rect, d.col as i32, d.row as i32).distance(m);
+            let near = |d: &&Dot| self.stand(rect, d).0.distance(m);
             self.picked = s.dots.iter().min_by(|a, b| near(a).total_cmp(&near(b))).filter(|d| near(d) < self.zoom.max(6.0)).map(|d| (d.who, d.group, d.no));
             if let Some(f) = flags.iter().rev().find(|f| f.2.contains(m)) {
                 self.picked = s.dots.iter().find(|d| d.who == f.1 && d.group == f.0).map(|d| (d.who, d.group, d.no));
@@ -1521,26 +1659,12 @@ impl eframe::App for App {
             }
             self.site = self.town_at(rect, m);
         }
-        ui.painter().rect_filled(rect, 0.0, Color32::from_rgb(40, 43, 41));
+        // 放得慢才分昼夜，不然一直闪
+        let dusk = if s.speed <= 60 && is_night(s.tick) { 0.0 } else { 1.0 };
+        self.day += (dusk - self.day) * 0.04;
         let clip = ui.painter().clip_rect();
         ui.set_clip_rect(rect);
-        if self.zoom >= HEX_ZOOM {
-            self.hexes(ui, rect);
-        } else {
-            self.base(ui, rect);
-        }
-        self.territory(ui, rect, &s);
-        self.borders(ui, rect, &s);
-        self.lines(ui, rect);
-        let close = self.zoom >= CARD_ZOOM;
-        if close {
-            self.cities(ui, rect, &s);
-        }
-        self.units(ui, rect, &s);
-        if !close {
-            self.cities(ui, rect, &s);
-        }
-        self.draw_flags(ui, &flags);
+        self.world(ui, rect, &s, &flags);
         self.selection(ui, rect, &s);
         ui.set_clip_rect(clip);
         self.note_down(&s);
@@ -1615,7 +1739,14 @@ fn fit(t: &Terrain, size: Vec2) -> (Vec2, f32) {
     (Vec2::new(w - size.x / zoom / 2.0, h / 2.0), zoom)
 }
 
+/// 3D 默认俯角。
+const TILT: f32 = 52.0;
+
 struct Opts {
+    reel: Option<(String, String)>,
+    flat: bool,
+    yaw: f32,
+    pitch: f32,
     map: String,
     who: Option<String>,
     watch: bool,
@@ -1646,7 +1777,7 @@ fn fonts(ctx: &egui::Context) {
 }
 
 fn main() -> eframe::Result {
-    let mut o = Opts { who: None, watch: false, report: false, tree: false, ranks: false, by: String::new(), dye: false, replay: None, join: None, room: String::new(), seed: project571_rs::engine::random_u64() % 1_000_000, speed: 5, at: String::new(), zoom: 0.0, shot: None, map: "data/zhejiang.map".into() };
+    let mut o = Opts { reel: None, flat: false, yaw: 0.0, pitch: TILT, who: None, watch: false, report: false, tree: false, ranks: false, by: String::new(), dye: false, replay: None, join: None, room: String::new(), seed: project571_rs::engine::random_u64() % 1_000_000, speed: 5, at: String::new(), zoom: 0.0, shot: None, map: "data/zhejiang.map".into() };
     let a: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < a.len() {
@@ -1675,6 +1806,11 @@ fn main() -> eframe::Result {
             // --ranks 势力 / 军阀 / 流派
             "--ranks" => (o.ranks, o.by) = (true, v),
             "--replay" => o.replay = Some(v),
+            "--flat" => {
+                o.flat = true;
+                i += 1;
+                continue;
+            }
             "--watch" => {
                 o.watch = true;
                 i += 1;
@@ -1682,9 +1818,15 @@ fn main() -> eframe::Result {
             }
             "--speed" => o.speed = v.parse().expect("--speed"),
             "--at" => o.at = v,
+            "--yaw" => o.yaw = v.parse().expect("--yaw"),
+            "--pitch" => o.pitch = v.parse().expect("--pitch"),
             "--zoom" => o.zoom = v.parse().expect("--zoom"),
             "--shot" => {
                 o.shot = Some((v, a.get(i + 2).and_then(|x| x.parse().ok()).unwrap_or(5.0)));
+                i += 1;
+            }
+            "--film" => {
+                o.reel = Some((v, a.get(i + 2).cloned().expect("--film 分镜 输出.mp4")));
                 i += 1;
             }
             x => {
@@ -1694,6 +1836,8 @@ fn main() -> eframe::Result {
         }
         i += 2;
     }
-    let options = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_title("Project 571 · 浙江战争").with_inner_size([1500.0, 950.0]).with_maximized(true), ..Default::default() };
+    let view = egui::ViewportBuilder::default().with_title("Project 571 · 浙江战争");
+    let view = if o.reel.is_some() { view.with_inner_size([1920.0, 1080.0]).with_decorations(false) } else { view.with_inner_size([1500.0, 950.0]).with_maximized(true) };
+    let options = eframe::NativeOptions { viewport: view, ..Default::default() };
     eframe::run_native("Project 571 Nation", options, Box::new(move |cc| Ok(Box::new(App::new(cc, o)))))
 }
