@@ -29,7 +29,7 @@ const MAX_STRIKES: usize = 3;
 /// 单次 think 最多发起几个新的远距离寻路目标（参谋部每回合上限为 4）。
 const MAX_NEW_ROUTES: usize = 3;
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct TownIntel {
     last_owner: u16,
     /// 最近一次观测到易手的天数；< 0 表示未观测到易手。
@@ -49,7 +49,7 @@ struct TownIntel {
     alarm_threat: f64,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Strike {
     started_day: f64,
     /// 首次逼近目标城 12 格以内的天数（用来判断真正攻城时长，不把行军算成僵持）。
@@ -59,7 +59,7 @@ struct Strike {
     need: f64,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct Gemini {
     inited: bool,
     intel: Vec<TownIntel>,
@@ -829,6 +829,8 @@ impl Gemini {
 }
 
 impl Brain for Gemini {
+    keeps!();
+
     fn think(&mut self, v: &View) -> Vec<Cmd> {
         let snap = self.build_snapshot(v);
         self.update_intel(v, &snap);

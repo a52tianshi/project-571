@@ -16,6 +16,7 @@ const LARDER: f64 = 200.0;
 const FIT: f64 = 6.0;
 
 /// 一路进攻：打哪个县、从哪天开始、派了哪些营、出发了没有。
+#[derive(Serialize, Deserialize)]
 struct Strike {
     town: usize,
     since: f64,
@@ -23,7 +24,7 @@ struct Strike {
     going: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct Claude {
     strikes: Vec<Strike>,
     /// 打不动、走不到的，过几天再说：县 → 哪天解禁。
@@ -76,6 +77,8 @@ impl Claude {
 }
 
 impl Brain for Claude {
+    keeps!();
+
     fn think(&mut self, v: &View) -> Vec<Cmd> {
         let mut out = v.govern();
         for (c, why) in v.refused {

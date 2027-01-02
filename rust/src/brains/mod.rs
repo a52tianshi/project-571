@@ -16,6 +16,7 @@ use crate::court::{Job, Task};
 use crate::engine::*;
 use crate::grand::*;
 use crate::room::Cmd;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
 /// 隔多少回合想一次（16 回合 = 1 小时）。
@@ -29,7 +30,24 @@ pub trait Brain: Send {
     /// 看局势，下命令。命令按先后执行；办不到的会跳过，原因下次写在 `View::refused` 里。
     /// 必须是确定的：同样的局势给同样的命令，不许用系统时间、系统随机数、文件、网络。
     fn think(&mut self, v: &View) -> Vec<Cmd>;
+    /// 存档、读档：脑子里记着的全部东西。用 `keeps!()` 写。
+    fn save(&self) -> serde_json::Value;
+    fn load(&mut self, v: serde_json::Value) -> serde_json::Result<()>;
 }
+
+/// `Brain` 的存档、读档：结构体能 `Serialize`、`Deserialize` 就行。
+macro_rules! keeps {
+    () => {
+        fn save(&self) -> serde_json::Value {
+            serde_json::to_value(self).expect("AI 的记忆都写得成 JSON")
+        }
+        fn load(&mut self, v: serde_json::Value) -> serde_json::Result<()> {
+            *self = serde_json::from_value(v)?;
+            Ok(())
+        }
+    };
+}
+use keeps;
 
 /// 一派 AI：编号、中文名、怎么造。
 pub struct School {

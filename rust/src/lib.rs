@@ -16,6 +16,7 @@ pub mod grand;
 pub mod brains;
 pub mod chronicle;
 pub mod room;
+pub mod save;
 pub mod nation;
 pub mod region;
 pub mod tape;

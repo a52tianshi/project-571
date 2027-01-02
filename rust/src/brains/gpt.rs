@@ -6,12 +6,13 @@
 
 use super::*;
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct Steward {
     attacks: Vec<Attack>,
     cooldown: Vec<i32>,
 }
 
+#[derive(Serialize, Deserialize)]
 struct Attack {
     town: usize,
     bats: Vec<u16>,
@@ -401,6 +402,8 @@ impl Steward {
 }
 
 impl Brain for Steward {
+    keeps!();
+
     fn think(&mut self, v: &View) -> Vec<Cmd> {
         let mut out = v.govern();
         if v.bats.is_empty() && v.industry < COST_IND + 180.0 {

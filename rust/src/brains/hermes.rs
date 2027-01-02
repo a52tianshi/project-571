@@ -32,6 +32,7 @@ const HOME: f64 = 8.0;
 /// 集合 / 到位判定距离（格）。
 const NEAR: i32 = 20;
 
+#[derive(Serialize, Deserialize)]
 pub struct Hermes {
     /// 主攻目标和开始盯它的那天。
     target: Option<(usize, f64)>,
@@ -73,6 +74,8 @@ impl Hermes {
 }
 
 impl Brain for Hermes {
+    keeps!();
+
     fn think(&mut self, v: &View) -> Vec<Cmd> {
         let n = v.towns.len();
         let mut out = v.govern();

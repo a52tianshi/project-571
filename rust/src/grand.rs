@@ -9,6 +9,7 @@ use crate::engine::*;
 use crate::nation::{muster, Nation};
 use crate::revolt::LAW_STEP;
 use crate::room::Cmd;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -100,12 +101,15 @@ pub const HOLD_DAYS: f64 = 30.0;
 pub const WIN_DIRECT: f64 = 0.5;
 
 /// 一座县城：人力、工业都出在这里。
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Site {
     pub name: String,
     /// 城区中心，以及城区的全部格子。
     pub at: Axial,
+    #[serde(skip)]
     pub cells: Vec<Axial>,
     /// 控制区：城区加上市中心一圈。里面只剩一家才能插旗。
+    #[serde(skip)]
     pub zone: Vec<Axial>,
     /// 每天产出：人力（万人）、工业（亿元 × `INDUSTRY`）。
     pub men: f64,
@@ -160,7 +164,7 @@ impl Site {
 }
 
 /// 一个军阀。开局的 80 个编号和起家的县一样。
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Lord {
     /// 显示的全名：地名 + 官职 + 姓名，见 `titles`。
     pub name: String,
@@ -204,6 +208,7 @@ pub struct Lord {
     pub task: Option<Task>,
     /// 对直属上级的怨气（0～100），各种原因加起来各多少；今天已经被拨款消了多少。
     pub grudge: f64,
+    #[serde(deserialize_with = "crate::save::worded")]
     pub why: BTreeMap<&'static str, f64>,
     pub(crate) eased: f64,
     /// 信用（0～100）：换一次旗扣 20，每天回 1。
@@ -221,7 +226,7 @@ pub struct Lord {
 }
 
 /// 一个嫡系营：归哪个军阀、编在他的第几团、是他的第几营、上回合还剩几个连。
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Bat {
     pub lord: u16,
     pub corps: u16,
@@ -267,6 +272,57 @@ pub struct Grand {
     pub joined: Vec<Joined>,
     /// 最近 11 天零点各势力的家底：几个县、几个嫡系连、占全图几成资源。
     pub(crate) past: std::collections::VecDeque<Vec<(usize, usize, f64)>>,
+}
+
+/// 存档里的大局：会变的全在这，见 `save`。
+#[derive(Serialize, Deserialize)]
+pub struct GrandSave {
+    world: WorldSave,
+    stirred: u32,
+    sites: Vec<Site>,
+    lords: Vec<Lord>,
+    bats: BTreeMap<u16, Bat>,
+    next: u16,
+    reborn: usize,
+    news: Vec<(i32, u16, String, Axial)>,
+    revealed: Vec<(Faction, usize)>,
+    offers: Vec<Offer>,
+    #[serde(with = "crate::save::pairs")]
+    snubs: HashMap<(u16, u16), i32>,
+    joined: Vec<Joined>,
+    past: std::collections::VecDeque<Vec<(usize, usize, f64)>>,
+    lineup: Vec<String>,
+    ai: Vec<String>,
+}
+
+impl Grand {
+    pub fn freeze(&self) -> GrandSave {
+        // 一项项列出来：以后加了新的一项，这里不写就编译不过
+        let Grand { world, stirred, sites, lords, bats, next, reborn, news, revealed, offers, snubs, joined, past, lineup, ai, roster: _, nigh: _, map: _, seed: _, homes: _, total: _, zones: _ } = self;
+        let names = |v: &[&str]| v.iter().map(|x| x.to_string()).collect();
+        GrandSave { world: world.freeze(), stirred: *stirred, sites: sites.clone(), lords: lords.clone(), bats: bats.clone(), next: *next, reborn: *reborn, news: news.clone(), revealed: revealed.clone(), offers: offers.clone(), snubs: snubs.clone(), joined: joined.clone(), past: past.clone(), lineup: names(lineup), ai: names(ai) }
+    }
+
+    /// 照同一张图、同一个种子开一局，再把存档铺上去。
+    pub fn thaw(map: &Nation, seed: u64, s: GrandSave) -> Result<Grand, String> {
+        let mut g = Grand::new(map, seed);
+        let GrandSave { world, stirred, mut sites, lords, bats, next, reborn, news, revealed, offers, snubs, joined, past, lineup, ai } = s;
+        if sites.len() != g.sites.len() || sites.iter().zip(&g.sites).any(|(a, b)| a.name != b.name || a.at != b.at) {
+            return Err("地图变过了，县对不上".into());
+        }
+        let n = lords.len();
+        let who = |k: u16| (k as usize) < n;
+        if n < sites.len() || n > MAX_LORDS || ai.len() > n || lords.iter().any(|l| l.home >= g.homes.len() || l.up.is_some_and(|u| !who(u))) || sites.iter().any(|s| !who(s.lord) || !who(s.owner.0)) || bats.values().any(|b| !who(b.lord)) {
+            return Err("存档坏了：军阀对不上".into());
+        }
+        for (a, b) in sites.iter_mut().zip(&mut g.sites) {
+            a.cells = std::mem::take(&mut b.cells);
+            a.zone = std::mem::take(&mut b.zone);
+        }
+        let school = |x: String| brains::ids().into_iter().find(|i| *i == x).ok_or(format!("没有“{x}”这派 AI"));
+        g.world.thaw(world)?;
+        Ok(Grand { stirred, sites, lords, bats, next, reborn, news, revealed, offers, snubs, joined, past, lineup: lineup.into_iter().map(school).collect::<Result<_, _>>()?, ai: ai.into_iter().map(school).collect::<Result<_, _>>()?, roster: Default::default(), ..g })
+    }
 }
 
 /// 从 `at` 一圈圈往外找第一个合适的格；附近实在没有就留在原地。
@@ -1383,14 +1439,17 @@ const HELP: i32 = 80;
 /// 敌人这么近就打。
 const CONTACT: i32 = 6;
 
+#[derive(Serialize, Deserialize)]
 struct Mission {
     goal: Axial,
+    #[serde(with = "crate::save::trail")]
     route: Arc<Vec<Axial>>,
     /// 进过市中心了：接着分头清城。
     arrived: bool,
 }
 
 /// 一个军阀的参谋部，只动他自己的嫡系营。玩家只给营定目标；`auto` 打开时，闲着的营由 AI 派去抢点、守点。
+#[derive(Serialize, Deserialize)]
 pub struct Staff {
     pub me: u16,
     pub auto: bool,
@@ -1398,18 +1457,24 @@ pub struct Staff {
     pub deploys: bool,
     missions: BTreeMap<u16, Mission>,
     /// 玩家亲自下过令的营，AI 不碰。
+    #[serde(serialize_with = "crate::save::sorted::serialize")]
     manual: HashSet<u16>,
     /// 正在给上级办差、或者被悄悄调回自己县的营。
+    #[serde(serialize_with = "crate::save::sorted::serialize")]
     duty: HashSet<u16>,
     /// 从哪一回合开始收兵准备反；上次看时跟的是哪个首领。
     plot: Option<i32>,
     side: u16,
     /// 县到县的路线；空 = 走不通。
+    #[serde(with = "crate::save::trail::roads")]
     roads: HashMap<(usize, usize), Arc<Vec<Axial>>>,
     /// 看着近、其实过不去的（隔着海或者断崖）。
+    #[serde(serialize_with = "crate::save::sorted::serialize")]
     dead: HashSet<(usize, usize)>,
     /// 这一派 AI 的脑子和编号；None = 用内置的老参谋。
+    #[serde(skip)]
     brain: Option<Box<dyn Brain>>,
+    #[serde(skip)]
     school: &'static str,
     /// 我是第几任（`Lord::term`）。
     term: u32,
@@ -1534,6 +1599,22 @@ fn recall(seen: &mut BTreeMap<usize, (Faction, f64, i32)>, i: usize, owner: Fact
 impl Staff {
     pub fn new(me: u16, auto: bool) -> Staff {
         Staff { me, auto, deploys: auto, missions: BTreeMap::new(), manual: HashSet::new(), duty: HashSet::new(), plot: None, side: me, roads: HashMap::new(), dead: HashSet::new(), brain: None, school: brains::OLD, term: 0, refused: Vec::new(), scouted: BTreeMap::new(), ready: Vec::new(), log: Vec::new() }
+    }
+
+    /// 这一派 AI 脑子里记着的事，存档用。
+    pub(crate) fn mind(&self) -> Option<serde_json::Value> {
+        self.brain.as_ref().map(|b| b.save())
+    }
+
+    /// 读档：按 `school` 造一个脑子，把存下的记忆装回去。
+    pub(crate) fn recall_mind(&mut self, school: &'static str, mind: Option<serde_json::Value>) -> Result<(), String> {
+        self.school = school;
+        self.brain = brains::school(school).map(|s| (s.make)());
+        match (&mut self.brain, mind) {
+            (Some(b), Some(m)) => b.load(m).map_err(|e| e.to_string()),
+            (None, None) => Ok(()),
+            _ => Err("AI 对不上".into()),
+        }
     }
 
     /// 玩家命令：这些营去 `goal`。返回有几个营走得到。

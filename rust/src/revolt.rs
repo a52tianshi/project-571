@@ -27,7 +27,7 @@ const GIFT: f64 = 5.0;
 const GIFT_MAX: f64 = 10.0;
 
 /// 一次换旗是怎么来的。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum How {
     /// 独立军阀归顺。
     Join,

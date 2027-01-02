@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 // ---------------------------------------------------------------- 随机数
 
 /// PCG-DXSM 随机数（128 位 LCG + DXSM 输出），与 Go math/rand/v2 的 PCG 位级一致。
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Pcg {
     hi: u64,
     lo: u64,
@@ -367,7 +367,7 @@ pub fn stack_attack_efficiency(friendly: i32) -> f64 {
 
 pub use crate::grid::{Occupancy, Paged, Tile, Tiles};
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Unit {
     pub id: String,
     pub name: String,
@@ -584,6 +584,23 @@ pub fn trench_code_value(code: u64, d: usize) -> i32 {
 
 /// 迷雾里看不到的格子（协议内部用，不会发出去）。
 pub const TRENCH_UNKNOWN: u64 = u64::MAX;
+
+#[derive(Deserialize)]
+struct EventSave {
+    tick: i32,
+    kind: String,
+    at: Axial,
+    from: Vec<Axial>,
+    summary: String,
+    destroyed: i32,
+}
+
+impl<'de> Deserialize<'de> for CombatEvent {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<CombatEvent, D::Error> {
+        let e = EventSave::deserialize(d)?;
+        Ok(CombatEvent { tick: e.tick, kind: crate::save::word(e.kind), at: e.at, from: e.from, summary: e.summary, destroyed: e.destroyed })
+    }
+}
 
 #[derive(Clone, Serialize)]
 pub struct CombatEvent {
@@ -981,7 +998,7 @@ pub struct Order {
 }
 
 /// 运输队身上的命令；没有命令的由引擎自动调度。
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Haul {
     /// 照给定的路线走，走完停在那里等下一条命令。
     Park,
@@ -1055,6 +1072,67 @@ pub struct World {
     /// 多线程寻路时每个线程一份草稿。
     /// 每格站着谁的战斗部队，见 `standing`；留着反复用，全国图每回合新开一张太贵。
     board: std::sync::Arc<(Paged<Who>, Vec<u32>)>,
+}
+
+/// 存档里的世界：会变的全在这。地形、图多大、谁是 AI 这些开局就定了的，读档时照开局重来。
+#[derive(Serialize, Deserialize)]
+pub struct WorldSave {
+    match_id: String,
+    scenario_title: String,
+    scenario_desc: String,
+    tick: i32,
+    winner: Option<Faction>,
+    win_reason: String,
+    settled: bool,
+    blue_lost: i32,
+    red_destroyed: i32,
+    losses: HashMap<Faction, i32>,
+    hq_hold: [i32; 2],
+    cut: i32,
+    linked: i32,
+    #[serde(serialize_with = "crate::save::sorted::serialize")]
+    trapped: HashSet<String>,
+    depots_lost: u32,
+    started_at: String,
+    tiles: crate::grid::TilesSave,
+    units: Vec<Unit>,
+    events: Vec<CombatEvent>,
+    logs: Vec<String>,
+    rng: Option<Pcg>,
+    disable_variance: bool,
+    #[serde(serialize_with = "crate::save::sorted::serialize")]
+    attacking: HashSet<String>,
+    #[serde(serialize_with = "crate::save::sorted::serialize")]
+    routing: HashSet<String>,
+    dig_face: HashMap<String, (Axial, usize)>,
+    routs: [i32; 2],
+    surrendered: [i32; 2],
+    rout_strength_sum: [f64; 2],
+    transport_target: HashMap<String, String>,
+    hauls: HashMap<String, Haul>,
+    transports_lost: [i32; 2],
+    attack_mul: [f64; 2],
+    pending: Vec<(i32, Unit)>,
+}
+
+impl World {
+    pub fn freeze(&self) -> WorldSave {
+        // 一项项列出来：以后加了新的一项，这里不写就编译不过
+        let World { match_id, scenario_title, scenario_desc, tick, winner, win_reason, settled, blue_lost, red_destroyed, losses, hq_hold, cut, linked, trapped, depots_lost, started_at, tiles, units, events, logs, rng, disable_variance, attacking, routing, dig_face, routs, surrendered, rout_strength_sum, transport_target, hauls, transports_lost, attack_mul, pending, mode: _, blue_ai: _, red_ai: _, per_side: _, cols: _, rows: _, many: _, ai_external: _, terrain: _, occ: _, board: _ } = self;
+        WorldSave { match_id: match_id.clone(), scenario_title: scenario_title.clone(), scenario_desc: scenario_desc.clone(), tick: tick.clone(), winner: winner.clone(), win_reason: win_reason.clone(), settled: settled.clone(), blue_lost: blue_lost.clone(), red_destroyed: red_destroyed.clone(), losses: losses.clone(), hq_hold: hq_hold.clone(), cut: cut.clone(), linked: linked.clone(), trapped: trapped.clone(), depots_lost: depots_lost.clone(), started_at: started_at.clone(), tiles: tiles.freeze(), units: units.clone(), events: events.clone(), logs: logs.clone(), rng: rng.clone(), disable_variance: disable_variance.clone(), attacking: attacking.clone(), routing: routing.clone(), dig_face: dig_face.clone(), routs: routs.clone(), surrendered: surrendered.clone(), rout_strength_sum: rout_strength_sum.clone(), transport_target: transport_target.clone(), hauls: hauls.clone(), transports_lost: transports_lost.clone(), attack_mul: attack_mul.clone(), pending: pending.clone() }
+    }
+
+    /// 把存档铺到一个刚开局的世界上。
+    pub fn thaw(&mut self, s: WorldSave) -> Result<(), String> {
+        let WorldSave { match_id, scenario_title, scenario_desc, tick, winner, win_reason, settled, blue_lost, red_destroyed, losses, hq_hold, cut, linked, trapped, depots_lost, started_at, tiles, units, events, logs, rng, disable_variance, attacking, routing, dig_face, routs, surrendered, rout_strength_sum, transport_target, hauls, transports_lost, attack_mul, pending } = s;
+        if units.iter().any(|u| grid_cell(u.pos, self.cols, self.rows) < 0) {
+            return Err("有部队在地图外面".into());
+        }
+        self.tiles.thaw(tiles)?;
+        *self = World { match_id, scenario_title, scenario_desc, tick, winner, win_reason, settled, blue_lost, red_destroyed, losses, hq_hold, cut, linked, trapped, depots_lost, started_at, units, events, logs, rng, disable_variance, attacking, routing, dig_face, routs, surrendered, rout_strength_sum, transport_target, hauls, transports_lost, attack_mul, pending, tiles: std::mem::replace(&mut self.tiles, Tiles::new(0, 0)), occ: Occupancy::default(), board: std::sync::Arc::new((Paged::new(0), Vec::new())), terrain: self.terrain.clone(), mode: self.mode, blue_ai: self.blue_ai, red_ai: self.red_ai, per_side: self.per_side, cols: self.cols, rows: self.rows, many: self.many, ai_external: self.ai_external };
+        self.rebuild_occupancy();
+        Ok(())
+    }
 }
 
 /// 全局杀伤系数：所有伤害统一乘以它。

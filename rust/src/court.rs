@@ -64,7 +64,7 @@ pub struct Task {
 }
 
 /// 一次换旗：哪一回合、谁、归了哪个首领、挂在谁名下、带去几个县；怎么来的，原来的首领是谁（归顺的是他自己）。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Joined {
     pub at: i32,
     pub who: u16,

@@ -151,6 +151,45 @@ impl Tiles {
     }
 }
 
+/// 存档里的格子：只记动过的。
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct TilesSave {
+    base: Option<Faction>,
+    ctrl: Vec<(usize, u16)>,
+    dug: Vec<(usize, [u8; 6])>,
+}
+
+impl<T: Copy + Default + PartialEq> Paged<T> {
+    /// 不是默认值的格子，从小到大。
+    fn touched(&self) -> Vec<(usize, T)> {
+        let pages = self.pages.iter().enumerate().filter_map(|(k, p)| Some((k, p.as_ref()?)));
+        pages.flat_map(|(k, p)| p.iter().enumerate().filter(|x| *x.1 != T::default()).map(move |(i, &x)| (k * PAGE + i, x))).collect()
+    }
+
+    fn lay(&mut self, v: Vec<(usize, T)>) -> Result<(), String> {
+        self.wipe();
+        for (i, x) in v {
+            if i >= self.len {
+                return Err("有格子在地图外面".into());
+            }
+            *self.get_mut(i) = x;
+        }
+        Ok(())
+    }
+}
+
+impl Tiles {
+    pub fn freeze(&self) -> TilesSave {
+        TilesSave { base: self.base, ctrl: self.ctrl.touched(), dug: self.dug.touched() }
+    }
+
+    pub fn thaw(&mut self, s: TilesSave) -> Result<(), String> {
+        self.base = s.base;
+        self.ctrl.lay(s.ctrl)?;
+        self.dug.lay(s.dug)
+    }
+}
+
 impl Serialize for Tiles {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let mut q = s.serialize_seq(Some(self.len()))?;
