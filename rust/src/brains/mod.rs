@@ -189,6 +189,8 @@ pub struct View<'a> {
     pub away: usize,
     pub allies: Vec<Ally>,
     pub foes: Vec<Foe>,
+    /// 眼下看得见的守军：（哪个别家的县，县主的兵相当于几个满员连，其中嫡系）。
+    pub(crate) garrisons: Vec<(usize, f64, f64)>,
     /// 金库（工业）；每天 [留下的税, 上缴的税]；昨天补给花了多少。
     pub industry: f64,
     pub income: [f64; 2],
@@ -268,6 +270,62 @@ impl View<'_> {
             .filter(|&k| k != b.near && hex_distance(self.towns[k].at, from) <= FAR && !self.dead.contains(&(b.near, k)))
             .filter(|&k| hex_distance(self.towns[k].at, goal) < hex_distance(from, goal) - 10)
             .min_by_key(|&k| (hex_distance(self.towns[k].at, goal), k))
+    }
+
+    /// 第 `i` 个县挨着别家的县。
+    fn border(&self, i: usize) -> bool {
+        self.nigh[i].iter().any(|&j| !self.ours(j as usize))
+    }
+
+    /// 各派共用：离敌人太远（超过 `FAR`）、手头没事的营往前线调，一站一站走，到了再由各派自己用。
+    /// 后方的县有保安团看着；真有敌人、有人插旗的不算后方。上路了就走到，不理会各派让他们换个后方县待着的命令。
+    pub(crate) fn forward(&self, out: &mut Vec<Cmd>) {
+        let rear = |p: Axial, near: usize| self.ours(near) && !self.border(near) && self.front(p) > FAR;
+        let calm = |i: usize| !self.towns[i].contested && self.towns[i].flag.is_none() && self.foes_near(self.towns[i].at, 24) == 0.0;
+        let given: HashSet<u16> = out.iter().filter_map(|c| if let Cmd::Appoint(_, b, ..) = c { Some(*b) } else { None }).collect();
+        // 手头没事：没目标，或者已经到了自家的县。残的、饿的先休整
+        let idle: Vec<&Bat> = self.bats.iter()
+            .filter(|b| !given.contains(&b.id) && b.routing == 0 && b.men >= 6.0 && b.food >= 0.5 && b.org >= 0.5 && rear(b.at, b.near) && calm(b.near))
+            .filter(|b| b.goal.is_none_or(|p| self.towns.iter().position(|t| t.at == p).is_some_and(|i| self.ours(i) && calm(i))))
+            .collect();
+        if idle.is_empty() {
+            return;
+        }
+        // 各派刚下的命令：去打仗、去救急、去前线的照办，别的作废
+        let goal = |c: &Cmd| match c {
+            Cmd::Send(b, x, y) => self.towns.iter().position(|t| t.at == offset_to_axial(*x, *y)).map(|i| (b.clone(), i)),
+            _ => None,
+        };
+        let busy: HashSet<u16> = out.iter().filter_map(goal).filter(|&(_, i)| !self.ours(i) || !calm(i) || !rear(self.towns[i].at, i)).flat_map(|x| x.0).collect();
+        let fronts: Vec<usize> = self.seats[self.head as usize].iter().copied().filter(|&i| self.border(i)).collect();
+        // 每个前线县附近已经有几个营，挤的往后排
+        let mut load: Vec<i32> = fronts.iter().map(|&i| {
+            let at = self.towns[i].at;
+            (self.allies.iter().filter(|a| hex_distance(a.at, at) <= 30).count() + self.bats.iter().filter(|b| b.goal == Some(at) || hex_distance(b.at, at) <= 30).count()) as i32
+        }).collect();
+        let mut moved = HashSet::new();
+        let mut orders = Vec::new();
+        for b in idle.into_iter().filter(|b| !busy.contains(&b.id)) {
+            // 还在去下一站的路上
+            if b.goal.is_some_and(|p| hex_distance(p, b.at) > 12) {
+                moved.insert(b.id);
+                continue;
+            }
+            let mut order: Vec<usize> = (0..fronts.len()).collect();
+            order.sort_by_key(|&n| (hex_distance(self.towns[fronts[n]].at, b.at) + 12 * load[n], n));
+            if let Some((n, step)) = order.into_iter().take(6).find_map(|n| Some((n, self.hop(b, fronts[n])?))) {
+                load[n] += 1;
+                moved.insert(b.id);
+                orders.push(self.go(&[b.id], step));
+            }
+        }
+        for c in out.iter_mut() {
+            if let Cmd::Send(b, ..) | Cmd::Halt(b) = c {
+                b.retain(|x| !moved.contains(x));
+            }
+        }
+        out.retain(|c| !matches!(c, Cmd::Send(b, ..) | Cmd::Halt(b) if b.is_empty()));
+        out.extend(orders);
     }
 
     /// 命令：派这些营去第 `i` 个县（攻、守、转场都是它）。
@@ -445,7 +503,24 @@ pub(crate) fn look<'a>(g: &Grand, c: &'a Common, me: u16, goals: &HashMap<u16, A
     seen.sort_unstable();
     seen.dedup();
     let full = |u: &Unit| u.strength / tpl(u.kind).max_strength;
-    let foes = seen.into_iter().map(|i| &g.world.units[i]).map(|u| Foe { who: u.faction.0, at: u.pos, gun: u.kind == UnitKind::Artillery, militia: is_militia(u), men: full(u) }).collect();
+    let foes = seen.iter().map(|&i| &g.world.units[i]).map(|u| Foe { who: u.faction.0, at: u.pos, gun: u.kind == UnitKind::Artillery, militia: is_militia(u), men: full(u) }).collect();
+    // 守军按营算到县头上：保安团算本县的，嫡系算县主离得最近的县
+    let mut squads: std::collections::BTreeMap<u16, (u16, i64, i64, i64, f64)> = Default::default();
+    for &i in &seen {
+        let u = &g.world.units[i];
+        let e = squads.entry(unit_battalion(&u.id)).or_insert((u.faction.0, 0, 0, 0, 0.0));
+        (e.1, e.2, e.3, e.4) = (e.1 + u.pos.q as i64, e.2 + u.pos.r as i64, e.3 + 1, e.4 + full(u));
+    }
+    let mut held: std::collections::BTreeMap<usize, (f64, f64)> = Default::default();
+    for (b, (who, q, r, n, men)) in squads {
+        let militia = b >= MILITIA;
+        let at = Axial { q: (q / n) as i32, r: (r / n) as i32 };
+        let i = if militia { Some((b - MILITIA) as usize) } else { c.seats[who as usize].iter().copied().min_by_key(|&i| (hex_distance(g.sites[i].at, at), i)).filter(|&i| hex_distance(g.sites[i].at, at) <= 24) };
+        if let Some(i) = i.filter(|&i| g.sites[i].owner.0 == who) {
+            let e = held.entry(i).or_default();
+            (e.0, e.1) = (e.0 + men, e.1 + if militia { 0.0 } else { men });
+        }
+    }
     // 自己这边的各营和保安团
     let mut groups: std::collections::BTreeMap<u16, Vec<usize>> = Default::default();
     for &i in &c.army.teams[f.0 as usize] {
@@ -501,6 +576,7 @@ pub(crate) fn look<'a>(g: &Grand, c: &'a Common, me: u16, goals: &HashMap<u16, A
         away: 0,
         allies: Vec::new(),
         foes,
+        garrisons: held.into_iter().map(|(i, (all, own))| (i, all, own)).collect(),
         industry: g.lords[me as usize].industry,
         income: c.daily[me as usize],
         fed: g.lords[me as usize].fed_day,
@@ -547,4 +623,38 @@ pub(crate) fn look<'a>(g: &Grand, c: &'a Common, me: u16, goals: &HashMap<u16, A
         });
     }
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 离敌人太远的闲营往前线一站站走；到了前线附近、手上有仗要打的，不归这里管
+    #[test]
+    fn idle_battalions_in_the_rear_move_up() {
+        let mut g = Grand::new(&crate::nation::Nation::load_war("data/zhejiang.map").unwrap(), 7);
+        let at = |g: &Grand, n: &str| g.sites.iter().position(|s| s.name == n).unwrap();
+        let (top, far) = (at(&g, "瑞安市"), at(&g, "长兴县"));
+        for i in (0..g.sites.len()).filter(|&i| i != far) {
+            g.sites[i].owner = crate::engine::Faction(top as u16);
+        }
+        g.world.units.clear();
+        (g.sites[top].pool, g.lords[top].industry) = (1e5, 1e6);
+        let b = g.deploy(top as u16, top, None).unwrap();
+        g.world.rebuild_occupancy();
+        let (none, c) = (HashSet::new(), Common::of(&g));
+        let forward = |goals: &HashMap<u16, Axial>, mut out: Vec<Cmd>| {
+            look(&g, &c, top as u16, goals, &HashSet::new(), &[], &none).forward(&mut out);
+            out
+        };
+        let goal = g.sites[far].at;
+        let out = forward(&HashMap::new(), vec![Cmd::Halt(vec![b])]);
+        let [Cmd::Send(who, x, y)] = &out[..] else { panic!("{out:?}") };
+        let next = offset_to_axial(*x, *y);
+        assert!(*who == vec![b] && hex_distance(next, g.sites[top].at) <= FAR && hex_distance(next, goal) < hex_distance(g.sites[top].at, goal) - 50);
+        // 路上不改主意；各派让他去打仗的照办
+        assert!(forward(&HashMap::from([(b, next)]), Vec::new()).is_empty());
+        let (x, y) = axial_to_offset(goal);
+        assert_eq!(forward(&HashMap::new(), vec![Cmd::Send(vec![b], x, y)]), vec![Cmd::Send(vec![b], x, y)]);
+    }
 }

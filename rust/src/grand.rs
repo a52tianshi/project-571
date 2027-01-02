@@ -1389,6 +1389,8 @@ pub struct Staff {
     /// 我是第几任（`Lord::term`）。
     term: u32,
     refused: Vec<(Cmd, String)>,
+    /// 别家的县里见过多少守军：（当时的县主，满员连数，哪一回合）。
+    scouted: BTreeMap<usize, (Faction, f64, i32)>,
     /// 这一回合想好、还没下的命令。
     ready: Vec<Cmd>,
     /// AI 下过的命令（回合、命令、没办成的原因），复盘用；谁取走谁清空。
@@ -1489,9 +1491,24 @@ impl Foes {
     }
 }
 
+/// 见过的守军过多久就不作数：十天里慢慢淡掉。
+const RECALL: f64 = 10.0;
+
+fn faded(men: f64, ticks: i32) -> f64 {
+    men * (1.0 - ticks as f64 / DAY / RECALL).max(0.0)
+}
+
+/// 记下在第 `i` 个县看见 `men` 个连的守军；没有记得的多就不改。
+fn recall(seen: &mut BTreeMap<usize, (Faction, f64, i32)>, i: usize, owner: Faction, men: f64, tick: i32) {
+    let e = seen.entry(i).or_insert((owner, 0.0, tick));
+    if e.0 != owner || men >= faded(e.1, tick - e.2) {
+        *e = (owner, men, tick);
+    }
+}
+
 impl Staff {
     pub fn new(me: u16, auto: bool) -> Staff {
-        Staff { me, auto, deploys: auto, missions: BTreeMap::new(), manual: HashSet::new(), duty: HashSet::new(), plot: None, side: me, roads: HashMap::new(), dead: HashSet::new(), brain: None, school: brains::OLD, term: 0, refused: Vec::new(), ready: Vec::new(), log: Vec::new() }
+        Staff { me, auto, deploys: auto, missions: BTreeMap::new(), manual: HashSet::new(), duty: HashSet::new(), plot: None, side: me, roads: HashMap::new(), dead: HashSet::new(), brain: None, school: brains::OLD, term: 0, refused: Vec::new(), scouted: BTreeMap::new(), ready: Vec::new(), log: Vec::new() }
     }
 
     /// 玩家命令：这些营去 `goal`。返回有几个营走得到。
@@ -1583,7 +1600,21 @@ impl Staff {
         let Some(brain) = &mut self.brain else { return };
         let goals: HashMap<u16, Axial> = self.missions.iter().map(|(&b, m)| (b, m.goal)).collect();
         let refused = std::mem::take(&mut self.refused);
-        self.ready = brain.think(&brains::look(g, c, self.me, &goals, &self.duty, &refused, &self.dead));
+        let mut v = brains::look(g, c, self.me, &goals, &self.duty, &refused, &self.dead);
+        // 见过的守军记着：人家缩回城里、天黑看不见了，也不当它没有
+        for &(i, all, _) in &v.garrisons {
+            recall(&mut self.scouted, i, g.sites[i].owner, all, v.tick);
+        }
+        let now: HashMap<usize, f64> = v.garrisons.iter().map(|x| (x.0, x.2)).collect();
+        for (&i, &(f, men, at)) in &self.scouted {
+            if g.sites[i].owner == f {
+                let t = &mut v.towns[i];
+                // 看得见的嫡系各派自己会加，这里只补看不见的
+                t.guard = t.guard.max(faded(men, v.tick - at) - now.get(&i).copied().unwrap_or(0.0));
+            }
+        }
+        self.ready = brain.think(&v);
+        v.forward(&mut self.ready);
     }
 
     /// 这回合会不会改动大局（征兵、调县……）；只派营赶路的不算。
@@ -2014,6 +2045,9 @@ impl Staff {
         let spots: Vec<(usize, Axial)> = g.sites.iter().enumerate().map(|(i, s)| (i, s.at)).collect();
         // 自家的城有人在插旗，就当那里至少来了半个营
         let threats: Vec<usize> = spots.iter().map(|&(i, p)| foes.within(p, 16).count().max(if g.sites[i].owner == f && g.sites[i].flag.is_some() { 5 } else { 0 })).collect();
+        for &(i, _) in spots.iter().filter(|x| threats[x.0] > 0 && g.sites[x.0].owner != f) {
+            recall(&mut self.scouted, i, g.sites[i].owner, threats[i] as f64, g.world.tick);
+        }
         let mut going: HashMap<Axial, usize> = HashMap::new();
         for m in self.missions.values() {
             *going.entry(m.goal).or_default() += 1;
@@ -2064,7 +2098,8 @@ impl Staff {
                     }
                     let crowd = going.get(&p).copied().unwrap_or(0) as f64;
                     // 打别人的城至少凑两个营；看得见的守军越多，派得越多
-                    let guard = s.guess(g.world.tick).max(threat as f64);
+                    let known = self.scouted.get(&i).filter(|x| x.0 == s.owner).map_or(0.0, |x| faded(x.1, g.world.tick - x.2));
+                    let guard = s.guess(g.world.tick).max(threat as f64).max(known);
                     let need = if mine { 1.0 + threat as f64 / 8.0 } else { (guard * ODDS / BATTALION as f64).ceil().max(2.0) };
                     // 凑不够就先攒着，不零敲碎打
                     if !mine && crowd + (idle.min(most.saturating_sub(raids)) as f64) < need {
@@ -2237,5 +2272,24 @@ pub fn enlist(staff: &mut Vec<Staff>, g: &mut Grand) {
             staff[k].school = g.ai[k];
             staff[k].brain = brains::school(g.ai[k]).map(|s| (s.make)());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 见过的守军慢慢淡忘；看见的少了不急着改小，县易了主就重记
+    #[test]
+    fn garrisons_once_seen_fade_slowly() {
+        let (day, mut seen) = (DAY as i32, BTreeMap::new());
+        recall(&mut seen, 3, Faction(1), 20.0, 0);
+        recall(&mut seen, 3, Faction(1), 5.0, day);
+        assert_eq!(seen[&3], (Faction(1), 20.0, 0));
+        assert!((faded(20.0, 5 * day) - 10.0).abs() < 1e-9 && faded(20.0, 11 * day) == 0.0);
+        recall(&mut seen, 3, Faction(1), 12.0, 5 * day);
+        assert_eq!(seen[&3], (Faction(1), 12.0, 5 * day));
+        recall(&mut seen, 3, Faction(2), 1.0, 5 * day);
+        assert_eq!(seen[&3], (Faction(2), 1.0, 5 * day));
     }
 }
