@@ -59,7 +59,7 @@ cargo build --release --no-default-features --example war_bench
 | 8 | 7.5 | 3.1 | 3.9 | 0.4 | 15 | 2.28 | 3c9d81867a3742a0 |
 | 10 | 7.7 | 3.1 | 4.2 | 0.4 | 16 | 2.20 | 3c9d81867a3742a0 |
 
-上表是 v0.14.0 的。之后规则又改过（直辖上限、保安团按人口、停战结盟），最新代码的指纹应当是 `28e7fd875103873b`。v0.13.0 时同一台机器 1 线程 41.6 毫秒，10 线程 17.3 毫秒。
+上表是 v0.14.0 的。之后规则又改过（直辖上限、保安团按人口、停战结盟），最新代码的指纹应当是 `50a4374d1b664d2c`。v0.13.0 时同一台机器 1 线程 41.6 毫秒，10 线程 17.3 毫秒。
 
 ## 对照：Windows，Ryzen 7 3700X（8 核 16 线程），内存 32 GB 2133
 
@@ -80,3 +80,12 @@ v0.13.0 在同一台机器上，1 线程 126.6 毫秒，16 线程 45.9 毫秒。
 1. 程序的整段输出。
 2. 处理器型号和内存。PowerShell 里：`Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores, NumberOfLogicalProcessors`
 3. 跑的时候任务管理器里 CPU 大概占多少。
+
+## 只测后期
+
+开局兵少，后期才慢。先打到第 60 天存下来（约 10 分钟），以后从存档接着测，一次一分钟左右：
+
+```
+war_bench --seed 2030 --days 60 --threads 10 --write day60.p571s
+war_bench --from day60.p571s --days 0.5 --threads 1,10
+```

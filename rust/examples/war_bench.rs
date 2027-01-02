@@ -1,8 +1,11 @@
 //! 多核测速：同一局用不同的核数各打一遍，报每回合多少毫秒，并核对结果是不是一样。用法见 docs/multicore-test.md。
 //!
 //! war_bench [--map china|zhejiang|three|地图文件|浙江+上海] [--days 2] [--threads 1,2,4,8] [--seed 1]
+//!           [--write 存档]  打完存下来
+//!           [--from 存档]   从存档接着打 --days 天，测后期用
 use project571_rs::grand::{enlist, turn, Grand, DAY};
 use project571_rs::nation::Nation;
+use project571_rs::save;
 use project571_rs::tape::{Camera, Writer};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Instant;
@@ -44,6 +47,7 @@ fn main() {
             std::process::exit(1);
         }
     };
+    let (from, write) = (get("--from"), get("--write"));
     println!("系统 {} {}，逻辑核 {cores}，地图 {map}，种子 {seed}，{days} 天", std::env::consts::OS, std::env::consts::ARCH);
     println!("| 线程 | 每回合毫秒 | AI | 引擎 | 抄录像 | 最慢一回合 | 倍数 | 指纹 |");
     println!("|---:|---:|---:|---:|---:|---:|---:|---|");
@@ -51,11 +55,17 @@ fn main() {
     for n in threads {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(n).build().expect("开不了线程");
         let (ms, worst, print) = pool.install(|| {
-            let mut g = Grand::new(&nation, seed);
-            let (mut staff, mut camera) = (Vec::new(), Camera::default());
+            let (mut g, mut staff) = match &from {
+                Some(f) => {
+                    let game = save::read(f.as_ref(), &nation).expect("读不了存档");
+                    (game.g, game.staff)
+                }
+                None => (Grand::new(&nation, seed), Vec::new()),
+            };
+            let (mut camera, end) = (Camera::default(), g.world.tick as f64 + days * DAY);
             let tape = Writer::new(std::io::sink()).unwrap();
             let (mut ms, mut worst, mut ticks) = ([0.0f64; 3], 0.0f64, 0);
-            while g.world.winner.is_none() && (g.world.tick as f64) < days * DAY {
+            while g.world.winner.is_none() && (g.world.tick as f64) < if from.is_some() { end } else { days * DAY } {
                 let t = Instant::now();
                 enlist(&mut staff, &mut g);
                 turn(&mut staff, &mut g);
@@ -70,6 +80,10 @@ fn main() {
                 ms[2] += (c - b) * 1e3;
                 worst = worst.max(c * 1e3);
                 ticks += 1;
+            }
+            if let Some(f) = &write {
+                let body = save::freeze(&g, &staff, &Default::default()).expect("存不了");
+                save::write(f.as_ref(), &save::card(&g, None), &body).expect("写不了存档");
             }
             (ms.map(|x| x / ticks.max(1) as f64), worst, mark(&g))
         });

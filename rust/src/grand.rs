@@ -1464,6 +1464,10 @@ impl Grand {
 
 /// 每个营隔多少回合重新下一次命令。
 const THINK: i32 = 16;
+/// 太平的军阀隔几小时想一次。
+const CALM: i32 = 4;
+/// 走不通的路，隔 6 小时再试。
+const STUCK: i32 = 96;
 /// 派出去打别人的营，要留几分之一机动（守城靠保安团）。
 const RESERVE: usize = 4;
 /// 攻城至少要有守军的几倍才去。
@@ -1504,6 +1508,9 @@ pub struct Staff {
     /// 正在给上级办差、或者被悄悄调回自己县的营。
     #[serde(serialize_with = "crate::save::sorted::serialize")]
     duty: HashSet<u16>,
+    /// 走不通的路：哪个连、从哪到哪、哪一回合发现的。过 `STUCK` 回合再试。
+    #[serde(default)]
+    stuck: BTreeMap<String, (Axial, Axial, i32)>,
     /// 去帮盟友守城的营：哪个县、哪一回合去的。
     #[serde(default)]
     aid: BTreeMap<u16, (usize, i32)>,
@@ -1643,7 +1650,7 @@ fn recall(seen: &mut BTreeMap<usize, (Faction, f64, i32)>, i: usize, owner: Fact
 
 impl Staff {
     pub fn new(me: u16, auto: bool) -> Staff {
-        Staff { me, auto, deploys: auto, missions: BTreeMap::new(), manual: HashSet::new(), duty: HashSet::new(), aid: BTreeMap::new(), plot: None, side: me, roads: HashMap::new(), dead: HashSet::new(), brain: None, school: brains::OLD, term: 0, refused: Vec::new(), scouted: BTreeMap::new(), ready: Vec::new(), log: Vec::new() }
+        Staff { me, auto, deploys: auto, missions: BTreeMap::new(), manual: HashSet::new(), duty: HashSet::new(), aid: BTreeMap::new(), stuck: BTreeMap::new(), plot: None, side: me, roads: HashMap::new(), dead: HashSet::new(), brain: None, school: brains::OLD, term: 0, refused: Vec::new(), scouted: BTreeMap::new(), ready: Vec::new(), log: Vec::new() }
     }
 
     /// 这一派 AI 脑子里记着的事，存档用。
@@ -1759,6 +1766,14 @@ impl Staff {
         if !self.deploys || g.lords[self.me as usize].out || (g.world.tick + self.me as i32 * 5) % brains::EVERY != 0 {
             return;
         }
+        if self.brain.is_none() {
+            return;
+        }
+        // 太平的时候隔几小时才想一次，各家错开
+        let hour = (g.world.tick + self.me as i32 * 5) / brains::EVERY;
+        if hour % CALM != 0 && self.at_peace(g, c) {
+            return;
+        }
         let Some(brain) = &mut self.brain else { return };
         let goals: HashMap<u16, Axial> = self.missions.iter().map(|(&b, m)| (b, m.goal)).collect();
         let refused = std::mem::take(&mut self.refused);
@@ -1784,6 +1799,17 @@ impl Staff {
         }
         self.ready = brain.think(&v);
         v.forward(&mut self.ready);
+    }
+
+    /// 眼下没仗打：没有营在去打别人的路上，自己的营和收税的县附近没有敌人，也没人来插旗。
+    fn at_peace(&self, g: &Grand, c: &brains::Common) -> bool {
+        let f = g.head(self.me);
+        let quiet = |i: usize| {
+            let (s, (col, row)) = (&g.sites[i], axial_to_offset(g.sites[i].at));
+            s.owner == f && !s.contested && s.flag.is_none() && !g.world.occ.foe_near(col, row, f)
+        };
+        c.held_by(self.me).all(quiet)
+            && self.missions.values().all(|m| g.sites.iter().position(|s| s.at == m.goal).is_some_and(quiet))
     }
 
     /// 这回合会不会改动大局（征兵、调县……）；只派营赶路的不算。
@@ -1856,6 +1882,12 @@ impl Staff {
         }
         let (who, orders): (Vec<usize>, Vec<Order>) = out.into_iter().unzip();
         let ways = g.world.scout(&who, &orders);
+        self.stuck.retain(|_, x| tick - x.2 < STUCK);
+        for ((&i, o), way) in who.iter().zip(&orders).zip(&ways) {
+            if let (Some(to), Some(true)) = (o.move_to, way.as_ref().map(|w| w.is_empty())) {
+                self.stuck.insert(o.unit.clone(), (g.world.units[i].pos, to, tick));
+            }
+        }
         Some(Marching { f, who, orders, ways })
     }
 
@@ -1889,9 +1921,9 @@ impl Staff {
         let mut said: Vec<(u16, Result<f64, &str>)> = v.offers.iter().map(|&(k, gift)| (k, v.weigh(k, gift))).collect();
         // 最好的价码先答
         said.sort_by(|a, b| b.1.unwrap_or(-1.0).total_cmp(&a.1.unwrap_or(-1.0)).then(a.0.cmp(&b.0)));
-        let replies: Vec<(u16, Result<(), &str>)> = v.bids.iter().map(|&(k, ally)| (k, v.weigh_pact(k, ally))).collect();
+        let replies: Vec<(u16, Result<(), &str>)> = v.bids.iter().map(|&(k, ally)| (k, self.brain.as_ref().map_or_else(|| v.weigh_pact(k, ally), |b| b.treat(&v, k, ally)))).collect();
         let aid = if sos { v.rescue(self.aid.len()) } else { Vec::new() };
-        let mut cmds = if woo { v.court().into_iter().chain(v.parley()).collect() } else { Vec::new() };
+        let mut cmds = if woo { v.court().into_iter().chain(self.brain.as_ref().map_or_else(|| v.parley(), |b| b.parley(&v))).collect() } else { Vec::new() };
         if boss {
             cmds.extend(v.instruct());
             cmds.extend(v.squeeze());
@@ -2450,7 +2482,8 @@ impl Staff {
                     if ok(q) { q } else { next }
                 }
             };
-            if to != u.pos && u.path.last() != Some(&to) {
+            let blocked = self.stuck.get(&u.id).is_some_and(|x| (x.0, x.1) == (u.pos, to) && w.tick - x.2 < STUCK);
+            if to != u.pos && u.path.last() != Some(&to) && !blocked {
                 out.push((i, Order { unit: u.id.clone(), move_to: Some(to), ..Default::default() }));
             }
         }

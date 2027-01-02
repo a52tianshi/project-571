@@ -62,3 +62,24 @@ fn a_recorded_game_reads_back() {
     assert!(half > 0 && half < shots.len());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// 存档接着打，和没停过一样：太平少想、走不通的路都记在存档里
+#[test]
+fn resting_lords_resume_the_same() {
+    let map = Nation::load_war("data/zhejiang.map").unwrap();
+    let (mut g, mut staff) = (Grand::new(&map, 5), Vec::new());
+    let run = |g: &mut Grand, staff: &mut Vec<Staff>, n: i32| {
+        for _ in 0..n {
+            enlist(staff, g);
+            turn(staff, g);
+            g.advance();
+        }
+    };
+    run(&mut g, &mut staff, 2500);
+    let body = project571_rs::save::freeze(&g, &staff, &Default::default()).unwrap();
+    let mut back = project571_rs::save::thaw(project571_rs::save::card(&g, None), &body, &map).unwrap();
+    run(&mut g, &mut staff, 900);
+    run(&mut back.g, &mut back.staff, 900);
+    let mark = |g: &Grand| g.world.units.iter().map(|u| (u.id.clone(), u.pos, u.strength.to_bits())).collect::<Vec<_>>();
+    assert!(mark(&g) == mark(&back.g));
+}

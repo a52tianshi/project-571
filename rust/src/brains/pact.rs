@@ -22,17 +22,17 @@ impl View<'_> {
         !self.ours(i) && !self.ties.contains_key(&self.towns[i].owner)
     }
 
-    fn share(&self, k: u16) -> f64 {
+    pub(super) fn share(&self, k: u16) -> f64 {
         self.lords[k as usize].share
     }
 
     /// 和 `k` 挨着的各家首领，从小到大。
-    fn next_to(&self, k: u16) -> std::collections::BTreeSet<u16> {
+    pub(super) fn next_to(&self, k: u16) -> std::collections::BTreeSet<u16> {
         self.seats[k as usize].iter().flat_map(|&i| &self.nigh[i]).map(|&j| self.towns[j as usize].owner).filter(|&o| o != k).collect()
     }
 
     /// 我被人打着：有县被插旗，或者敌军压过守军。
-    fn pressed_by(&self) -> std::collections::BTreeSet<u16> {
+    pub(super) fn pressed_by(&self) -> std::collections::BTreeSet<u16> {
         let mut out = std::collections::BTreeSet::new();
         for &i in &self.seats[self.me as usize] {
             let t = &self.towns[i];

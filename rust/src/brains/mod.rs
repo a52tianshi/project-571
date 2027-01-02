@@ -31,6 +31,14 @@ pub trait Brain: Send + Sync {
     /// 看局势，下命令。命令按先后执行；办不到的会跳过，原因下次写在 `View::refused` 里。
     /// 必须是确定的：同样的局势给同样的命令，不许用系统时间、系统随机数、文件、网络。
     fn think(&mut self, v: &View) -> Vec<Cmd>;
+    /// 首领 `from` 提议停战（`ally` = 结盟），答不答应；不答应给个理由。默认用各派共用的 [`View::weigh_pact`]。
+    fn treat(&self, v: &View, from: u16, ally: bool) -> Result<(), &'static str> {
+        v.weigh_pact(from, ally)
+    }
+    /// 每天一次：找谁谈停战、结盟。默认用共用的 [`View::parley`]。毁约（`Cmd::Denounce`）在 `think` 里随时可以下。
+    fn parley(&self, v: &View) -> Vec<Cmd> {
+        v.parley()
+    }
     /// 存档、读档：脑子里记着的全部东西。用 `keeps!()` 写。
     fn save(&self) -> serde_json::Value;
     fn load(&mut self, v: serde_json::Value) -> serde_json::Result<()>;
@@ -492,6 +500,12 @@ pub(crate) struct Common {
 }
 
 impl Common {
+    /// `k` 收税的县，从小到大。
+    pub(crate) fn held_by(&self, k: u16) -> impl Iterator<Item = usize> + '_ {
+        let from = self.taxes.partition_point(|x| x.0 < k);
+        self.taxes[from..].iter().take_while(move |x| x.0 == k).map(|x| x.1)
+    }
+
     pub(crate) fn of(g: &Grand) -> Common {
         let (n, tick, all) = (g.lords.len(), g.world.tick, g.total[0]);
         let (mut family, mut seats) = (vec![Vec::new(); n], vec![Vec::new(); n]);
