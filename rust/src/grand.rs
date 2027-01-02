@@ -52,8 +52,17 @@ pub const CAP_DAYS: f64 = 20.0;
 pub const DEPLOY_CLEAR: i32 = 8;
 /// 离县城中心这么近算市中心：插旗要有人站在这里；这一圈也并进控制区。
 pub const CENTER: i32 = 5;
-/// 保安团：每县一个满编步兵团，3 个营 × 4 个连，没有炮。
+/// 保安团：每县一个步兵团，没有炮；大县满编 3 个营 × 4 个连，小县人少，见 [`militia_size`]。
 pub const MILITIA_SIZE: usize = 12;
+/// 最少几个连；人口（万）不到 `SMALL_TOWN` 的县就这么多，到了 `BIG_TOWN` 满编，中间按直线算。
+pub const MILITIA_LEAST: usize = 3;
+pub const SMALL_TOWN: f64 = 6.0;
+pub const BIG_TOWN: f64 = 100.0;
+/// 人口 `men` 万的县，保安团满编几个连。
+pub fn militia_size(men: f64) -> usize {
+    let part = ((men - SMALL_TOWN) / (BIG_TOWN - SMALL_TOWN)).clamp(0.0, 1.0);
+    MILITIA_LEAST + (part * (MILITIA_SIZE - MILITIA_LEAST) as f64).round() as usize
+}
 /// 每隔多少小时补一次：补满一个残连，或者新建一个连。人力从本县出，和征兵同价；本县人力攒过一半才动用，留一半给部署。
 pub const MILITIA_HOURS: i32 = 6;
 /// 保安团不满编时，先分走本县每天人力的这么多。
@@ -162,8 +171,13 @@ pub fn men_cap(men: f64) -> f64 {
 impl Site {
     /// 外人估计这里的保安团有几个连：没换过主人的是满编，换过的按人口推算补了多少。
     pub fn guess(&self, tick: i32) -> f64 {
-        let all = MILITIA_SIZE as f64;
+        let all = self.militia() as f64;
         if self.taken == 0 { all } else { ((tick - self.taken) as f64 / DAY * self.men * GUARD_SHARE / cost(UnitKind::Infantry)[0]).min(all) }
+    }
+
+    /// 本县的保安团满编几个连。
+    pub fn militia(&self) -> usize {
+        militia_size(self.men)
     }
 
     pub fn cap(&self) -> f64 {
@@ -456,7 +470,7 @@ impl Grand {
         g.titles();
         // 开局只有保安团；军阀的嫡系部队要自己攒人力、工业去造
         for i in 0..g.sites.len() {
-            for k in 0..MILITIA_SIZE {
+            for k in 0..g.sites[i].militia() {
                 let u = g.guard(i, k);
                 g.world.units.push(u);
             }
@@ -1053,9 +1067,10 @@ impl Grand {
                 self.world.apply_known(f, &who, &back, Vec::new());
             }
             // 满编了，留的人力用不着，还给征兵
-            let lack = MILITIA_SIZE as f64 - mine.iter().map(|m| self.world.units[m.1].strength / full).sum::<f64>();
+            let most = self.sites[i].militia();
+            let lack = most as f64 - mine.iter().map(|m| self.world.units[m.1].strength / full).sum::<f64>();
             // 残连补人有伤兵归队，从零重建的连没有
-            let bill = ((MILITIA_SIZE - mine.len()) as f64 + mine.iter().map(|m| 1.0 - self.world.units[m.1].strength / full).sum::<f64>() * WOUNDED) * full * per;
+            let bill = (most.saturating_sub(mine.len()) as f64 + mine.iter().map(|m| 1.0 - self.world.units[m.1].strength / full).sum::<f64>() * WOUNDED) * full * per;
             let s = &mut self.sites[i];
             s.short = lack > 1e-6;
             let spare = (s.guard_pool - bill.max(0.0)).max(0.0);
@@ -1066,7 +1081,7 @@ impl Grand {
             }
             // 先补残连，再建新连
             let hurt = mine.iter().map(|m| m.1).filter(|&x| self.world.units[x].strength < full).min_by(|&a, &b| self.world.units[a].strength.total_cmp(&self.world.units[b].strength));
-            let free = (0..MILITIA_SIZE).find(|k| mine.iter().all(|m| m.0 != *k));
+            let free = (0..most).find(|k| mine.iter().all(|m| m.0 != *k));
             let want = hurt.map_or(if free.is_some() { full } else { 0.0 }, |x| full - self.world.units[x].strength);
             let pay = want * per * if hurt.is_some() { WOUNDED } else { 1.0 };
             if want <= 0.0 || self.sites[i].guard_pool < pay {

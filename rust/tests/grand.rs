@@ -89,7 +89,7 @@ fn a_town_changes_hands_only_after_the_flag_is_up() {
     let want = (g.sites[i].men * GUARD_SHARE * (5.0 + 100.0 / DAY) / 150.0) as usize;
     assert!(want >= 2 && (want - 1..=want).contains(&guards(&g)), "{} / {want}", guards(&g));
     // 满编以后不再分，留的人力还回去
-    for k in 0..MILITIA_SIZE {
+    for k in 0..g.sites[i].militia() {
         let id = format!("f{i:03}-{}-{k:02}", MILITIA as usize + i);
         if g.world.units.iter().all(|u| u.id != id) {
             let mut u = company(&g, foe, 1, g.sites[i].zone[k]);
@@ -127,13 +127,22 @@ fn one_company_in_the_suburbs_holds_the_city() {
     assert_eq!(g.sites[i].flag, Some((foe, 1)));
 }
 
+/// 保安团按人口定编：6 万以下 3 个连，100 万以上 12 个连，中间直线算
+#[test]
+fn militia_grows_with_population() {
+    assert_eq!([2.0, 6.0, 20.0, 53.0, 90.0, 100.0, 300.0].map(militia_size), [3, 3, 4, 8, 11, 12, 12]);
+    let g = game();
+    let (big, small) = (town(&g, "瑞安市"), town(&g, "景宁畲族自治县"));
+    assert!(g.sites[big].guess(0) == 12.0 && g.sites[small].guess(0) < 5.0);
+}
+
 /// 保安团：每县都有，人人在本县；调不动，跑散了会回岗位
 #[test]
 fn militia_stays_in_its_own_county() {
     let mut g = game();
     for (i, s) in g.sites.iter().enumerate() {
         let team: Vec<&Unit> = g.world.units.iter().filter(|u| unit_battalion(&u.id) == MILITIA + i as u16).collect();
-        assert_eq!(team.len(), MILITIA_SIZE);
+        assert_eq!(team.len(), militia_size(s.men));
         assert!(team.iter().all(|u| u.faction == s.owner && s.zone.contains(&u.pos) && u.kind == UnitKind::Infantry && u.strength == tpl(u.kind).max_strength));
     }
     let i = town(&g, "瑞安市");

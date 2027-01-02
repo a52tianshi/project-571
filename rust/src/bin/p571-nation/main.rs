@@ -9,7 +9,7 @@ use eframe::egui::{self, epaint::Mesh, Align2, Color32, FontId, Pos2, Rect, Sens
 use project571_rs::campaign::{CITY, OUTSIDE, WATER};
 use project571_rs::engine::*;
 use project571_rs::court::{Job, Task};
-use project571_rs::grand::{most_subs, MORE_SUBS, men_cap, price, BATTALION, BATTERY, INDUSTRY, LAW, PRIZE_DAYS, TOKEN, CENTER, CORPS_SIZE, COST_IND, COST_MEN, DAY, FLAG_HOURS, HOLD_DAYS, FULL, LAW_DAYS, LEVY, BASE_BATS, MOST_BATS, MAX_LORDS, MORE_SITES, most_sites, MAX_SUBS, MILITIA, MILITIA_SIZE, SUPPLY_RANGE, WIN_DIRECT};
+use project571_rs::grand::{most_subs, MORE_SUBS, men_cap, price, BATTALION, BATTERY, INDUSTRY, LAW, PRIZE_DAYS, TOKEN, CENTER, CORPS_SIZE, COST_IND, COST_MEN, DAY, FLAG_HOURS, HOLD_DAYS, FULL, LAW_DAYS, LEVY, BASE_BATS, MOST_BATS, MAX_LORDS, MORE_SITES, most_sites, MAX_SUBS, MILITIA, militia_size, SUPPLY_RANGE, WIN_DIRECT};
 use project571_rs::revolt::LAW_STEP;
 use project571_rs::room::{self, Cmd, Dot, LordView, Mail, Shot, Tally};
 use project571_rs::nation::{war_name, Nation, WAR_MAPS};
@@ -946,9 +946,9 @@ impl App {
                     self.taxes(ui, s, i);
                     self.dealings(ui, s, i);
                     if ours || self.me.is_none() {
-                        ui.label(format!("保安团 {guards} / {} 个连，只守本县；不满编时先分走本县一半人力来补", MILITIA_SIZE));
+                        ui.label(format!("保安团 {guards} / {} 个连，只守本县；不满编时先分走本县一半人力来补", militia_size(c.3)));
                     } else {
-                        ui.label(format!("保安团满编 {} 个连，看得见 {guards} 个", MILITIA_SIZE));
+                        ui.label(format!("保安团满编 {} 个连，看得见 {guards} 个", militia_size(c.3)));
                     }
                     if t.contested {
                         ui.colored_label(Color32::from_rgb(255, 150, 90), "控制区里不止一家，清干净才能插旗");
@@ -1716,7 +1716,7 @@ impl App {
             }
             Some(i) => {
                 let c = &self.map.extra.counties[i];
-                ui.label(format!("{}（{}）：人口 {:.0} 万，每天产工业 {:.0}，开局只有保安团 {} 个连；嫡系要自己造，攒够第一个营的工业要 {:.0} 天", c.0, c.4, c.3, self.industry(i), MILITIA_SIZE, (COST_IND / self.industry(i)).ceil()));
+                ui.label(format!("{}（{}）：人口 {:.0} 万，每天产工业 {:.0}，开局只有保安团 {} 个连；嫡系要自己造，攒够第一个营的工业要 {:.0} 天", c.0, c.4, c.3, self.industry(i), militia_size(c.3), (COST_IND / self.industry(i)).ceil()));
                 if ui.button(egui::RichText::new(format!("▶ 就当{}", self.name(i as u16))).strong()).clicked() {
                     self.start(i);
                 }
