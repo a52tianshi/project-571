@@ -540,8 +540,9 @@ impl Room {
     /// 一直跑到没人要：单机是窗口关了，联机是所有人离开超过 `EMPTY_FOR`。
     fn run(mut self, local: bool) {
         let mut empty = Instant::now();
+        // 下一回合该在什么时候走
+        let mut due = Instant::now();
         loop {
-            let t = Instant::now();
             let run = self.turn();
             if local {
                 // 只剩房间自己的引用 = 窗口不看了
@@ -557,8 +558,14 @@ impl Room {
             } else if empty.elapsed() > EMPTY_FOR {
                 return;
             }
-            let beat = if run { Duration::from_secs_f32(1.0 / self.speed as f32) } else { Duration::from_millis(30) };
-            std::thread::sleep(beat.saturating_sub(t.elapsed()));
+            let now = Instant::now();
+            due = if run {
+                // 窗口不在前台时，系统会让我们睡过头：醒来把欠的回合补上，最多补半秒
+                (due + Duration::from_secs_f32(1.0 / self.speed as f32)).max(now.checked_sub(Duration::from_millis(500)).unwrap_or(now))
+            } else {
+                now + Duration::from_millis(30)
+            };
+            std::thread::sleep(due.saturating_duration_since(now));
         }
     }
 }
