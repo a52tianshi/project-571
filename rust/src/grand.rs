@@ -67,6 +67,12 @@ pub const FLAG_HOURS: i32 = 6;
 pub const FLAG_TICKS: i32 = FLAG_HOURS * 3600 / SECONDS_PER_TICK;
 /// 一个军阀最多直接管几个交税的县、几个下属军阀；一个团最多几个营。
 pub const MAX_SITES: usize = 4;
+/// 每过这么多天，每人直接收税的县上限加 1。
+pub const MORE_SITES: i32 = 60;
+/// 第 `tick` 回合时，一个军阀最多直接收几个县的税。
+pub fn most_sites(tick: i32) -> usize {
+    MAX_SITES + (tick / (MORE_SITES * DAY as i32)).max(0) as usize
+}
 /// 直属下属：起步几个；自己这一支（连同手下）收税的县到了这些数，各多一个。
 pub const MAX_SUBS: usize = 4;
 pub const MORE_SUBS: [usize; 2] = [16, 32];
@@ -658,8 +664,9 @@ impl Grand {
         if self.taxed(i) == Some(to) {
             return Err(format!("本来就是{}收税", l.name));
         }
-        if self.holds(to) >= MAX_SITES {
-            return Err(format!("{}已经直接管着 {MAX_SITES} 个县了", l.name));
+        let most = most_sites(self.world.tick);
+        if self.holds(to) >= most {
+            return Err(format!("{}已经直接管着 {most} 个县了", l.name));
         }
         // 换下现任的才算一次；空着没人收税的县随时能派
         let swap = !mine && self.taxed(i).is_some();
@@ -1407,7 +1414,7 @@ impl Grand {
         }
         // 谁打下来归谁：还有空位就当场归他收税，满了等他派给自己的下属
         for i in settled {
-            if let Some(w) = self.prize(i).filter(|&w| self.holds(w) < MAX_SITES) {
+            if let Some(w) = self.prize(i).filter(|&w| self.holds(w) < most_sites(self.world.tick)) {
                 let _ = self.reassign(w, i, w, LAW);
             }
         }
@@ -2055,6 +2062,7 @@ impl Staff {
     /// AI 当家：首领给没人收税的县派收税人；一家子都管不过来了，就拨一个县、一个营提拔新人。
     fn govern(&mut self, g: &mut Grand) {
         let (me, f) = (self.me, g.head(self.me));
+        let most = most_sites(g.world.tick);
         let idle: Vec<usize> = (0..g.sites.len()).filter(|&i| g.sites[i].owner == f && g.taxed(i).is_none() && g.prize(i).is_none()).collect();
         if idle.is_empty() {
             return;
@@ -2075,7 +2083,7 @@ impl Staff {
             for i in order {
                 let count = |k: u16| held.get(&k).map_or(0, Vec::len);
                 let far = |k: u16| held.get(&k).into_iter().flatten().map(|&j| hex_distance(g.sites[j].at, g.sites[i].at)).min().unwrap_or(999);
-                let to = if count(me) < MAX_SITES { Some(me) } else { family.iter().copied().filter(|&k| count(k) < MAX_SITES).min_by_key(|&k| (far(k), k)) };
+                let to = if count(me) < most { Some(me) } else { family.iter().copied().filter(|&k| count(k) < most).min_by_key(|&k| (far(k), k)) };
                 let Some(k) = to else { break };
                 given |= g.reassign(me, i, k, FULL).is_ok();
                 held.entry(k).or_default().push(i);
@@ -2085,8 +2093,8 @@ impl Staff {
             }
         }
         let count = |k: u16| held.get(&k).map_or(0, Vec::len);
-        let room: usize = family.iter().map(|&k| MAX_SITES - count(k).min(MAX_SITES)).sum();
-        if idle.len() <= room || count(me) < MAX_SITES || g.subs(me) >= g.sub_cap(me) {
+        let room: usize = family.iter().map(|&k| most - count(k).min(most)).sum();
+        if idle.len() <= room || count(me) < most || g.subs(me) >= g.sub_cap(me) {
             return;
         }
         let groups = self.groups(g);

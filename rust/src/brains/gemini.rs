@@ -495,7 +495,7 @@ impl Gemini {
         };
 
         if v.is_head() {
-            if me_info.holds < MAX_SITES {
+            if me_info.holds < v.most_sites() {
                 return (v.fill(idle, &family), given_bat);
             }
             if me_info.subs < me_info.most && v.bats.len() >= 4 && !my_towns.is_empty() {
@@ -519,10 +519,10 @@ impl Gemini {
 
         let room: usize = family
             .iter()
-            .map(|&k| MAX_SITES - v.lords[k as usize].holds.min(MAX_SITES))
+            .map(|&k| v.most_sites() - v.lords[k as usize].holds.min(v.most_sites()))
             .sum();
         if idle.len() > room
-            && me_info.holds >= MAX_SITES
+            && me_info.holds >= v.most_sites()
             && me_info.subs < me_info.most
             && v.bats.len() >= 3
             && !my_towns.is_empty()

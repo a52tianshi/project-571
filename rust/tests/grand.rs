@@ -400,6 +400,22 @@ fn taxes_climb_the_ladder_by_county_law() {
     assert!(g.deploy(top, k, Some(0)).unwrap_err().contains("征兵"));
 }
 
+/// 直接收税的县：开局最多 4 个，每过 60 天多 1 个
+#[test]
+fn direct_counties_grow_every_sixty_days() {
+    let days = |d: i32| most_sites(d * DAY as i32);
+    assert_eq!([days(0), days(59), days(60), days(119), days(120), days(365)], [4, 4, 5, 5, 6, 10]);
+    let mut g = game();
+    let top = town(&g, "平阳县") as u16;
+    let more: Vec<usize> = (0..80).filter(|&x| x != top as usize).take(4).collect();
+    more.iter().for_each(|&x| g.sites[x].owner = Faction(top));
+    more[1..].iter().for_each(|&x| g.sites[x].lord = top);
+    assert!(g.reassign(top, more[0], top, FULL).is_err());
+    g.world.tick = 60 * DAY as i32;
+    g.reassign(top, more[0], top, FULL).unwrap();
+    assert_eq!(g.holds(top), 5);
+}
+
 /// 各级上限：县、下属、团、营
 #[test]
 fn every_level_has_a_cap() {
@@ -498,7 +514,7 @@ fn ai_lords_build_a_ladder_within_the_caps() {
     let me = Faction(j as u16);
     let live: Vec<u16> = (0..g.lords.len() as u16).filter(|&k| !g.lords[k as usize].out).collect();
     for &k in &live {
-        assert!(g.holds(k) <= MAX_SITES && g.subs(k) <= most_subs(usize::MAX) && g.battalions(k) <= g.quota(k));
+        assert!(g.holds(k) <= most_sites(g.world.tick) && g.subs(k) <= most_subs(usize::MAX) && g.battalions(k) <= g.quota(k));
     }
     let (own, taxed) = ((0..80).filter(|&i| g.sites[i].owner == me).count(), (0..80).filter(|&i| g.sites[i].owner == me && g.taxed(i).is_some()).count());
     assert!(own >= 30 && taxed >= 14, "{own} 县收税 {taxed}");

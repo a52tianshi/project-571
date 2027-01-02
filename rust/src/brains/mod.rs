@@ -244,6 +244,11 @@ pub struct View<'a> {
 }
 
 impl View<'_> {
+    /// 现在一个军阀最多直接收几个县的税：开局 4 个，每 60 天加 1 个。
+    pub fn most_sites(&self) -> usize {
+        most_sites(self.tick)
+    }
+
     pub fn is_head(&self) -> bool {
         self.me == self.head
     }
@@ -384,7 +389,7 @@ impl View<'_> {
     /// 我当下属时打下来的县：自己有空位就自己收，满了派给最近的下属；下属也没空位，就拨一个县、一个营提拔新人，腾出位子。
     pub(crate) fn spoils(&self) -> Vec<Cmd> {
         let mut out = Vec::new();
-        let mut room: std::collections::BTreeMap<u16, usize> = (0..self.lords.len() as u16).filter(|&k| k == self.me || !self.lords[k as usize].out && self.under_me(k)).map(|k| (k, MAX_SITES.saturating_sub(self.lords[k as usize].holds))).collect();
+        let mut room: std::collections::BTreeMap<u16, usize> = (0..self.lords.len() as u16).filter(|&k| k == self.me || !self.lords[k as usize].out && self.under_me(k)).map(|k| (k, self.most_sites().saturating_sub(self.lords[k as usize].holds))).collect();
         let held = |k: u16| self.held_by(k).into_iter();
         for i in (0..self.towns.len()).filter(|&i| self.towns[i].prize == Some(self.me)) {
             let far = |k: u16| held(k).map(|j| hex_distance(self.towns[j].at, self.towns[i].at)).min().unwrap_or(999);
@@ -411,7 +416,7 @@ impl View<'_> {
         let rich = |i: usize| self.towns[i].held.max(0.0) + 5.0 * self.towns[i].ind;
         idle.sort_by(|&a, &b| rich(b).total_cmp(&rich(a)).then(a.cmp(&b)));
         // 还有空位的人：（谁，现在管哪几个县）
-        let mut room: Vec<(u16, Vec<usize>)> = family.iter().filter(|&&k| self.lords[k as usize].holds < MAX_SITES).map(|&k| (k, self.held_by(k))).collect();
+        let mut room: Vec<(u16, Vec<usize>)> = family.iter().filter(|&&k| self.lords[k as usize].holds < self.most_sites()).map(|&k| (k, self.held_by(k))).collect();
         let mut out = Vec::new();
         // 一次下的命令有限，留些给打仗
         for i in idle.into_iter().take(32) {
@@ -419,7 +424,7 @@ impl View<'_> {
             let Some(n) = (0..room.len()).min_by_key(|&n| (room[n].0 != self.me, far(&room[n]), room[n].0)) else { break };
             out.push(Cmd::Reassign(i, room[n].0, FULL));
             room[n].1.push(i);
-            if room[n].1.len() >= MAX_SITES {
+            if room[n].1.len() >= self.most_sites() {
                 room.swap_remove(n);
             }
         }
@@ -440,9 +445,9 @@ impl View<'_> {
                 return out;
             }
         }
-        let room: usize = family.iter().map(|&k| MAX_SITES - self.lords[k as usize].holds.min(MAX_SITES)).sum();
+        let room: usize = family.iter().map(|&k| self.most_sites() - self.lords[k as usize].holds.min(self.most_sites())).sum();
         let me = &self.lords[self.me as usize];
-        if idle.len() > room && me.holds >= MAX_SITES && me.subs < me.most && self.bats.len() >= 2 {
+        if idle.len() > room && me.holds >= self.most_sites() && me.subs < me.most && self.bats.len() >= 2 {
             // 拨出最穷的县，和离它最近的营
             let i = self.held_by(self.me).into_iter().min_by(|&a, &b| self.towns[a].ind.total_cmp(&self.towns[b].ind).then(a.cmp(&b))).unwrap();
             let b = self.bats.iter().min_by_key(|b| (hex_distance(b.at, self.towns[i].at), b.id)).unwrap();
