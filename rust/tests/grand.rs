@@ -563,12 +563,12 @@ fn supply_costs_industry() {
     g.sites.iter_mut().for_each(|s| (s.ind, s.tax) = (0.0, 0.0));
     let bank = g.lords[i].industry;
     pass(&mut g, 160);
-    // 十小时静止：十个连各用 10 点
-    assert!((bank - g.lords[i].industry - 100.0).abs() < 11.0 && full - food(&g) < 11.0, "花了 {}", bank - g.lords[i].industry);
+    // 十小时静止：十个连各用 1 点
+    assert!((bank - g.lords[i].industry - 10.0).abs() < 1.1 && full - food(&g) < 1.1, "花了 {}", bank - g.lords[i].industry);
     assert!((g.lords[i].fed - (bank - g.lords[i].industry)).abs() < 1e-6);
     g.lords[i].industry = 0.0;
     pass(&mut g, 80);
-    assert!(full - food(&g) > 45.0 && g.lords[i].industry == 0.0, "没钱就补不上");
+    assert!(full - food(&g) > 4.5 && g.lords[i].industry == 0.0, "没钱就补不上");
     // 远在天边：有钱也送不到
     g.lords[i].industry = 1e5;
     let to = g.sites[far].at;

@@ -18,7 +18,7 @@ pub const STAY: f64 = 50.0;
 /// 兵强马壮就不服管：手下（连同他的手下）的兵和上级一样多，每天添这么多怨气，按比例，最多也就这么多。
 pub const PRIDE: f64 = 2.0;
 /// 一个营一天大约要花多少工业的补给；零点结税后金库不够这个数就是欠饷，每天添这么多怨气。
-pub const UPKEEP: f64 = 300.0;
+pub const UPKEEP: f64 = 100.0;
 pub const UNPAID: f64 = 4.0;
 /// 谈成归顺时的怨气。
 pub const JOIN_GRUDGE: f64 = 10.0;

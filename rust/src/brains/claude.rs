@@ -11,7 +11,7 @@ const HIDE: f64 = 0.3;
 /// 最多同时打几路。
 const FRONTS: usize = 4;
 /// 每个营留多少工业当补给，再谈征兵。
-const LARDER: f64 = 500.0;
+const LARDER: f64 = 200.0;
 /// 不到这么多个满员连的营，不参加新的进攻。
 const FIT: f64 = 6.0;
 

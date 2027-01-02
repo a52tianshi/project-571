@@ -495,6 +495,9 @@ pub enum SupplyState {
     Heavy,
 }
 
+/// 军阀战争里，静止的部队只吃平时的几成（用户定）。
+pub const IDLE_USE: f64 = 0.1;
+
 /// 每小时补给消耗（用户定）：静止 / 行军 / 普通战斗 / 激烈战斗。运输队不消耗。
 pub fn supply_use_per_hour(kind: UnitKind, st: SupplyState) -> f64 {
     let t = match kind {
@@ -2744,7 +2747,8 @@ impl World {
             } else {
                 SupplyState::Rest
             };
-            u.supply = f64::max(0.0, u.supply - supply_use_per_hour(u.kind, st) * hours);
+            let idle = if self.many && st == SupplyState::Rest { IDLE_USE } else { 1.0 };
+            u.supply = f64::max(0.0, u.supply - supply_use_per_hour(u.kind, st) * idle * hours);
         }
         // 驻防部队在防区里有自己的仓库
         if self.terrain.campaign.is_some() {
