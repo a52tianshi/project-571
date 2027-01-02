@@ -198,7 +198,7 @@ pub struct View<'a> {
     /// 我最多能有几个嫡系营：16 个起，手下每有一个 100% 上缴的县多一个，最多 128 个。
     pub quota: usize,
     pub refill: bool,
-    /// 首领今天还能不能改派收税人（一天一次）。
+    /// 首领今天还能不能换掉现任收税人（一天一个）；空着的县随时能派人。
     pub can_reassign: bool,
     /// 谁在劝我归顺、送多少工业；我现在不能去劝的人（等答复，或刚回绝过）。
     pub offers: Vec<(u16, f64)>,
@@ -324,6 +324,26 @@ impl View<'_> {
         out
     }
 
+    /// 首领给空着的县派收税人：最值钱的先派；自己有空位就自己收，没有就给地盘最近的下属。派到没人有空位、或者够多为止。
+    pub(crate) fn fill(&self, mut idle: Vec<usize>, family: &[u16]) -> Vec<Cmd> {
+        let rich = |i: usize| self.towns[i].held.max(0.0) + 5.0 * self.towns[i].ind;
+        idle.sort_by(|&a, &b| rich(b).total_cmp(&rich(a)).then(a.cmp(&b)));
+        // 还有空位的人：（谁，现在管哪几个县）
+        let mut room: Vec<(u16, Vec<usize>)> = family.iter().filter(|&&k| self.lords[k as usize].holds < MAX_SITES).map(|&k| (k, self.held_by(k))).collect();
+        let mut out = Vec::new();
+        // 一次下的命令有限，留些给打仗
+        for i in idle.into_iter().take(32) {
+            let far = |x: &(u16, Vec<usize>)| x.1.iter().map(|&j| hex_distance(self.towns[j].at, self.towns[i].at)).min().unwrap_or(999);
+            let Some(n) = (0..room.len()).min_by_key(|&n| (room[n].0 != self.me, far(&room[n]), room[n].0)) else { break };
+            out.push(Cmd::Reassign(i, room[n].0, FULL));
+            room[n].1.push(i);
+            if room[n].1.len() >= MAX_SITES {
+                room.swap_remove(n);
+            }
+        }
+        out
+    }
+
     /// 首领的例行公事：给收不到税的县派收税人，一家子管不过来就提拔新人。多数 AI 直接用它就行。
     pub fn govern(&self) -> Vec<Cmd> {
         let mut out = Vec::new();
@@ -331,15 +351,10 @@ impl View<'_> {
         if idle.is_empty() {
             return out;
         }
-        let holds = |k: u16| self.held_by(k);
         let family: Vec<u16> = (0..self.lords.len() as u16).filter(|&k| !self.lords[k as usize].out && self.lords[k as usize].head == self.head).collect();
-        if self.is_head() && self.can_reassign {
-            let rich = |i: usize| self.towns[i].held.max(0.0) + 5.0 * self.towns[i].ind;
-            let i = *idle.iter().max_by(|&&a, &&b| rich(a).total_cmp(&rich(b)).then(b.cmp(&a))).unwrap();
-            let far = |k: u16| holds(k).iter().map(|&j| hex_distance(self.towns[j].at, self.towns[i].at)).min().unwrap_or(999);
-            let to = if self.lords[self.me as usize].holds < MAX_SITES { Some(self.me) } else { family.iter().copied().filter(|&k| self.lords[k as usize].holds < MAX_SITES).min_by_key(|&k| (far(k), k)) };
-            if let Some(k) = to {
-                out.push(Cmd::Reassign(i, k, FULL));
+        if self.is_head() {
+            out = self.fill(idle.clone(), &family);
+            if !out.is_empty() {
                 return out;
             }
         }
@@ -347,7 +362,7 @@ impl View<'_> {
         let me = &self.lords[self.me as usize];
         if idle.len() > room && me.holds >= MAX_SITES && me.subs < MAX_SUBS && self.bats.len() >= 2 {
             // 拨出最穷的县，和离它最近的营
-            let i = holds(self.me).into_iter().min_by(|&a, &b| self.towns[a].ind.total_cmp(&self.towns[b].ind).then(a.cmp(&b))).unwrap();
+            let i = self.held_by(self.me).into_iter().min_by(|&a, &b| self.towns[a].ind.total_cmp(&self.towns[b].ind).then(a.cmp(&b))).unwrap();
             let b = self.bats.iter().min_by_key(|b| (hex_distance(b.at, self.towns[i].at), b.id)).unwrap();
             let who = if self.can_promote { None } else { self.recruit() };
             out.push(Cmd::Appoint(i, b.id, who, if self.is_head() { FULL } else { self.towns[i].law }));

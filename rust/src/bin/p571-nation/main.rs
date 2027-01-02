@@ -844,7 +844,7 @@ impl App {
                     ui.weak(format!("昨天补给花了 {:.0} 工业。嫡系离自己这边的县城 {} 公里以内才有补给；补给不到一半，攻击就打折。", b.fed, SUPPLY_RANGE / 2));
                     let idle = s.towns.iter().filter(|t| Some(t.owner) == self.me && !t.taxed).count();
                     if idle > 0 {
-                        ui.colored_label(Color32::from_rgb(255, 150, 90), format!("有 {idle} 个县占着却收不到税（县城上打叉）：点开它，{}", if b.can_reassign { "改派收税人" } else { "明天再改派，一天只能改派一个" }));
+                        ui.colored_label(Color32::from_rgb(255, 150, 90), format!("有 {idle} 个县占着却收不到税（县城上打叉）：点开它，{}", "派人去收"));
                     }
                     if l.out {
                         ui.colored_label(Color32::from_rgb(255, 120, 90), "你没兵也没县，已经下野。");
@@ -1139,12 +1139,12 @@ impl App {
                 let chain = |k: usize| std::iter::successors(Some(k as u16), |&x| s.lords[x as usize].up).take(MAX_LORDS).any(|x| x == me);
                 let can = |k: usize| chain(k) && !s.lords[k].out && (s.lords[k].holds as usize) < MAX_SITES && !(t.taxed && t.lord as usize == k);
                 for k in (0..s.lords.len()).filter(|&k| can(k)).take(8) {
-                    if ui.add_enabled(prize || s.books.can_reassign, egui::Button::new(if k as u16 == me { "自己".into() } else { s.lords[k].name.clone() })).clicked() {
+                    if ui.add_enabled(prize || !t.taxed || s.books.can_reassign, egui::Button::new(if k as u16 == me { "自己".into() } else { s.lords[k].name.clone() })).clicked() {
                         self.send(Cmd::Reassign(i, k as u16, rate));
                     }
                 }
-                if !prize && !s.books.can_reassign {
-                    ui.weak("今天改派过了，零点以后再来");
+                if !prize && t.taxed && !s.books.can_reassign {
+                    ui.weak("今天换过一个县的收税人了，零点以后再来");
                 } else if !(0..s.lords.len()).any(can) {
                     ui.weak("没人有空位：先提拔一个新军阀");
                 }

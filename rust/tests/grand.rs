@@ -333,10 +333,15 @@ fn tax_waits_in_the_county_until_someone_can_collect_it() {
     assert_eq!((g.sites[i].lord, g.taxed(i), g.recruiter(i)), (old, None, me), "易手不换税籍，首领可以征兵");
     assert!(g.sites[i].tax > ind && g.lords[i].industry == 0.0, "税存在县里：{}", g.sites[i].tax);
     assert!((g.lords[j].got - g.sites[j].ind).abs() < 1e-6);
-    // 只有首领能改派，一天一个
+    // 只有首领能改派；空着的县随时能派，换掉现任一天只能一个
     assert!(g.reassign(old, i, me, FULL).is_err());
     g.reassign(me, i, me, FULL).unwrap();
-    assert!(!g.can_reassign(me));
+    assert!(g.can_reassign(me), "空县派人不占当天的名额");
+    let k = g.sites.len() - 1;
+    (g.sites[k].owner, g.sites[k].lord) = (Faction(me), old);
+    g.reassign(me, k, me, FULL).unwrap();
+    g.sites[k].lord = k as u16;
+    g.sites[k].owner = Faction(k as u16);
     let (held, had) = (g.sites[i].tax, g.lords[j].industry);
     midnight(&mut g);
     assert!(g.lords[j].industry > had + held + ind * 0.9, "存着的一次发完");
@@ -720,4 +725,23 @@ fn paid_up_counties_raise_the_battalion_cap() {
         g.lords[x].up = (x != j).then_some(top);
     }
     assert_eq!(g.quota(top), (BASE_BATS + g.sites.len() - 1).min(MOST_BATS));
+}
+
+/// 空着的县一天能派好几个；换掉现任收税人一天只能换一个。
+#[test]
+fn vacant_counties_are_filled_at_once_but_sitting_collectors_change_one_a_day() {
+    let mut g = game();
+    let (me, sub) = (town(&g, "平阳县") as u16, town(&g, "瑞安市") as u16);
+    let took: Vec<usize> = (0..g.sites.len()).filter(|&i| i != me as usize && i != sub as usize).take(4).collect();
+    g.lords[sub as usize].up = Some(me);
+    g.sites[sub as usize].owner = Faction(me);
+    took.iter().for_each(|&i| g.sites[i].owner = Faction(me));
+    for &i in &took[..3] {
+        g.reassign(me, i, me, FULL).unwrap();
+    }
+    g.reassign(me, took[3], sub, FULL).unwrap();
+    assert!(g.can_reassign(me));
+    g.reassign(me, took[0], sub, FULL).unwrap();
+    assert!(!g.can_reassign(me));
+    assert!(g.reassign(me, took[1], sub, FULL).unwrap_err().contains("今天"));
 }

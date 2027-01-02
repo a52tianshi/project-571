@@ -171,7 +171,7 @@ pub struct Lord {
     pub industry: f64,
     pub got: f64,
     pub gave: f64,
-    /// 哪一天改派过收税人：首领一天只能改派一次。
+    /// 哪一天换过现任收税人：首领一天只能换一个。
     acted: Option<i32>,
     /// 开战以来部署了多少个营、损失多少个嫡系连、补保安团用掉多少人力。
     pub raised: u32,
@@ -543,7 +543,7 @@ impl Grand {
         self.news.push((self.world.tick, k, what, at));
     }
 
-    /// 首领 `me` 今天还能不能改派收税人。
+    /// 首领 `me` 今天还能不能换掉现任收税人：一天只能换一个。空着的县随时能派人，不算在内。
     pub fn can_reassign(&self, me: u16) -> bool {
         self.lords[me as usize].acted != Some(self.today())
     }
@@ -576,8 +576,10 @@ impl Grand {
         if self.holds(to) >= MAX_SITES {
             return Err(format!("{}已经直接管着 {MAX_SITES} 个县了", l.name));
         }
-        if !mine && !self.can_reassign(me) {
-            return Err("今天已经改派过一个县了，零点以后再来".into());
+        // 换下现任的才算一次；空着没人收税的县随时能派
+        let swap = !mine && self.taxed(i).is_some();
+        if swap && !self.can_reassign(me) {
+            return Err("今天已经换过一个县的收税人了，零点以后再来".into());
         }
         let (what, at) = (if to == me { format!("自己收{}的税", s.name) } else { format!("派{}收{}的税，上缴 {rate}%", l.name, s.name) }, s.at);
         if let Some(k) = self.taxed(i) {
@@ -587,7 +589,7 @@ impl Grand {
         }
         self.sites[i].lord = to;
         self.terms(i, rate);
-        if !mine {
+        if swap {
             self.lords[me as usize].acted = Some(self.today());
         }
         self.told(me, what, at);
@@ -1911,18 +1913,26 @@ impl Staff {
                 held.entry(k).or_default().push(i);
             }
         }
-        let count = |k: u16| held.get(&k).map_or(0, Vec::len);
         let family: Vec<u16> = (0..g.lords.len() as u16).filter(|&k| !g.lords[k as usize].out && g.head(k) == f).collect();
-        if f.0 == me && g.can_reassign(me) {
-            // 最值钱的先派；自己有空位就自己收，没有就给地盘最近的下属
-            let i = *idle.iter().max_by(|&&a, &&b| (g.sites[a].tax + 5.0 * g.sites[a].ind).total_cmp(&(g.sites[b].tax + 5.0 * g.sites[b].ind)).then(b.cmp(&a))).unwrap();
-            let far = |k: u16| held.get(&k).into_iter().flatten().map(|&j| hex_distance(g.sites[j].at, g.sites[i].at)).min().unwrap_or(999);
-            let to = if count(me) < MAX_SITES { Some(me) } else { family.iter().copied().filter(|&k| count(k) < MAX_SITES).min_by_key(|&k| (far(k), k)) };
-            if let Some(k) = to {
-                let _ = g.reassign(me, i, k, FULL);
+        if f.0 == me {
+            // 最值钱的先派；自己有空位就自己收，没有就给地盘最近的下属。派到没人有空位为止
+            let rich = |i: usize| g.sites[i].tax + 5.0 * g.sites[i].ind;
+            let mut order = idle.clone();
+            order.sort_by(|&a, &b| rich(b).total_cmp(&rich(a)).then(a.cmp(&b)));
+            let mut given = false;
+            for i in order {
+                let count = |k: u16| held.get(&k).map_or(0, Vec::len);
+                let far = |k: u16| held.get(&k).into_iter().flatten().map(|&j| hex_distance(g.sites[j].at, g.sites[i].at)).min().unwrap_or(999);
+                let to = if count(me) < MAX_SITES { Some(me) } else { family.iter().copied().filter(|&k| count(k) < MAX_SITES).min_by_key(|&k| (far(k), k)) };
+                let Some(k) = to else { break };
+                given |= g.reassign(me, i, k, FULL).is_ok();
+                held.entry(k).or_default().push(i);
+            }
+            if given {
                 return;
             }
         }
+        let count = |k: u16| held.get(&k).map_or(0, Vec::len);
         let room: usize = family.iter().map(|&k| MAX_SITES - count(k).min(MAX_SITES)).sum();
         if idle.len() <= room || count(me) < MAX_SITES || g.subs(me) >= MAX_SUBS {
             return;

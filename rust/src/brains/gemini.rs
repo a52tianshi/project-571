@@ -494,10 +494,9 @@ impl Gemini {
             }
         };
 
-        if v.is_head() && v.can_reassign {
+        if v.is_head() {
             if me_info.holds < MAX_SITES {
-                out.push(Cmd::Reassign(best_idle, v.me, FULL));
-                return (out, given_bat);
+                return (v.fill(idle, &family), given_bat);
             }
             if me_info.subs < MAX_SUBS && v.bats.len() >= 4 && !my_towns.is_empty() {
                 let poorest = *my_towns
@@ -512,22 +511,8 @@ impl Gemini {
                     }
                 }
             }
-            let far = |k: u16| {
-                holds_of
-                    .get(&k)
-                    .into_iter()
-                    .flatten()
-                    .map(|&j| hex_distance(v.towns[j].at, v.towns[best_idle].at))
-                    .min()
-                    .unwrap_or(999)
-            };
-            if let Some(k) = family
-                .iter()
-                .copied()
-                .filter(|&k| v.lords[k as usize].holds < MAX_SITES)
-                .min_by_key(|&k| (far(k), v.lords[k as usize].holds, k))
-            {
-                out.push(Cmd::Reassign(best_idle, k, FULL));
+            out = v.fill(idle.clone(), &family);
+            if !out.is_empty() {
                 return (out, given_bat);
             }
         }
