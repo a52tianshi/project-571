@@ -223,7 +223,7 @@ impl View<'_> {
             return Vec::new();
         }
         let ours = &self.seats[self.head as usize];
-        let foreign: Vec<Axial> = self.towns.iter().filter(|t| t.owner != self.head).map(|t| t.at).collect();
+        let foreign: Vec<Axial> = (0..self.towns.len()).filter(|&i| self.foe(i)).map(|i| self.towns[i].at).collect();
         let mut subs: Vec<(i32, u16, f64)> = Vec::new();
         for k in (0..self.lords.len() as u16).filter(|&k| self.lords[k as usize].up == Some(self.me) && !self.lords[k as usize].out) {
             if !self.trusted(k) {

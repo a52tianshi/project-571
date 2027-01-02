@@ -8,6 +8,7 @@ mod court;
 mod gemini;
 mod gpt;
 mod hermes;
+mod pact;
 mod revolt;
 
 pub(crate) use revolt::Plan;
@@ -189,8 +190,18 @@ pub struct Power {
     pub may_plead: bool,
     /// 信用（0～100）；刚换过旗，还不能再换。
     pub trust: f64,
+    /// 有几个盟友，公开。
+    pub allies: usize,
     pub settled: bool,
     pub human: bool,
+}
+
+/// 和某家的约：是不是盟友、还剩几天、有没有人宣布毁约。
+#[derive(Clone, Copy, Debug)]
+pub struct Tie {
+    pub ally: bool,
+    pub left: i32,
+    pub broken: bool,
 }
 
 pub struct View<'a> {
@@ -229,6 +240,10 @@ pub struct View<'a> {
     /// 谁在劝我归顺、送多少工业；我现在不能去劝的人（等答复，或刚回绝过）。
     pub offers: Vec<(u16, f64)>,
     pub closed: Vec<u16>,
+    /// 我这边首领和谁停战、结盟；谁来找我谈（是不是结盟）；刚回绝过我、现在谈不了的人。
+    pub ties: HashMap<u16, Tie>,
+    pub bids: Vec<(u16, bool)>,
+    pub cold: Vec<u16>,
     /// 还有没有位子提拔新人；没有就只能起用在野的，见 [`View::recruit`]。
     pub can_promote: bool,
     /// 我这边最近：3 天里吃了亏；10 天里资源少了一半；1～3 天前有人反了。
@@ -268,9 +283,9 @@ impl View<'_> {
         (0..self.towns.len()).min_by_key(|&i| (hex_distance(self.towns[i].at, p), i)).unwrap()
     }
 
-    /// 离 `p` 最近的别家县有多远（格）。
+    /// 离 `p` 最近的能打的别家县有多远（格）。
     pub fn front(&self, p: Axial) -> i32 {
-        (0..self.towns.len()).filter(|&i| !self.ours(i)).map(|i| hex_distance(self.towns[i].at, p)).min().unwrap_or(999)
+        (0..self.towns.len()).filter(|&i| self.foe(i)).map(|i| hex_distance(self.towns[i].at, p)).min().unwrap_or(999)
     }
 
     /// `p` 周围 `d` 格以内看得见几个满员敌军连。
@@ -301,9 +316,9 @@ impl View<'_> {
             .min_by_key(|&k| (hex_distance(self.towns[k].at, goal), k))
     }
 
-    /// 第 `i` 个县挨着别家的县。
+    /// 第 `i` 个县挨着能打的别家的县。
     fn border(&self, i: usize) -> bool {
-        self.nigh[i].iter().any(|&j| !self.ours(j as usize))
+        self.nigh[i].iter().any(|&j| self.foe(j as usize))
     }
 
     /// 各派共用：离敌人太远（超过 `FAR`）、手头没事的营往前线调，一站一站走，到了再由各派自己用。
@@ -492,7 +507,7 @@ impl Common {
         let mut lords: Vec<Power> = (0..n).map(|k| {
             let (l, head) = (&g.lords[k], g.head(k as u16).0);
             family[head as usize].push(k as u16);
-            Power { head, up: l.up, out: l.out, towns: seats[k].len(), share: share[k], direct: direct[k], rumour: if head as usize == k { g.rumour(head) } else { 0.0 }, holds: 0, subs: 0, clan: clans[k], most: most_subs(clans[k]), fixed: g.fixed(k as u16) > 0, bats: None, chest: None, job: None, grudge: None, plea: false, eased: 0.0, sulky: false, may_plead: l.plea.is_none() && l.pleaded.is_none_or(|t| tick - t >= LAW_DAYS * DAY as i32), trust: l.trust, settled: g.loyal(k as u16) > 0, human: l.human }
+            Power { head, up: l.up, out: l.out, towns: seats[k].len(), share: share[k], direct: direct[k], rumour: if head as usize == k { g.rumour(head) } else { 0.0 }, holds: 0, subs: 0, clan: clans[k], most: most_subs(clans[k]), fixed: g.fixed(k as u16) > 0, bats: None, chest: None, job: None, grudge: None, plea: false, eased: 0.0, sulky: false, may_plead: l.plea.is_none() && l.pleaded.is_none_or(|t| tick - t >= LAW_DAYS * DAY as i32), trust: l.trust, allies: if g.pacts.is_empty() { 0 } else { g.allies(k as u16) }, settled: g.loyal(k as u16) > 0, human: l.human }
         }).collect();
         taxes.iter().for_each(|x: &(u16, usize)| lords[x.0 as usize].holds += 1);
         g.lords.iter().filter_map(|l| l.up).for_each(|u| lords[u as usize].subs += 1);
@@ -625,6 +640,9 @@ pub(crate) fn look<'a>(g: &Grand, c: &'a Common, me: u16, goals: &HashMap<u16, A
         can_reassign: f.0 == me && g.can_reassign(me),
         offers: g.offers.iter().filter(|o| o.to == me).map(|o| (o.from, o.gift)).collect(),
         closed,
+        ties: g.pacts.iter().filter_map(|p| Some((p.other(f.0)?, Tie { ally: p.ally, left: p.left(tick), broken: p.broken.is_some() }))).collect(),
+        bids: g.bids.iter().filter(|b| b.to == me).map(|b| (b.from, b.ally)).collect(),
+        cold: g.colds.iter().filter(|x| x.0.0 == me && *x.1 > tick).map(|x| x.0.1).collect(),
         can_promote: c.can_promote,
         shaken: g.shaken(f.0),
         falling: g.falling(f.0),

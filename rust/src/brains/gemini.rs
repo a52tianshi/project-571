@@ -132,7 +132,7 @@ impl Gemini {
         for i in 0..n {
             if v.ours(i) {
                 our_towns.push(i);
-            } else {
+            } else if v.foe(i) {
                 foe_towns.push(i);
                 if v.towns[i].worth >= 0.014 {
                     rich_foes.push(i);
@@ -299,7 +299,7 @@ impl Gemini {
             return false;
         }
         for (k, tk) in v.towns.iter().enumerate() {
-            if k == to || v.ours(k) {
+            if k == to || !v.foe(k) {
                 continue;
             }
             if tk.guard < 4.0 && snap.foes_16[k] < 4.0 {
@@ -624,7 +624,7 @@ impl Gemini {
 
         for (i, t) in v.towns.iter().enumerate() {
             // 离自己太远的不考虑，先筛掉：全国图上绝大多数县都是这样
-            if v.ours(i) || exclude.contains(&i) || snap.ours_dist[i] > FAR {
+            if !v.foe(i) || exclude.contains(&i) || snap.ours_dist[i] > FAR {
                 continue;
             }
             if self.intel[i].avoid_until > v.day {
@@ -978,7 +978,7 @@ impl Brain for Gemini {
         let strike_towns: Vec<usize> = self.strikes.keys().copied().collect();
 
         for town in strike_towns {
-            if v.ours(town) {
+            if !v.foe(town) {
                 to_remove.push(town);
                 continue;
             }

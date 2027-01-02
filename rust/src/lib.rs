@@ -12,6 +12,7 @@ pub mod terrain;
 pub mod host;
 pub mod court;
 pub mod revolt;
+pub mod pact;
 pub mod grand;
 pub mod brains;
 pub mod chronicle;

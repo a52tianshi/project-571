@@ -317,6 +317,9 @@ impl Grand {
         }
         self.offers.retain(|o| !team.contains(&o.to) && !team.contains(&o.from));
         self.regroup();
+        if self.allies(old.0) > 0 {
+            self.untangle();
+        }
         for u in self.world.units.iter_mut().filter(|u| seen.contains(&u.faction)) {
             u.bombard_target = None;
         }

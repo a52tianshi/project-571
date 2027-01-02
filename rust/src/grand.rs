@@ -7,6 +7,7 @@ use crate::campaign::{OUTSIDE, WATER};
 use crate::court::{Job, Joined, Offer, Reply, Task};
 use crate::engine::*;
 use crate::nation::{muster, Nation};
+use crate::pact::{Bid, Pact};
 use crate::revolt::LAW_STEP;
 use crate::room::Cmd;
 use serde::{Deserialize, Serialize};
@@ -292,6 +293,10 @@ pub struct Grand {
     pub offers: Vec<Offer>,
     pub(crate) snubs: HashMap<(u16, u16), i32>,
     pub joined: Vec<Joined>,
+    /// 首领之间的停战、结盟，按编号排；还没答复的提议；（谁，被谁）回绝过，到哪一回合才能再谈。
+    pub pacts: Vec<Pact>,
+    pub bids: Vec<Bid>,
+    pub(crate) colds: HashMap<(u16, u16), i32>,
     /// 最近 11 天零点各势力的家底：几个县、几个嫡系连、占全图几成资源。
     pub(crate) past: std::collections::VecDeque<Vec<(usize, usize, f64)>>,
 }
@@ -312,6 +317,12 @@ pub struct GrandSave {
     #[serde(with = "crate::save::pairs")]
     snubs: HashMap<(u16, u16), i32>,
     joined: Vec<Joined>,
+    #[serde(default)]
+    pacts: Vec<Pact>,
+    #[serde(default)]
+    bids: Vec<Bid>,
+    #[serde(default, with = "crate::save::pairs")]
+    colds: HashMap<(u16, u16), i32>,
     past: std::collections::VecDeque<Vec<(usize, usize, f64)>>,
     lineup: Vec<String>,
     ai: Vec<String>,
@@ -320,15 +331,15 @@ pub struct GrandSave {
 impl Grand {
     pub fn freeze(&self) -> GrandSave {
         // 一项项列出来：以后加了新的一项，这里不写就编译不过
-        let Grand { world, stirred, sites, lords, bats, next, reborn, news, revealed, offers, snubs, joined, past, lineup, ai, roster: _, nigh: _, map: _, seed: _, homes: _, total: _, zones: _ } = self;
+        let Grand { world, stirred, sites, lords, bats, next, reborn, news, revealed, offers, snubs, joined, pacts, bids, colds, past, lineup, ai, roster: _, nigh: _, map: _, seed: _, homes: _, total: _, zones: _ } = self;
         let names = |v: &[&str]| v.iter().map(|x| x.to_string()).collect();
-        GrandSave { world: world.freeze(), stirred: *stirred, sites: sites.clone(), lords: lords.clone(), bats: bats.clone(), next: *next, reborn: *reborn, news: news.clone(), revealed: revealed.clone(), offers: offers.clone(), snubs: snubs.clone(), joined: joined.clone(), past: past.clone(), lineup: names(lineup), ai: names(ai) }
+        GrandSave { world: world.freeze(), stirred: *stirred, sites: sites.clone(), lords: lords.clone(), bats: bats.clone(), next: *next, reborn: *reborn, news: news.clone(), revealed: revealed.clone(), offers: offers.clone(), snubs: snubs.clone(), joined: joined.clone(), pacts: pacts.clone(), bids: bids.clone(), colds: colds.clone(), past: past.clone(), lineup: names(lineup), ai: names(ai) }
     }
 
     /// 照同一张图、同一个种子开一局，再把存档铺上去。
     pub fn thaw(map: &Nation, seed: u64, s: GrandSave) -> Result<Grand, String> {
         let mut g = Grand::new(map, seed);
-        let GrandSave { world, stirred, mut sites, lords, bats, next, reborn, news, revealed, offers, snubs, joined, past, lineup, ai } = s;
+        let GrandSave { world, stirred, mut sites, lords, bats, next, reborn, news, revealed, offers, snubs, joined, pacts, bids, colds, past, lineup, ai } = s;
         if sites.len() != g.sites.len() || sites.iter().zip(&g.sites).any(|(a, b)| a.name != b.name || a.at != b.at) {
             return Err("地图变过了，县对不上".into());
         }
@@ -342,13 +353,17 @@ impl Grand {
             a.zone = std::mem::take(&mut b.zone);
         }
         let school = |x: String| brains::ids().into_iter().find(|i| *i == x).ok_or(format!("没有“{x}”这派 AI"));
+        if pacts.iter().any(|p| !who(p.a) || !who(p.b)) || bids.iter().any(|b| !who(b.from) || !who(b.to)) {
+            return Err("存档坏了：停战名单对不上".into());
+        }
         g.world.thaw(world)?;
-        Ok(Grand { stirred, sites, lords, bats, next, reborn, news, revealed, offers, snubs, joined, past, lineup: lineup.into_iter().map(school).collect::<Result<_, _>>()?, ai: ai.into_iter().map(school).collect::<Result<_, _>>()?, roster: Default::default(), ..g })
+        g.world.occ.set_ties(pacts.iter().map(|p| (Faction(p.a), Faction(p.b), p.ally)));
+        Ok(Grand { stirred, sites, lords, bats, next, reborn, news, revealed, offers, snubs, joined, pacts, bids, colds, past, lineup: lineup.into_iter().map(school).collect::<Result<_, _>>()?, ai: ai.into_iter().map(school).collect::<Result<_, _>>()?, roster: Default::default(), ..g })
     }
 }
 
 /// 从 `at` 一圈圈往外找第一个合适的格；附近实在没有就留在原地。
-fn nearest_free(at: Axial, ok: impl Fn(Axial) -> bool) -> Axial {
+pub(crate) fn nearest_free(at: Axial, ok: impl Fn(Axial) -> bool) -> Axial {
     let (mut line, mut seen, mut n) = (vec![at], HashSet::from([at]), 0);
     while let Some(&p) = line.get(n).filter(|_| n < 4000) {
         if ok(p) {
@@ -466,7 +481,7 @@ impl Grand {
         world.ai_external = true;
         world.many = true;
         let zones = sites.iter().enumerate().flat_map(|(i, s)| s.zone.iter().map(move |&c| (c, i))).collect();
-        let mut g = Grand { roster: Default::default(), stirred: 0, nigh: std::sync::Arc::new(nigh), world, sites, lords, bats: BTreeMap::new(), next: 1, reborn: 0, map: map.spec.clone(), seed, homes, news: Vec::new(), total, zones, revealed: Vec::new(), offers: Vec::new(), snubs: HashMap::new(), joined: Vec::new(), past: Default::default(), lineup: Vec::new(), ai: Vec::new() };
+        let mut g = Grand { roster: Default::default(), stirred: 0, nigh: std::sync::Arc::new(nigh), world, sites, lords, bats: BTreeMap::new(), next: 1, reborn: 0, map: map.spec.clone(), seed, homes, news: Vec::new(), total, zones, revealed: Vec::new(), offers: Vec::new(), snubs: HashMap::new(), joined: Vec::new(), pacts: Vec::new(), bids: Vec::new(), colds: HashMap::new(), past: Default::default(), lineup: Vec::new(), ai: Vec::new() };
         g.titles();
         // 开局只有保安团；军阀的嫡系部队要自己攒人力、工业去造
         for i in 0..g.sites.len() {
@@ -1205,7 +1220,7 @@ impl Grand {
                 continue;
             }
             let (col, row) = axial_to_offset(mid);
-            if self.world.occ.foe_near(col, row, f) && self.world.units.iter().any(|u| u.faction != f && is_combat(u.kind) && hex_distance(u.pos, mid) <= DEPLOY_CLEAR) {
+            if self.world.occ.foe_near(col, row, f) && self.world.units.iter().any(|u| self.world.occ.hostile(f, u.faction) && is_combat(u.kind) && hex_distance(u.pos, mid) <= DEPLOY_CLEAR) {
                 continue;
             }
             let part = |u: &Unit| u.strength / tpl(u.kind).max_strength;
@@ -1279,7 +1294,7 @@ impl Grand {
         if have < men {
             return Err(format!("{}附近 {} 公里的人力不够：{have:.0} / {men:.0}", s.name, LEVY / 2));
         }
-        if self.world.units.iter().any(|u| u.faction != f && is_combat(u.kind) && hex_distance(u.pos, s.at) <= DEPLOY_CLEAR) {
+        if self.world.units.iter().any(|u| self.world.occ.hostile(f, u.faction) && is_combat(u.kind) && hex_distance(u.pos, s.at) <= DEPLOY_CLEAR) {
             return Err(format!("{}城外有敌军，不能部署", s.name));
         }
         let at = s.at;
@@ -1328,6 +1343,7 @@ impl Grand {
         self.plant_flags();
         self.census();
         self.tidy();
+        self.tidy_pacts();
         for s in &mut self.sites {
             let kept = if s.short { s.men / DAY * GUARD_SHARE } else { 0.0 };
             s.guard_pool += kept;
@@ -1347,7 +1363,8 @@ impl Grand {
     }
 
     /// 整片控制区里只剩一家外来的战斗部队，而且市中心有他的人：旗往上插，插满就易手。
-    /// 主人（包括保安团）还在、或者几家外来的都在、或者市中心没人：停住。外来的走光了：旗一点点落回去。溃退的不算。
+    /// 主人（包括保安团）或者帮他守的还在、或者几家外来的都在、或者市中心没人：停住。外来的走光了：旗一点点落回去。溃退的不算。
+    /// 和县主停战、结盟的不算外来的。
     fn plant_flags(&mut self) {
         // 每个县：各家几个连、谁在市中心、都是第几个单位
         #[derive(Clone, Default)]
@@ -1399,18 +1416,19 @@ impl Grand {
         for (i, s) in self.sites.iter_mut().enumerate() {
             let mut h = std::mem::take(&mut on[i]);
             h.count.sort_unstable_by_key(|x| x.0);
-            let strangers: Vec<Faction> = h.count.iter().map(|x| x.0).filter(|&f| f != s.owner).collect();
+            let occ = &self.world.occ;
+            let strangers: Vec<Faction> = h.count.iter().map(|x| x.0).filter(|&f| occ.hostile(s.owner, f)).collect();
             s.invaded = !strangers.is_empty();
-            s.contested = s.invaded && h.count.len() > 1;
+            s.contested = s.invaded && h.count.iter().enumerate().any(|(n, a)| h.count[n + 1..].iter().any(|b| occ.hostile(a.0, b.0)));
             for &(f, n) in h.count.iter().filter(|x| h.center.contains(&x.0)) {
-                if n >= REVEAL * (h.units.len() - n) {
-                    self.revealed.extend(h.units.iter().filter(|&&x| self.world.units[x].faction != f).map(|&x| (f, x)));
+                let foes = || h.units.iter().filter(|&&x| occ.hostile(f, self.world.units[x].faction));
+                if n >= REVEAL * foes().count() {
+                    self.revealed.extend(foes().map(|&x| (f, x)));
                 }
             }
             if strangers.is_empty() {
                 s.flag = s.flag.map(|(f, n)| (f, n - 1)).filter(|x| x.1 > 0);
-            } else if !s.contested && h.center.contains(&strangers[0]) {
-                let f = strangers[0];
+            } else if let Some(f) = s.flag.map(|x| x.0).into_iter().chain(strangers.iter().copied()).find(|f| !s.contested && strangers.contains(f) && h.center.contains(f)) {
                 let n = s.flag.filter(|x| x.0 == f).map_or(0, |x| x.1) + 1;
                 s.flag = Some((f, n));
                 if n >= FLAG_TICKS {
@@ -1486,6 +1504,9 @@ pub struct Staff {
     /// 正在给上级办差、或者被悄悄调回自己县的营。
     #[serde(serialize_with = "crate::save::sorted::serialize")]
     duty: HashSet<u16>,
+    /// 去帮盟友守城的营：哪个县、哪一回合去的。
+    #[serde(default)]
+    aid: BTreeMap<u16, (usize, i32)>,
     /// 从哪一回合开始收兵准备反；上次看时跟的是哪个首领。
     plot: Option<i32>,
     side: u16,
@@ -1622,7 +1643,7 @@ fn recall(seen: &mut BTreeMap<usize, (Faction, f64, i32)>, i: usize, owner: Fact
 
 impl Staff {
     pub fn new(me: u16, auto: bool) -> Staff {
-        Staff { me, auto, deploys: auto, missions: BTreeMap::new(), manual: HashSet::new(), duty: HashSet::new(), plot: None, side: me, roads: HashMap::new(), dead: HashSet::new(), brain: None, school: brains::OLD, term: 0, refused: Vec::new(), scouted: BTreeMap::new(), ready: Vec::new(), log: Vec::new() }
+        Staff { me, auto, deploys: auto, missions: BTreeMap::new(), manual: HashSet::new(), duty: HashSet::new(), aid: BTreeMap::new(), plot: None, side: me, roads: HashMap::new(), dead: HashSet::new(), brain: None, school: brains::OLD, term: 0, refused: Vec::new(), scouted: BTreeMap::new(), ready: Vec::new(), log: Vec::new() }
     }
 
     /// 这一派 AI 脑子里记着的事，存档用。
@@ -1656,6 +1677,17 @@ impl Staff {
             }
         }
         ok
+    }
+
+    /// 目标是停战方的县城：进不去，不用白跑。
+    fn truce_at(&self, g: &Grand, goal: Axial) -> Result<(), String> {
+        if g.pacts.is_empty() {
+            return Ok(());
+        }
+        match g.sites.iter().find(|s| s.at == goal && g.world.occ.tie(g.head(self.me), s.owner) == Some(false)) {
+            Some(s) => Err(format!("和{}停战了，不能去{}", g.lords[s.owner.0 as usize].name, s.name)),
+            None => Ok(()),
+        }
     }
 
     /// 玩家命令：停下固守。
@@ -1792,6 +1824,7 @@ impl Staff {
             let r = self.dispatch_known(g, &groups, b, *x, *y, &mut budget);
             self.note(g.world.tick, c, r);
         }
+        self.stand_down(g);
         let (tick, f) = (g.world.tick, g.head(self.me));
         // 各军阀、各营错开想，免得都挤在同一回合
         let shift = self.me as i32 * 7 + tick;
@@ -1844,8 +1877,10 @@ impl Staff {
         let boss = slot % (DAY as i32 / 4) == 0 && g.subs(me) > 0;
         // 有怨气的下属四小时盘算一次
         let brew = !head && slot % (DAY as i32 / 6) == 0 && (self.plot.is_some() || g.lords[me as usize].grudge >= 40.0);
-        self.duty.retain(|b| (job.is_some() || self.plot.is_some()) && g.bats.get(b).is_some_and(|x| x.lord == me));
-        if !woo && !boss && !brew && job.is_none() && !g.offers.iter().any(|o| o.to == me) && !(won.contains(&me) && (0..g.sites.len()).any(|i| g.prize(i) == Some(me))) {
+        self.recall_aid(g);
+        let sos = head && slot % (DAY as i32 / 6) == 0 && g.allies(me) > 0;
+        self.duty.retain(|b| (job.is_some() || self.plot.is_some() || self.aid.contains_key(b)) && g.bats.get(b).is_some_and(|x| x.lord == me));
+        if !woo && !boss && !brew && !sos && job.is_none() && !g.offers.iter().any(|o| o.to == me) && !g.bids.iter().any(|b| b.to == me) && !(won.contains(&me) && (0..g.sites.len()).any(|i| g.prize(i) == Some(me))) {
             return;
         }
         let goals: HashMap<u16, Axial> = self.missions.iter().map(|(&b, m)| (b, m.goal)).collect();
@@ -1854,7 +1889,9 @@ impl Staff {
         let mut said: Vec<(u16, Result<f64, &str>)> = v.offers.iter().map(|&(k, gift)| (k, v.weigh(k, gift))).collect();
         // 最好的价码先答
         said.sort_by(|a, b| b.1.unwrap_or(-1.0).total_cmp(&a.1.unwrap_or(-1.0)).then(a.0.cmp(&b.0)));
-        let mut cmds = if woo { v.court() } else { Vec::new() };
+        let replies: Vec<(u16, Result<(), &str>)> = v.bids.iter().map(|&(k, ally)| (k, v.weigh_pact(k, ally))).collect();
+        let aid = if sos { v.rescue(self.aid.len()) } else { Vec::new() };
+        let mut cmds = if woo { v.court().into_iter().chain(v.parley()).collect() } else { Vec::new() };
         if boss {
             cmds.extend(v.instruct());
             cmds.extend(v.squeeze());
@@ -1901,8 +1938,20 @@ impl Staff {
                 w.2.clear();
             }
         }
-        if !said.is_empty() || !cmds.is_empty() {
+        if !said.is_empty() || !cmds.is_empty() || !replies.is_empty() {
             *common = None;
+        }
+        for (from, x) in replies {
+            let done = g.treat(me, from, x.is_ok(), x.err().unwrap_or(""));
+            self.log.push((g.world.tick, Cmd::Treat(from, x.is_ok()), done.err()));
+        }
+        let mut budget = 4;
+        for (b, i) in aid {
+            let (c, r) = axial_to_offset(g.sites[i].at);
+            if self.dispatch(g, &[b], c, r, &mut budget) == Ok(true) {
+                self.aid.insert(b, (i, g.world.tick));
+                self.duty.insert(b);
+            }
         }
         for (from, x) in said {
             let yes = x.is_ok();
@@ -1929,6 +1978,35 @@ impl Staff {
         }
     }
 
+    /// 盟友那边没事了、散了伙、或者去得太久：把帮忙的营收回来。
+    fn recall_aid(&mut self, g: &Grand) {
+        if self.aid.is_empty() {
+            return;
+        }
+        let back: Vec<u16> = self.aid.iter().filter(|(b, (i, at))| {
+            let s = &g.sites[*i];
+            !g.bats.contains_key(b) || g.world.occ.tie(g.head(self.me), s.owner) != Some(true) || !s.contested && s.flag.is_none() || g.world.tick - at > 5 * DAY as i32
+        }).map(|x| *x.0).collect();
+        for b in back {
+            self.aid.remove(&b);
+            self.duty.remove(&b);
+            self.missions.remove(&b);
+        }
+    }
+
+    /// 刚停战、结盟：去打他的都作罢。玩家亲自派去盟友那边的、去帮忙守的照旧。
+    fn stand_down(&mut self, g: &Grand) {
+        if g.pacts.is_empty() || self.missions.is_empty() {
+            return;
+        }
+        let f = g.head(self.me);
+        let (manual, aid) = (&self.manual, &self.aid);
+        self.missions.retain(|b, m| {
+            let tie = g.sites.iter().find(|s| s.at == m.goal).and_then(|s| g.world.occ.tie(f, s.owner));
+            tie.is_none_or(|ally| ally && (manual.contains(b) || aid.contains_key(b)))
+        });
+    }
+
     /// 照自己这一派 AI 想好的办。局势可能刚被别家改过，办不到的照样会被驳回。
     fn carry_out(&mut self, g: &mut Grand, cmds: Vec<Cmd>) {
         // 找长路很慢：一次最多新找几条
@@ -1936,7 +2014,7 @@ impl Staff {
         for c in cmds.into_iter().take(64) {
             let r = match &c {
                 Cmd::Send(b, x, y) => self.dispatch(g, b, *x, *y, &mut budget),
-                Cmd::Halt(_) | Cmd::Deploy(..) | Cmd::Battery(..) | Cmd::Refill(_) | Cmd::Reassign(..) | Cmd::Law(..) | Cmd::Appoint(..) | Cmd::Woo(..) | Cmd::Shift(..) | Cmd::Task(..) | Cmd::Give(..) | Cmd::Lend(..) => self.obey(g, c.clone()).map(|_| true),
+                Cmd::Halt(_) | Cmd::Deploy(..) | Cmd::Battery(..) | Cmd::Refill(_) | Cmd::Reassign(..) | Cmd::Law(..) | Cmd::Appoint(..) | Cmd::Woo(..) | Cmd::Shift(..) | Cmd::Task(..) | Cmd::Give(..) | Cmd::Lend(..) | Cmd::Parley(..) | Cmd::Denounce(_) => self.obey(g, c.clone()).map(|_| true),
                 _ => Err("AI 不能下这种命令".into()),
             };
             self.note(g.world.tick, c, r);
@@ -1967,6 +2045,7 @@ impl Staff {
             return Err("目标在地图外".into());
         }
         let goal = offset_to_axial(c, r);
+        self.truce_at(g, goal)?;
         let (mut any, mut bad) = (false, None);
         for b in bats {
             let Some(grp) = groups.get(b) else {
@@ -2034,6 +2113,7 @@ impl Staff {
                 if !(0..g.world.cols).contains(&c) || !(0..g.world.rows).contains(&r) {
                     return Err("目标在地图外".into());
                 }
+                self.truce_at(g, offset_to_axial(c, r))?;
                 let ok = self.send(g, &b, offset_to_axial(c, r));
                 Ok(if ok == b.len() { format!("{ok} 个营出发") } else { format!("{ok} 个营出发，{} 个营走不到那里", b.len() - ok) })
             }
@@ -2062,6 +2142,9 @@ impl Staff {
             Cmd::Appoint(i, b, who, rate) => g.appoint(k, i, b, who, rate).map(|n| format!("{}成了你的直属军阀，掌管{}", g.lords[n as usize].name, g.sites[i].name)),
             Cmd::Woo(to, gift, under) => g.woo_for(k, to, gift, under).map(|_| format!("派人去劝{}了，两天内会有答复", g.lords[to as usize].name)),
             Cmd::Answer(from, yes) => g.answer(k, from, yes, "").map(|_| if yes { format!("归顺了{}", g.lords[from as usize].name) } else { "回绝了".into() }),
+            Cmd::Parley(to, ally) => g.parley(k, to, ally).map(|_| format!("派人去找{}谈{}了，两天内会有答复", g.lords[to as usize].name, if ally { "结盟" } else { "停战" })),
+            Cmd::Treat(from, yes) => g.treat(k, from, yes, "").map(|_| if yes { "谈成了" } else { "回绝了" }.into()),
+            Cmd::Denounce(to) => g.denounce(k, to).map(|_| format!("宣布和{}毁约，一天后开战", g.lords[to as usize].name)),
             Cmd::Task(to, job) => g.order(k, to, job).map(|_| format!("命令送到{}了", g.lords[to as usize].name)),
             Cmd::Reply(yes) => g.reply(k, if yes { Reply::Yes } else { Reply::No }, "").map(|_| "答复送回去了".into()),
             Cmd::Give(to, x) => g.give(k, to, x).map(|_| format!("拨给{} {x:.0} 工业", g.lords[to as usize].name)),
@@ -2134,7 +2217,7 @@ impl Staff {
         if !self.can_build(g) {
             return;
         }
-        let foe: Vec<Axial> = g.sites.iter().filter(|s| s.owner != f).map(|s| s.at).collect();
+        let foe: Vec<Axial> = g.sites.iter().filter(|s| g.world.occ.hostile(f, s.owner)).map(|s| s.at).collect();
         let mut own: Vec<(i32, usize)> = (0..g.sites.len()).filter(|&i| g.sites[i].owner == f && g.recruiter(i) == me && g.sites[i].pool > 0.3 * g.sites[i].cap()).map(|i| (foe.iter().map(|&p| hex_distance(p, g.sites[i].at)).min().unwrap_or(0), i)).collect();
         own.sort_unstable();
         let groups = self.groups(g);
@@ -2160,7 +2243,7 @@ impl Staff {
             return false;
         }
         // 离前线最近、人力够的县
-        let front = |p: Axial| g.sites.iter().filter(|s| s.owner != f).map(|s| hex_distance(s.at, p)).min().unwrap_or(0);
+        let front = |p: Axial| g.sites.iter().filter(|s| g.world.occ.hostile(f, s.owner)).map(|s| hex_distance(s.at, p)).min().unwrap_or(0);
         let mut own: Vec<(i32, usize)> = (0..g.sites.len()).filter(|&i| g.sites[i].owner == f && g.recruiter(i) == me).map(|i| (front(g.sites[i].at), i)).collect();
         own.sort_unstable();
         for (_, i) in own {
@@ -2230,6 +2313,9 @@ impl Staff {
                     let (s, threat) = (&g.sites[i], threats[i]);
                     let mine = s.owner == f;
                     if others[i] && hex_distance(at, p) > HELP {
+                        return None;
+                    }
+                    if !mine && !g.world.occ.hostile(f, s.owner) {
                         return None;
                     }
                     if mine && threat == 0 || !mine && (raids >= most || worn(grp)) {

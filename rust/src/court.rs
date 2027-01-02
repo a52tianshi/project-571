@@ -274,6 +274,10 @@ impl Grand {
         l.why.clear();
         self.offers.retain(|o| o.from != k && o.to != k);
         self.regroup();
+        // 他原来谈的停战、结盟都不算了
+        if !self.pacts.is_empty() {
+            self.drop_pacts(|_| false);
+        }
         // 正在互相开炮的，停火
         for u in self.world.units.iter_mut().filter(|u| u.faction == new) {
             u.bombard_target = None;

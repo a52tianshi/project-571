@@ -51,7 +51,7 @@ impl Claude {
     /// 又肥又虚又近的县，和打它要派的营（近的先派）。
     fn pick(&self, v: &View, fit: &[&Bat]) -> Option<(usize, Vec<u16>)> {
         (0..v.towns.len())
-            .filter(|&i| !v.ours(i) && self.avoid.get(&i).is_none_or(|&d| v.day > d) && self.strikes.iter().all(|s| s.town != i))
+            .filter(|&i| v.foe(i) && self.avoid.get(&i).is_none_or(|&d| v.day > d) && self.strikes.iter().all(|s| s.town != i))
             .filter_map(|i| {
                 let t = &v.towns[i];
                 let mut near: Vec<&Bat> = fit.iter().copied().filter(|b| hex_distance(b.at, t.at) <= FAR && v.hop(b, i) == Some(i)).collect();
@@ -109,8 +109,8 @@ impl Brain for Claude {
         let avoid = &mut self.avoid;
         self.strikes.retain(|s| {
             let force = men(&s.bats);
-            let over = v.ours(s.town) || if s.going { force < 4.0 } else { force < Self::need(v, s.town) * 0.9 || v.day - s.since > 4.0 };
-            if over && !v.ours(s.town) {
+            let over = !v.foe(s.town) || if s.going { force < 4.0 } else { force < Self::need(v, s.town) * 0.9 || v.day - s.since > 4.0 };
+            if over && v.foe(s.town) {
                 avoid.insert(s.town, v.day + if s.going { 4.0 } else { 1.0 });
             }
             !over

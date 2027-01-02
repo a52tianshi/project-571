@@ -75,7 +75,7 @@ impl Steward {
                     local.supply = local.supply.min(hex_distance(t.at, v.towns[j].at));
                 }
                 // 65 格以内别家的县
-                local.border += v.nigh[i].iter().filter(|&&j| v.towns[j as usize].owner != v.head).count() as f64;
+                local.border += v.nigh[i].iter().filter(|&&j| v.foe(j as usize)).count() as f64;
                 local
             })
             .collect()
@@ -129,7 +129,7 @@ impl Steward {
                     .towns
                     .iter()
                     .enumerate()
-                    .filter(|&(j, x)| x.owner != v.head && !v.dead.contains(&(i, j)))
+                    .filter(|&(j, _)| v.foe(j) && !v.dead.contains(&(i, j)))
                     .map(|(j, x)| {
                         let d = hex_distance(t.at, x.at);
                         Self::yield_value(x).sqrt()
@@ -245,7 +245,7 @@ impl Steward {
         let ongoing: usize = self.attacks.iter().map(|a| a.bats.len()).sum();
         let mut best: Option<Bid> = None;
         for (i, t) in v.towns.iter().enumerate() {
-            if v.ours(i) || self.cooldown[i] > v.tick || self.attacks.iter().any(|a| a.town == i) {
+            if !v.foe(i) || self.cooldown[i] > v.tick || self.attacks.iter().any(|a| a.town == i) {
                 continue;
             }
             let l = &local[i];
@@ -341,7 +341,7 @@ impl Steward {
             let move_cost: i32 = team.iter().map(|&(_, b)| hex_distance(b.at, t.at)).sum();
             for (j, target) in v.towns.iter().enumerate() {
                 let d = hex_distance(t.at, target.at);
-                if v.ours(j)
+                if !v.foe(j)
                     || d > 85
                     || self.cooldown[j] > v.tick
                     || v.dead.contains(&(i, j))
@@ -427,7 +427,7 @@ impl Brain for Steward {
             .collect();
         self.attacks.retain_mut(|attack| {
             let i = attack.town;
-            if v.ours(i) {
+            if !v.foe(i) {
                 return false;
             }
             let mut team: Vec<_> = v

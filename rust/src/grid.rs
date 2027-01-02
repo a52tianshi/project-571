@@ -228,9 +228,63 @@ pub struct Occupancy {
     laid: Vec<(i32, bool)>,
     teams: Vec<Vec<u32>>,
     calm: bool,
+    /// 每个势力和谁说好了不打：（对方，是不是盟友）。不在里面的都是敌人；两方对打的局是空的。
+    ties: Vec<Vec<(Faction, bool)>>,
 }
 
 impl Occupancy {
+    /// 换一份停战、结盟名单：（甲，乙，是不是盟友）。
+    pub fn set_ties(&mut self, all: impl Iterator<Item = (Faction, Faction, bool)>) {
+        self.ties.clear();
+        for (a, b, ally) in all {
+            for (x, y) in [(a, b), (b, a)] {
+                if self.ties.len() <= x.0 as usize {
+                    self.ties.resize(x.0 as usize + 1, Vec::new());
+                }
+                self.ties[x.0 as usize].push((y, ally));
+            }
+        }
+    }
+
+    /// 停战 = Some(false)，盟友 = Some(true)，都不是 = None。
+    #[inline]
+    pub fn tie(&self, a: Faction, b: Faction) -> Option<bool> {
+        self.ties.get(a.0 as usize)?.iter().find(|x| x.0 == b).map(|x| x.1)
+    }
+
+    /// `f` 说好了不打的各家。
+    pub fn pals(&self, f: Faction) -> Vec<u16> {
+        self.ties.get(f.0 as usize).map_or(Vec::new(), |v| v.iter().map(|x| x.0.0).collect())
+    }
+
+    /// 见面就打。
+    #[inline]
+    pub fn hostile(&self, a: Faction, b: Faction) -> bool {
+        a != b && self.tie(a, b).is_none()
+    }
+
+    /// `b` 站着的格子，`a` 进不去：除了自己人和盟友。
+    #[inline]
+    pub fn bars(&self, a: Faction, b: Faction) -> bool {
+        a != b && self.tie(a, b) != Some(true)
+    }
+
+    /// 一格里 `f` 有几个单位、有没有挡路的别家。
+    #[inline]
+    pub fn tread(&self, c: usize, f: Faction) -> (i32, bool) {
+        let all = self.cells.get(c).count as i32;
+        if all == 0 {
+            return (0, false);
+        }
+        let own = self.at(c, f).count() as i32;
+        (own, own < all && self.barring(c, f).next().is_some())
+    }
+
+    /// 一格里挡着 `f` 的部队，从小到大。
+    pub fn barring(&self, c: usize, f: Faction) -> impl Iterator<Item = usize> + '_ {
+        self.all(c).filter(move |&i| self.bars(f, self.side[i]))
+    }
+
     /// 按 (格子, 哪一方, 是不是战斗部队) 重排；格子为负的（阵亡、越界）不进表。和上次一模一样就不动，返回 false。
     pub fn rebuild(&mut self, cols: i32, rows: i32, units: impl DoubleEndedIterator<Item = (i32, Faction, bool)> + ExactSizeIterator + Clone) -> bool {
         let n = cols as usize * rows as usize;
@@ -291,19 +345,19 @@ impl Occupancy {
         self.teams.get(f.0 as usize).map_or(&[], |v| v)
     }
 
-    /// `f` 的部队周围一个粗格以内的敌人，从小到大。`cols` = 地图宽。
-    pub fn close_foes(&self, f: Faction, cols: i32) -> Vec<usize> {
+    /// `f` 的部队周围一个粗格以内的别家部队，从小到大；`all` = 停战的、盟友的也算，不然只算敌人。`cols` = 地图宽。
+    pub fn close_foes(&self, f: Faction, cols: i32, all: bool) -> Vec<usize> {
         let rows = self.blocks.len() as i32 / self.block_cols.max(1);
         let mut near: Vec<i32> = self.team(f).iter().map(|&i| self.laid[i as usize].0).filter(|&c| c >= 0).map(|c| (c / cols / BLOCK) * self.block_cols + c % cols / BLOCK).collect();
         near.sort_unstable();
         near.dedup();
-        let mut all: Vec<usize> = near.iter().flat_map(|&b| {
+        let mut round: Vec<usize> = near.iter().flat_map(|&b| {
             let (x, y) = (b % self.block_cols, b / self.block_cols);
             ((y - 1).max(0)..=(y + 1).min(rows - 1)).flat_map(move |y| ((x - 1).max(0)..=(x + 1).min(self.block_cols - 1)).map(move |x| (y * self.block_cols + x) as usize))
         }).collect();
-        all.sort_unstable();
-        all.dedup();
-        let mut out: Vec<usize> = all.into_iter().flat_map(|b| &self.inside[b]).map(|&i| i as usize).filter(|&i| self.side[i] != f).collect();
+        round.sort_unstable();
+        round.dedup();
+        let mut out: Vec<usize> = round.into_iter().flat_map(|b| &self.inside[b]).map(|&i| i as usize).filter(|&i| if all { self.side[i] != f } else { self.hostile(f, self.side[i]) }).collect();
         out.sort_unstable();
         out
     }
@@ -334,7 +388,7 @@ impl Occupancy {
             return (0, false);
         }
         let own = self.at(c, f).count() as i32;
-        (own, own < all)
+        (own, own < all && self.foes(c, f).next().is_some())
     }
 
     fn all(&self, c: usize) -> impl Iterator<Item = usize> + '_ {
@@ -353,7 +407,7 @@ impl Occupancy {
 
     /// 一格里 `f` 的敌人，从小到大。
     pub fn foes(&self, c: usize, f: Faction) -> impl Iterator<Item = usize> + '_ {
-        self.all(c).filter(move |&i| self.side[i] != f)
+        self.all(c).filter(move |&i| self.hostile(f, self.side[i]))
     }
 
     /// (列, 行) 周围一个粗格以内有没有这样的势力：没有就不用一圈圈找了。
@@ -371,6 +425,6 @@ impl Occupancy {
     }
 
     pub fn foe_near(&self, col: i32, row: i32, f: Faction) -> bool {
-        self.around(col, row, |x| x != f)
+        self.around(col, row, |x| self.hostile(f, x))
     }
 }

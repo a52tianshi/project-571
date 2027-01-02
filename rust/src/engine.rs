@@ -826,7 +826,7 @@ impl PathScratch {
                     }
                 }
                 if nc != goal_cell {
-                    let (own, foe) = occ.tally(ncu, side);
+                    let (own, foe) = occ.tread(ncu, side);
                     if foe {
                         cost += 24;
                     }
@@ -941,7 +941,9 @@ fn each_mut<T: Send>(work: &mut [T], f: impl Fn(&mut T) + Sync + Send) {
 /// 敌军战斗单位的位置快照。
 struct FoeDistance {
     f: Faction,
-    at: std::sync::Arc<(Paged<Who>, Vec<u32>)>,
+    at: std::sync::Arc<Board>,
+    /// 说好了不打的各家。
+    pals: Vec<u16>,
     cols: i32,
     rows: i32,
     rings: Vec<Vec<Axial>>,
@@ -949,11 +951,14 @@ struct FoeDistance {
 
 /// 一格里站着谁的战斗部队：第一家的编号 + 1（0 = 没人）、还有没有别家。
 type Who = (u16, bool);
+/// 每格站着谁；用过哪些格；站着不止一家的格里都有谁（编号 + 1）。
+type Board = (Paged<Who>, Vec<u32>, HashMap<u32, Vec<u16>>);
 
 impl FoeDistance {
     fn foe(&self, c: i32) -> bool {
         let (who, more) = *self.at.0.get(c as usize);
-        more || who > 0 && who != self.f.0 + 1
+        let foe = |w: u16| w > 0 && w != self.f.0 + 1 && !self.pals.contains(&(w - 1));
+        foe(who) || more && self.at.2[&(c as u32)].iter().any(|&w| foe(w))
     }
 
     /// 第 `c` 格离最近的敌军几格；超出关心的范围就返回范围 + 1。
@@ -1071,7 +1076,7 @@ pub struct World {
     pub(crate) occ: Occupancy,
     /// 多线程寻路时每个线程一份草稿。
     /// 每格站着谁的战斗部队，见 `standing`；留着反复用，全国图每回合新开一张太贵。
-    board: std::sync::Arc<(Paged<Who>, Vec<u32>)>,
+    board: std::sync::Arc<Board>,
 }
 
 /// 存档里的世界：会变的全在这。地形、图多大、谁是 AI 这些开局就定了的，读档时照开局重来。
@@ -1129,7 +1134,7 @@ impl World {
             return Err("有部队在地图外面".into());
         }
         self.tiles.thaw(tiles)?;
-        *self = World { match_id, scenario_title, scenario_desc, tick, winner, win_reason, settled, blue_lost, red_destroyed, losses, hq_hold, cut, linked, trapped, depots_lost, started_at, units, events, logs, rng, disable_variance, attacking, routing, dig_face, routs, surrendered, rout_strength_sum, transport_target, hauls, transports_lost, attack_mul, pending, tiles: std::mem::replace(&mut self.tiles, Tiles::new(0, 0)), occ: Occupancy::default(), board: std::sync::Arc::new((Paged::new(0), Vec::new())), terrain: self.terrain.clone(), mode: self.mode, blue_ai: self.blue_ai, red_ai: self.red_ai, per_side: self.per_side, cols: self.cols, rows: self.rows, many: self.many, ai_external: self.ai_external };
+        *self = World { match_id, scenario_title, scenario_desc, tick, winner, win_reason, settled, blue_lost, red_destroyed, losses, hq_hold, cut, linked, trapped, depots_lost, started_at, units, events, logs, rng, disable_variance, attacking, routing, dig_face, routs, surrendered, rout_strength_sum, transport_target, hauls, transports_lost, attack_mul, pending, tiles: std::mem::replace(&mut self.tiles, Tiles::new(0, 0)), occ: Occupancy::default(), board: std::sync::Arc::new((Paged::new(0), Vec::new(), HashMap::new())), terrain: self.terrain.clone(), mode: self.mode, blue_ai: self.blue_ai, red_ai: self.red_ai, per_side: self.per_side, cols: self.cols, rows: self.rows, many: self.many, ai_external: self.ai_external };
         self.rebuild_occupancy();
         Ok(())
     }
@@ -1395,7 +1400,7 @@ impl World {
             attack_mul: [1.0; 2],
             pending: Vec::new(),
             occ: Occupancy::default(),
-            board: std::sync::Arc::new((Paged::new(0), Vec::new())),
+            board: std::sync::Arc::new((Paged::new(0), Vec::new(), HashMap::new())),
         };
 
         let front_col = lay.rear_cols + lay.art_cols + lay.inf_cols - 1;
@@ -1952,7 +1957,7 @@ impl World {
             attack_mul: [1.0; 2],
             pending: Vec::new(),
             occ: Occupancy::default(),
-            board: std::sync::Arc::new((Paged::new(0), Vec::new())),
+            board: std::sync::Arc::new((Paged::new(0), Vec::new(), HashMap::new())),
         };
         w.rebuild_occupancy();
         w
@@ -2134,13 +2139,13 @@ impl World {
         self.set_safe_path(i, path.unwrap_or_default());
     }
 
-    /// `a` 格的敌军挡不挡第 `i` 个单位的路。运输队挡不住溃退的连：被围、断退路只看战斗部队。
+    /// `a` 格的别家部队（盟友除外）挡不挡第 `i` 个单位的路。运输队挡不住溃退的连：被围、断退路只看战斗部队。
     fn blocked_for(&self, i: usize, a: Axial) -> bool {
         let (u, k) = (&self.units[i], self.grid_index(a));
         if k < 0 {
             return false;
         }
-        self.occ.tally(k as usize, u.faction).1 && (!self.routing.contains(&u.id) || self.occ.foes(k as usize, u.faction).any(|e| is_combat(self.units[e].kind)))
+        self.occ.tread(k as usize, u.faction).1 && (!self.routing.contains(&u.id) || self.occ.barring(k as usize, u.faction).any(|e| is_combat(self.units[e].kind)))
     }
 
     /// 换路线，在第一个敌占格之前停下。
@@ -2423,13 +2428,14 @@ impl World {
     }
 
     /// 每格站着谁的战斗部队。几方都要问距离时只做一张，大家共用。
-    fn standing(&mut self) -> std::sync::Arc<(Paged<Who>, Vec<u32>)> {
-        let (n, mut board) = (self.tiles.len(), std::mem::replace(&mut self.board, std::sync::Arc::new((Paged::new(0), Vec::new()))));
+    fn standing(&mut self) -> std::sync::Arc<Board> {
+        let (n, mut board) = (self.tiles.len(), std::mem::replace(&mut self.board, std::sync::Arc::new((Paged::new(0), Vec::new(), HashMap::new()))));
         // 上回合问完的人都还回来了，就擦干净接着用
         if board.0.len() != n || std::sync::Arc::get_mut(&mut board).is_none() {
-            board = std::sync::Arc::new((Paged::new(n), Vec::new()));
+            board = std::sync::Arc::new((Paged::new(n), Vec::new(), HashMap::new()));
         }
-        let (at, used) = std::sync::Arc::get_mut(&mut board).unwrap();
+        let (at, used, mixed) = std::sync::Arc::get_mut(&mut board).unwrap();
+        mixed.clear();
         used.drain(..).for_each(|c| *at.get_mut(c as usize) = (0, false));
         for u in self.units.iter().filter(|u| u.strength > 0.0 && is_combat(u.kind)) {
             let c = grid_cell(u.pos, self.cols, self.rows);
@@ -2438,6 +2444,9 @@ impl World {
                 if w.0 == 0 {
                     used.push(c as u32);
                 }
+                if w.0 > 0 && w.0 != me {
+                    mixed.entry(c as u32).or_default().push(me);
+                }
                 *w = if w.0 == 0 { (me, false) } else { (w.0, w.1 || w.0 != me) };
             }
         }
@@ -2445,8 +2454,8 @@ impl World {
         board
     }
 
-    fn distance_from(&self, f: Faction, at: &std::sync::Arc<(Paged<Who>, Vec<u32>)>) -> FoeDistance {
-        FoeDistance { f, at: at.clone(), cols: self.cols, rows: self.rows, rings: hex_rings(ROUT_SAFE.max(TRANSPORT_FLEE_RANGE)) }
+    fn distance_from(&self, f: Faction, at: &std::sync::Arc<Board>) -> FoeDistance {
+        FoeDistance { f, at: at.clone(), pals: self.occ.pals(f), cols: self.cols, rows: self.rows, rings: hex_rings(ROUT_SAFE.max(TRANSPORT_FLEE_RANGE)) }
     }
 
     /// 溃退的撤退路线（不含起点）：广度优先，不进敌占格、不进挨着敌军的格（第一步除外），
@@ -2952,7 +2961,7 @@ impl World {
                     .flat_map(|x| (b - near..=b + near).map(move |y| (x, y)))
                     .filter_map(|k| blocks.get(&k))
                     .flatten()
-                    .filter(|x| x.1 != f && (1..=range).contains(&hex_distance(x.0, pos)))
+                    .filter(|x| self.occ.hostile(f, x.1) && (1..=range).contains(&hex_distance(x.0, pos)))
                     .map(|x| (hex_distance(x.0, pos), hex_dir_toward(pos, x.0).map_or(0, |d| dug[d]), x.0.q, x.0.r))
                     .collect();
                 at.sort_unstable();
@@ -2979,15 +2988,19 @@ impl World {
         .collect()
     }
 
-    /// `f` 一方现在看得见的敌军战斗单位（下标）。大地图的 AI 和玩家画面用。
+    /// `f` 一方现在看得见的别家战斗单位（下标），停战的、盟友的也在里面。玩家画面用。
     pub fn visible_foes(&mut self, f: Faction) -> Vec<usize> {
         self.rebuild_occupancy();
-        self.foes_in_sight(f)
+        self.in_sight(f, true)
     }
 
-    /// 同上，占位表要先核对过（`rebuild_occupancy`）。几家同时看的时候用。
+    /// 看得见的敌军。占位表要先核对过（`rebuild_occupancy`）。几家同时看的时候用。
     pub(crate) fn foes_in_sight(&self, f: Faction) -> Vec<usize> {
-        let near: Vec<(usize, usize)> = self.occ.close_foes(f, self.cols).into_iter().filter(|&i| is_combat(self.units[i].kind)).filter_map(|i| Some((i, self.tile_idx(self.units[i].pos)?))).collect();
+        self.in_sight(f, false)
+    }
+
+    fn in_sight(&self, f: Faction, all: bool) -> Vec<usize> {
+        let near: Vec<(usize, usize)> = self.occ.close_foes(f, self.cols, all).into_iter().filter(|&i| is_combat(self.units[i].kind)).filter_map(|i| Some((i, self.tile_idx(self.units[i].pos)?))).collect();
         let mut at: Vec<usize> = near.iter().map(|x| x.1).collect();
         at.sort_unstable();
         at.dedup();
@@ -3412,7 +3425,8 @@ impl World {
                 onto.entry(c.target_pos).or_default().push(c);
             }
             // 正在进攻 `pos` 格里 `f` 一方的各路敌人
-            let under_attack = |pos: Axial, f: Faction| onto.get(&pos).into_iter().flatten().filter(move |c| c.attacker_faction != f);
+            let (onto, occ) = (&onto, &self.occ);
+            let under_attack = |pos: Axial, f: Faction| onto.get(&pos).into_iter().flatten().filter(move |c| occ.hostile(f, c.attacker_faction));
             let mut cancel: HashSet<usize> = HashSet::new();
             for c in clashes.values() {
                 for &i in &c.attackers {
@@ -3751,12 +3765,13 @@ impl World {
         }
 
         // 每格有哪些势力要进，战斗部队和运输队分开记：第一家是谁、还有没有别家
-        type Want = Option<(Faction, bool)>;
+        // 两个盟友可以一起进；掺进第三家就算争抢
+        type Want = Option<(Faction, Faction, bool)>;
         let mut claim: HashMap<i32, (Want, Want)> = HashMap::with_capacity(moves.len());
         for &(i, _, cell) in &moves {
             let (e, f) = (claim.entry(cell).or_default(), self.units[i].faction);
             let w = if is_combat(self.units[i].kind) { &mut e.0 } else { &mut e.1 };
-            *w = Some(w.map_or((f, false), |(a, more)| (a, more || a != f)));
+            *w = Some(w.map_or((f, f, false), |(a, b, more)| if f == a || f == b { (a, b, more) } else if a == b && !self.occ.bars(a, f) { (a, f, more) } else { (a, b, true) }));
         }
         let mut moved = Vec::with_capacity(moves.len());
         for (i, next, cell) in moves {
@@ -3764,9 +3779,9 @@ impl World {
             // 和敌方战斗部队争一格时，运输队只有让的份
             let (fight, carts) = claim[&cell];
             let clash = if is_combat(self.units[i].kind) {
-                fight.is_some_and(|w| w.1)
+                fight.is_some_and(|w| w.2)
             } else {
-                [fight, carts].into_iter().flatten().any(|(a, more)| more || a != faction)
+                [fight, carts].into_iter().flatten().any(|(a, b, more)| more || a != faction || b != faction)
             };
             if clash {
                 self.units[i].move_progress = (self.units[i].move_required - self.current_speed(i)).max(0);

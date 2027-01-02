@@ -14,8 +14,11 @@ fn every_school_gets_its_share_and_games_repeat() {
     });
     assert_eq!(a, b, "同一个种子，两局一模一样");
     let ids = brains::ids();
+    // 开局摊匀；以后归顺的人改用首领那一派，所以只看开局
+    let mut g = Grand::new(&map, 7);
+    enlist(&mut Vec::new(), &mut g);
     for id in &ids {
-        let n = a.1[..80].iter().filter(|x| *x == id).count();
+        let n = g.ai[..80].iter().filter(|x| *x == id).count();
         assert!((80 / ids.len()..=80 / ids.len() + 1).contains(&n), "{id} 分到 {n} 个县");
     }
     assert!(a.3.iter().map(|x| x.0).sum::<u32>() > 10, "各派都会征兵打仗");

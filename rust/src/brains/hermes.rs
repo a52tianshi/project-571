@@ -204,7 +204,7 @@ impl Brain for Hermes {
             // 打起来了就别因为减员掉头；只有还在路上、看见守军比估计的多才撤
             let outmatched = self.going && !v.towns[i].contested && v.guard(i) > around;
             let lost = self.going && ((around < Self::need(v, i) * 0.5 && !v.towns[i].contested) || outmatched);
-            if v.ours(i) {
+            if !v.foe(i) {
                 (self.target, self.going) = (None, false);
             } else if lost || v.day - since > 12.0 {
                 if lost {
@@ -235,7 +235,7 @@ impl Brain for Hermes {
         if self.target.is_none() {
             let mut best: Option<(f64, usize)> = None;
             for i in 0..n {
-                if v.ours(i) {
+                if !v.foe(i) {
                     continue;
                 }
                 if self.avoid.get(&i).is_some_and(|&d| v.day < d) {

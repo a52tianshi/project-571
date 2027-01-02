@@ -9,6 +9,7 @@ use eframe::egui::{self, epaint::Mesh, Align2, Color32, FontId, Pos2, Rect, Sens
 use project571_rs::campaign::{CITY, OUTSIDE, WATER};
 use project571_rs::engine::*;
 use project571_rs::court::{Job, Task};
+use project571_rs::pact::{BREAK_TRUST, MAX_ALLIES, NOTICE_HOURS, PACT_DAYS, RENEW_DAYS};
 use project571_rs::grand::{most_subs, MORE_SUBS, men_cap, price, BATTALION, BATTERY, INDUSTRY, LAW, PRIZE_DAYS, TOKEN, CENTER, CORPS_SIZE, COST_IND, COST_MEN, DAY, FLAG_HOURS, HOLD_DAYS, FULL, LAW_DAYS, LEVY, BASE_BATS, MOST_BATS, MAX_LORDS, MORE_SITES, most_sites, MAX_SUBS, MILITIA, militia_size, SUPPLY_RANGE, WIN_DIRECT};
 use project571_rs::revolt::LAW_STEP;
 use project571_rs::room::{self, Cmd, Dot, LordView, Mail, Shot, Tally};
@@ -1018,6 +1019,9 @@ impl App {
         let Some(me) = self.me else { return };
         let (t, b) = (&s.towns[i], &s.books);
         let head = s.lords[me as usize].head;
+        if t.owner != head && me == head {
+            self.treaty(ui, s, t.owner);
+        }
         if t.owner != head {
             // 来了挂在谁名下：自己，或者手下有空位的
             let id = egui::Id::new("under");
@@ -1137,6 +1141,41 @@ impl App {
         }
     }
 
+    /// 首领和首领谈停战、结盟。
+    fn treaty(&self, ui: &mut egui::Ui, s: &Shot, k: u16) {
+        let Some(me) = self.me else { return };
+        let name = &s.lords[k as usize].name;
+        let pact = s.pacts.iter().find(|p| p.other(me) == Some(k));
+        ui.horizontal(|ui| {
+            let left = pact.map_or(0, |p| p.left(s.tick));
+            match pact {
+                None => ui.label(format!("和{name}：交战")),
+                Some(p) if p.broken.is_some() => ui.colored_label(Color32::from_rgb(255, 130, 110), format!("和{name}：已经宣布毁约，不到一天就开战")),
+                Some(p) => ui.colored_label(GOLD, format!("和{name}：{}，还剩 {left} 天", if p.ally { "盟友" } else { "停战" })),
+            };
+            if pact.is_some_and(|p| p.broken.is_some()) {
+                return;
+            }
+            if s.books.bids.iter().any(|b| b.from == me && b.to == k) {
+                ui.weak("已经派人去谈了，等他答复");
+            } else if let Some((_, d)) = s.books.colds.iter().find(|x| x.0 == k) {
+                ui.weak(format!("刚被回绝，{d} 天后再谈"));
+            } else {
+                let ally = pact.is_some_and(|p| p.ally);
+                let renew = pact.is_none() || left <= RENEW_DAYS;
+                if !ally && renew && ui.button(if pact.is_some() { "续停战" } else { "求停战" }).on_hover_text(format!("{PACT_DAYS} 天互不攻打，他的城你进不去，到期前 {RENEW_DAYS} 天可以续")).clicked() {
+                    self.send(Cmd::Parley(k, false));
+                }
+                if (!ally || renew) && ui.button(if ally { "续盟约" } else { "求结盟" }).on_hover_text(format!("{PACT_DAYS} 天互不攻打，可以借道、帮着守城；每家最多 {MAX_ALLIES} 个盟友。盟友的县不算你的")).clicked() {
+                    self.send(Cmd::Parley(k, true));
+                }
+            }
+            if pact.is_some() && ui.button("宣布毁约").on_hover_text(format!("{NOTICE_HOURS} 小时后才能打，信用当场掉 {BREAK_TRUST:.0}")).clicked() {
+                self.send(Cmd::Denounce(k));
+            }
+        });
+    }
+
     /// 一件差事说成话。
     fn job(&self, s: &Shot, t: &Task) -> String {
         let what = match t.job {
@@ -1150,6 +1189,16 @@ impl App {
     /// 等我答复的事：谁在劝我、上级派了什么差事。
     fn inbox(&self, ui: &mut egui::Ui, s: &Shot) {
         let Some(me) = self.me else { return };
+        for b in s.books.bids.iter().filter(|b| b.to == me) {
+            ui.horizontal(|ui| {
+                ui.colored_label(GOLD, format!("{}想和你{}{PACT_DAYS} 天", s.lords[b.from as usize].name, if b.ally { "结盟 " } else { "停战 " }));
+                for (yes, name) in [(true, "答应"), (false, "回绝")] {
+                    if ui.button(name).clicked() {
+                        self.send(Cmd::Treat(b.from, yes));
+                    }
+                }
+            });
+        }
         for o in s.books.offers.iter().filter(|o| o.to == me) {
             ui.horizontal(|ui| {
                 ui.colored_label(GOLD, format!("{}劝你{}：送 {:.0} 工业，只上缴 {TOKEN}%。{}", s.lords[o.from as usize].name, if s.lords[me as usize].up.is_some() { "倒戈" } else { "归顺" }, o.gift, if s.lords[me as usize].up.is_some() { "只有你的营守着的县会跟着改旗" } else { "当了下属就不算赢" }));
@@ -1411,7 +1460,7 @@ impl App {
                 By::Power => {
                     let mut v: Vec<usize> = (0..s.lords.len()).filter(|&k| head(k)).collect();
                     v.sort_by(|&a, &b| s.lords[b].share.total_cmp(&s.lords[a].share).then(a.cmp(&b)));
-                    table(ui, "powers", &["名次", "势力", "AI", "县", "直辖 %", "资源 %", "比昨天", "比十天前", "营", "总兵力", "日收入"], &mut |ui| {
+                    table(ui, "powers", &["名次", "势力", "AI", "盟友", "停战", "县", "直辖 %", "资源 %", "比昨天", "比十天前", "营", "总兵力", "日收入"], &mut |ui| {
                         for (n, &k) in v.iter().take(self.most).enumerate() {
                             let l = &s.lords[k];
                             ui.label(format!("{}", n + 1));
@@ -1419,6 +1468,11 @@ impl App {
                                 go = s.towns.iter().position(|t| t.owner as usize == k);
                             }
                             ui.label(if l.player.is_some() { "玩家" } else { &l.ai });
+                            let with: Vec<(bool, &str)> = s.pacts.iter().filter_map(|p| Some((p.ally, s.lords[p.other(k as u16)? as usize].name.as_str()))).collect();
+                            let names = |ally: bool| with.iter().filter(|x| x.0 == ally).map(|x| x.1).collect::<Vec<_>>();
+                            ui.label(names(true).join("、"));
+                            let truce = names(false);
+                            ui.label(if truce.is_empty() { String::new() } else { format!("{} 家", truce.len()) }).on_hover_text(truce.join("、"));
                             ui.label(l.towns.to_string());
                             ui.strong(format!("{:.1}", l.direct * 100.0));
                             ui.label(format!("{:.1}", l.share * 100.0));
