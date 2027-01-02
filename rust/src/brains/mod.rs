@@ -146,6 +146,8 @@ pub struct Power {
     pub share: f64,
     /// 首领才有：直辖全图几成资源。
     pub direct: f64,
+    /// 首领才有：外界传说他一共有几个嫡系连，误差三成以内，见 `Grand::rumour`。
+    pub rumour: f64,
     /// 直接收几个县的税、带几个下属军阀。
     pub holds: usize,
     pub subs: usize,
@@ -447,6 +449,8 @@ pub(crate) struct Common {
     daily: Vec<[f64; 2]>,
     snubs: HashMap<u16, Vec<u16>>,
     can_promote: bool,
+    /// 各县被打时，县主大约有几个嫡系连在家或者赶得过来。
+    pub(crate) relief: Vec<f64>,
 }
 
 impl Common {
@@ -465,7 +469,7 @@ impl Common {
         let mut lords: Vec<Power> = (0..n).map(|k| {
             let (l, head) = (&g.lords[k], g.head(k as u16).0);
             family[head as usize].push(k as u16);
-            Power { head, up: l.up, out: l.out, towns: seats[k].len(), share: share[k], direct: direct[k], holds: 0, subs: 0, clan: clans[k], most: most_subs(clans[k]), fixed: g.fixed(k as u16) > 0, bats: None, chest: None, job: None, grudge: None, plea: false, eased: 0.0, sulky: false, may_plead: l.plea.is_none() && l.pleaded.is_none_or(|t| tick - t >= LAW_DAYS * DAY as i32), trust: l.trust, settled: g.loyal(k as u16) > 0, human: l.human }
+            Power { head, up: l.up, out: l.out, towns: seats[k].len(), share: share[k], direct: direct[k], rumour: if head as usize == k { g.rumour(head) } else { 0.0 }, holds: 0, subs: 0, clan: clans[k], most: most_subs(clans[k]), fixed: g.fixed(k as u16) > 0, bats: None, chest: None, job: None, grudge: None, plea: false, eased: 0.0, sulky: false, may_plead: l.plea.is_none() && l.pleaded.is_none_or(|t| tick - t >= LAW_DAYS * DAY as i32), trust: l.trust, settled: g.loyal(k as u16) > 0, human: l.human }
         }).collect();
         taxes.iter().for_each(|x: &(u16, usize)| lords[x.0 as usize].holds += 1);
         g.lords.iter().filter_map(|l| l.up).for_each(|u| lords[u as usize].subs += 1);
@@ -494,8 +498,17 @@ impl Common {
         for (&(me, to), _) in g.snubs.iter().filter(|x| *x.1 > tick) {
             snubs.entry(me).or_default().push(to);
         }
+        // 兵多半摆在边境上：传说的总数按边境县摊，离这个县近的那几份赶得过来
+        let edge: Vec<bool> = (0..g.sites.len()).map(|i| g.nigh[i].iter().any(|&j| g.sites[j as usize].owner != g.sites[i].owner)).collect();
+        let mut edges = vec![0usize; n];
+        (0..g.sites.len()).filter(|&i| edge[i]).for_each(|i| edges[g.sites[i].owner.0 as usize] += 1);
+        let relief = (0..g.sites.len()).map(|i| {
+            let o = g.sites[i].owner.0 as usize;
+            let near = std::iter::once(i).chain(g.nigh[i].iter().map(|&j| j as usize)).filter(|&j| edge[j] && g.sites[j].owner.0 as usize == o).count();
+            lords[o].rumour * (near as f64 / edges[o].max(1) as f64).min(1.0)
+        }).collect();
         let beaten = (0..n).filter_map(|k| Some((k, g.lords[k].beaten?))).collect();
-        Common { army: g.army(), towns, lords, family, seats, taxes, idle, beaten, daily: g.daily(), snubs, can_promote: g.can_promote() }
+        Common { army: g.army(), towns, lords, family, seats, taxes, idle, beaten, daily: g.daily(), snubs, can_promote: g.can_promote(), relief }
     }
 }
 
@@ -660,5 +673,19 @@ mod tests {
         assert!(forward(&HashMap::from([(b, next)]), Vec::new()).is_empty());
         let (x, y) = axial_to_offset(goal);
         assert_eq!(forward(&HashMap::new(), vec![Cmd::Send(vec![b], x, y)]), vec![Cmd::Send(vec![b], x, y)]);
+    }
+
+    /// 估援兵：只有一个县的，兵都在家；地盘大的，只有附近边境县那几份赶得过来
+    #[test]
+    fn relief_is_the_share_of_rumoured_troops_close_by() {
+        let mut g = Grand::new(&crate::nation::Nation::load_war("data/zhejiang.map").unwrap(), 7);
+        let at = |g: &Grand, n: &str| g.sites.iter().position(|s| s.name == n).unwrap();
+        let (a, b, lone) = (at(&g, "瑞安市"), at(&g, "长兴县"), at(&g, "开化县"));
+        g.sites[b].owner = crate::engine::Faction(a as u16);
+        g.past.push_back((0..g.lords.len()).map(|k| (1, if k == a || k == lone { 40 } else { 0 }, 0.0)).collect());
+        let c = Common::of(&g);
+        assert_eq!(c.relief[lone], g.rumour(lone as u16));
+        assert!((c.relief[a] - g.rumour(a as u16) / 2.0).abs() < 1e-9 && c.relief[a] == c.relief[b]);
+        assert_eq!(c.relief[at(&g, "平阳县")], 0.0);
     }
 }

@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 pub const PORT: u16 = 5712;
 /// 对不上就不让进：两边程序版本不同，画面会解不开。
-pub const VERSION: u32 = 16;
+pub const VERSION: u32 = 17;
 /// 每张照片带最近多少条战报；窗口自己把它们攒成全程记录。
 const NEWS: usize = 60;
 const MAX_ROOMS: usize = 8;
@@ -135,6 +135,9 @@ pub struct LordView {
     /// 信用（0～100），公开。
     #[serde(default)]
     pub trust: f32,
+    /// 首领才有：外界传说他一共有几个嫡系营，误差三成以内。
+    #[serde(default)]
+    pub rumour: f32,
     /// 正在请求减税；立了誓要反（只有自己知道）。
     #[serde(default)]
     pub plea: bool,
@@ -358,6 +361,7 @@ pub(crate) fn photograph(g: &mut Grand, lord: Option<u16>, staff: Option<&Staff>
             why: if close(k) { l.why.iter().map(|(w, x)| (w.to_string(), *x as f32)).collect() } else { Vec::new() },
             loyal: g.loyal(id) as u8,
             trust: l.trust as f32,
+            rumour: if l.up.is_none() && !l.out { (g.rumour(k as u16) / crate::grand::BATTALION as f64) as f32 } else { 0.0 },
             plea: l.plea.is_some() && close(k),
             oath: l.oath.is_some() && lord.is_none_or(|m| m == id),
         }

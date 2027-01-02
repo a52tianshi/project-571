@@ -1406,7 +1406,10 @@ impl App {
                                     ui.label(format!("{:.0} 人", men(t)));
                                     ui.label(format!("{:.0}", fam.iter().map(|x| x.income).sum::<f32>()));
                                 }
-                                None => (0..3).for_each(|_| { ui.weak("不明"); }),
+                                None => {
+                                    ui.weak(if l.rumour < 0.05 { "没听说有兵".into() } else { format!("约 {:.0}", l.rumour.max(1.0)) }).on_hover_text("外界的传说，误差三成以内，十天换一次说法");
+                                    (0..2).for_each(|_| { ui.weak("不明"); });
+                                }
                             }
                             ui.end_row();
                         }

@@ -67,6 +67,9 @@ pub const MAX_SITES: usize = 4;
 /// 直属下属：起步几个；自己这一支（连同手下）收税的县到了这些数，各多一个。
 pub const MAX_SUBS: usize = 4;
 pub const MORE_SUBS: [usize; 2] = [16, 32];
+/// 别家总兵力的传说最多差几成，隔几天换一次说法。
+pub const RUMOUR: f64 = 0.3;
+pub const RUMOUR_DAYS: u64 = 10;
 /// 改隶以后多少天内不能再调。
 pub const SHIFT_DAYS: i32 = 10;
 
@@ -484,6 +487,17 @@ impl Grand {
 
     pub fn battalions(&self, k: u16) -> usize {
         self.army().of.get(k as usize).map_or(0, Vec::len)
+    }
+
+    /// 外界传说势力 `f` 一共有几个嫡系连：按昨夜零点的实数，误差 `RUMOUR` 以内，每 `RUMOUR_DAYS` 天换一次说法。
+    /// 同一段时间里谁来打听都一样，打听多少次也不会更准。
+    pub fn rumour(&self, f: u16) -> f64 {
+        let n = self.past.back().and_then(|p| p.get(f as usize)).map_or(0, |x| x.1);
+        let spell = self.world.tick as u64 / (RUMOUR_DAYS * DAY as u64);
+        let mut h = self.seed ^ (f as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (spell + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h = (h ^ (h >> 30)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        h ^= h >> 31;
+        n as f64 * (1.0 + RUMOUR * ((h % 2001) as f64 / 1000.0 - 1.0))
     }
 
     pub fn seed(&self) -> u64 {
@@ -1624,6 +1638,13 @@ impl Staff {
                 t.guard = t.guard.max(faded(men, v.tick - at) - now.get(&i).copied().unwrap_or(0.0));
             }
         }
+        // 外面的兵会赶回来救：照传说的总兵力估，看得见的不重复算
+        for i in 0..v.towns.len() {
+            if v.towns[i].owner != v.head {
+                let x = c.relief[i] - now.get(&i).copied().unwrap_or(0.0);
+                v.towns[i].guard += x.max(0.0);
+            }
+        }
         self.ready = brain.think(&v);
         v.forward(&mut self.ready);
     }
@@ -2290,6 +2311,23 @@ pub fn enlist(staff: &mut Vec<Staff>, g: &mut Grand) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 别家总兵力的传说：误差三成以内，十天里打听多少次都一样；没兵就是没兵
+    #[test]
+    fn rumours_are_rough_but_steady() {
+        let mut g = Grand::new(&crate::nation::Nation::load_war("data/zhejiang.map").unwrap(), 7);
+        assert_eq!(g.rumour(0), 0.0);
+        g.world.tick = 0;
+        g.past.push_back((0..80).map(|k| (1, if k == 79 { 0 } else { 100 }, 0.0)).collect());
+        let all = |g: &Grand| (0..80).map(|k| g.rumour(k)).collect::<Vec<_>>();
+        let a = all(&g);
+        assert!(a[..79].iter().all(|x| (69.9..=130.1).contains(x)) && a[79] == 0.0);
+        assert!(a.iter().any(|&x| x < 85.0) && a[..79].iter().any(|&x| x > 115.0), "不能都差不多准");
+        g.world.tick += RUMOUR_DAYS as i32 * DAY as i32 - 1;
+        assert_eq!(all(&g), a);
+        g.world.tick += 1;
+        assert_ne!(all(&g), a);
+    }
 
     /// 见过的守军慢慢淡忘；看见的少了不急着改小，县易了主就重记
     #[test]
