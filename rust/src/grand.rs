@@ -157,6 +157,8 @@ pub struct Lord {
     pub home: usize,
     /// 官职第几级（`RANKS`）：照带过的最多的营算，只升不降，下野清零。
     pub rank: usize,
+    /// 现在的全名是照什么起的（在不在野、官职、哪个县）：没变就不用重起。
+    titled: Option<(bool, usize, usize)>,
     /// 直属上级；None = 自己就是首领。
     pub up: Option<u16>,
     /// 在野：没兵也没县。
@@ -446,11 +448,7 @@ impl Grand {
         self.lords.iter().filter(|l| l.up == Some(k)).count()
     }
 
-    /// 势力 `f` 有哪些部队，从小到大。名册一回合记一次；中途征了兵、换了旗（`stir`）就重记。
-    pub(crate) fn team(&self, f: Faction) -> Vec<usize> {
-        self.army().teams[f.0 as usize].clone()
-    }
-
+    /// 名册：一回合记一次；中途征了兵、换了旗（`stir`）就重记。
     pub(crate) fn army(&self) -> Arc<Army> {
         let key = (self.world.tick, self.world.units.len(), self.stirred);
         let mut r = self.roster.lock().unwrap();
@@ -791,6 +789,11 @@ impl Grand {
             let l = &mut self.lords[k];
             let now = RANKS.iter().rposition(|r| n >= r.0).unwrap();
             l.rank = if l.out { 0 } else { l.rank.max(now) };
+            let titled = Some((l.out, l.rank, l.home));
+            if l.titled == titled {
+                continue;
+            }
+            l.titled = titled;
             let (short, town) = (&self.homes[l.home], &self.sites[l.home].name);
             l.name = if l.out {
                 format!("{short}{}", l.person)
@@ -943,15 +946,16 @@ impl Grand {
         for i in due {
             let mine = team.remove(&i).unwrap_or_default();
             let f = self.sites[i].owner;
-            let mut back = Vec::new();
+            let (mut who, mut back) = (Vec::new(), Vec::new());
             for &(k, x) in &mine {
                 let (u, post) = (&self.world.units[x], self.post(i, k));
                 if u.pos != post && !self.world.is_routing(&u.id) && u.path.last() != Some(&post) {
+                    who.push(x);
                     back.push(Order { unit: u.id.clone(), move_to: Some(post), ..Default::default() });
                 }
             }
             if !back.is_empty() {
-                self.world.apply_orders(f, &back);
+                self.world.apply_known(f, &who, &back, Vec::new());
             }
             // 满编了，留的人力用不着，还给征兵
             let lack = MILITIA_SIZE as f64 - mine.iter().map(|m| self.world.units[m.1].strength / full).sum::<f64>();
@@ -1037,13 +1041,15 @@ impl Grand {
         let hour = 3600 / SECONDS_PER_TICK;
         let tick = self.world.tick;
         let mut need: BTreeMap<u16, (f64, Vec<usize>)> = BTreeMap::new();
+        let mut seats = vec![Vec::new(); self.lords.len()];
+        self.sites.iter().for_each(|s| seats[s.owner.0 as usize].push(s.at));
         for (n, u) in self.world.units.iter_mut().enumerate().filter(|(_, u)| u.strength > 0.0) {
             let (b, max) = (unit_battalion(&u.id), tpl(u.kind).max_supply);
             if b >= MILITIA {
                 u.supply = max;
                 continue;
             }
-            if (tick + b as i32) % hour != 0 || !self.sites.iter().any(|s| s.owner == u.faction && hex_distance(s.at, u.pos) <= SUPPLY_RANGE) {
+            if (tick + b as i32) % hour != 0 || !seats[u.faction.0 as usize].iter().any(|&p| hex_distance(p, u.pos) <= SUPPLY_RANGE) {
                 continue;
             }
             let Some(x) = self.bats.get(&b) else { continue };
@@ -1074,15 +1080,11 @@ impl Grand {
         if due.is_empty() {
             return;
         }
-        // 各营有哪些连，翻一遍记下来（补充只动自己营，新连都加在最后）
-        let mut teams: HashMap<u16, Vec<usize>> = due.iter().map(|d| (d.0, Vec::new())).collect();
-        for (n, u) in self.world.units.iter().enumerate().filter(|(_, u)| u.strength > 0.0) {
-            if let Some(t) = teams.get_mut(&unit_battalion(&u.id)) {
-                t.push(n);
-            }
-        }
+        // 各营有哪些连（补充只动自己营，新连都加在最后，不影响后面的营）
+        let army = self.army();
+        self.world.rebuild_occupancy();
         for (b, x) in due {
-            let team = teams.remove(&b).unwrap_or_default();
+            let team: Vec<usize> = army.members.get(&b).into_iter().flatten().copied().filter(|&n| self.world.units[n].strength > 0.0).collect();
             let Some(&first) = team.first() else { continue };
             let (f, n) = (self.world.units[first].faction, team.len() as i32);
             let sum = team.iter().fold((0, 0), |a, &n| (a.0 + self.world.units[n].pos.q, a.1 + self.world.units[n].pos.r));
@@ -1092,7 +1094,8 @@ impl Grand {
             if self.sites[near].owner != f || ground == WATER || ground == OUTSIDE || team.iter().any(|&n| self.world.is_routing(&self.world.units[n].id)) {
                 continue;
             }
-            if self.world.units.iter().any(|u| u.faction != f && is_combat(u.kind) && hex_distance(u.pos, mid) <= DEPLOY_CLEAR) {
+            let (col, row) = axial_to_offset(mid);
+            if self.world.occ.foe_near(col, row, f) && self.world.units.iter().any(|u| u.faction != f && is_combat(u.kind) && hex_distance(u.pos, mid) <= DEPLOY_CLEAR) {
                 continue;
             }
             let part = |u: &Unit| u.strength / tpl(u.kind).max_strength;
@@ -1254,23 +1257,30 @@ impl Grand {
             &mut list[at].1
         }
         let mut on = vec![Here::default(); self.sites.len()];
-        // 每个连：(在哪个县, 是不是在市中心, 归哪个军阀)
+        let mut foreign = vec![false; self.sites.len()];
+        // 每个连：(在哪个县, 是不是在市中心)
         let town = spread_if(2000, &self.world.units, |u| {
             if u.strength <= 0.0 || !is_combat(u.kind) {
                 return None;
             }
             let i = *self.zones.get(&u.pos)?;
-            (!self.world.is_routing(&u.id)).then(|| (i, hex_distance(u.pos, self.sites[i].at) <= CENTER, self.bats.get(&unit_battalion(&u.id)).map(|b| b.lord)))
+            (!self.world.is_routing(&u.id)).then(|| (i, hex_distance(u.pos, self.sites[i].at) <= CENTER))
         });
+        for (u, t) in self.world.units.iter().zip(&town) {
+            if let Some((i, _)) = t {
+                foreign[*i] |= u.faction != self.sites[*i].owner;
+            }
+        }
         for ((x, u), t) in self.world.units.iter().enumerate().zip(town) {
-            let Some((i, center, lord)) = t else { continue };
+            // 没有外人的县不用点人数
+            let Some((i, center)) = t.filter(|t| foreign[t.0]) else { continue };
             let h = &mut on[i];
             *tally(&mut h.count, u.faction) += 1;
             if center {
                 h.center.push(u.faction);
             }
             h.units.push(x);
-            if let Some(k) = lord {
+            if let Some(k) = self.bats.get(&unit_battalion(&u.id)).map(|b| b.lord) {
                 *tally(&mut h.whose, k) += u.strength;
             }
         }
@@ -1413,9 +1423,12 @@ struct Marching {
 
 fn march_all(staff: &mut [Staff], g: &mut Grand) {
     use rayon::prelude::*;
+    if staff.is_empty() {
+        return;
+    }
     g.world.rebuild_occupancy();
-    let seen = &*g;
-    let all: Vec<Option<Marching>> = staff.par_iter_mut().map(|s| s.plan(seen)).collect();
+    let (seen, army) = (&*g, g.army());
+    let all: Vec<Option<Marching>> = staff.par_iter_mut().map(|s| s.plan(seen, &army)).collect();
     for m in all.into_iter().flatten() {
         g.world.apply_known(m.f, &m.who, &m.orders, m.ways);
     }
@@ -1586,22 +1599,28 @@ impl Staff {
     }
 
     /// 第三步的其余部分：挑目标、赶路、接敌。只看局面，写好命令、找好路，由 [`turn`] 按次序下。
-    fn plan(&mut self, g: &Grand) -> Option<Marching> {
+    fn plan(&mut self, g: &Grand, army: &Army) -> Option<Marching> {
         let cmds = std::mem::take(&mut self.ready);
         if g.lords[self.me as usize].out {
             return None;
         }
+        // 一个营都没有的最多，不用往下算
+        if cmds.is_empty() && army.of[self.me as usize].is_empty() {
+            self.missions.clear();
+            self.manual.clear();
+            return None;
+        }
+        let groups = self.groups(g);
         let mut budget = 4;
         for c in cmds.into_iter().take(64) {
             let Cmd::Send(b, x, y) = &c else { unreachable!("别的命令在 manage 里办") };
-            let r = self.dispatch(g, b, *x, *y, &mut budget);
+            let r = self.dispatch_known(g, &groups, b, *x, *y, &mut budget);
             self.note(g.world.tick, c, r);
         }
         let (tick, f) = (g.world.tick, g.head(self.me));
         // 各军阀、各营错开想，免得都挤在同一回合
         let shift = self.me as i32 * 7 + tick;
         let due = |b: u16| (b as i32 * 5 + shift) % THINK == 0;
-        let groups = self.groups(g);
         self.missions.retain(|b, _| groups.contains_key(b));
         self.manual.retain(|b| groups.contains_key(b));
         if !groups.keys().any(|&b| due(b)) {
@@ -1763,11 +1782,16 @@ impl Staff {
 
     /// AI 派营：目标没变就什么也不做（返回 false）。去县城的长路线查县到县的老路线。
     fn dispatch(&mut self, g: &Grand, bats: &[u16], c: i32, r: i32, budget: &mut i32) -> Result<bool, String> {
+        let groups = self.groups(g);
+        self.dispatch_known(g, &groups, bats, c, r, budget)
+    }
+
+    /// 同上，`groups` = 现在的 [`Staff::groups`]：局面没变时连着派几次，不用每次重新点兵。
+    fn dispatch_known(&mut self, g: &Grand, groups: &BTreeMap<u16, Group>, bats: &[u16], c: i32, r: i32, budget: &mut i32) -> Result<bool, String> {
         if !(0..g.world.cols).contains(&c) || !(0..g.world.rows).contains(&r) {
             return Err("目标在地图外".into());
         }
         let goal = offset_to_axial(c, r);
-        let groups = self.groups(g);
         let (mut any, mut bad) = (false, None);
         for b in bats {
             let Some(grp) = groups.get(b) else {

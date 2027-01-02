@@ -1971,8 +1971,9 @@ impl World {
     }
 
     /// 第 `i` 个单位炮击 `target` 时有没有眼睛：自己看得见，或者有友军看得见。
+    /// 用占位表，要先核对过。
     fn can_spot(&self, i: usize, target: Axial) -> bool {
-        self.terrain.sees(self.units[i].pos, target, self.vision()) || self.sees(self.units[i].faction, target)
+        self.terrain.sees(self.units[i].pos, target, self.vision()) || self.seen_from_rings(self.units[i].faction, target, &hex_rings(self.vision()))
     }
 
     /// 核对第 `i` 个单位的指定路线：在第一个不合法的步之前截断。
@@ -2797,6 +2798,13 @@ impl World {
         // 每个连：(在哪格, 是不是停着, 有没有下令挖哪面)，分给几个核看，再按次序记
         let seats = spread(&self.units, |u| {
             let ti = self.tile_idx(u.pos).filter(|_| u.strength > 0.0)?;
+            // 大地图上没下令挖、附近又没有别家的人：不会动土，绝大多数守军都是这样
+            if self.many && orders.is_empty() {
+                let (col, row) = axial_to_offset(u.pos);
+                if !u.path.is_empty() || !self.occ.foe_near(col, row, u.faction) {
+                    return None;
+                }
+            }
             Some((ti, u.path.is_empty() && !self.afloat(u.pos), !orders.is_empty() && orders.contains_key(&u.id)))
         });
         for (u, seat) in self.units.iter().zip(seats) {
@@ -3068,6 +3076,13 @@ impl World {
 
         // 每个连打谁只看这一刻的局面，互不影响，分给几个核找；下面再按次序记账
         let aim = |i: usize| -> Option<(Option<Axial>, bool)> {
+            // 附近没有别家的人，不用找目标；有指定目标的炮兵要往下走，好把失效的目标清掉
+            if self.units[i].bombard_target.is_none() {
+                let (col, row) = axial_to_offset(self.units[i].pos);
+                if !self.occ.foe_near(col, row, self.units[i].faction) {
+                    return None;
+                }
+            }
             // 溃退中的连不开火
             if self.units[i].strength <= 0.0 || self.routing.contains(&self.units[i].id) {
                 return None;
@@ -3605,7 +3620,7 @@ impl World {
     /// 同一步敌我双方都要进入的同一空格，双方都不进。`second` = 第二步：只动这些单位，不再加进度。
     fn movement_step(&mut self, engaged: &[bool], suppressed: &[bool], slowed: &[bool], second: Option<&[usize]>) -> Vec<usize> {
         // 控制区：展开的步兵连相邻 6 格（本格不算，本格有它就是敌占格）。谁展开着按这一步开始时算
-        let holds: Vec<bool> = self.units.iter().map(|u| u.strength > 0.0 && matches!(u.kind, UnitKind::Infantry | UnitKind::Cavalry) && u.deployed() && !self.afloat(u.pos)).collect();
+        let holds: Vec<bool> = self.units.iter().map(|u| u.strength > 0.0 && matches!(u.kind, UnitKind::Infantry | UnitKind::Cavalry) && u.deployed()).collect();
         let mut moves: Vec<(usize, Axial, i32)> = Vec::new();
         let who: Vec<usize> = second.map_or_else(|| (0..self.units.len()).collect(), |s| s.to_vec());
         for i in who {
@@ -3635,10 +3650,11 @@ impl World {
             let in_zoc = |a: Axial| {
                 a.neighbors().iter().any(|&p| {
                     let c = grid_cell(p, self.cols, self.rows);
-                    c >= 0 && self.occ.tally(c as usize, faction).1 && self.occ.foes(c as usize, faction).any(|k| holds[k]) && !self.terrain.cliff(p, a)
+                    c >= 0 && self.occ.tally(c as usize, faction).1 && self.occ.foes(c as usize, faction).any(|k| holds[k] && !self.afloat(self.units[k].pos)) && !self.terrain.cliff(p, a)
                 })
             };
-            let cost = if in_zoc(pos) && in_zoc(next) { HEX_MOVE_COST * ZOC_MOVE_MULT } else { HEX_MOVE_COST } + self.terrain.extra_cost(pos, next);
+            let (col, row) = axial_to_offset(pos);
+            let cost = if self.occ.foe_near(col, row, faction) && in_zoc(pos) && in_zoc(next) { HEX_MOVE_COST * ZOC_MOVE_MULT } else { HEX_MOVE_COST } + self.terrain.extra_cost(pos, next);
             let speed = self.current_speed(i);
             let u = &mut self.units[i];
             u.move_required = cost;

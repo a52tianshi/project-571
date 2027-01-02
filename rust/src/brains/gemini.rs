@@ -92,9 +92,7 @@ impl Gemini {
         let mut ours_dist = vec![999; n];
         let mut rich_front_dist = vec![999; n];
 
-        let mut owner_towns: BTreeMap<u16, Vec<Axial>> = BTreeMap::new();
         for t in &v.towns {
-            owner_towns.entry(t.owner).or_default().push(t.at);
             if let Some((flagger, _)) = t.flag {
                 if flagger != v.head {
                     busy_owners.insert(flagger);
@@ -113,11 +111,9 @@ impl Gemini {
                 }
             }
             if !f.militia {
-                if let Some(homes) = owner_towns.get(&f.who) {
-                    let near_home = homes.iter().any(|&p| hex_distance(f.at, p) <= 18);
-                    if !near_home {
-                        busy_owners.insert(f.who);
-                    }
+                let homes = &v.seats[f.who as usize];
+                if !homes.is_empty() && homes.iter().all(|&i| hex_distance(f.at, v.towns[i].at) > 18) {
+                    busy_owners.insert(f.who);
                 }
             }
         }
@@ -642,7 +638,8 @@ impl Gemini {
         let mut best: Option<(f64, usize, f64, bool)> = None;
 
         for (i, t) in v.towns.iter().enumerate() {
-            if v.ours(i) || exclude.contains(&i) {
+            // 离自己太远的不考虑，先筛掉：全国图上绝大多数县都是这样
+            if v.ours(i) || exclude.contains(&i) || snap.ours_dist[i] > FAR {
                 continue;
             }
             if self.intel[i].avoid_until > v.day {
@@ -702,10 +699,6 @@ impl Gemini {
             if !direct_any && max_d > FAR + 30 {
                 continue;
             }
-            if snap.ours_dist[i] > FAR {
-                continue;
-            }
-
             if snap.ours_dist[i] <= 42 {
                 opp_mult *= 1.28;
             } else if snap.ours_dist[i] > SUPPLY_RANGE {

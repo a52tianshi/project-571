@@ -380,6 +380,8 @@ impl Brain for Hermes {
         }
 
         // ---- 6. 闲着的营：伤的回血，好的守最虚的边县 ----
+        // 自家安稳的县：（县，离前线多远，附近的敌军），和哪个营无关，算一次
+        let calm: Vec<(usize, i32, i32)> = if m == 0 { Vec::new() } else { v.seats[v.head as usize].iter().copied().filter(|&i| !v.towns[i].contested).map(|i| (i, v.front(v.towns[i].at), v.foes_near(v.towns[i].at, 16).ceil() as i32)).collect() };
         for k in 0..m {
             if used[k] || gidx[k].is_some_and(|j| !v.ours(j)) {
                 continue;
@@ -388,9 +390,7 @@ impl Brain for Hermes {
             let hurt = b.men < FIT || b.food <= 0.4 || b.org <= 0.35;
             if hurt {
                 // 回最近的安稳自家县补充
-                let home = (0..n)
-                    .filter(|&i| v.ours(i) && !v.towns[i].contested)
-                    .min_by_key(|&i| (v.foes_near(v.towns[i].at, 16).ceil() as i32, hex_distance(v.towns[i].at, b.at), i));
+                let home = calm.iter().min_by_key(|x| (x.2, hex_distance(v.towns[x.0].at, b.at), x.0)).map(|x| x.0);
                 if let Some(i) = home {
                     if hex_distance(v.towns[i].at, b.at) > 8 {
                         if let Some(dest) = v.hop(b, i) {
@@ -403,12 +403,8 @@ impl Brain for Hermes {
             // 守备：补到缺口最大的边县
             let mut pick: Option<usize> = None;
             let mut best = (f64::MIN, 0i32, 0usize);
-            for i in 0..n {
-                if !v.ours(i) || v.towns[i].contested {
-                    continue;
-                }
+            for &(i, front, _) in &calm {
                 let t = &v.towns[i];
-                let front = v.front(t.at);
                 let want = threat[i] * 1.2 + if front <= 70 { 4.0 } else { 0.0 } + if t.recruiter == v.me { 2.0 } else { 0.0 };
                 let gap = want - (t.guard + def[i]);
                 let key = (gap, -front, t.worth.to_bits());

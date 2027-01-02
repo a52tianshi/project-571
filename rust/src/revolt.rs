@@ -103,12 +103,24 @@ impl Grand {
         if self.past.len() > 11 {
             self.past.pop_front();
         }
+        // 各军阀收税的县、自己的嫡系连在哪、连同手下一共几个连
+        let n = self.lords.len();
+        let (mut seats, mut camps, mut might) = (vec![Vec::new(); n], vec![Vec::new(); n], vec![0usize; n]);
+        (0..self.sites.len()).filter_map(|i| Some((self.taxed(i)?, i))).for_each(|(k, i)| seats[k as usize].push(i));
+        troops.iter().for_each(|t| camps[t.0 as usize].push(t.1));
+        for (x, c) in camps.iter().enumerate().filter(|x| !x.1.is_empty()) {
+            let mut at = Some(x as u16);
+            while let Some(y) = at {
+                might[y as usize] += c.len();
+                at = self.lords[y as usize].up;
+            }
+        }
         for k in 0..self.lords.len() as u16 {
             let l = &mut self.lords[k as usize];
             (l.eased, l.trust) = (0.0, (l.trust + 1.0).min(100.0));
             let Some(up) = l.up else { continue };
             let plea = l.plea;
-            let own: Vec<usize> = (0..self.sites.len()).filter(|&i| self.taxed(i) == Some(k)).collect();
+            let (own, camp) = (&seats[k as usize], &camps[up as usize]);
             if !own.is_empty() {
                 // 派他来时就讲好的税率不算重
                 let x = own.iter().map(|&i| (tax_grudge(self.sites[i].law as f64) - tax_grudge(self.sites[i].deal as f64)).max(0.0)).sum::<f64>() / own.len() as f64;
@@ -118,11 +130,9 @@ impl Grand {
             if self.lords[k as usize].industry < UPKEEP * self.battalions(k) as f64 {
                 self.sour(k, UNPAID, "欠饷");
             }
-            let might = |k: u16| troops.iter().filter(|t| self.serves(t.0, k)).count() as f64;
-            let boss = troops.iter().filter(|t| t.0 == up).count() as f64;
-            let pride = PRIDE * (might(k) / boss.max(1.0)).min(1.0);
+            let pride = PRIDE * (might[k as usize] as f64 / (camp.len() as f64).max(1.0)).min(1.0);
             self.sour(k, pride, "兵强马壮");
-            let near = |i: usize, d: i32| troops.iter().any(|t| t.0 == up && hex_distance(t.1, self.sites[i].at) <= d);
+            let near = |i: usize, d: i32| camp.iter().any(|&p| hex_distance(p, self.sites[i].at) <= d);
             // 仗打到家门口，上级来救是恩；平时驻着他的兵是怨
             let saved = own.iter().any(|&i| self.sites[i].invaded && near(i, 16));
             let watched = own.iter().filter(|&&i| !self.sites[i].invaded && near(i, CENTER)).count();
@@ -136,19 +146,6 @@ impl Grand {
             }
         }
         self.rise();
-    }
-
-    /// `x` 是 `k` 本人或他手下的。
-    fn serves(&self, x: u16, k: u16) -> bool {
-        let mut at = Some(x);
-        for _ in 0..MAX_LORDS {
-            match at {
-                Some(y) if y == k => return true,
-                Some(y) => at = self.lords[y as usize].up,
-                None => return false,
-            }
-        }
-        false
     }
 
     /// 势力 `f` 正在走下坡：3 天里丢了县，或者少了两成以上的连。

@@ -34,7 +34,10 @@ impl Claude {
     /// 看不见的嫡系：守方附近各县的人力够造几个营，打个折（有的派出去了、有的打光了）。
     fn hidden(v: &View, i: usize) -> f64 {
         let t = &v.towns[i];
-        let men: f64 = v.towns.iter().filter(|x| x.owner == t.owner && hex_distance(x.at, t.at) <= 60).map(|x| x.cap / 2.0 + x.men * v.day).sum();
+        let (low, high) = v.nigh[i].split_at(v.nigh[i].partition_point(|&j| (j as usize) < i));
+        // 附近的县已经挑好了（半径更大），按编号加，次序和翻全图一样
+        let near = low.iter().map(|&j| j as usize).chain([i]).chain(high.iter().map(|&j| j as usize));
+        let men: f64 = near.map(|j| &v.towns[j]).filter(|x| x.owner == t.owner && hex_distance(x.at, t.at) <= 60).map(|x| x.cap / 2.0 + x.men * v.day).sum();
         (men / COST_MEN).floor().min(2.0) * BATTALION as f64 * HIDE
     }
 

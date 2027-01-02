@@ -45,6 +45,8 @@ pub struct Chronicle {
     frames: tape::Writer,
     camera: tape::Camera,
     decisions: BufWriter<File>,
+    /// 每日.csv 和还没写进去的几行。
+    table: File,
     days: String,
     sieges: Vec<Siege>,
     open: BTreeMap<usize, Siege>,
@@ -79,6 +81,7 @@ impl Chronicle {
             frames,
             camera,
             decisions: BufWriter::new(File::create(dir.join("决策.jsonl"))?),
+            table: File::create(dir.join("每日.csv"))?,
             days: "天,编号,势力,AI,县,资源占比,直辖占比,军阀数,嫡系营,嫡系人数,保安团人数,首领金库,首领日收入,累计征兵营,累计损失连\n".into(),
             sieges: Vec::new(),
             open: BTreeMap::new(),
@@ -102,7 +105,9 @@ impl Chronicle {
                 writeln!(self.decisions, "{row}")?;
                 if let Some(e) = err {
                     // 只留原因，去掉具体的县名和数字
-                    let why = e.split(['：', '，']).next().unwrap_or("").trim_start_matches(|c: char| g.sites.iter().any(|s| s.name.contains(c)));
+                    let why = e.split(['：', '，']).next().unwrap_or("");
+                    let town = g.sites.iter().map(|s| s.name.as_str()).filter(|n| why.starts_with(n)).map(str::len).max().unwrap_or(0);
+                    let why = &why[town..];
                     *self.refused.entry(ai).or_default().entry(why.chars().filter(|c| !c.is_ascii_digit()).collect()).or_default() += 1;
                 }
             }
@@ -173,10 +178,12 @@ impl Chronicle {
         }
     }
 
-    /// 写到一半的都落盘，文本也重写一遍：中途关掉最多丢一天。
+    /// 写到一半的都落盘：中途关掉最多丢一天。
     fn flush(&mut self) -> io::Result<()> {
         self.decisions.flush()?;
-        std::fs::write(self.dir.join("每日.csv"), &self.days)
+        self.table.write_all(self.days.as_bytes())?;
+        self.days.clear();
+        Ok(())
     }
 
     pub fn dir(&self) -> &Path {

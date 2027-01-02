@@ -303,7 +303,7 @@ impl View<'_> {
     pub(crate) fn spoils(&self) -> Vec<Cmd> {
         let mut out = Vec::new();
         let mut room: std::collections::BTreeMap<u16, usize> = (0..self.lords.len() as u16).filter(|&k| k == self.me || !self.lords[k as usize].out && self.under_me(k)).map(|k| (k, MAX_SITES.saturating_sub(self.lords[k as usize].holds))).collect();
-        let held = |k: u16| (0..self.towns.len()).filter(move |&i| self.towns[i].taxed && self.towns[i].lord == k);
+        let held = |k: u16| self.held_by(k).into_iter();
         for i in (0..self.towns.len()).filter(|&i| self.towns[i].prize == Some(self.me)) {
             let far = |k: u16| held(k).map(|j| hex_distance(self.towns[j].at, self.towns[i].at)).min().unwrap_or(999);
             let to = room.iter().filter(|x| *x.1 > 0).map(|x| *x.0).min_by_key(|&k| (k != self.me, far(k), k));
@@ -331,7 +331,7 @@ impl View<'_> {
         if idle.is_empty() {
             return out;
         }
-        let holds = |k: u16| (0..self.towns.len()).filter(|&i| self.towns[i].taxed && self.towns[i].lord == k).collect::<Vec<_>>();
+        let holds = |k: u16| self.held_by(k);
         let family: Vec<u16> = (0..self.lords.len() as u16).filter(|&k| !self.lords[k as usize].out && self.lords[k as usize].head == self.head).collect();
         if self.is_head() && self.can_reassign {
             let rich = |i: usize| self.towns[i].held.max(0.0) + 5.0 * self.towns[i].ind;

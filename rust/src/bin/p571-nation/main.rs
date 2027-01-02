@@ -298,7 +298,7 @@ impl App {
     fn territory(&mut self, ui: &egui::Ui, rect: Rect, s: &Shot) {
         let (dye, side) = (self.dye, self.side());
         // 按流派上色时，颜色号换成流派号（从 `DYED` 起，不和军阀撞）
-        const DYED: u16 = 1000;
+        const DYED: u16 = project571_rs::grand::MAX_LORDS as u16;
         let mut own: Vec<u16> = s.towns.iter().map(|t| if dye { DYED + self.school_no(s, t.owner) as u16 } else { t.owner }).collect();
         // 深浅：直辖最深，税率越低越浅，没人收税的最浅。分十级，免得老重画
         let n = own.len();
@@ -556,7 +556,7 @@ impl App {
         }
         p.add(mesh);
         // 保安团：牌子上画一面盾
-        for &(_, at, z) in dots.iter().filter(|d| d.0.group >= MILITIA) {
+        for &(_, at, z) in dots.iter().filter(|d| self.zoom >= CARD_ZOOM && d.0.group >= MILITIA) {
             if view.contains(at) {
                 shield(p, at - Vec2::new(0.0, z * 0.05), z * 0.17, Color32::WHITE, Stroke::new(1.0, Color32::from_black_alpha(120)));
             }
@@ -1532,7 +1532,7 @@ impl App {
     }
 
     fn report_text(&self, s: &Shot) -> String {
-        let mut t = format!("# 浙江战争战报（到{}）\n\n{}\n\n## 征兵总账\n\n| 军阀 | 征兵（营） | 人力 | 工业 | 其中补充：人力 | 工业 | 补给：工业 | 损失（连） | 资源 |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|\n", clock(s.tick), s.over);
+        let mut t = format!("# {}战报（到{}）\n\n{}\n\n## 征兵总账\n\n| 军阀 | 征兵（营） | 人力 | 工业 | 其中补充：人力 | 工业 | 补给：工业 | 损失（连） | 资源 |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|\n", war_name(self.map.towns.len()), clock(s.tick), s.over);
         for (k, x, share) in self.ledger(s) {
             t += &format!("| {} | {} | {:.0} | {:.0} | {:.0} | {:.0} | {:.0} | {} | {:.0}% |\n", self.name(k), x.raised, x.spent[0], x.spent[1], x.refilled[0], x.refilled[1], x.fed, x.lost, share * 100.0);
         }
