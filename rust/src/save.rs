@@ -35,13 +35,6 @@ impl Card {
     }
 }
 
-#[derive(Serialize)]
-struct Out<'a> {
-    grand: GrandSave,
-    staff: Vec<(&'a Staff, Option<serde_json::Value>)>,
-    handed: &'a HashMap<u16, bool>,
-}
-
 #[derive(Deserialize)]
 struct In {
     grand: GrandSave,
@@ -57,14 +50,26 @@ pub struct Game {
     pub handed: HashMap<u16, bool>,
 }
 
+impl Game {
+    /// 存档时最近十来天各军阀的资源份额：第几天（同 `tick / DAY`）→ 各家几成。画走势用。
+    pub fn shares(&self) -> std::collections::BTreeMap<i32, Vec<f32>> {
+        let today = self.card.tick / DAY as i32;
+        let n = self.g.past.len() as i32;
+        self.g.past.iter().enumerate().map(|(i, v)| (today - n + 1 + i as i32, v.iter().map(|x| x.2 as f32).collect())).collect()
+    }
+}
+
 fn bad(e: impl ToString) -> Error {
     Error::new(ErrorKind::InvalidData, e.to_string())
 }
 
 /// 把这一局抄成 JSON（还没压缩）。
 pub fn freeze(g: &Grand, staff: &[Staff], handed: &HashMap<u16, bool>) -> io::Result<Vec<u8>> {
-    let staff = staff.iter().map(|s| (s, s.mind())).collect();
-    Ok(serde_json::to_vec(&Out { grand: g.freeze(), staff, handed })?)
+    use rayon::prelude::*;
+    // 参谋们记的路线最多（全国图几百兆），分给几个核写，再照次序接起来；和 `In` 对应
+    let staff: Vec<Vec<u8>> = staff.par_iter().map(|s| serde_json::to_vec(&(s, s.mind()))).collect::<Result<_, _>>()?;
+    let (grand, handed) = (serde_json::to_vec(&g.freeze())?, serde_json::to_vec(handed)?);
+    Ok([&b"{\"grand\":"[..], &grand, b",\"staff\":[", &staff.join(&b','), b"],\"handed\":", &handed, b"}"].concat())
 }
 
 pub fn card(g: &Grand, me: Option<u16>) -> Card {

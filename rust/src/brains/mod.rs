@@ -26,7 +26,7 @@ pub const FAR: i32 = 130;
 /// `View::nigh` 里算“邻县”的距离。
 pub const NIGH: i32 = 65;
 
-pub trait Brain: Send {
+pub trait Brain: Send + Sync {
     /// 看局势，下命令。命令按先后执行；办不到的会跳过，原因下次写在 `View::refused` 里。
     /// 必须是确定的：同样的局势给同样的命令，不许用系统时间、系统随机数、文件、网络。
     fn think(&mut self, v: &View) -> Vec<Cmd>;

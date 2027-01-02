@@ -2,6 +2,7 @@
 //! 用法：cargo run --release --bin p571-nation -- [--as 县名 | --watch | --replay 复盘文件夹] [--ranks 势力/军阀/流派] [--dye 按流派上色] [--report 一开始就打开战报] [--tree 一开始就打开军阀表] [--speed 每秒几回合] [--seed 种子] [--join 服务器地址 --room 暗号] [--at 县名] [--zoom 每格几像素] [--flat 平面图] [--yaw 朝向] [--pitch 俯角] [--shot 文件.ppm 第几秒] [--film 分镜.txt 输出.mp4] [--map 地图文件]
 //! 不写 --as 就先在地图上挑一个县。
 mod film;
+mod saves;
 mod relief;
 
 use eframe::egui::{self, epaint::Mesh, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, TextureHandle, Vec2};
@@ -98,6 +99,10 @@ fn new_record(map: &Nation, seed: u64) -> std::path::PathBuf {
 }
 
 struct App {
+    /// 存档、读档的小窗；这一局存到哪一回合了；要离开这一局，等着确认。
+    desk: saves::Desk,
+    kept: Option<i32>,
+    leaving: Option<saves::Leave>,
     /// 3D：细地形、开着没有、朝向和俯仰（弧度）、这一帧的镜头、各县的颜色。
     land3: Option<Arc<relief::Relief>>,
     deep: bool,
@@ -212,6 +217,14 @@ impl App {
             let old = WAR_MAPS.iter().find(|m| m.1 == s.towns.len()).map(|m| m.2.to_string());
             o.map = Some(s.map.clone()).filter(|m| !m.is_empty()).or(old).unwrap_or(o.map);
         }
+        let old = o.load.as_ref().map(|p| {
+            let c = project571_rs::save::peek(Path::new(p)).unwrap_or_else(|e| {
+                eprintln!("读不了 {p}：{e}");
+                std::process::exit(1)
+            });
+            o.map = c.map;
+            std::path::PathBuf::from(p)
+        });
         let map = Arc::new(Nation::load_war(&o.map).unwrap_or_else(|e| {
             eprintln!("读不了 {}：{e}\n先运行 scripts/nation/pack.py 生成地图，并在 rust 目录下启动。", o.map);
             std::process::exit(1)
@@ -248,9 +261,12 @@ impl App {
         let zoom = if o.zoom > 0.0 { o.zoom } else { 1.0 };
         let home = (o.zoom <= 0.0 && look.is_none()).then_some((at, zoom));
         let regions = region::catalogue().into_iter().map(|r| { let on = map.spec.split('+').any(|x| x == r.id); (r, on) }).collect();
-        let mut app = App { regions, reel, clock: None, drift: HashMap::new(), land3, deep, yaw: o.yaw.to_radians(), pitch: o.pitch.to_radians(), lens: None, dyes: Default::default(), day: 1.0, format: cc.wgpu_render_state.as_ref().map(|r| r.target_format), home, edges, zoom, map, mail, error: None, online: false, room: o.room, at, blocks: HashMap::new(), frame: 0, picked: None, me: None, names: Vec::new(), diary: Vec::new(), seen: HashSet::new(), report: o.report, tree: o.tree, ranks: o.ranks, by: match o.by.as_str() { "军阀" => By::Lord, "流派" => By::School, _ => By::Power }, most: 10, past, dye: o.dye, film: o.replay.is_some(), record, works: Vec::new(), saved: None, only_raise: false, choosing: o.replay.is_none() && !o.watch && who.is_none(), server: o.join.unwrap_or_default(), seed: o.seed, speed: o.speed, auto: false, chosen: HashSet::new(), boxing: None, site: None, corps: Some(0), near, land: None, shot: o.shot, began: Instant::now(), ms: 16.0 };
+        let mut app = App { desk: saves::Desk::Shut, kept: None, leaving: None, regions, reel, clock: None, drift: HashMap::new(), land3, deep, yaw: o.yaw.to_radians(), pitch: o.pitch.to_radians(), lens: None, dyes: Default::default(), day: 1.0, format: cc.wgpu_render_state.as_ref().map(|r| r.target_format), home, edges, zoom, map, mail, error: None, online: false, room: o.room, at, blocks: HashMap::new(), frame: 0, picked: None, me: None, names: Vec::new(), diary: Vec::new(), seen: HashSet::new(), report: o.report, tree: o.tree, ranks: o.ranks, by: match o.by.as_str() { "军阀" => By::Lord, "流派" => By::School, _ => By::Power }, most: 10, past, dye: o.dye, film: o.replay.is_some(), record, works: Vec::new(), saved: None, only_raise: false, choosing: o.replay.is_none() && !o.watch && who.is_none(), server: o.join.unwrap_or_default(), seed: o.seed, speed: o.speed, auto: false, chosen: HashSet::new(), boxing: None, site: None, corps: Some(0), near, land: None, shot: o.shot, began: Instant::now(), ms: 16.0 };
         if let Some(k) = who {
             app.start(k);
+        }
+        if let Some(p) = old {
+            app.resume(&p);
         }
         app.works = (0..app.map.extra.counties.len()).map(|i| app.industry(i)).collect();
         app
@@ -261,18 +277,26 @@ impl App {
         let (me, addr) = (k as u16, self.server.trim().to_string());
         self.online = !addr.is_empty();
         self.record = (!self.online).then(|| new_record(&self.map, self.seed));
-        self.past.clear();
         let mail = if self.online { room::join(&self.map, &addr, self.room.trim(), me) } else { Ok(room::solo(&self.map, Some(me), self.seed, self.speed, false, self.record.clone())) };
         match mail {
-            Ok(m) => {
-                let c = &self.map.extra.counties[k];
-                (self.at, self.zoom) = (Vec2::new(c.1 as f32, c.2 as f32 * ROW), self.zoom.max(2.6));
-                (self.mail, self.me, self.choosing, self.error, self.site, self.land) = (m, Some(me), false, None, None, None);
-                self.diary.clear();
-                self.seen.clear();
-            }
+            Ok(m) => self.sit(m, Some(me)),
             Err(e) => self.error = Some(format!("进不了 {addr} 的房间“{}”：{e}", self.room)),
         }
+    }
+
+    /// 换了一局：坐到 `me` 的位子上，上一局的东西都清掉。
+    fn sit(&mut self, mail: Arc<Mail>, me: Option<u16>) {
+        if let Some(c) = me.and_then(|k| self.map.extra.counties.get(k as usize)) {
+            (self.at, self.zoom) = (Vec2::new(c.1 as f32, c.2 as f32 * ROW), self.zoom.max(2.6));
+        } else {
+            self.home = Some((self.at, self.zoom));
+        }
+        (self.mail, self.me, self.choosing, self.error, self.site, self.land) = (mail, me, false, None, None, None);
+        (self.film, self.picked, self.auto, self.corps, self.saved, self.kept) = (false, None, false, Some(0), None, None);
+        self.chosen.clear();
+        self.past.clear();
+        self.diary.clear();
+        self.seen.clear();
     }
 
     /// 军阀叫什么；势力用首领的名字。
@@ -791,6 +815,8 @@ impl App {
                     if self.land3.is_some() && ui.selectable_label(self.deep, "3D").on_hover_text("V 切换；右键拖动或 Q、E 转向，R 转回来").clicked() {
                         self.deep = !self.deep;
                     }
+                    ui.separator();
+                    self.desk_buttons(ui, s);
                     if ui.small_button("全图").clicked() {
                         self.home = Some((self.at, self.zoom));
                     }
@@ -1684,6 +1710,9 @@ impl App {
         match self.site {
             None => {
                 ui.weak("在地图上点一个县城。滚轮缩放，左键拖动。");
+                if self.server.trim().is_empty() && ui.button("▶ 全交给 AI，我只看").clicked() {
+                    self.watch();
+                }
             }
             Some(i) => {
                 let c = &self.map.extra.counties[i];
@@ -1832,6 +1861,7 @@ impl eframe::App for App {
         if self.tree && !self.choosing {
             self.family(ui.ctx(), &s);
         }
+        self.desk(ui.ctx(), &s);
         if let Some((path, after)) = self.shot.clone() {
             ui.ctx().request_repaint();
             if self.began.elapsed().as_secs_f32() >= after {
@@ -1910,6 +1940,8 @@ struct Opts {
     by: String,
     dye: bool,
     replay: Option<String>,
+    /// 接着打哪个存档。
+    load: Option<String>,
     join: Option<String>,
     room: String,
     seed: u64,
@@ -1931,7 +1963,7 @@ fn fonts(ctx: &egui::Context) {
 }
 
 fn main() -> eframe::Result {
-    let mut o = Opts { reel: None, flat: false, yaw: 0.0, pitch: TILT, who: None, watch: false, report: false, tree: false, ranks: false, by: String::new(), dye: false, replay: None, join: None, room: String::new(), seed: project571_rs::engine::random_u64() % 1_000_000, speed: 5, at: String::new(), zoom: 0.0, shot: None, map: WAR_MAPS[0].2.into() };
+    let mut o = Opts { reel: None, flat: false, yaw: 0.0, pitch: TILT, who: None, watch: false, report: false, tree: false, ranks: false, by: String::new(), dye: false, replay: None, load: None, join: None, room: String::new(), seed: project571_rs::engine::random_u64() % 1_000_000, speed: 5, at: String::new(), zoom: 0.0, shot: None, map: WAR_MAPS[0].2.into() };
     let a: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < a.len() {
@@ -1960,6 +1992,7 @@ fn main() -> eframe::Result {
             // --ranks 势力 / 军阀 / 流派
             "--ranks" => (o.ranks, o.by) = (true, v),
             "--replay" => o.replay = Some(v),
+            "--load" => o.load = Some(v),
             "--flat" => {
                 o.flat = true;
                 i += 1;

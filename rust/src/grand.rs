@@ -14,6 +14,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 /// 一天多少回合。
+/// 开局是第几回合（早上 8 点）。
+pub const START: i32 = 128;
 pub const DAY: f64 = (86_400 / SECONDS_PER_TICK) as f64;
 /// 开局时离上一个零点有多少回合。
 pub const MIDNIGHT: i32 = BATTLE_START_HOUR * 3600 / SECONDS_PER_TICK;
@@ -439,7 +441,7 @@ impl Grand {
         let total = [sites.iter().map(|s| s.men).sum(), sites.iter().map(|s| s.ind).sum()];
         let homes: Vec<String> = (0..sites.len()).map(|i| map.power_name(i)).collect();
         let lords = (0..homes.len()).map(|i| Lord { person: lord_name(i, seed), home: i, corps: vec!["第1团".into()], trust: 100.0, ..Default::default() }).collect();
-        let mut world = World::from_units(GameMode::Ext, t.cols, t.rows, 128, 0, Vec::new(), seed, seed ^ 0x571);
+        let mut world = World::from_units(GameMode::Ext, t.cols, t.rows, START, 0, Vec::new(), seed, seed ^ 0x571);
         world.terrain = t.clone();
         world.ai_external = true;
         world.many = true;

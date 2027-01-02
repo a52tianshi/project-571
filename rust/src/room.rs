@@ -6,6 +6,7 @@ use crate::tape::Tape;
 use crate::grand::{enlist, unit_battalion, unit_company, Grand, Staff, FLAG_TICKS, MILITIA};
 use crate::chronicle::Chronicle;
 use crate::nation::Nation;
+use crate::save;
 use crate::terrain::Terrain;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -250,12 +251,25 @@ pub struct Mail {
     /// 第几张画面：网络线程据此知道有没有新的。
     seq: AtomicU64,
     online: AtomicBool,
+    /// 单机：要存到哪；存好了没有。联机的房间在服务器上，不理这个。
+    file: Mutex<Option<PathBuf>>,
+    filed: Mutex<Option<Result<PathBuf, String>>>,
 }
 
 impl Mail {
     fn put(&self, s: Shot) {
         *self.shot.lock().unwrap() = Arc::new(s);
         self.seq.fetch_add(1, SeqCst);
+    }
+
+    /// 叫房间存档。存好以后 `filed` 里有结果。
+    pub fn save(&self, file: PathBuf) {
+        *self.file.lock().unwrap() = Some(file);
+    }
+
+    /// 上次存档的结果，取走就没了。
+    pub fn filed(&self) -> Option<Result<PathBuf, String>> {
+        self.filed.lock().unwrap().take()
     }
 
     pub fn send(&self, c: Cmd) {
@@ -417,7 +431,11 @@ impl Room {
         let mut g = Grand::new(map, seed);
         let mut staff = Vec::new();
         enlist(&mut staff, &mut g);
-        let mut r = Room { g, staff, seats, here: BTreeMap::new(), handed: HashMap::new(), watcher, notes: HashMap::new(), save: None, record: None, playing, speed };
+        Room::open(g, staff, HashMap::new(), seats, watcher, speed, playing)
+    }
+
+    fn open(g: Grand, staff: Vec<Staff>, handed: HashMap<u16, bool>, seats: Seats, watcher: Option<Arc<Mail>>, speed: u32, playing: bool) -> Room {
+        let mut r = Room { g, staff, seats, here: BTreeMap::new(), handed, watcher, notes: HashMap::new(), save: None, record: None, playing, speed };
         r.roll_call();
         r.publish(0.0);
         r
@@ -547,6 +565,23 @@ impl Room {
         }
     }
 
+    /// 单机窗口叫存档就存。抄一份很快，压缩、写文件放到别的线程，不耽误打仗。
+    fn file(&mut self) {
+        let asked: Vec<(Option<u16>, Arc<Mail>)> = self.seats.lock().unwrap().iter().map(|(&k, m)| (Some(k), m.clone())).chain(self.watcher.clone().map(|m| (None, m))).collect();
+        for (k, m) in asked {
+            let Some(path) = m.file.lock().unwrap().take() else { continue };
+            let (card, body) = (save::card(&self.g, k), save::freeze(&self.g, &self.staff, &self.handed));
+            // 只拿着结果箱的弱引用：窗口关没关是数引用的
+            let m = Arc::downgrade(&m);
+            std::thread::spawn(move || {
+                let r = body.and_then(|b| save::write(&path, &card, &b));
+                if let Some(m) = m.upgrade() {
+                    *m.filed.lock().unwrap() = Some(r.map(|_| path).map_err(|e| e.to_string()));
+                }
+            });
+        }
+    }
+
     /// 一直跑到没人要：单机是窗口关了，联机是所有人离开超过 `EMPTY_FOR`。
     fn run(mut self, local: bool) {
         let mut empty = Instant::now();
@@ -555,6 +590,7 @@ impl Room {
         loop {
             let run = self.turn();
             if local {
+                self.file();
                 // 只剩房间自己的引用 = 窗口不看了
                 let gone = self.watcher.as_ref().is_none_or(|m| Arc::strong_count(m) == 1) && self.seats.lock().unwrap().values().all(|m| Arc::strong_count(m) == 1);
                 if gone {
@@ -589,6 +625,20 @@ pub fn solo(map: &Nation, me: Option<u16>, seed: u64, speed: u32, playing: bool,
     }
     let mut room = Room::new(map, seed, seats, me.is_none().then(|| mail.clone()), speed, playing);
     room.save = save;
+    std::thread::spawn(move || room.run(true));
+    mail
+}
+
+/// 接着打存档里的那一局：先停着，坐回原来的位子。`record` = 新的复盘存在哪，从读档这一刻录起。
+pub fn resume(game: save::Game, speed: u32, record: Option<PathBuf>) -> Arc<Mail> {
+    let mail = Arc::new(Mail { online: AtomicBool::new(true), ..Default::default() });
+    let seats = Seats::default();
+    let save::Game { card, g, staff, handed } = game;
+    if let Some(k) = card.me {
+        seats.lock().unwrap().insert(k, mail.clone());
+    }
+    let mut room = Room::open(g, staff, handed, seats, card.me.is_none().then(|| mail.clone()), speed, false);
+    room.save = record;
     std::thread::spawn(move || room.run(true));
     mail
 }

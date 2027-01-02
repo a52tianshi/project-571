@@ -57,6 +57,44 @@ fn a_loaded_war_goes_on_exactly_as_if_never_stopped() {
     assert!(!g.bats.is_empty() && g.sites.iter().any(|s| s.taken > 0), "打起来了才算数");
 }
 
+/// 单机窗口存档：从房间存、再读回来，停在同一回合，坐在原来的位子上，托管设置也在
+#[test]
+fn a_room_saves_and_resumes() {
+    use project571_rs::room::{resume, solo, Cmd, Mail};
+    use std::time::Duration;
+    let wait = |m: &Mail, ok: &dyn Fn(&project571_rs::room::Shot) -> bool| {
+        for _ in 0..2000 {
+            let s = m.shot.lock().unwrap().clone();
+            if ok(&s) {
+                return s;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("等太久");
+    };
+    let m = solo(map(), Some(3), 9, 60, true, None);
+    m.send(Cmd::Auto(true));
+    wait(&m, &|s| s.tick > START + 20);
+    m.send(Cmd::Play(false));
+    let old = wait(&m, &|s| !s.playing);
+    let f = file("room");
+    m.save(f.clone());
+    let done = (0..2000).find_map(|_| {
+        std::thread::sleep(Duration::from_millis(5));
+        m.filed()
+    });
+    assert_eq!(done, Some(Ok(f.clone())));
+    let x = save::read(&f, map()).unwrap();
+    std::fs::remove_file(&f).unwrap();
+    assert_eq!((x.card.me, x.card.tick, x.card.name.as_str()), (Some(3), old.tick, old.lords[3].name.as_str()));
+    assert_eq!(x.handed.get(&3), Some(&true));
+    let n = resume(x, 60, None);
+    let s = wait(&n, &|s| !s.towns.is_empty());
+    assert!(!s.playing && s.tick == old.tick && s.dots.len() == old.dots.len() && s.lords[3].player == Some(true));
+    n.send(Cmd::Play(true));
+    wait(&n, &|s| s.tick > old.tick + 5);
+}
+
 /// 坏文件、别的版本、别的图：说清楚，不崩
 #[test]
 fn broken_files_are_refused() {
