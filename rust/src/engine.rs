@@ -2308,6 +2308,7 @@ impl World {
         let before: Vec<f64> = self.units.iter().map(|u| u.strength).collect();
         let mut fired = vec![false; self.units.len()];
         let mut melee = vec![false; self.units.len()];
+        self.refresh_unit_entrench(); // 刚下令走的连已经出了壕，刚进壕的已经有掩护
         self.resolve_ranged_bombardments(&mut engaged, &mut suppressed, &mut slowed, &mut fired);
         self.refresh_unit_entrench(); // 炮击拆掉的工事本回合近战就生效
         self.resolve_melee_combats(&mut engaged, &suppressed, &mut melee);

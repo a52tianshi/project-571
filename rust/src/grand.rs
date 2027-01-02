@@ -155,6 +155,8 @@ pub struct Lord {
     pub person: String,
     /// 在哪个县起家。
     pub home: usize,
+    /// 这个位子第几次有人上任：变了，参谋就从头想，不接着办前任的事。
+    pub term: u32,
     /// 官职第几级（`RANKS`）：照带过的最多的营算，只升不降，下野清零。
     pub rank: usize,
     /// 现在的全名是照什么起的（在不在野、官职、哪个县）：没变就不用重起。
@@ -674,7 +676,8 @@ impl Grand {
                 let k = self.vacant().ok_or(format!("已经有 {} 个军阀了，只能起用在野的", self.most_lords()))?;
                 self.reborn += 1;
                 let person = lord_name(self.most_lords() + self.reborn, self.seed);
-                self.lords[k as usize] = Lord { person, ..Default::default() };
+                self.lords[k as usize] = Lord { person, term: self.lords[k as usize].term, ..Default::default() };
+                self.sites.iter_mut().filter(|s| s.won == Some(k)).for_each(|s| s.won = None);
                 self.snubs.retain(|x, _| x.0 != k && x.1 != k);
                 for l in self.lords.iter_mut().filter(|l| l.beaten == Some(k)) {
                     l.beaten = None;
@@ -699,7 +702,7 @@ impl Grand {
         };
         let l = &mut self.lords[id as usize];
         (l.up, l.out, l.beaten, l.corps) = (Some(me), false, None, vec!["第1团".into()]);
-        (l.home, l.rank) = (i, 0);
+        (l.home, l.rank, l.term) = (i, 0, l.term + 1);
         (l.grudge, l.trust, l.moved, l.plea, l.oath) = (0.0, 100.0, None, None, None);
         l.why.clear();
         let what = format!("{}{}，把{}和一个营交给他，上缴 {rate}%", if who.is_some() { "起用" } else { "提拔" }, l.person, self.sites[i].name);
@@ -1383,6 +1386,8 @@ pub struct Staff {
     /// 这一派 AI 的脑子和编号；None = 用内置的老参谋。
     brain: Option<Box<dyn Brain>>,
     school: &'static str,
+    /// 我是第几任（`Lord::term`）。
+    term: u32,
     refused: Vec<(Cmd, String)>,
     /// 这一回合想好、还没下的命令。
     ready: Vec<Cmd>,
@@ -1486,7 +1491,7 @@ impl Foes {
 
 impl Staff {
     pub fn new(me: u16, auto: bool) -> Staff {
-        Staff { me, auto, deploys: auto, missions: BTreeMap::new(), manual: HashSet::new(), duty: HashSet::new(), plot: None, side: me, roads: HashMap::new(), dead: HashSet::new(), brain: None, school: brains::OLD, refused: Vec::new(), ready: Vec::new(), log: Vec::new() }
+        Staff { me, auto, deploys: auto, missions: BTreeMap::new(), manual: HashSet::new(), duty: HashSet::new(), plot: None, side: me, roads: HashMap::new(), dead: HashSet::new(), brain: None, school: brains::OLD, term: 0, refused: Vec::new(), ready: Vec::new(), log: Vec::new() }
     }
 
     /// 玩家命令：这些营去 `goal`。返回有几个营走得到。
@@ -2222,6 +2227,11 @@ pub fn enlist(staff: &mut Vec<Staff>, g: &mut Grand) {
         }
         if staff.len() == k {
             staff.push(Staff::new(k as u16, true));
+        }
+        if staff[k].term != g.lords[k].term {
+            let old = &mut staff[k];
+            let log = std::mem::take(&mut old.log);
+            *old = Staff { term: g.lords[k].term, log, deploys: old.deploys, ..Staff::new(k as u16, old.auto) };
         }
         if staff[k].school != g.ai[k] {
             staff[k].school = g.ai[k];

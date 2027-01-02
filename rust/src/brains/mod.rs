@@ -279,7 +279,7 @@ impl View<'_> {
     /// 能不能在第 `i` 个县部署一个营（工业、周围人力、编制够，城外没敌军）；够的话编进哪个团。
     pub fn can_deploy(&self, i: usize) -> Option<Option<u16>> {
         let t = &self.towns[i];
-        let men: f64 = self.towns.iter().filter(|x| x.owner == self.head && x.recruiter == self.me && hex_distance(x.at, t.at) <= LEVY).map(|x| x.pool).sum();
+        let men: f64 = self.towns.iter().filter(|x| x.owner == self.head && hex_distance(x.at, t.at) <= LEVY).map(|x| x.pool).sum();
         if !self.ours(i) || t.recruiter != self.me || self.industry < COST_IND || men < COST_MEN || self.bats.len() + self.away >= self.quota || self.foes_near(t.at, DEPLOY_CLEAR) > 0.0 {
             return None;
         }

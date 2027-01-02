@@ -271,3 +271,20 @@ fn automatic_digging_ignores_unseen_enemies() {
     assert_eq!(t.dug[hq], 1);
     assert_eq!(t.dug.iter().sum::<i32>(), 1);
 }
+
+/// 炮击按这一回合的工事算：下了令走的连已经出了壕，和从平地上走的挨得一样重
+#[test]
+fn shells_see_this_turns_trench() {
+    let c = offset_to_axial(30, 20);
+    let loss = |dug: i32| {
+        let mut w = world(vec![unit("b1", Faction::Blue, UnitKind::Infantry, c), unit("r1", Faction::Red, UnitKind::Artillery, offset_to_axial(36, 20))]);
+        w.fortify(c, dug); // 停着的时候记下工事，再下令走
+        w.units[0].path = vec![c.neighbors()[3]];
+        w.units[0].move_required = HEX_MOVE_COST;
+        w.units[1].bombard_target = Some(c);
+        w.advance();
+        INFANTRY.max_strength - w.units[0].strength
+    };
+    assert!(loss(0) > 0.0);
+    assert!((loss(ENTRENCH_MAX) - loss(0)).abs() < 1e-9, "壕里走 {}，平地走 {}", loss(ENTRENCH_MAX), loss(0));
+}

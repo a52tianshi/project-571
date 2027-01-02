@@ -267,3 +267,22 @@ fn spoils_go_to_whoever_took_the_town() {
     g.reassign(boss, c, boss, FULL).unwrap();
     assert!((g.lords[mid as usize].grudge - sore - 15.0).abs() < 1e-9 && g.lords[mid as usize].why.contains_key("战果被拿走"));
 }
+
+/// 下野的人重新上任，参谋从头想：不接着办上一任没办完的事
+#[test]
+fn a_new_term_starts_with_a_clean_desk() {
+    let mut g = game();
+    let (me, i, who) = (town(&g, "瑞安市") as u16, town(&g, "瑞安市"), town(&g, "平阳县") as u16);
+    let mut staff = Vec::new();
+    enlist(&mut staff, &mut g);
+    let old = troop(&mut g, who, who as usize);
+    let goal = g.sites[i].at;
+    assert_eq!(staff[who as usize].send(&mut g, &[old], goal), 1);
+    enlist(&mut staff, &mut g);
+    assert_eq!(staff[who as usize].goal_of(old), Some(goal), "没换人就不该清");
+    g.lords[who as usize].out = true;
+    let b = troop(&mut g, me, i);
+    g.appoint(me, i, b, Some(who), FULL).unwrap();
+    enlist(&mut staff, &mut g);
+    assert_eq!(staff[who as usize].goal_of(old), None);
+}

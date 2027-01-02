@@ -402,15 +402,16 @@ impl Brain for Hermes {
             }
             // 守备：补到缺口最大的边县
             let mut pick: Option<usize> = None;
-            let mut best = (f64::MIN, 0i32, 0usize);
+            let mut best = (f64::MIN, 0i32, 0.0);
             for &(i, front, _) in &calm {
                 let t = &v.towns[i];
                 let want = threat[i] * 1.2 + if front <= 70 { 4.0 } else { 0.0 } + if t.recruiter == v.me { 2.0 } else { 0.0 };
                 let gap = want - (t.guard + def[i]);
-                let key = (gap, -front, t.worth.to_bits());
-                if pick.is_none() || key.0 > best.0 || (key.0 == best.0 && key.1 > best.1) || (key.0 == best.0 && key.1 == best.1 && i < best.2) {
+                // 缺口一样先近前线，再先值钱，最后按编号
+                let better = gap.total_cmp(&best.0).then((-front).cmp(&best.1)).then(t.worth.total_cmp(&best.2));
+                if pick.is_none() || better.is_gt() {
                     pick = Some(i);
-                    best = (gap, -front, i);
+                    best = (gap, -front, t.worth);
                 }
             }
             if let Some(i) = pick {
