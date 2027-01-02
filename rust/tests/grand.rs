@@ -498,7 +498,7 @@ fn ai_lords_build_a_ladder_within_the_caps() {
     let me = Faction(j as u16);
     let live: Vec<u16> = (0..g.lords.len() as u16).filter(|&k| !g.lords[k as usize].out).collect();
     for &k in &live {
-        assert!(g.holds(k) <= MAX_SITES && g.subs(k) <= MAX_SUBS && g.battalions(k) <= g.quota(k));
+        assert!(g.holds(k) <= MAX_SITES && g.subs(k) <= most_subs(usize::MAX) && g.battalions(k) <= g.quota(k));
     }
     let (own, taxed) = ((0..80).filter(|&i| g.sites[i].owner == me).count(), (0..80).filter(|&i| g.sites[i].owner == me && g.taxed(i).is_some()).count());
     assert!(own >= 30 && taxed >= 14, "{own} 县收税 {taxed}");

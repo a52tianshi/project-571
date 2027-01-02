@@ -8,7 +8,7 @@ use eframe::egui::{self, epaint::Mesh, Align2, Color32, FontId, Pos2, Rect, Sens
 use project571_rs::campaign::{CITY, OUTSIDE, WATER};
 use project571_rs::engine::*;
 use project571_rs::court::{Job, Task};
-use project571_rs::grand::{men_cap, price, BATTALION, BATTERY, INDUSTRY, LAW, PRIZE_DAYS, TOKEN, CENTER, CORPS_SIZE, COST_IND, COST_MEN, DAY, FLAG_HOURS, HOLD_DAYS, FULL, LAW_DAYS, LEVY, BASE_BATS, MOST_BATS, MAX_LORDS, MAX_SITES, MAX_SUBS, MILITIA, MILITIA_SIZE, SUPPLY_RANGE, WIN_DIRECT};
+use project571_rs::grand::{most_subs, MORE_SUBS, men_cap, price, BATTALION, BATTERY, INDUSTRY, LAW, PRIZE_DAYS, TOKEN, CENTER, CORPS_SIZE, COST_IND, COST_MEN, DAY, FLAG_HOURS, HOLD_DAYS, FULL, LAW_DAYS, LEVY, BASE_BATS, MOST_BATS, MAX_LORDS, MAX_SITES, MAX_SUBS, MILITIA, MILITIA_SIZE, SUPPLY_RANGE, WIN_DIRECT};
 use project571_rs::revolt::LAW_STEP;
 use project571_rs::room::{self, Cmd, Dot, LordView, Mail, Shot, Tally};
 use project571_rs::nation::{war_name, Nation, WAR_MAPS};
@@ -972,15 +972,48 @@ impl App {
         });
     }
 
+    /// `x` 是不是 `k` 本人或他手下的。
+    fn beneath(s: &Shot, x: u16, k: u16) -> bool {
+        std::iter::successors(Some(x), |&y| s.lords[y as usize].up).take(MAX_LORDS).any(|y| y == k)
+    }
+
+    /// `k` 现在最多能带几个直属下属。
+    fn most(s: &Shot, k: u16) -> usize {
+        most_subs(s.towns.iter().filter(|t| t.taxed && Self::beneath(s, t.lord, k)).count())
+    }
+
+    /// `k` 还能不能再带一个直属下属。
+    fn room(s: &Shot, k: u16) -> bool {
+        s.lords.iter().filter(|l| l.up == Some(k)).count() < Self::most(s, k)
+    }
+
     /// 和这个县的人打交道：劝独立的归顺；派下属来打、来守；给这里的下属拨钱拨兵。
     fn dealings(&self, ui: &mut egui::Ui, s: &Shot, i: usize) {
         let Some(me) = self.me else { return };
         let (t, b) = (&s.towns[i], &s.books);
         let head = s.lords[me as usize].head;
-        if t.owner != head && s.lords[me as usize].up.is_none() {
+        if t.owner != head {
+            // 来了挂在谁名下：自己，或者手下有空位的
+            let id = egui::Id::new("under");
+            let mut under: Option<u16> = ui.data(|d| d.get_temp(id)).flatten();
+            under = under.filter(|&u| Self::beneath(s, u, me) && Self::room(s, u));
             ui.horizontal(|ui| {
                 ui.label(format!("劝{}归顺（上缴 {TOKEN}%）", s.lords[t.owner as usize].name));
-                if b.offers.iter().any(|o| o.from == me && o.to == t.owner) {
+                ui.menu_button(format!("挂在{}名下", under.map_or("自己（满了自动挑）", |u| s.lords[u as usize].name.as_str())), |ui| {
+                    egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                        if ui.button("自己（满了自动挑）").clicked() {
+                            under = None;
+                            ui.close();
+                        }
+                        for k in (0..s.lords.len() as u16).filter(|&k| k != me && !s.lords[k as usize].out && Self::beneath(s, k, me) && Self::room(s, k)) {
+                            if ui.button(&s.lords[k as usize].name).clicked() {
+                                under = Some(k);
+                                ui.close();
+                            }
+                        }
+                    });
+                });
+                if b.offers.iter().any(|o| o.from != o.to && s.lords[o.from as usize].head == head && o.to == t.owner) {
                     ui.weak("已经派人去了，等他答复");
                 } else if let Some((_, d)) = b.snubs.iter().find(|x| x.0 == t.owner) {
                     ui.weak(format!("刚被回绝，{d} 天后再谈"));
@@ -988,17 +1021,18 @@ impl App {
                     for n in 0..3 {
                         let gift = n as f64 * COST_IND;
                         if ui.add_enabled(b.industry >= gift, egui::Button::new(if n == 0 { "空口劝".into() } else { format!("送 {gift:.0} 工业") })).clicked() {
-                            self.send(Cmd::Woo(t.owner, gift));
+                            self.send(Cmd::Woo(t.owner, gift, under));
                         }
                     }
                 }
             });
+            ui.data_mut(|d| d.insert_temp(id, under));
         }
         let him = &s.lords[t.lord as usize];
         if t.owner != head && s.lords[me as usize].up.is_none() && t.taxed && him.up.is_some() {
             ui.horizontal(|ui| {
                 ui.label(format!("策反{}（税率 {}%，投过来只收 {TOKEN}%）", him.name, t.rate));
-                if b.offers.iter().any(|o| o.from == me && o.to == t.lord) {
+                if b.offers.iter().any(|o| o.from != o.to && s.lords[o.from as usize].head == head && o.to == t.lord) {
                     ui.weak("已经派人去了，等他答复");
                 } else if let Some((_, d)) = b.snubs.iter().find(|x| x.0 == t.lord) {
                     ui.weak(format!("刚被回绝，{d} 天后再谈"));
@@ -1008,10 +1042,34 @@ impl App {
                     for n in 0..3 {
                         let gift = n as f64 * COST_IND;
                         if ui.add_enabled(b.industry >= gift, egui::Button::new(if n == 0 { "空口劝".into() } else { format!("送 {gift:.0} 工业") })).clicked() {
-                            self.send(Cmd::Woo(t.lord, gift));
+                            self.send(Cmd::Woo(t.lord, gift, None));
                         }
                     }
                 }
+            });
+        }
+        // 首领改隶：把这个县的收税人调到自己直属，或者调给别人
+        if me == head && t.taxed && t.lord != me && him.head == me {
+            ui.horizontal(|ui| {
+                let wait = s.books.fixed.iter().find(|x| x.0 == t.lord).map_or(0, |x| x.1);
+                ui.label(format!("{}现在归{}管", him.name, him.up.map_or("", |u| s.lords[u as usize].name.as_str())));
+                if wait > 0 {
+                    ui.weak(format!("刚调过，{wait} 天后才能再调"));
+                    return;
+                }
+                if him.up != Some(me) && ui.add_enabled(Self::room(s, me), egui::Button::new("调到我直属")).on_hover_text("他消气 10，原上级怨气 +15；你自己要有空位").clicked() {
+                    self.send(Cmd::Shift(t.lord, me));
+                }
+                ui.menu_button("调给别人", |ui| {
+                    egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                        for k in (0..s.lords.len() as u16).filter(|&k| k != me && him.up != Some(k) && !s.lords[k as usize].out && s.lords[k as usize].head == me && !Self::beneath(s, k, t.lord) && Self::room(s, k)) {
+                            if ui.button(&s.lords[k as usize].name).on_hover_text("他怨气 +10，原上级怨气 +15").clicked() {
+                                self.send(Cmd::Shift(t.lord, k));
+                                ui.close();
+                            }
+                        }
+                    });
+                });
             });
         }
         let subs: Vec<u16> = (0..s.lords.len() as u16).filter(|&k| s.lords[k as usize].up == Some(me) && !s.lords[k as usize].out).collect();
@@ -1174,7 +1232,7 @@ impl App {
         if t.taxed && t.lord == me {
             ui.horizontal(|ui| {
                 let one = (self.chosen.len() == 1).then(|| *self.chosen.iter().next().unwrap());
-                let free = s.lords.iter().filter(|l| l.up == Some(me)).count() < MAX_SUBS;
+                let free = Self::room(s, me);
                 let ok = one.is_some() && free;
                 let rate = terms(ui);
                 let seat = s.lords.len() < MAX_LORDS || s.lords[s.towns.len()..].iter().any(|l| l.out);
@@ -1193,7 +1251,7 @@ impl App {
                     });
                 });
                 if !free {
-                    ui.weak(format!("直属军阀已经有 {MAX_SUBS} 个了"));
+                    ui.weak(format!("直属军阀已经有 {} 个了", Self::most(s, me)));
                 } else if one.is_none() {
                     ui.weak("先选中一个营");
                 }
@@ -1216,7 +1274,7 @@ impl App {
         egui::Window::new("军阀").open(&mut open).default_pos(Pos2::new(12.0, 480.0)).default_size(Vec2::new(580.0, 380.0)).show(ctx, |ui| {
             let n = s.lords.iter().filter(|l| l.head == head && !l.out).count();
             ui.strong(format!("{}一家：{n} 个军阀，控制 {} 县，占 {:.0}% 资源，其中直辖 {:.0}%", self.name(head), s.lords[head as usize].towns, s.lords[head as usize].share * 100.0, s.lords[head as usize].direct * 100.0));
-            ui.weak(format!("每人最多直接收 {MAX_SITES} 个县的税、带 {MAX_SUBS} 个下属军阀、{BASE_BATS} 个嫡系营；手下每有一个 100% 上缴的县多一个营，最多 {MOST_BATS} 个。点县名跳过去。"));
+            ui.weak(format!("每人最多直接收 {MAX_SITES} 个县的税、带 {MAX_SUBS} 个下属军阀（自己这一支满 {} 个县多一个，满 {} 个县再多一个）、{BASE_BATS} 个嫡系营；手下每有一个 100% 上缴的县多一个营，最多 {MOST_BATS} 个。点县名跳过去。", MORE_SUBS[0], MORE_SUBS[1]));
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 let mut todo = vec![(head, 0)];
                 while let Some((k, deep)) = todo.pop() {

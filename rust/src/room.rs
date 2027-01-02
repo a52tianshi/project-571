@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 pub const PORT: u16 = 5712;
 /// 对不上就不让进：两边程序版本不同，画面会解不开。
-pub const VERSION: u32 = 15;
+pub const VERSION: u32 = 16;
 /// 每张照片带最近多少条战报；窗口自己把它们攒成全程记录。
 const NEWS: usize = 60;
 const MAX_ROOMS: usize = 8;
@@ -168,6 +168,9 @@ pub struct Books {
     pub offers: Vec<Offer>,
     #[serde(default)]
     pub snubs: Vec<(u16, i32)>,
+    /// 首领才有：手下谁刚改隶过，还要几天才能再调。
+    #[serde(default)]
+    pub fixed: Vec<(u16, i32)>,
 }
 
 /// 房间每回合交出来的一张照片。
@@ -215,8 +218,10 @@ pub enum Cmd {
     Law(usize, u8),
     /// 拨出一个县和一个营，提拔新军阀（None）或者起用在野的；定多少税率。
     Appoint(usize, u16, Option<u16>, u8),
-    /// 首领劝独立军阀归顺，答应送多少工业；答复某个首领的劝说。
-    Woo(u16, f64),
+    /// 劝独立军阀归顺（首领还能策反别家的下属），答应送多少工业，来了挂在谁名下（None = 自动）；答复某人的劝说。
+    Woo(u16, f64, Option<u16>),
+    /// 首领把隔层的下属改隶：谁、改归谁直属。
+    Shift(u16, u16),
     Answer(u16, bool),
     /// 给直属下属派差事（None = 自便）；下属答复照不照办。
     Task(u16, Option<Job>),
@@ -375,8 +380,9 @@ pub(crate) fn photograph(g: &mut Grand, lord: Option<u16>, staff: Option<&Staff>
             corps: l.corps.clone(),
             corps_of: g.bats.iter().filter(|(_, b)| b.lord == k).map(|(&n, b)| (n, b.corps)).collect(),
             goals,
-            offers: g.offers.iter().filter(|o| o.from == k || o.to == k).cloned().collect(),
+            offers: g.offers.iter().filter(|o| g.head(o.from) == g.head(k) || o.to == k).cloned().collect(),
             snubs: (0..g.lords.len() as u16).map(|x| (x, g.snubbed(k, x))).filter(|x| x.1 > 0).collect(),
+            fixed: (0..g.lords.len() as u16).filter(|&x| g.head(x).0 == k).map(|x| (x, g.fixed(x))).filter(|x| x.1 > 0).collect(),
         };
     }
     s

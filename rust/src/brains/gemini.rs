@@ -498,7 +498,7 @@ impl Gemini {
             if me_info.holds < MAX_SITES {
                 return (v.fill(idle, &family), given_bat);
             }
-            if me_info.subs < MAX_SUBS && v.bats.len() >= 4 && !my_towns.is_empty() {
+            if me_info.subs < me_info.most && v.bats.len() >= 4 && !my_towns.is_empty() {
                 let poorest = *my_towns
                     .iter()
                     .min_by(|&&a, &&b| v.towns[a].ind.total_cmp(&v.towns[b].ind).then(a.cmp(&b)))
@@ -523,7 +523,7 @@ impl Gemini {
             .sum();
         if idle.len() > room
             && me_info.holds >= MAX_SITES
-            && me_info.subs < MAX_SUBS
+            && me_info.subs < me_info.most
             && v.bats.len() >= 3
             && !my_towns.is_empty()
         {

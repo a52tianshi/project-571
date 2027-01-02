@@ -60,7 +60,7 @@ fn refusals_and_bad_offers() {
     assert!(g.offers.is_empty() && g.snubbed(me, c) > 0);
     (g.lords[c as usize].up, g.lords[c as usize].moved) = (Some(he), Some(g.world.tick));
     assert!(g.woo(town(&g, "文成县") as u16, c, 0.0).is_err(), "刚换过旗的，10 天内不能策反");
-    assert!(g.woo(c, me, 0.0).is_err(), "只有首领能出面");
+    assert!(g.woo(c, c, 0.0).is_err() && g.woo(c, he, 0.0).is_err(), "不能劝自己这边的");
 }
 
 /// 直属名额满了，新人挂到有空位的下属名下
@@ -133,4 +133,66 @@ fn only_direct_rule_wins() {
         }
     }
     panic!("没有赢");
+}
+
+/// 收编时可以指定挂在哪个下属名下；下属也能自己去劝独立的，来了归他，但不能替首领策反
+#[test]
+fn newcomers_can_be_placed_and_subordinates_can_recruit() {
+    let mut g = game();
+    g.woo(0, 1, 0.0).unwrap();
+    g.answer(1, 0, true, "").unwrap();
+    assert!(g.woo_for(0, 2, 0.0, Some(5)).is_err(), "只能挂在手下名下");
+    g.woo_for(0, 2, 0.0, Some(1)).unwrap();
+    g.answer(2, 0, true, "").unwrap();
+    assert_eq!((g.lords[2].up, g.head(2)), (Some(1), Faction(0)));
+    g.lords[1].industry = 100.0;
+    g.woo(1, 3, 100.0).unwrap();
+    assert!(g.woo(0, 3, 0.0).is_err(), "一家子只开一次价");
+    g.answer(3, 1, true, "").unwrap();
+    assert_eq!((g.lords[3].up, g.head(3), g.sites[3].owner, g.sites[3].law), (Some(1), Faction(0), Faction(0), TOKEN));
+    assert_eq!((g.lords[1].industry, g.lords[3].industry), (0.0, 100.0), "谁劝的谁出钱");
+    g.woo(5, 6, 0.0).unwrap();
+    g.answer(6, 5, true, "").unwrap();
+    g.lords[6].moved = None;
+    assert!(g.woo(1, 6, 0.0).is_err(), "策反要首领出面");
+    g.woo(1, 7, 0.0).unwrap();
+    g.answer(7, 1, false, "").unwrap();
+    assert!(g.woo(0, 7, 0.0).is_err(), "回绝的是一家子");
+}
+
+/// 改隶：只有首领能调，不能成环，10 天一次；原上级记仇，升到直属的消气
+#[test]
+fn a_head_can_move_people_between_superiors() {
+    let mut g = game();
+    for (k, up) in [(1, 0), (2, 1), (3, 2), (4, 0)] {
+        g.woo_for(0, k, 0.0, Some(up)).unwrap();
+        g.answer(k, 0, true, "").unwrap();
+    }
+    let was: Vec<f64> = g.lords.iter().map(|l| l.grudge).collect();
+    assert!(g.shift(1, 3, 1).is_err(), "只有首领能改隶");
+    assert!(g.shift(0, 1, 3).is_err(), "不能调给自己的手下");
+    assert!(g.shift(0, 2, 1).is_err() && g.shift(0, 9, 0).is_err() && g.shift(0, 0, 1).is_err());
+    g.shift(0, 2, 0).unwrap();
+    assert_eq!((g.lords[2].up, g.lords[3].up), (Some(0), Some(2)), "他的手下跟着他");
+    assert_eq!((g.lords[2].grudge, g.lords[1].grudge), ((was[2] - 10.0).max(0.0), was[1] + 15.0));
+    assert!(g.shift(0, 2, 4).is_err(), "10 天内只能调一次");
+    g.shift(0, 3, 4).unwrap();
+    assert_eq!((g.lords[3].up, g.lords[3].grudge), (Some(4), was[3] + 10.0));
+    g.world.tick += SHIFT_DAYS * DAY as i32;
+    g.shift(0, 2, 4).unwrap();
+}
+
+/// 自己这一支满 16 个县能带 5 个直属，满 32 个县 6 个
+#[test]
+fn a_bigger_clan_may_hold_more_subordinates() {
+    let mut g = game();
+    assert_eq!((most_subs(15), most_subs(16), most_subs(31), most_subs(32), most_subs(500)), (4, 5, 5, 6, 6));
+    for k in 1..=15u16 {
+        g.woo(0, k, 0.0).unwrap();
+        g.answer(k, 0, true, "").unwrap();
+    }
+    assert_eq!((g.subs(0), g.sub_cap(0)), (4, 5));
+    g.woo(0, 20, 0.0).unwrap();
+    g.answer(20, 0, true, "").unwrap();
+    assert_eq!(g.lords[20].up, Some(0));
 }

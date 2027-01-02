@@ -4,18 +4,26 @@ use crate::engine::*;
 use crate::grand::*;
 use crate::revolt::*;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// 开价以后多少天没答复就作废；被回绝以后多少天内不能再开口。
 pub const OFFER_DAYS: i32 = 2;
 pub const SNUB_DAYS: i32 = 5;
 
-/// 首领 `from` 劝独立军阀 `to` 归顺，答应就送 `gift` 工业。
+/// 改隶：丢了人的原上级记多少怨气；被调的人升到首领直属消多少、调给别人记多少。
+const ROBBED: f64 = 15.0;
+const RAISED: f64 = -10.0;
+const PASSED: f64 = 10.0;
+
+/// `from` 劝独立军阀 `to` 归顺，答应就送 `gift` 工业；`under` = 来了挂在谁名下。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Offer {
     pub from: u16,
     pub to: u16,
     pub gift: f64,
     pub at: i32,
+    #[serde(default)]
+    pub under: Option<u16>,
 }
 
 /// 上级交代的差事：进攻某县、防守某县、增援某人。没有差事就是自便。
@@ -69,38 +77,118 @@ pub struct Joined {
 }
 
 impl Grand {
-    /// 新收编的 `to` 挂在谁名下：首领自己有空位就归首领，满了就挂到地盘离他最近的、有空位的下属名下。
-    pub fn host(&self, head: u16, to: u16) -> Option<u16> {
-        if self.subs(head) < MAX_SUBS {
-            return Some(head);
+    /// 各军阀这一支（自己和手下）收税的县数。
+    pub fn clans(&self) -> Vec<usize> {
+        let mut n = vec![0; self.lords.len()];
+        for k in (0..self.sites.len()).filter_map(|i| self.taxed(i)) {
+            std::iter::successors(Some(k), |&x| self.lords[x as usize].up).take(MAX_LORDS).for_each(|x| n[x as usize] += 1);
         }
-        let home = self.sites[self.lords[to as usize].home].at;
-        let near = |k: u16| (0..self.sites.len()).filter(|&i| self.taxed(i) == Some(k)).map(|i| hex_distance(self.sites[i].at, home)).min().unwrap_or(9999);
-        (0..self.lords.len() as u16).filter(|&k| !self.lords[k as usize].out && self.head(k).0 == head && self.subs(k) < MAX_SUBS).min_by_key(|&k| (near(k), k))
+        n
     }
 
-    /// `to` 回绝过 `me`，还要几天才能再开口。
-    pub fn snubbed(&self, me: u16, to: u16) -> i32 {
-        let left = self.snubs.get(&(me, to)).map_or(0, |t| t - self.world.tick).max(0);
+    /// `k` 能带几个直属下属。
+    pub fn sub_cap(&self, k: u16) -> usize {
+        most_subs(self.clans()[k as usize])
+    }
+
+    /// `x` 在 `k` 手下第几层；0 = 本人，None = 不是他手下的。
+    fn layer(&self, x: u16, k: u16) -> Option<usize> {
+        std::iter::successors(Some(x), |&y| self.lords[y as usize].up).take(MAX_LORDS).position(|y| y == k)
+    }
+
+    /// `from` 收编来的 `to` 挂在谁名下：指定了谁、他又有空位就归他；没指定就归自己；满了就在手下里挑一个离得近、层数少的。
+    fn place(&self, from: u16, to: u16, under: Option<u16>) -> Option<u16> {
+        let clans = self.clans();
+        let room = |k: u16| !self.lords[k as usize].out && self.subs(k) < most_subs(clans[k as usize]);
+        if let Some(u) = under.or(Some(from)).filter(|&u| (u as usize) < self.lords.len() && self.layer(u, from).is_some() && room(u)) {
+            return Some(u);
+        }
+        let home = self.sites[self.lords[to as usize].home].at;
+        let mut near: BTreeMap<u16, i32> = BTreeMap::new();
+        for i in 0..self.sites.len() {
+            if let Some(k) = self.taxed(i) {
+                let d = hex_distance(self.sites[i].at, home);
+                near.entry(k).and_modify(|x| *x = d.min(*x)).or_insert(d);
+            }
+        }
+        (0..self.lords.len() as u16).filter(|&k| room(k)).filter_map(|k| Some((near.get(&k).copied().unwrap_or(9999) + 40 * self.layer(k, from)? as i32, k))).min().map(|x| x.1)
+    }
+
+    /// 首领改隶：把手下隔了层的 `k`（连同他的手下）调到自己直属，或者调给自己这边的 `to`。
+    pub fn shift(&mut self, me: u16, k: u16, to: u16) -> Result<(), String> {
+        let n = self.lords.len();
+        if self.lords[me as usize].up.is_some() {
+            return Err("只有首领能改隶".into());
+        }
+        if k as usize >= n || to as usize >= n || k == me || self.lords[k as usize].out || self.lords[to as usize].out || self.layer(k, me).is_none() || self.layer(to, me).is_none() {
+            return Err("只能在自己这边的人里调".into());
+        }
+        if self.layer(to, k).is_some() {
+            return Err("不能调给他自己的手下".into());
+        }
+        let old = self.lords[k as usize].up.unwrap();
+        if old == to {
+            return Err("他本来就归这个人".into());
+        }
+        let wait = self.fixed(k);
+        if wait > 0 {
+            return Err(format!("刚调过，{wait} 天后才能再调"));
+        }
+        if self.subs(to) >= self.sub_cap(to) {
+            return Err(format!("{}带满下属了", self.lords[to as usize].name));
+        }
+        let tick = self.world.tick;
+        let l = &mut self.lords[k as usize];
+        (l.up, l.shifted, l.task, l.plea, l.oath) = (Some(to), Some(tick), None, None, None);
+        self.stirred += 1;
+        self.sour(k, if to == me { RAISED } else { PASSED }, "改隶");
+        self.sour(old, ROBBED, "部下被调走");
+        let at = self.sites[self.lords[k as usize].home].at;
+        let what = format!("把{}从{}手下调归{}", self.lords[k as usize].name, self.lords[old as usize].name, if to == me { "自己直属" } else { &self.lords[to as usize].name });
+        self.told(me, what, at);
+        self.titles();
+        Ok(())
+    }
+
+    /// 还要几天才能再给 `k` 改隶。
+    pub fn fixed(&self, k: u16) -> i32 {
+        let left = self.lords[k as usize].shifted.map_or(0, |t| SHIFT_DAYS * DAY as i32 - (self.world.tick - t)).max(0);
         (left as f64 / DAY).ceil() as i32
     }
 
-    /// 首领 `me` 开价收编独立军阀 `to`。工业等他答应了才付。
+    /// 首领 `head` 这边，新来的 `to` 挂在谁名下。
+    pub fn host(&self, head: u16, to: u16) -> Option<u16> {
+        self.place(head, to, None)
+    }
+
+    /// `to` 回绝过 `me` 这一家，还要几天才能再开口。
+    pub fn snubbed(&self, me: u16, to: u16) -> i32 {
+        let left = self.snubs.get(&(self.head(me).0, to)).map_or(0, |t| t - self.world.tick).max(0);
+        (left as f64 / DAY).ceil() as i32
+    }
+
+    /// `me` 开价收编 `to`，来了挂在谁名下由规矩定，见 `woo_for`。
     pub fn woo(&mut self, me: u16, to: u16, gift: f64) -> Result<(), String> {
+        self.woo_for(me, to, gift, None)
+    }
+
+    /// `me` 开价收编独立军阀 `to`，来了挂在自己或者手下 `under` 名下；首领还能策反别家的下属。工业等他答应了才付。
+    pub fn woo_for(&mut self, me: u16, to: u16, gift: f64, under: Option<u16>) -> Result<(), String> {
         let l = self.lords.get(to as usize).ok_or("没有这个军阀")?;
-        if self.lords[me as usize].up.is_some() {
-            return Err("只有首领能出面收编".into());
+        let head = self.head(me);
+        if self.lords[me as usize].out || self.lords[me as usize].up.is_some() && l.up.is_some() {
+            return Err("只有首领能出面策反别家的下属".into());
         }
         if l.out {
             return Err(format!("{}在野，可以起用他", l.name));
         }
-        if self.head(to).0 == me {
+        if self.head(to) == head {
             return Err(format!("{}本来就是你这边的", l.name));
         }
         if l.up.is_some() && self.loyal(to) > 0 {
             return Err(format!("{}刚换过旗，{} 天后再谈", l.name, self.loyal(to)));
         }
-        if self.offers.iter().any(|o| o.from == me && o.to == to) {
+        if self.offers.iter().any(|o| self.head(o.from) == head && o.to == to) {
             return Err("已经开过价了，等他答复".into());
         }
         let wait = self.snubbed(me, to);
@@ -110,11 +198,14 @@ impl Grand {
         if !gift.is_finite() || gift < 0.0 || gift > self.lords[me as usize].industry {
             return Err("金库里没有这么多工业".into());
         }
-        if self.host(me, to).is_none() {
-            return Err(format!("你这边每个人都带满 {MAX_SUBS} 个下属了，没有空位"));
+        if under.is_some_and(|u| u as usize >= self.lords.len() || self.layer(u, me).is_none() || self.subs(u) >= self.sub_cap(u)) {
+            return Err("只能挂在自己或者手下名下，他还得有空位".into());
+        }
+        if self.place(me, to, under).is_none() {
+            return Err("你这边每个人都带满下属了，没有空位".into());
         }
         let (what, at) = (format!("{}{}", if l.up.is_some() { format!("派人策反{}", l.name) } else { format!("劝{}归顺", l.name) }, if gift > 0.0 { format!("，答应送 {gift:.0} 工业") } else { String::new() }), self.sites[l.home].at);
-        self.offers.push(Offer { from: me, to, gift, at: self.world.tick });
+        self.offers.push(Offer { from: me, to, gift, at: self.world.tick, under });
         self.told(me, what, at);
         Ok(())
     }
@@ -125,23 +216,23 @@ impl Grand {
         let o = self.offers.remove(n);
         let at = self.sites[self.lords[me as usize].home].at;
         if !yes {
-            self.snubs.insert((from, me), self.world.tick + SNUB_DAYS * DAY as i32);
+            self.snubs.insert((self.head(from).0, me), self.world.tick + SNUB_DAYS * DAY as i32);
             let what = format!("派人去劝{}，被回绝了{}{why}", self.lords[me as usize].name, if why.is_empty() { "" } else { "：" });
             self.told(from, what, at);
             return Ok(());
         }
         // 开价以后情况可能变了
-        if self.lords[from as usize].up.is_some() || self.lords[from as usize].out || self.head(me).0 == from {
+        let turn = self.lords[me as usize].up.is_some();
+        if self.lords[from as usize].out || self.head(me) == self.head(from) || turn && self.lords[from as usize].up.is_some() {
             return Err("他现在已经做不了主了".into());
         }
         if self.lords[from as usize].industry < o.gift {
             return Err("他拿不出答应的工业了".into());
         }
-        let turn = self.lords[me as usize].up.is_some();
         if turn {
             self.may_leave(me)?;
         }
-        let up = self.host(from, me).ok_or("他那边没有空位了")?;
+        let up = self.place(from, me, o.under).ok_or("他那边没有空位了")?;
         self.lords[from as usize].industry -= o.gift;
         self.lords[me as usize].industry += o.gift;
         if turn {
@@ -196,7 +287,7 @@ impl Grand {
     /// 每回合：没人理的价码作废，过期的差事收掉。
     pub(crate) fn tidy(&mut self) {
         let tick = self.world.tick;
-        let late: Vec<Offer> = self.offers.iter().filter(|o| tick - o.at > OFFER_DAYS * DAY as i32 || self.lords[o.to as usize].out || self.head(o.to).0 == o.from || self.lords[o.from as usize].out || self.lords[o.from as usize].up.is_some()).cloned().collect();
+        let late: Vec<Offer> = self.offers.iter().filter(|o| tick - o.at > OFFER_DAYS * DAY as i32 || self.lords[o.to as usize].out || self.head(o.to) == self.head(o.from) || self.lords[o.from as usize].out).cloned().collect();
         for o in late {
             let _ = self.answer(o.to, o.from, false, "没有答复");
         }

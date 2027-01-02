@@ -149,6 +149,10 @@ pub struct Power {
     /// 直接收几个县的税、带几个下属军阀。
     pub holds: usize,
     pub subs: usize,
+    /// 他这一支（连同手下）收税的县数；最多带几个直属下属；刚改隶过，还不能再调。
+    pub clan: usize,
+    pub most: usize,
+    pub fixed: bool,
     /// 几个嫡系营；别的势力的看不见。
     pub bats: Option<usize>,
     /// 金库里的工业；别的势力的看不见。
@@ -370,7 +374,7 @@ impl View<'_> {
                 out.push(Cmd::Reassign(i, k, LAW));
                 continue;
             }
-            if self.lords[self.me as usize].subs < MAX_SUBS && self.bats.len() >= 2 {
+            if self.lords[self.me as usize].subs < self.lords[self.me as usize].most && self.bats.len() >= 2 {
                 let Some(j) = held(self.me).min_by(|&a, &b| self.towns[a].ind.total_cmp(&self.towns[b].ind).then(a.cmp(&b))) else { break };
                 let b = self.bats.iter().min_by_key(|b| (hex_distance(b.at, self.towns[j].at), b.id)).unwrap();
                 let who = if self.can_promote { None } else { self.recruit() };
@@ -418,7 +422,7 @@ impl View<'_> {
         }
         let room: usize = family.iter().map(|&k| MAX_SITES - self.lords[k as usize].holds.min(MAX_SITES)).sum();
         let me = &self.lords[self.me as usize];
-        if idle.len() > room && me.holds >= MAX_SITES && me.subs < MAX_SUBS && self.bats.len() >= 2 {
+        if idle.len() > room && me.holds >= MAX_SITES && me.subs < me.most && self.bats.len() >= 2 {
             // 拨出最穷的县，和离它最近的营
             let i = self.held_by(self.me).into_iter().min_by(|&a, &b| self.towns[a].ind.total_cmp(&self.towns[b].ind).then(a.cmp(&b))).unwrap();
             let b = self.bats.iter().min_by_key(|b| (hex_distance(b.at, self.towns[i].at), b.id)).unwrap();
@@ -457,11 +461,11 @@ impl Common {
                 None => idle.push(i),
             }
         }
-        let (share, direct) = (g.shares(), g.direct());
+        let (share, direct, clans) = (g.shares(), g.direct(), g.clans());
         let mut lords: Vec<Power> = (0..n).map(|k| {
             let (l, head) = (&g.lords[k], g.head(k as u16).0);
             family[head as usize].push(k as u16);
-            Power { head, up: l.up, out: l.out, towns: seats[k].len(), share: share[k], direct: direct[k], holds: 0, subs: 0, bats: None, chest: None, job: None, grudge: None, plea: false, eased: 0.0, sulky: false, may_plead: l.plea.is_none() && l.pleaded.is_none_or(|t| tick - t >= LAW_DAYS * DAY as i32), trust: l.trust, settled: g.loyal(k as u16) > 0, human: l.human }
+            Power { head, up: l.up, out: l.out, towns: seats[k].len(), share: share[k], direct: direct[k], holds: 0, subs: 0, clan: clans[k], most: most_subs(clans[k]), fixed: g.fixed(k as u16) > 0, bats: None, chest: None, job: None, grudge: None, plea: false, eased: 0.0, sulky: false, may_plead: l.plea.is_none() && l.pleaded.is_none_or(|t| tick - t >= LAW_DAYS * DAY as i32), trust: l.trust, settled: g.loyal(k as u16) > 0, human: l.human }
         }).collect();
         taxes.iter().for_each(|x: &(u16, usize)| lords[x.0 as usize].holds += 1);
         g.lords.iter().filter_map(|l| l.up).for_each(|u| lords[u as usize].subs += 1);
@@ -487,7 +491,7 @@ impl Common {
         }).collect();
         taxes.sort_unstable();
         let mut snubs: HashMap<u16, Vec<u16>> = HashMap::new();
-        for &(me, to) in g.snubs.keys().filter(|x| g.snubbed(x.0, x.1) > 0) {
+        for (&(me, to), _) in g.snubs.iter().filter(|x| *x.1 > tick) {
             snubs.entry(me).or_default().push(to);
         }
         let beaten = (0..n).filter_map(|k| Some((k, g.lords[k].beaten?))).collect();
@@ -556,8 +560,8 @@ pub(crate) fn look<'a>(g: &Grand, c: &'a Common, me: u16, goals: &HashMap<u16, A
     for &(k, x) in &c.beaten {
         lords[k].sulky = c.lords[x as usize].head == f.0;
     }
-    let mut closed: Vec<u16> = c.snubs.get(&me).cloned().unwrap_or_default();
-    closed.extend(g.offers.iter().filter(|o| o.from == me).map(|o| o.to));
+    let mut closed: Vec<u16> = c.snubs.get(&f.0).cloned().unwrap_or_default();
+    closed.extend(g.offers.iter().filter(|o| c.lords[o.from as usize].head == f.0).map(|o| o.to));
     closed.sort_unstable();
     closed.dedup();
     let mut v = View {

@@ -64,7 +64,16 @@ pub const FLAG_HOURS: i32 = 6;
 pub const FLAG_TICKS: i32 = FLAG_HOURS * 3600 / SECONDS_PER_TICK;
 /// 一个军阀最多直接管几个交税的县、几个下属军阀；一个团最多几个营。
 pub const MAX_SITES: usize = 4;
+/// 直属下属：起步几个；自己这一支（连同手下）收税的县到了这些数，各多一个。
 pub const MAX_SUBS: usize = 4;
+pub const MORE_SUBS: [usize; 2] = [16, 32];
+/// 改隶以后多少天内不能再调。
+pub const SHIFT_DAYS: i32 = 10;
+
+/// 一支管着 `clan` 个县，能带几个直属下属。
+pub fn most_subs(clan: usize) -> usize {
+    MAX_SUBS + MORE_SUBS.iter().filter(|&&n| clan >= n).count()
+}
 pub const CORPS_SIZE: usize = 4;
 /// 一个军阀起码能有几个嫡系营；手下每有一个 100% 上缴的县多一个，最多几个。见 [`Grand::quota`]。
 pub const BASE_BATS: usize = 16;
@@ -198,6 +207,8 @@ pub struct Lord {
     pub trust: f64,
     /// 哪一回合换的旗、请求减税、立誓要反。
     pub moved: Option<i32>,
+    /// 哪一回合被首领改隶过。
+    pub(crate) shifted: Option<i32>,
     pub plea: Option<i32>,
     /// 上次请求减税是哪一回合：隔 `LAW_DAYS` 天才能再求。
     pub(crate) pleaded: Option<i32>,
@@ -666,8 +677,8 @@ impl Grand {
         if self.bats.get(&b).is_none_or(|x| x.lord != me) {
             return Err("要拨给他一个自己的营".into());
         }
-        if self.subs(me) >= MAX_SUBS {
-            return Err(format!("直属的军阀已经有 {MAX_SUBS} 个了"));
+        if self.subs(me) >= self.sub_cap(me) {
+            return Err(format!("直属的军阀已经有 {} 个了", self.subs(me)));
         }
         let f = self.head(me);
         let id = match who {
@@ -702,7 +713,7 @@ impl Grand {
         };
         let l = &mut self.lords[id as usize];
         (l.up, l.out, l.beaten, l.corps) = (Some(me), false, None, vec!["第1团".into()]);
-        (l.home, l.rank, l.term) = (i, 0, l.term + 1);
+        (l.home, l.rank, l.term, l.shifted) = (i, 0, l.term + 1, None);
         (l.grudge, l.trust, l.moved, l.plea, l.oath) = (0.0, 100.0, None, None, None);
         l.why.clear();
         let what = format!("{}{}，把{}和一个营交给他，上缴 {rate}%", if who.is_some() { "起用" } else { "提拔" }, l.person, self.sites[i].name);
@@ -1703,7 +1714,7 @@ impl Staff {
             self.plot = None;
         }
         let (head, job) = (g.lords[me as usize].up.is_none(), g.lords[me as usize].task.as_ref().map(|t| t.job));
-        let woo = head && slot % DAY as i32 == 0;
+        let woo = slot % DAY as i32 == 0;
         let boss = slot % (DAY as i32 / 4) == 0 && g.subs(me) > 0;
         // 有怨气的下属四小时盘算一次
         let brew = !head && slot % (DAY as i32 / 6) == 0 && (self.plot.is_some() || g.lords[me as usize].grudge >= 40.0);
@@ -1799,7 +1810,7 @@ impl Staff {
         for c in cmds.into_iter().take(64) {
             let r = match &c {
                 Cmd::Send(b, x, y) => self.dispatch(g, b, *x, *y, &mut budget),
-                Cmd::Halt(_) | Cmd::Deploy(..) | Cmd::Battery(..) | Cmd::Refill(_) | Cmd::Reassign(..) | Cmd::Law(..) | Cmd::Appoint(..) | Cmd::Woo(..) | Cmd::Task(..) | Cmd::Give(..) | Cmd::Lend(..) => self.obey(g, c.clone()).map(|_| true),
+                Cmd::Halt(_) | Cmd::Deploy(..) | Cmd::Battery(..) | Cmd::Refill(_) | Cmd::Reassign(..) | Cmd::Law(..) | Cmd::Appoint(..) | Cmd::Woo(..) | Cmd::Shift(..) | Cmd::Task(..) | Cmd::Give(..) | Cmd::Lend(..) => self.obey(g, c.clone()).map(|_| true),
                 _ => Err("AI 不能下这种命令".into()),
             };
             self.note(g.world.tick, c, r);
@@ -1923,12 +1934,13 @@ impl Staff {
             Cmd::Reassign(i, to, rate) => g.reassign(k, i, to, rate).map(|_| format!("{}的税改由{}收", g.sites[i].name, g.lords[to as usize].name)),
             Cmd::Law(i, law) => g.set_law(k, i, law).map(|_| format!("{}的税率改成 {law}%", g.sites[i].name)),
             Cmd::Appoint(i, b, who, rate) => g.appoint(k, i, b, who, rate).map(|n| format!("{}成了你的直属军阀，掌管{}", g.lords[n as usize].name, g.sites[i].name)),
-            Cmd::Woo(to, gift) => g.woo(k, to, gift).map(|_| format!("派人去劝{}了，两天内会有答复", g.lords[to as usize].name)),
+            Cmd::Woo(to, gift, under) => g.woo_for(k, to, gift, under).map(|_| format!("派人去劝{}了，两天内会有答复", g.lords[to as usize].name)),
             Cmd::Answer(from, yes) => g.answer(k, from, yes, "").map(|_| if yes { format!("归顺了{}", g.lords[from as usize].name) } else { "回绝了".into() }),
             Cmd::Task(to, job) => g.order(k, to, job).map(|_| format!("命令送到{}了", g.lords[to as usize].name)),
             Cmd::Reply(yes) => g.reply(k, if yes { Reply::Yes } else { Reply::No }, "").map(|_| "答复送回去了".into()),
             Cmd::Give(to, x) => g.give(k, to, x).map(|_| format!("拨给{} {x:.0} 工业", g.lords[to as usize].name)),
             Cmd::Lend(to, b) => g.lend(k, to, b).map(|_| format!("一个营归{}了", g.lords[to as usize].name)),
+            Cmd::Shift(who, to) => g.shift(k, who, to).map(|_| format!("{}改归{}", g.lords[who as usize].name, if to == k { "你直属" } else { &g.lords[to as usize].name })),
             Cmd::Secede => g.secede(k).map(|_| "你独立了".into()),
             Cmd::Swear(yes) => g.swear(k, yes).map(|_| if yes { "立了誓：零点时，同一个上级手下立了誓的人一起反" } else { "作罢了" }.into()),
             Cmd::Plead => g.plead(k).map(|_| "减税的请求送上去了".into()),
@@ -1970,7 +1982,7 @@ impl Staff {
         }
         let count = |k: u16| held.get(&k).map_or(0, Vec::len);
         let room: usize = family.iter().map(|&k| MAX_SITES - count(k).min(MAX_SITES)).sum();
-        if idle.len() <= room || count(me) < MAX_SITES || g.subs(me) >= MAX_SUBS {
+        if idle.len() <= room || count(me) < MAX_SITES || g.subs(me) >= g.sub_cap(me) {
             return;
         }
         let groups = self.groups(g);

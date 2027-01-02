@@ -251,7 +251,7 @@ impl Grand {
         }
         if to.is_none() {
             for &k in team.iter().filter(|&&k| k != chief) {
-                if self.subs(chief) < MAX_SUBS {
+                if self.subs(chief) < self.sub_cap(chief) {
                     self.lords[k as usize].up = Some(chief);
                 }
             }
